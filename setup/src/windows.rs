@@ -250,14 +250,14 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 
 /// Delete this temporary copy of the uninstaller once it has exited.
 pub fn delete_self_later(exe: &Path) {
-    let path = exe.display().to_string();
-    if path.contains('"') {
+    // The path goes in through the environment, not the command line, so a
+    // `%` in it is never expanded by cmd; a `"` would still end the quoting.
+    if exe.as_os_str().to_string_lossy().contains('"') {
         return;
     }
     let _ = Command::new("cmd.exe")
-        .raw_arg(format!(
-            "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{path}\""
-        ))
+        .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
+        .env("MAKTAB_DEL", exe)
         .current_dir(env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -357,8 +357,9 @@ mod shortcut {
                         "Preparing the shortcut file",
                     )?;
                     // SAFETY: as above, a null interface is refused before use.
-                    let file = NonNull::new(file)
-                        .ok_or_else(|| "Preparing the shortcut file failed (no object).".to_string())?;
+                    let file = NonNull::new(file).ok_or_else(|| {
+                        "Preparing the shortcut file failed (no object).".to_string()
+                    })?;
                     // IPersistFile::Save = 6.
                     let saved = check(
                         method::<Save>(file, 6)(file.as_ptr(), wide(link).as_ptr(), 1),

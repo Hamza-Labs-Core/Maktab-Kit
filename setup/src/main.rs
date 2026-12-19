@@ -7,7 +7,7 @@
 //!
 //! Uninstaller (built without one, installed as `uninstall.exe`):
 //!   `uninstall.exe`                the window: Remove
-//!   `uninstall.exe --quiet`        remove without a window
+//!   `uninstall.exe --quiet`        remove without a window; exit code 1 on failure
 //!
 //! Both take `--lang=ar` or `--lang=en`; otherwise they follow Windows.
 //! The app goes to `%LOCALAPPDATA%\Programs\<App>\<App>.exe`, with a Start
@@ -129,7 +129,48 @@ fn main() -> ExitCode {
     }
 }
 
+/// A quiet uninstall reports how the removal went, so it removes in this
+/// process instead of handing over to a detached copy. Windows lets a running
+/// program be renamed on its own volume, so it first moves itself out of the
+/// folder it removes, to the temporary folder. None if it cannot: the caller
+/// then hands over as the window does.
+fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
+    let me = env::current_exe().ok()?;
+    let _ = env::set_current_dir(env::temp_dir());
+    let inside = match (me.canonicalize(), layout.dir().canonicalize()) {
+        (Ok(me), Ok(dir)) => me.starts_with(dir),
+        _ => false,
+    };
+    let parked = if inside {
+        let parked = platform::worker_copy(APP);
+        std::fs::rename(&me, &parked).ok()?;
+        Some((me, parked))
+    } else {
+        None
+    };
+    let result = remove(layout);
+    if let Some((me, parked)) = parked {
+        if result.is_err() && layout.dir().is_dir() {
+            // Still installed: put the uninstaller back for Installed apps.
+            let _ = std::fs::rename(&parked, &me);
+        }
+        if parked.exists() {
+            platform::delete_self_later(&parked);
+        }
+    }
+    Some(match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e.to_string()),
+    })
+}
+
 fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
+    if args.quiet
+        && args.worker.is_none()
+        && let Some(code) = remove_quietly(layout)
+    {
+        return code;
+    }
     let Some(parent) = args.worker else {
         // Running from the folder it removes: hand over to a copy in the
         // temporary folder, which waits for this process to exit.

@@ -77,7 +77,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ github.repository }}
+  # Per ref, so a dry-run branch push never replaces a queued tag release.
+  group: release-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 env:
   APP: ${{ inputs.app-name }}
@@ -111,6 +112,25 @@ jobs:
             echo "::error::publish: true needs a v* tag (this run is for $REF)"; exit 1
           fi
           [[ "$APP" =~ ^[A-Za-z0-9]{1,40}$ ]] || { echo "::error::app-name must be letters and digits"; exit 1; }
+      - name: Check that kit-ref is the ref this workflow was called at
+        env:
+          KIT_REF: ${{ inputs.kit-ref }}
+          WORKFLOW_REF: ${{ job.workflow_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          # The setup program and the signing action come from kit-ref; this
+          # workflow comes from the ref in the caller's `uses:`. They must be
+          # one ref, or a release would mix two versions of the kit.
+          [[ -n "$WORKFLOW_REF" ]] || { echo "::error::job.workflow_ref is empty; cannot check kit-ref"; exit 1; }
+          called="${WORKFLOW_REF##*@}"
+          case "$KIT_REF" in
+            "$called" | "refs/heads/$called" | "refs/tags/$called") ;;
+            *)
+              short="${called#refs/heads/}"; short="${short#refs/tags/}"
+              [[ "$KIT_REF" == "$short" || "$KIT_REF" == "$WORKFLOW_SHA" ]] || {
+                echo "::error::kit-ref is $KIT_REF but the workflow was called at $called: set both to the same ref"; exit 1; }
+              ;;
+          esac
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
@@ -127,13 +147,15 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ICON: ${{ inputs.icon }}
+          LOGO: ${{ inputs.logo }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             test "$GITHUB_REF_NAME" = "v$VERSION" || { echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION"; exit 1; }
             git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || { echo "::error::Tag $GITHUB_REF_NAME is not on $DEFAULT_BRANCH"; exit 1; }
           fi
           test -s "packaging/notes/v$VERSION.md" || { echo "::error::Write the release notes in packaging/notes/v$VERSION.md"; exit 1; }
-          for f in "${{ inputs.icon }}" "${{ inputs.logo }}"; do test -f "$f" || { echo "::error::$f is missing"; exit 1; }; done
+          for f in "$ICON" "$LOGO"; do test -f "$f" || { echo "::error::$f is missing"; exit 1; }; done
 
   build:
     name: Build (${{ matrix.platform }})
@@ -175,7 +197,14 @@ jobs:
             . -> target
             .maktab-kit -> target
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y ${{ inputs.linux-packages }}
+        env:
+          LINUX_PACKAGES: ${{ inputs.linux-packages }}
+        run: |
+          read -ra packages <<< "$LINUX_PACKAGES"
+          for p in "${packages[@]}"; do
+            [[ "$p" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]] || { echo "::error::Not an apt package name: $p"; exit 1; }
+          done
+          sudo apt-get update -qq && sudo apt-get install -y -- "${packages[@]}"
       - name: Build ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
         run: cargo build --release --locked -p "$PACKAGE" --bin "$BINARY"
 

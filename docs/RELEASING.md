@@ -68,7 +68,9 @@ jobs:
       logo: assets/logo.png           # app
       accent: '#2563eb'               # app: Accents.<app> in ui/tokens.slint
       publish: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
-    secrets: inherit
+    secrets:
+      CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+      CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
 ```
 
 The values for the other apps:
@@ -91,8 +93,14 @@ whose `targets` include the desktop `bin`). Optional inputs:
 | `extra-files` | `LICENSE` | more files to ship beside the app, one per line |
 | `homepage` | the GitHub repository | another page for Installed apps and the signature |
 
-`secrets: inherit` passes the organisation secrets `CERTUM_USERNAME` and
-`CERTUM_TOTP_SECRET`; the app needs no secrets of its own.
+`secrets:` passes only the organisation secrets `CERTUM_USERNAME` and
+`CERTUM_TOTP_SECRET`, by name: do not use `secrets: inherit`, which would hand
+the kit every secret the app can see. The app needs no secrets of its own.
+
+`kit-ref` must be the same ref as the one after `@` in `uses:`. The workflow
+comes from the `uses:` ref, but the setup program and the signing action are
+checked out at `kit-ref`; the `check` job fails when the two differ, so a
+release never mixes two versions of the kit. Pin a kit `v*` tag in both.
 
 ### `packaging/notes/v<version>.md`
 
@@ -197,3 +205,8 @@ Bump `version` in `Cargo.toml`, `setup/Cargo.toml` and
 `examples/gallery/Cargo.toml`, and the `kit-ref` default in
 `.github/workflows/release.yml` to the new tag, in a PR. After it merges, tag
 it `v<version>`. Apps move by changing both `@v<version>` and `kit-ref`.
+
+Apps hand their Certum secrets to whatever the kit tag points at, so protect
+the kit's `v*` tags (a tag ruleset that blocks updates and deletions, with
+only the owner allowed to create them): a moved tag would otherwise run new
+code with the signing secrets.

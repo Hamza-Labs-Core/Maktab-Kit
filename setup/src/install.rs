@@ -144,10 +144,30 @@ fn wait_closed(exe: &Path) -> Result<(), Error> {
     Err(Error::AppOpen)
 }
 
+/// Refuse a folder at the app's place that does not hold the app, so that
+/// install and remove never move or delete someone else's files.
+fn check_holds_app(layout: &Layout, action: &str) -> Result<(), Error> {
+    let dir = layout.dir();
+    if !fs::symlink_metadata(&dir)?.is_dir()
+        || !(layout.exe().is_file() || layout.uninstaller().is_file())
+    {
+        return Err(format!(
+            "{} does not hold {}; nothing was {action}.",
+            dir.display(),
+            layout.app
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Install or update: unpack `payload` (a .tgz of the app folder, with
 /// `<App>.exe` at its root) and swap it in.
 pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
     fs::create_dir_all(&layout.base)?;
+    if layout.dir().exists() {
+        check_holds_app(layout, "installed")?;
+    }
     layout.tidy();
     let stage = tempfile::Builder::new()
         .prefix(&layout.scratch("new"))
@@ -186,16 +206,7 @@ pub fn remove(layout: &Layout) -> Result<(), Error> {
     if !dir.exists() {
         return Ok(());
     }
-    if !fs::symlink_metadata(&dir)?.is_dir()
-        || !(layout.exe().is_file() || layout.uninstaller().is_file())
-    {
-        return Err(format!(
-            "{} does not hold {}; nothing was removed.",
-            dir.display(),
-            layout.app
-        )
-        .into());
-    }
+    check_holds_app(layout, "removed")?;
     wait_closed(&layout.exe())?;
     let aside = layout.set_aside()?;
     fs::remove_dir_all(&aside).map_err(|e| format!("Unable to remove {}: {e}", aside.display()))?;
@@ -313,6 +324,19 @@ mod tests {
         fs::write(layout.dir().join("notes.txt"), b"mine").unwrap();
         assert!(remove(&layout).is_err());
         assert!(layout.dir().join("notes.txt").exists());
+    }
+
+    #[test]
+    fn refuses_to_install_over_a_folder_that_is_not_the_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        fs::create_dir_all(layout.dir()).unwrap();
+        fs::write(layout.dir().join("notes.txt"), b"mine").unwrap();
+        let error = install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap_err();
+        assert!(error.to_string().contains("does not hold Demo"), "{error}");
+        assert!(layout.dir().join("notes.txt").exists());
+        assert!(!layout.exe().exists());
+        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 1);
     }
 
     #[test]

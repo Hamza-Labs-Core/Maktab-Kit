@@ -28,9 +28,64 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --locked
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
+      # The Bareed model, in its own theme: new pictures, beside the ones above.
+      - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gallery-screenshots
           path: screenshots/*.png
+          if-no-files-found: error
+
+  # The apps that use the kit's defaults must not change: the gallery, which
+  # is built from the parts every app had in v0.3.0 (`Tokens`, `TitleBar`,
+  # `IconButton`, `StateIcon`, the tooltips), is drawn at v0.3.0 and at this
+  # commit by the same screenshot tool, in Arabic and English, dark and light.
+  # One changed pixel fails the job. The Bareed theme is opt-in and is not
+  # part of these screens.
+  unchanged:
+    name: unchanged since v0.3.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: head
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: v0.3.0
+          path: base
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            head
+            base
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil
+      # The same tool draws both: this commit's, which differs from v0.3.0's
+      # only in holding the loading spinner still when KIT_STILL is set.
+      - run: cp head/examples/gallery/src/bin/screenshots.rs base/examples/gallery/src/bin/screenshots.rs
+      - name: Draw the gallery at v0.3.0
+        working-directory: base
+        env:
+          KIT_STILL: "1"
+        run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- "$GITHUB_WORKSPACE/kit-unchanged/v0.3.0"
+      - name: Draw the gallery at this commit
+        working-directory: head
+        env:
+          KIT_STILL: "1"
+        run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- "$GITHUB_WORKSPACE/kit-unchanged/head"
+      - name: Require the same pixels
+        run: |
+          python3 head/.github/kit-unchanged/compare.py kit-unchanged/v0.3.0 kit-unchanged/head kit-unchanged \
+            "v0.3.0" "$(git -C head rev-parse HEAD)" || status=$?
+          cat kit-unchanged/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kit-unchanged
+          path: kit-unchanged
           if-no-files-found: error

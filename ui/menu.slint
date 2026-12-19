@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MPL-2.0
+// The Bareed model's menu: a list of rows that opens over the window, under
+// the button that asked or at the pointer.
+//
+// - `DropMenu`: the menu itself. It takes the keyboard while it is open
+//   (arrows, Home, End, Tab, Return, Space, Esc and typing a name), closes on
+//   a click outside it, and scrolls when the window is too low for its rows.
+// - `MenuRow`: one row: an icon from `Icons`, tinted, and its text.
+//
+//     if root.menu-open: DropMenu {
+//         anchor: root.menu-x; menu-width: 240px; count: root.items.length;
+//         title: "More"; menu-id: "More";
+//         activate(i) => { root.take(i); }
+//         close => { root.menu-open = false; }
+//         for item[i] in root.items: MenuRow {
+//             item-index: i; item-count: root.items.length;
+//             text: item; icon: Icons.more; rtl: BareedTheme.rtl;
+//             trigger => { root.take(i); }
+//         }
+//     }
+import { ScrollView } from "std-widgets.slint";
+import { BareedTheme } from "bareed.slint";
+import { Label } from "action.slint";
+
+// Slint 1.19 has no menu-item role. Expose an actionable list item with
+// its own name and default action, without announcing its decorative icon.
+export component MenuRow inherits Rectangle {
+    in property <int> item-index;
+    in property <int> item-count;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-item-index: root.item-index;
+    accessible-item-count: root.item-count;
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> rtl;
+    in property <bool> active;
+    in property <bool> divider;
+    in property <color> tint: BareedTheme.ink;
+    in property <bool> checkable;
+    in property <bool> checked;
+    callback trigger;
+    height: 32px; border-radius: 4px;
+    callback hover;
+    background: active ? BareedTheme.hover : transparent;
+    // The fill alone is faint. The outline is in the accent colour, which
+    // stands out from the menu and from the fill in both themes.
+    border-width: active ? 2px : 0px; border-color: BareedTheme.accent;
+    accessible-role: list-item; accessible-label: text;
+    accessible-checkable: checkable; accessible-checked: checked;
+    accessible-action-default => { root.trigger(); }
+    if divider: Rectangle { height: 1px; y: 0px; background: BareedTheme.edge; }
+    Image {
+        x: root.rtl ? parent.width - 24px : 8px; y: 8px;
+        width: 16px; height: 16px; source: root.icon; colorize: root.tint;
+        accessible-role: none;
+    }
+    Label {
+        x: root.rtl ? 8px : 34px; width: parent.width - 42px;
+        horizontal-alignment: root.rtl ? right : left; text: root.text; accessible-role: none;
+    }
+    TouchArea {
+        changed has-hover => { if (self.has-hover) { root.hover(); } }
+        clicked => { root.trigger(); }
+    }
+}
+
+export component DropMenu inherits FocusScope {
+    in property <length> anchor;
+    in property <length> menu-width;
+    in property <int> count;
+    in property <string> title;
+    in property <string> menu-id;
+    in property <length> top: 80px;
+    in-out property <int> current: -1;
+    callback activate(int);
+    callback search(string, int) -> int;
+    callback printable(string) -> bool;
+    callback close();
+    init => { self.focus(); }
+    changed menu-id => { current = -1; scroll.content-y = 0px; self.focus(); }
+    changed current => {
+        if (current >= 0) {
+            scroll.content-y = clamp(scroll.content-y, min(0px, -current * 32px),
+                max(0px, scroll.visible-height - 32px) - current * 32px);
+        }
+    }
+    key-pressed(e) => {
+        if (e.text == Key.Escape || e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
+            if (e.text != Key.Escape && current > 0) { current -= 1; }
+            else { root.close(); }
+            return accept;
+        }
+        if (e.text == Key.Tab) {
+            if (current + 1 >= count) { root.close(); }
+            else { current += 1; }
+            return accept;
+        }
+        if (e.text == Key.Home || e.text == Key.End) {
+            current = e.text == Key.Home ? 0 : count - 1;
+            return accept;
+        }
+        if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
+            if (e.text == Key.DownArrow) { current = current + 1 >= count ? 0 : current + 1; }
+            else { current = current <= 0 ? count - 1 : current - 1; }
+            return accept;
+        }
+        if (e.text == Key.Return || e.text == " ") {
+            if (current >= 0 && current < count) { root.activate(current); }
+            return accept;
+        }
+        if (!e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && root.printable(e.text)) {
+            current = root.search(e.text, current);
+            return accept;
+        }
+        return reject;
+    }
+    TouchArea { clicked => { root.close(); } }
+    Rectangle {
+        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: clamp(root.top, 6px, max(6px, parent.height - self.height - 6px));
+        width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
+        background: BareedTheme.paper; border-color: BareedTheme.edge; border-width: 1px; border-radius: BareedTheme.radius;
+        drop-shadow-blur: 12px; drop-shadow-color: #0003;
+        accessible-role: list; accessible-label: root.title; accessible-item-count: root.count;
+        TouchArea {}
+        scroll := ScrollView {
+            x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
+            content-width: self.visible-width; content-height: root.count * 32px;
+            VerticalLayout { alignment: start; @children }
+        }
+    }
+}

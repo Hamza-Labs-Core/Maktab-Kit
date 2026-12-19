@@ -6,9 +6,10 @@ import {
     PaletteItem, Suite, TitleBar, ChromeKeys, ResizeFrame,
     IconInfo, EditIcons, NavIcons, FormatIcons, InsertIcons, MailIcons, AppIcons, StateIcons,
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
+    BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
 } from "@maktab-kit/kit.slint";
 
-export { Tokens, Accents, KitText, PaletteItem, TooltipState }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
@@ -407,4 +408,108 @@ export component Gallery inherits Window {
     }
     // Last, so the one tooltip bubble lies above everything.
     tips := TooltipLayer { width: 100%; height: 100%; }
+}
+
+/// The Bareed model in one window: its title bar with the app's own controls,
+/// a ribbon of `Action`s, state marks, a menu and the tooltip, in
+/// `BareedTheme`. The build
+/// compiles it, so a change to those parts that no longer fits together
+/// fails here.
+export component BareedModel inherits Window {
+    in-out property <bool> maximize-hovered;
+    in-out property <bool> maximize-pressed;
+    in-out property <bool> menu-open;
+    /// The row the keyboard is on in the open menu, and the row last taken.
+    in-out property <int> menu-current: -1;
+    in-out property <int> activated: -1;
+    out property <length> maximize-x: bar.maximize-x;
+    out property <length> maximize-width: bar.maximize-width;
+    callback chrome(string);
+    title: BareedTheme.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
+    no-frame: true;
+    preferred-width: 1180px;
+    preferred-height: 740px;
+    background: BareedTheme.paper;
+    default-font-family: BareedTheme.font;
+    VerticalLayout {
+        bar := PlainTitleBar {
+            icon: Suite.apps[6].icon;
+            title: BareedTheme.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
+            maximize-hovered: root.maximize-hovered;
+            maximize-pressed: root.maximize-pressed;
+            chrome(action) => { root.chrome(action); }
+            Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: BareedTheme.edge; }
+        Rectangle {
+            height: 44px;
+            background: BareedTheme.toolbar;
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 4px;
+                alignment: start;
+                Action {
+                    ribbon: true;
+                    primary: true;
+                    width: self.ribbon-width;
+                    height: 32px;
+                    icon: Icons.compose;
+                    text: BareedTheme.rtl ? "رسالة جديدة" : "New mail";
+                }
+                Action {
+                    ribbon: true;
+                    width: self.ribbon-width;
+                    height: 32px;
+                    icon: Icons.archive;
+                    tint: BareedTheme.success;
+                    text: BareedTheme.rtl ? "أرشفة" : "Archive";
+                }
+                Action {
+                    width: 34px;
+                    height: 32px;
+                    icon: Icons.more;
+                    hint: BareedTheme.rtl ? "المزيد" : "More";
+                    trigger => { root.menu-current = -1; root.menu-open = true; }
+                }
+                StatusIcon { kind: "on"; tip: BareedTheme.rtl ? "مفعّل" : "On"; }
+                StatusButton { kind: "off"; size: 20px; tip: BareedTheme.rtl ? "تشغيل" : "Turn on"; }
+            }
+        }
+        Rectangle { background: BareedTheme.list; }
+    }
+    if root.menu-open: DropMenu {
+        anchor: 100px;
+        menu-width: 240px;
+        count: 2;
+        title: BareedTheme.rtl ? "المزيد" : "More";
+        menu-id: "More";
+        current <=> root.menu-current;
+        printable(text) => { return false; }
+        search(text, current) => { return current; }
+        activate(index) => { root.activated = index; root.menu-open = false; }
+        close => { root.menu-open = false; }
+        MenuRow {
+            item-index: 0;
+            item-count: 2;
+            active: root.menu-current == 0;
+            text: BareedTheme.rtl ? "طباعة" : "Print";
+            icon: Icons.print;
+            rtl: BareedTheme.rtl;
+            trigger => { root.menu-open = false; }
+        }
+        MenuRow {
+            item-index: 1;
+            item-count: 2;
+            active: root.menu-current == 1;
+            divider: true;
+            text: BareedTheme.rtl ? "حذف" : "Delete";
+            icon: Icons.delete;
+            tint: BareedTheme.danger;
+            rtl: BareedTheme.rtl;
+            trigger => { root.menu-open = false; }
+        }
+    }
+    // Last, so the tooltip lies above everything.
+    TipBubble { bounds-width: root.width; bounds-height: root.height; }
 }

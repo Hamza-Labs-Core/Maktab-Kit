@@ -13,8 +13,9 @@
 #     notes in packaging/notes/v<version>.md. Otherwise (a dry run) it keeps
 #     everything as workflow artifacts and releases nothing.
 #
-# Signing runs only for v* tag pushes and manual runs (workflow_dispatch),
-# never for pull requests. If the login, signing or a signature check fails,
+# Signing runs only for v* tag pushes and manual dry runs (workflow_dispatch,
+# or a push to a dry-run/* branch while the app's release workflow is not on
+# its default branch yet), never for pull requests. If the login, signing or a signature check fails,
 # the run fails: nothing unsigned is ever published for Windows.
 name: Release
 on:
@@ -100,7 +101,10 @@ jobs:
         run: |
           case "$EVENT" in
             workflow_dispatch) ;;
-            push) [[ "$REF" == refs/tags/v* ]] || { echo "::error::Releases run for v* tags, not $REF"; exit 1; } ;;
+            # A dry-run/* branch push is a dry run, for an app whose release
+            # workflow is not on its default branch yet (GitHub runs only
+            # those by hand). Pushing a branch needs the same write access.
+            push) [[ "$REF" == refs/tags/v* || "$REF" == refs/heads/dry-run/* ]] || { echo "::error::Releases run for v* tags (or dry-run/* branches), not $REF"; exit 1; } ;;
             *) echo "::error::The release workflow signs files, so it runs only for v* tag pushes and manual runs, not $EVENT"; exit 1 ;;
           esac
           if [[ "$PUBLISH" == true && "$REF" != refs/tags/v* ]]; then

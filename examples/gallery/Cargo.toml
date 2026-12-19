@@ -3,7 +3,7 @@
 # it with pointer and key events. It depends on the kit exactly as an app does.
 [package]
 name = "maktab-kit-gallery"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -12,9 +12,8 @@ publish = false
 maktab-kit = { path = "../.." }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
 png = "0.17"
+# The screenshot tool finds title-bar controls by their accessible names.
+i-slint-backend-testing = "=1.19.1"
 
 [build-dependencies]
 slint-build = "=1.19.1"
-
-[dev-dependencies]
-i-slint-backend-testing = "=1.19.1"

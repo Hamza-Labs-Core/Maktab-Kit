@@ -22,6 +22,30 @@ export global AppIcons {
     out property <IconShape> warning: { path: "M10 3.5 L17.5 16.5 H2.5 Z M10 8.5 V12 M10 14.25 V14.5" };
     out property <IconShape> error: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M7.5 7.5 L12.5 12.5 M12.5 7.5 L7.5 12.5" };
     out property <IconShape> check: { path: "M4 10.5 L8 14.5 L16 6" };
+    // The side pane on the start side of the window; mirrors in Arabic.
+    out property <IconShape> sidebar: { path: "M4 4 H16 A1.5 1.5 0 0 1 17.5 5.5 V14.5 A1.5 1.5 0 0 1 16 16 H4 A1.5 1.5 0 0 1 2.5 14.5 V5.5 A1.5 1.5 0 0 1 4 4 Z M7.5 4 V16", mirrored: "M16 4 H4 A1.5 1.5 0 0 0 2.5 5.5 V14.5 A1.5 1.5 0 0 0 4 16 H16 A1.5 1.5 0 0 0 17.5 14.5 V5.5 A1.5 1.5 0 0 0 16 4 Z M12.5 4 V16" };
+    // An inspector or adjustments pane.
+    out property <IconShape> inspector: { path: "M3.5 6 H16.5 M3.5 14 H16.5 M7 3.5 V8.5 M13 11.5 V16.5" };
+    // Switch to the light appearance.
+    out property <IconShape> sun: { path: "M10 6.5 A3.5 3.5 0 1 0 10 13.5 A3.5 3.5 0 1 0 10 6.5 Z M10 2.5 V4 M10 16 V17.5 M2.5 10 H4 M16 10 H17.5 M4.7 4.7 L5.75 5.75 M14.25 14.25 L15.3 15.3 M4.7 15.3 L5.75 14.25 M14.25 5.75 L15.3 4.7" };
+    // Switch to the dark appearance.
+    out property <IconShape> moon: { path: "M16 12.5 A6.5 6.5 0 1 1 7.5 4 A5.25 5.25 0 0 0 16 12.5 Z" };
+    // Dark paper: the page's light and dark halves.
+    out property <IconShape> night-paper: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M10 3 V17 M10 6.5 H15.75 M10 10 H17 M10 13.5 H15.75" };
+    // Switch the interface language.
+    out property <IconShape> language: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M3 10 H17 M10 3 C7.5 5.5 7.5 14.5 10 17 M10 3 C12.5 5.5 12.5 14.5 10 17" };
+    out property <IconShape> save: { path: "M15.5 17 H4.5 A1.5 1.5 0 0 1 3 15.5 V4.5 A1.5 1.5 0 0 1 4.5 3 H13 L17 7 V15.5 A1.5 1.5 0 0 1 15.5 17 Z M14 17 V11 H6 V17 M6.5 3 V6.5 H12" };
+    // Save by appending a layer to the file.
+    out property <IconShape> save-incremental: { path: "M10 3 L17 6.5 L10 10 L3 6.5 Z M3 10 L10 13.5 L17 10 M3 13.5 L10 17 L17 13.5" };
+    // Save by rewriting the file smaller.
+    out property <IconShape> save-compact: { path: "M10 2.5 V7.5 M7.5 5 L10 7.5 L12.5 5 M10 17.5 V12.5 M7.5 15 L10 12.5 L12.5 15 M4 10 H16" };
+    out property <IconShape> unlock: { path: "M6.5 9 V6.5 A3.5 3.5 0 0 1 13.25 5.25 M5.25 9 H14.75 A1.25 1.25 0 0 1 16 10.25 V15.75 A1.25 1.25 0 0 1 14.75 17 H5.25 A1.25 1.25 0 0 1 4 15.75 V10.25 A1.25 1.25 0 0 1 5.25 9 Z M10 12 V14" };
+    // Reading mode: an open book.
+    out property <IconShape> reader: { path: "M10 5.5 C8.5 4.25 6 3.75 3 4 V15 C6 14.75 8.5 15.25 10 16.5 C11.5 15.25 14 14.75 17 15 V4 C14 3.75 11.5 4.25 10 5.5 Z M10 5.5 V16.5" };
+    // Organize mode: pages in a grid.
+    out property <IconShape> organize: { path: "M4.5 3.5 H8 A1 1 0 0 1 9 4.5 V8 A1 1 0 0 1 8 9 H4.5 A1 1 0 0 1 3.5 8 V4.5 A1 1 0 0 1 4.5 3.5 Z M12 3.5 H15.5 A1 1 0 0 1 16.5 4.5 V8 A1 1 0 0 1 15.5 9 H12 A1 1 0 0 1 11 8 V4.5 A1 1 0 0 1 12 3.5 Z M4.5 11 H8 A1 1 0 0 1 9 12 V15.5 A1 1 0 0 1 8 16.5 H4.5 A1 1 0 0 1 3.5 15.5 V12 A1 1 0 0 1 4.5 11 Z M12 11 H15.5 A1 1 0 0 1 16.5 12 V15.5 A1 1 0 0 1 15.5 16.5 H12 A1 1 0 0 1 11 15.5 V12 A1 1 0 0 1 12 11 Z" };
+    // Close a pane, a tab or a dialog.
+    out property <IconShape> close: { path: "M5 5 L15 15 M15 5 L5 15" };
     /// Every icon of the group, in gallery order.
     out property <[IconInfo]> all: [
         { name: "settings", icon: settings },
@@ -39,5 +63,18 @@ export global AppIcons {
         { name: "warning", icon: warning },
         { name: "error", icon: error },
         { name: "check", icon: check },
+        { name: "sidebar", icon: sidebar },
+        { name: "inspector", icon: inspector },
+        { name: "sun", icon: sun },
+        { name: "moon", icon: moon },
+        { name: "night-paper", icon: night-paper },
+        { name: "language", icon: language },
+        { name: "save", icon: save },
+        { name: "save-incremental", icon: save-incremental },
+        { name: "save-compact", icon: save-compact },
+        { name: "unlock", icon: unlock },
+        { name: "reader", icon: reader },
+        { name: "organize", icon: organize },
+        { name: "close", icon: close },
     ];
 }

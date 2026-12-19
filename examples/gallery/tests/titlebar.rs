@@ -510,3 +510,64 @@ fn screen_readers_reach_every_button() {
         bed.key(Key::Escape);
     }
 }
+
+#[test]
+fn save_theme_language_and_saved_state_are_icons_with_tooltips() {
+    let bed = bed();
+    for rtl in [true, false] {
+        bed.tokens().set_rtl(rtl);
+        let t = bed.text();
+        // The tooltip, with the shortcut, is the accessible name.
+        assert_eq!(
+            t.get_save_hint(),
+            if rtl {
+                "حفظ (Ctrl+S)"
+            } else {
+                "Save (Ctrl+S)"
+            }
+        );
+        for label in [t.get_save_hint(), t.get_theme_hint(), t.get_language_hint()] {
+            let (l, top, r, b) = bed.rect(&label);
+            assert_eq!((r - l, b - top), (28., 28.), "{label}: an icon button");
+            // The old text pills are gone: no element shows their words.
+            assert!(!bed.present(&t.get_save()) && !bed.present(&t.get_theme()));
+            assert!(!bed.present(&t.get_language()));
+            // Hover shows the tooltip after the delay.
+            let (x, y) = ((l + r) / 2., (top + b) / 2.);
+            bed.send(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x, y),
+            });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1500));
+            assert!(bed.ui.get_tip_shown(), "{label}: tooltip on hover");
+            assert_eq!(bed.ui.get_tip_text(), label);
+            let (ex, ey) = bed.elsewhere();
+            bed.send(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(ex, ey),
+            });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1500));
+        }
+
+        // The saved state is a 16px state icon named by its full text.
+        bed.ui.set_saved(true);
+        let (l, top, r, b) = bed.rect(&t.get_saved());
+        assert_eq!((r - l, b - top), (16., 16.), "saved state icon");
+        assert!(!bed.present(&t.get_unsaved()));
+        bed.ui.set_saved(false);
+        assert!(bed.present(&t.get_unsaved()) && !bed.present(&t.get_saved()));
+        let (x, y) = {
+            let (l, top, r, b) = bed.rect(&t.get_unsaved());
+            ((l + r) / 2., (top + b) / 2.)
+        };
+        bed.send(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1500));
+        assert_eq!(bed.ui.get_tip_text(), t.get_unsaved(), "rtl={rtl}");
+        let (ex, ey) = bed.elsewhere();
+        bed.send(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(ex, ey),
+        });
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1500));
+        bed.ui.set_saved(true);
+    }
+}

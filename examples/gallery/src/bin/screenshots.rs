@@ -3,8 +3,10 @@
 //! `cargo run -p maktab-kit-gallery --bin screenshots -- <folder> [width height]`.
 //!
 //! Writes Arabic and English, dark and light, plus the open command palette,
-//! the open suite switcher, and tooltips near each window edge, as PNG files.
-use maktab_kit_gallery::{Gallery, Tokens, TooltipState, wire};
+//! the open suite switcher, tooltips near each window edge, and the title
+//! bar's icon buttons and saved state with their tooltips, as PNG files.
+use i_slint_backend_testing::ElementHandle;
+use maktab_kit_gallery::{Gallery, KitText, Tokens, TooltipState, wire};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Rgb8Pixel};
@@ -48,6 +50,15 @@ fn hover(ui: &Gallery, x: f32, y: f32) {
     let delay = ui.global::<TooltipState>().get_delay();
     std::thread::sleep(std::time::Duration::from_millis(delay.max(0) as u64 + 50));
     slint::platform::update_timers_and_animations();
+}
+
+/// Rest the pointer on the middle of the element with this accessible name.
+fn hover_label(ui: &Gallery, label: &str) {
+    let e = ElementHandle::find_by_accessible_label(ui, label)
+        .next()
+        .unwrap_or_else(|| panic!("an element labelled {label:?}"));
+    let (p, s) = (e.absolute_position(), e.size());
+    hover(ui, p.x + s.width / 2., p.y + s.height / 2.);
 }
 
 fn main() {
@@ -150,6 +161,35 @@ fn main() {
                 );
             }
             hover(&ui, w / 2., h / 2.);
+            // The title bar: save, theme and language are icon buttons, the
+            // saved state an icon; each tooltip is the control's name.
+            let t = ui.global::<KitText>();
+            ui.set_saved(true);
+            for (name, label) in [
+                ("save", t.get_save_hint()),
+                ("theme", t.get_theme_hint()),
+                ("language", t.get_language_hint()),
+                ("saved", t.get_saved()),
+            ] {
+                hover_label(&ui, &label);
+                save(
+                    &window,
+                    width,
+                    height,
+                    &folder.join(format!("tooltip-titlebar-{name}-{lang}-{theme}.png")),
+                );
+                hover(&ui, w / 2., h / 2.);
+            }
+            ui.set_saved(false);
+            hover_label(&ui, &t.get_unsaved());
+            save(
+                &window,
+                width,
+                height,
+                &folder.join(format!("tooltip-titlebar-unsaved-{lang}-{theme}.png")),
+            );
+            hover(&ui, w / 2., h / 2.);
+            ui.set_saved(true);
         }
         // A long tooltip wraps at the bubble's maximum width.
         tokens.set_dark(true);

@@ -6,7 +6,7 @@ Everything that is the same in every app lives here once:
 | Part | Where |
 | --- | --- |
 | Design tokens (`Tokens`, dark and light, one `dark` switch), the seven app accents (`Accents`) | `ui/tokens.slint` |
-| The 40px title bar (`TitleBar`): app switcher, quick save, title with rename, saved state, command field, theme and language pills, window buttons | `ui/titlebar.slint` |
+| The 40px title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
 | Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
 | The icon set, one global per group (`EditIcons`, `NavIcons`, `FormatIcons`, `InsertIcons`, `MailIcons`, `AppIcons`, `StateIcons`) | `ui/icons/*.slint` |
@@ -32,7 +32,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.2.0" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.3.0" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -196,7 +196,12 @@ The window needs one `TooltipLayer`, last (see the window above). Exactly one
 bubble shows at a time; it sits below the control, or above it near the bottom
 edge, lines up with the control's start edge (right in Arabic), or its end edge
 near the far side, and always stays inside the window. Long text wraps at
-280px. The title bar's own buttons have tooltips too.
+280px. The title bar follows the same rule: save, theme and language are
+`IconButton`s ("Save (Ctrl+S)", "Switch dark and light appearance", "Switch to
+English"/"التبديل إلى العربية"), the theme icon shows the sun in dark mode and
+the moon in light mode, and the saved state is a `StateIcon` whose tooltip and
+accessible name are "Saved on this device" or "Unsaved changes". The app
+name, switcher, file name and command field keep their text.
 
 ```slint
 import {
@@ -252,22 +257,41 @@ icons have `mirrored`.
 
 | Group | Icons |
 | --- | --- |
-| `EditIcons` | new, edit, duplicate, delete, refresh, move-up, move-down, play (test), toggle-on, toggle-off, filter, sort |
-| `NavIcons` | first-page, previous, next, last-page, expand, collapse |
-| `FormatIcons` | bold, italic, underline, strikethrough, align-start, align-center, align-end, justify, paragraph-rtl, paragraph-ltr, bullets, numbering |
-| `InsertIcons` | table, image, link, shape, text-box, comment |
+| `EditIcons` | new, edit, duplicate, delete, refresh, move-up, move-down, play (test), toggle-on, toggle-off, filter, sort, copy, rotate-cw, rotate-ccw, undo, redo, grip (drag handle), crop, merge |
+| `NavIcons` | first-page, previous, next, last-page, expand, collapse, single-page, thumbnails |
+| `FormatIcons` | bold, italic, underline, strikethrough, align-start, align-center, align-end, justify, paragraph-rtl, paragraph-ltr, bullets, numbering, transparent, grayscale, margins, behind (behind the content), tile (repeated over the page) |
+| `InsertIcons` | table, image, link, shape, text-box, comment, blank-page, stamp, page-numbers, label |
 | `MailIcons` | mail, reply, reply-all, forward, archive, flag, pin, mark-read, mark-unread, attach, send, print |
-| `AppIcons` | settings, zoom-in, zoom-out, present, export, import, share, lock, sign, account, reconnect, info, warning, error, check |
-| `StateIcons` | enabled, disabled, loading, loading-still, error, warning, needs-permission, reconnect, conflict, unsupported, synced, syncing, offline, saved, unsaved, locked, signed |
+| `AppIcons` | settings, zoom-in, zoom-out, present, export, import, share, lock, sign, account, reconnect, info, warning, error, check, sidebar, inspector, sun, moon, night-paper, language, save, save-incremental, save-compact, unlock, reader, organize, close |
+| `StateIcons` | enabled, disabled, loading, loading-still, error, warning, needs-permission, reconnect, conflict, unsupported, synced, syncing, offline, saved, unsaved, locked, signed, shield-check, shield-unverified, shield-alert, read-only |
 
 Directional (mirrored in Arabic): toggle-on/off, first-page, previous, next, last-page,
-align-start, align-end, bullets, numbering, reply, reply-all, forward, send.
+align-start, align-end, bullets, numbering, reply, reply-all, forward, send, undo, redo,
+sidebar. Rotation turns the same way in any language, so rotate-cw and rotate-ccw never mirror.
+
+The 20×20 `AppIcons.sun`, `moon`, `save`, `close` and `EditIcons.undo`, `redo` match the
+kit's other icons; the 24×24 `IconPaths` versions stay for the window buttons and older code.
 
 **Adding an icon:** add `out property <IconShape> name: { path: "…" };` to its group file and
 a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `all`). For a
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading to 0.3
+
+No API change: every `TitleBar` property and callback of 0.2 is still there, so an app moves
+to 0.3 by changing the tag to `v0.3.0`.
+
+- The quick save, theme and language controls are now icon buttons, and the saved state an
+  icon. Their accessible names are unchanged (`KitText.save-hint`, `theme-hint`,
+  `language-hint`, `saved`, `unsaved`), so tests that find them by name keep working. A test
+  that looked for the visible words `KitText.save`, `theme` or `language` must use those
+  names instead; the three strings stay in `KitText` for apps that show them elsewhere.
+- The saved-state icon is a Tab stop, so keyboard users can read its tooltip.
+- 36 icons Wathaeq drew for itself are now in the shared groups (see the table above).
+  Wathaeq's `numbering` (page numbers) is `InsertIcons.page-numbers`, as `FormatIcons.numbering`
+  is the numbered list; its `arrow-up` and `arrow-down` are `EditIcons.move-up` and `move-down`.
 
 ## Gallery and checks
 
@@ -290,9 +314,12 @@ backend's mock clock: the hover delay, focus showing the tooltip at once, Esc, o
 time, every button's accessible name against its tooltip, clicks, toggles, disabled buttons,
 edge flipping in all four corners in both directions, wrapping, state icons, the spinner and
 reduced motion, and mirroring. `tests/icons.rs` checks the icon files.
+`titlebar.rs` also checks that save, theme, language and the saved state are icons whose
+tooltip is their accessible name.
 
 The screenshots include each tooltip near each window edge, in Arabic and English, dark and
-light, and the gallery at twice the pixels.
+light, the title bar's save, theme, language and saved-state tooltips, and the gallery at
+twice the pixels.
 
 ## Licence
 

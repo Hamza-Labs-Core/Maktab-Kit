@@ -4,7 +4,9 @@
 // Start: the app icon that opens the suite switcher, an optional quick save,
 // the document title (bidi-isolated, optionally renamed in place) and the
 // saved state. Center: the command field (click or Ctrl+K). End: the theme
-// pill, an optional language pill, then minimize, maximize/restore and close.
+// button, an optional language button, then minimize, maximize/restore and
+// close. Save, theme, language and the saved state are icons whose tooltip
+// (with the shortcut) is also their accessible name.
 // Zones use logical start/end, so they mirror in right-to-left mode.
 //
 // The app supplies everything through properties and callbacks; nothing in
@@ -13,6 +15,8 @@ import { Tokens } from "tokens.slint";
 import { KitText } from "strings.slint";
 import { IconPaths, Glyph } from "icons.slint";
 import { Tooltip, TooltipState } from "tooltip.slint";
+import { IconButton, StateIcon, StateKind } from "controls.slint";
+import { AppIcons } from "icons/app.slint";
 
 /// One existing app command, as listed by the command field.
 export struct PaletteItem {
@@ -146,7 +150,7 @@ export component TitleBar inherits Rectangle {
     in property <bool> unsaved;
     /// Show the quick-save button (only for apps that save documents).
     in property <bool> show-save;
-    /// Show the language pill (only for apps that switch Arabic and English).
+    /// Show the language button (only for apps that switch Arabic and English).
     in property <bool> show-language;
     /// Let the user rename the document by clicking its title.
     in property <bool> can-rename;
@@ -259,28 +263,16 @@ export component TitleBar inherits Rectangle {
             }
         }
         Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
-        if root.show-save: Button {
-            label: KitText.save-hint;
-            width: save-text.preferred-width + 34px;
-            height: 26px;
-            trigger => { root.save(); }
-            Row {
-                x: 8px;
-                width: parent.width - 16px;
-                gap: 5px;
-                Glyph { width: 13px; height: 13px; commands: IconPaths.save; }
-                save-text := Text {
-                    text: KitText.save;
-                    color: Tokens.ink-body;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-            }
+        if root.show-save: IconButton {
+            icon: AppIcons.save;
+            text: KitText.save;
+            shortcut: "Ctrl+S";
+            clicked => { root.save(); }
         }
         title := Rectangle {
             visible: root.document != "" || root.editing;
             width: self.visible ? min(title-text.preferred-width + 12px,
-                max(40px, start.width - switcher.width - (root.show-save ? 100px : 30px) - badge.width)) : 0px;
+                max(40px, start.width - switcher.width - (root.show-save ? 66px : 30px) - badge.width)) : 0px;
             height: 24px;
             border-radius: 4px;
             border-width: 1px;
@@ -329,29 +321,14 @@ export component TitleBar inherits Rectangle {
                 changed has-focus => { if !self.has-focus { root.editing = false; } }
             }
         }
-        // Only claim "saved" when the file holds every change.
-        // In a narrow window only the dot stays, to leave the title room.
-        badge := Row {
-            property <bool> roomy: root.zone-width >= 420px;
+        // Only claim "saved" when the file holds every change. The state is
+        // an icon; its tooltip and accessible name give the full text.
+        badge := StateIcon {
             visible: root.saved || root.unsaved;
-            width: !self.visible ? 0px : self.roomy ? saved-text.preferred-width + 10px : 6px;
-            height: 20px;
-            gap: 4px;
-            accessible-role: text;
-            accessible-label: root.saved ? KitText.saved : KitText.unsaved;
-            Rectangle {
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: root.saved ? Tokens.valid-ink : Tokens.warn-ink;
-            }
-            saved-text := Text {
-                visible: badge.roomy;
-                text: root.saved ? KitText.saved : KitText.unsaved;
-                color: Tokens.ink-muted;
-                font-size: 11px;
-                vertical-alignment: center;
-            }
+            width: self.visible ? 16px : 0px;
+            state: root.saved ? StateKind.saved : StateKind.unsaved;
+            text: root.saved ? KitText.saved : KitText.unsaved;
+            focusable: self.visible;
         }
     }
 
@@ -413,36 +390,16 @@ export component TitleBar inherits Rectangle {
         height: parent.height;
         gap: 6px;
         pack: end;
-        Button {
-            pill: true;
-            label: KitText.theme-hint;
-            width: theme-text.preferred-width + 30px;
-            trigger => { root.toggle-theme(); }
-            Row {
-                x: 7px;
-                width: parent.width - 14px;
-                gap: 4px;
-                Glyph { stroke: Tokens.ink-secondary; stroke-width: 2px; commands: Tokens.dark ? IconPaths.sun : IconPaths.moon; }
-                theme-text := Text {
-                    text: KitText.theme;
-                    color: Tokens.ink-secondary;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                }
-            }
+        // The icon shows the appearance a click switches to.
+        IconButton {
+            icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
+            text: KitText.theme-hint;
+            clicked => { root.toggle-theme(); }
         }
-        if root.show-language: Button {
-            pill: true;
-            label: KitText.language-hint;
-            width: lang-text.preferred-width + 16px;
-            trigger => { root.toggle-language(); }
-            lang-text := Text {
-                text: KitText.language;
-                color: Tokens.ink-secondary;
-                font-size: 11px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
+        if root.show-language: IconButton {
+            icon: AppIcons.language;
+            text: KitText.language-hint;
+            clicked => { root.toggle-language(); }
         }
         // The window buttons, 32×28 with 2px between them.
         Row {

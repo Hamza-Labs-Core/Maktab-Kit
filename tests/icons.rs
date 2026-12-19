@@ -202,7 +202,7 @@ fn every_group_is_exported_and_lists_each_icon_once() {
         );
         total += icons.len();
     }
-    assert!(total >= 80, "{total} icons");
+    assert!(total >= 116, "{total} icons");
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn directional_icons_are_exact_mirrors() {
             }
         }
     }
-    assert!(directional >= 10, "{directional} directional icons");
+    assert!(directional >= 13, "{directional} directional icons");
 }
 
 #[test]
@@ -251,4 +251,61 @@ fn mirroring_flips_x_and_arc_sweeps() {
     assert_eq!(mirror("M3 10 A7 7 0 0 1 10 3"), "M17 10 A7 7 0 0 0 10 3");
     assert_eq!(mirror("M4 4 H16 V8 h-2 Z"), "M16 4 H4 V8 h2 Z");
     assert_eq!(mirror(&mirror("M1 2 C3 4 5 6 7 8")), "M1 2 C3 4 5 6 7 8");
+}
+
+/// The icons Wathaeq drew for itself, shared by every app since 0.3.0:
+/// (group, icon, directional).
+const FROM_WATHAEQ: [(&str, &str, bool); 36] = [
+    ("app", "sidebar", true),
+    ("app", "inspector", false),
+    ("app", "sun", false),
+    ("app", "moon", false),
+    ("app", "night-paper", false),
+    ("app", "language", false),
+    ("app", "save", false),
+    ("app", "save-incremental", false),
+    ("app", "save-compact", false),
+    ("app", "unlock", false),
+    ("app", "reader", false),
+    ("app", "organize", false),
+    ("app", "close", false),
+    ("navigation", "single-page", false),
+    ("navigation", "thumbnails", false),
+    ("edit", "copy", false),
+    ("edit", "rotate-cw", false),
+    ("edit", "rotate-ccw", false),
+    ("edit", "undo", true),
+    ("edit", "redo", true),
+    ("edit", "grip", false),
+    ("edit", "crop", false),
+    ("edit", "merge", false),
+    ("format", "transparent", false),
+    ("format", "grayscale", false),
+    ("format", "margins", false),
+    ("format", "behind", false),
+    ("format", "tile", false),
+    ("insert", "blank-page", false),
+    ("insert", "stamp", false),
+    ("insert", "page-numbers", false),
+    ("insert", "label", false),
+    ("state", "shield-check", false),
+    ("state", "shield-unverified", false),
+    ("state", "shield-alert", false),
+    ("state", "read-only", false),
+];
+
+#[test]
+fn icons_from_wathaeq_are_in_their_groups_and_mirror_only_when_directional() {
+    let all: Vec<Icon> = groups().iter().flat_map(|f| read_group(f).0).collect();
+    for (group, name, directional) in FROM_WATHAEQ {
+        let icon = all
+            .iter()
+            .find(|i| i.group == group && i.name == name)
+            .unwrap_or_else(|| panic!("{group}/{name} is in the kit"));
+        assert_eq!(
+            icon.mirrored.is_some(),
+            directional,
+            "{group}/{name}: mirrored only when directional"
+        );
+    }
 }

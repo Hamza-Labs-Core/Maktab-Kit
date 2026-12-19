@@ -1,0 +1,33 @@
+<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2=".45" y2="1">
+      <stop stop-color="#6ee7b7"/>
+      <stop offset=".5" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#065f46"/>
+    </linearGradient>
+    <linearGradient id="frame" x2="0" y2="1">
+      <stop stop-color="#064e3b"/>
+      <stop offset="1" stop-color="#022c22"/>
+    </linearGradient>
+    <linearGradient id="cell" x2=".2" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d1fae5"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#bg)" d="M64 2C90 2 103 2 114 13S126 38 126 64 125 104 114 115 90 126 64 126 25 126 14 115 2 90 2 64 3 24 14 13 38 2 64 2Z"/>
+  <!-- Precision ledger container -->
+  <rect x="20" y="22" width="88" height="84" rx="16" fill="url(#frame)"/>
+  <!-- Header row (RTL-friendly ledger bar) -->
+  <rect x="30" y="32" width="68" height="14" rx="5" fill="#10b981"/>
+  <rect x="74" y="36" width="18" height="6" rx="3" fill="#022c22"/>
+  <rect x="36" y="36" width="28" height="6" rx="3" fill="#ecfdf5"/>
+  <!-- Structured cells + highlighted active formula cell -->
+  <rect x="30" y="53" width="38" height="18" rx="5" fill="url(#cell)"/>
+  <rect x="74" y="53" width="24" height="18" rx="5" fill="#34d399"/>
+  <rect x="30" y="77" width="38" height="19" rx="5" fill="url(#cell)"/>
+  <rect x="74" y="77" width="24" height="19" rx="5" fill="url(#cell)"/>
+  <!-- Crisp mini bars inside bottom-left cell -->
+  <rect x="37" y="88" width="5" height="5" rx="1.5" fill="#059669"/>
+  <rect x="45" y="84" width="5" height="9" rx="1.5" fill="#059669"/>
+  <rect x="53" y="81" width="5" height="12" rx="1.5" fill="#064e3b"/>
+</svg>

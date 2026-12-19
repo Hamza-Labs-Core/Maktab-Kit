@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: MPL-2.0
+// The Maktab title bar: a 40px frameless caption shared by every suite app.
+//
+// Start: the app icon that opens the suite switcher, an optional quick save,
+// the document title (bidi-isolated, optionally renamed in place) and the
+// saved state. Center: the command field (click or Ctrl+K). End: the theme
+// pill, an optional language pill, then minimize, maximize/restore and close.
+// Zones use logical start/end, so they mirror in right-to-left mode.
+//
+// The app supplies everything through properties and callbacks; nothing in
+// here knows which app it is part of, beyond the `app` index into the suite.
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { IconPaths, Glyph } from "icons.slint";
+
+/// One existing app command, as listed by the command field.
+export struct PaletteItem {
+    /// The app's own command id, handed back by `command(id)`.
+    id: int,
+    ar: string,
+    en: string,
+    /// Shortcut text, e.g. "Ctrl+Z"; empty when the command has none.
+    keys: string,
+}
+
+/// One app of the Maktab suite, in switcher order.
+export struct SuiteApp { ar: string, en: string, tag: string, icon: image }
+
+/// The suite in switcher order. `TitleBar.app` indexes this list.
+export global Suite {
+    out property <[SuiteApp]> apps: [
+        { ar: "مكتب", en: "Maktab", tag: "HUB", icon: @image-url("icons/suite/maktab.svg") },
+        { ar: "نصوص", en: "Nosos", tag: "DOCX", icon: @image-url("icons/suite/nosos.svg") },
+        { ar: "جداول", en: "Jadawel", tag: "XLSX", icon: @image-url("icons/suite/jadawel.svg") },
+        { ar: "شرائح", en: "Shara2e7", tag: "PPTX", icon: @image-url("icons/suite/shara2e7.svg") },
+        { ar: "وثائق", en: "Wathaeq", tag: "PDF", icon: @image-url("icons/suite/wathaeq.svg") },
+        { ar: "رسوم", en: "Rosoom", tag: "SVG", icon: @image-url("icons/suite/rosoom.svg") },
+        { ar: "بريد", en: "Bareed", tag: "IMAP", icon: @image-url("icons/suite/bareed.svg") },
+    ];
+}
+
+/// A row that runs from the start edge: left to right in English, right to
+/// left in Arabic.
+component Row inherits Rectangle {
+    in property <length> gap: 6px;
+    in property <LayoutAlignment> pack: start;
+    FlexboxLayout {
+        flex-direction: Tokens.rtl ? row-reverse : row;
+        flex-wrap: no-wrap;
+        alignment: root.pack;
+        cross-axis-alignment: center;
+        spacing: root.gap;
+        @children
+    }
+}
+
+/// A title-bar button. Tab reaches it, Return or Space presses it, and the
+/// pointer goes to the TouchArea on top, so a click lands on the button and
+/// does not move keyboard focus away from the document.
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <bool> pill;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    /// Hover and press reported from outside, for the native maximize button.
+    in property <bool> outside-hover;
+    in property <bool> outside-press;
+    out property <bool> hovered: area.has-hover || root.outside-hover;
+    out property <bool> pressed: area.pressed || root.outside-press;
+    callback trigger();
+    height: pill ? 24px : 28px;
+    border-radius: 5px;
+    border-width: pill ? 1px : 0px;
+    border-color: root.hovered ? Tokens.border-strong : Tokens.border-card;
+    background: root.danger && root.hovered ? Tokens.close-hover
+        : root.pill ? Tokens.surface
+        : root.pressed ? Tokens.control
+        : root.hovered ? Tokens.surface : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.trigger(); } }
+    // The focus scope sits under the TouchArea: a focus element above it
+    // would take every click (the bug the first title bars had).
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.trigger(); return accept; }
+            return reject;
+        }
+    }
+    @children
+    area := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.trigger(); }
+    }
+    if focus.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+/// A keyboard shortcut chip such as "Ctrl+K".
+component Chip inherits Rectangle {
+    in property <string> text;
+    width: chip-text.preferred-width + 10px;
+    height: 18px;
+    border-radius: 4px;
+    background: Tokens.surface;
+    border-width: 1px;
+    border-color: Tokens.border-card;
+    chip-text := Text {
+        text: root.text;
+        font-size: 10px;
+        color: Tokens.ink-body;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+export component TitleBar inherits Rectangle {
+    /// This app's row in `Suite.apps`: 0 Maktab, 1 Nosos, 2 Jadawel,
+    /// 3 Shara2e7, 4 Wathaeq, 5 Rosoom, 6 Bareed.
+    in property <int> app;
+    /// The open document's name; empty hides the title.
+    in property <string> document;
+    /// Every change is in the file on this device.
+    in property <bool> saved;
+    /// There are changes that are not in the file yet.
+    in property <bool> unsaved;
+    /// Show the quick-save button (only for apps that save documents).
+    in property <bool> show-save;
+    /// Show the language pill (only for apps that switch Arabic and English).
+    in property <bool> show-language;
+    /// Let the user rename the document by clicking its title.
+    in property <bool> can-rename;
+    /// The window is maximized: the maximize button shows restore. Bind it
+    /// to the window's own `maximized` property, which follows the system.
+    in property <bool> maximized;
+    /// The app's existing commands, listed by the command field.
+    in property <[PaletteItem]> commands;
+    /// Which suite apps were found on this device, in `Suite.apps` order.
+    in property <[bool]> installed;
+    /// Hover and press of the maximize button, reported by the native
+    /// Snap Layouts handler on Windows, where the system owns that button.
+    in property <bool> maximize-hovered;
+    in property <bool> maximize-pressed;
+
+    /// The maximize button's rectangle in window coordinates (logical px),
+    /// for the native Snap Layouts hit test.
+    out property <length> maximize-x: max-button.absolute-position.x;
+    out property <length> maximize-y: max-button.absolute-position.y;
+    out property <length> maximize-width: max-button.width;
+    out property <length> maximize-height: max-button.height;
+
+    /// A window action for `maktab_kit::window::act`: `click` (a plain click
+    /// on empty bar space), `drag`, `minimize`, `maximize` or `close`.
+    callback chrome(string);
+    callback save();
+    callback rename(string);
+    callback toggle-theme();
+    callback toggle-language();
+    /// Run the app command with this id.
+    callback command(int);
+    /// The user picked this suite app; launch it or open the suite website.
+    callback launch(int);
+    /// Return the commands that match the query (see `maktab_kit::commands`).
+    pure callback filter([PaletteItem], string) -> [PaletteItem];
+
+    private property <string> query;
+    private property <int> chosen;
+    private property <[PaletteItem]> results: root.filter(root.commands, root.query);
+    private property <bool> show-field: root.width >= 900px;
+    private property <length> center-width: root.show-field ? clamp(root.width * 0.3, 240px, 380px) : 0px;
+    private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
+    private property <SuiteApp> me: Suite.apps[root.app];
+    private property <bool> editing;
+
+    /// Open the command palette with an empty query (the field and Ctrl+K).
+    public function open-palette() {
+        root.query = "";
+        root.chosen = 0;
+        palette.show();
+    }
+
+    /// Open the suite switcher.
+    public function open-switcher() {
+        suite.show();
+    }
+
+    height: Tokens.titlebar-height;
+    background: Tokens.card;
+    accessible-role: groupbox;
+
+    // The empty bar moves the window. Each plain click goes to the host, which
+    // pairs two quick clicks into maximize/restore: the built-in double-click
+    // count restarts when the click before landed on another element.
+    bar := TouchArea {
+        property <bool> dragging;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { self.dragging = false; }
+        }
+        moved => {
+            if self.pressed && !self.dragging
+                && (abs(self.mouse-x - self.pressed-x) > 3px || abs(self.mouse-y - self.pressed-y) > 3px) {
+                self.dragging = true;
+                root.chrome("drag");
+            }
+        }
+        clicked => {
+            if !self.dragging { root.chrome("click"); }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Tokens.border-card;
+    }
+
+    // Start zone.
+    start := Row {
+        x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+        width: root.zone-width;
+        height: parent.height;
+        gap: 8px;
+        switcher := Button {
+            label: (Tokens.rtl ? root.me.ar : root.me.en) + " · " + KitText.switch-apps;
+            width: name.preferred-width + 55px;
+            trigger => { root.open-switcher(); }
+            Row {
+                x: 6px;
+                width: parent.width - 14px;
+                gap: 7px;
+                Image { width: 20px; height: 20px; source: root.me.icon; }
+                name := Text {
+                    text: Tokens.rtl ? root.me.ar : root.me.en;
+                    color: Tokens.ink;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Glyph { width: 10px; height: 10px; stroke-width: 2px; commands: IconPaths.chevron-down; }
+            }
+        }
+        Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
+        if root.show-save: Button {
+            label: KitText.save-hint;
+            width: save-text.preferred-width + 34px;
+            height: 26px;
+            trigger => { root.save(); }
+            Row {
+                x: 8px;
+                width: parent.width - 16px;
+                gap: 5px;
+                Glyph { width: 13px; height: 13px; commands: IconPaths.save; }
+                save-text := Text {
+                    text: KitText.save;
+                    color: Tokens.ink-body;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        title := Rectangle {
+            visible: root.document != "" || root.editing;
+            width: self.visible ? min(title-text.preferred-width + 12px,
+                max(40px, start.width - switcher.width - (root.show-save ? 100px : 30px) - badge.width)) : 0px;
+            height: 24px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.editing ? Tokens.accent : title-area.has-hover && root.can-rename ? Tokens.border-card : transparent;
+            background: root.editing ? Tokens.surface : transparent;
+            accessible-role: text;
+            accessible-label: KitText.document-title + ": " + root.document;
+            accessible-action-default => { if root.can-rename { root.start-rename(); } }
+            // Isolate the name so its own direction cannot reorder the bar.
+            title-text := Text {
+                visible: !root.editing;
+                x: 6px;
+                width: parent.width - 12px;
+                text: "\u{2068}" + root.document + "\u{2069}";
+                color: Tokens.ink;
+                font-size: 12px;
+                font-weight: 500;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            title-area := TouchArea {
+                enabled: root.can-rename && !root.editing;
+                mouse-cursor: root.can-rename ? text : default;
+                clicked => { root.start-rename(); }
+            }
+            if root.editing: title-input := TextInput {
+                x: 6px;
+                width: parent.width - 12px;
+                init => { self.text = root.document; self.select-all(); self.focus(); }
+                color: Tokens.ink;
+                font-size: 12px;
+                font-weight: 500;
+                single-line: true;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+                accessible-label: KitText.document-title;
+                accepted => {
+                    root.editing = false;
+                    if self.text != "" && self.text != root.document { root.rename(self.text); }
+                }
+                key-pressed(e) => {
+                    if e.text == Key.Escape { root.editing = false; return accept; }
+                    return reject;
+                }
+                changed has-focus => { if !self.has-focus { root.editing = false; } }
+            }
+        }
+        // Only claim "saved" when the file holds every change.
+        // In a narrow window only the dot stays, to leave the title room.
+        badge := Row {
+            property <bool> roomy: root.zone-width >= 420px;
+            visible: root.saved || root.unsaved;
+            width: !self.visible ? 0px : self.roomy ? saved-text.preferred-width + 10px : 6px;
+            height: 20px;
+            gap: 4px;
+            accessible-role: text;
+            accessible-label: root.saved ? KitText.saved : KitText.unsaved;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.saved ? Tokens.valid-ink : Tokens.warn-ink;
+            }
+            saved-text := Text {
+                visible: badge.roomy;
+                text: root.saved ? KitText.saved : KitText.unsaved;
+                color: Tokens.ink-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Center zone: the command field.
+    if root.show-field: field := Rectangle {
+        x: (parent.width - root.center-width) / 2;
+        y: 7px;
+        width: root.center-width;
+        height: 26px;
+        border-radius: Tokens.radius;
+        border-width: 1px;
+        background: Tokens.glass;
+        border-color: field-area.has-hover || field-focus.has-focus ? Tokens.border-strong : Tokens.border-control;
+        accessible-role: button;
+        accessible-label: KitText.command-field-label;
+        accessible-action-default => { root.open-palette(); }
+        field-focus := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if e.text == Key.Return || e.text == " " { root.open-palette(); return accept; }
+                return reject;
+            }
+        }
+        Row {
+            x: 10px;
+            width: parent.width - 16px;
+            gap: 7px;
+            pack: space-between;
+            Row {
+                width: parent.width - shortcut.width - 8px;
+                height: 26px;
+                gap: 7px;
+                Glyph { width: 13px; height: 13px; stroke: Tokens.ink-muted; commands: IconPaths.search; }
+                Text {
+                    text: KitText.command-field;
+                    color: field-area.has-hover ? Tokens.ink-secondary : Tokens.ink-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            shortcut := Chip { text: "Ctrl+K"; }
+        }
+        field-area := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open-palette(); }
+        }
+        if field-focus.has-focus: Rectangle {
+            border-radius: Tokens.radius;
+            border-width: 2px;
+            border-color: Tokens.focus;
+        }
+    }
+
+    // End zone, packed against the window edge.
+    end-zone := Row {
+        x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+        width: root.zone-width + 4px;
+        height: parent.height;
+        gap: 6px;
+        pack: end;
+        Button {
+            pill: true;
+            label: KitText.theme-hint;
+            width: theme-text.preferred-width + 30px;
+            trigger => { root.toggle-theme(); }
+            Row {
+                x: 7px;
+                width: parent.width - 14px;
+                gap: 4px;
+                Glyph { stroke: Tokens.ink-secondary; stroke-width: 2px; commands: Tokens.dark ? IconPaths.sun : IconPaths.moon; }
+                theme-text := Text {
+                    text: KitText.theme;
+                    color: Tokens.ink-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.show-language: Button {
+            pill: true;
+            label: KitText.language-hint;
+            width: lang-text.preferred-width + 16px;
+            trigger => { root.toggle-language(); }
+            lang-text := Text {
+                text: KitText.language;
+                color: Tokens.ink-secondary;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        // The window buttons, 32×28 with 2px between them.
+        Row {
+            width: 4px + 3 * 32px + 2 * 2px;
+            height: 28px;
+            gap: 2px;
+            pack: end;
+            accessible-role: groupbox;
+            accessible-label: KitText.window-controls;
+            Button {
+                label: KitText.minimize;
+                width: 32px;
+                trigger => { root.chrome("minimize"); }
+                Glyph { x: 10px; y: 8px; stroke-width: 2px; commands: IconPaths.minimize; }
+            }
+            max-button := Button {
+                label: root.maximized ? KitText.restore : KitText.maximize;
+                width: 32px;
+                outside-hover: root.maximize-hovered;
+                outside-press: root.maximize-pressed;
+                trigger => { root.chrome("maximize"); }
+                Glyph {
+                    x: 10.5px;
+                    y: 8.5px;
+                    width: 11px;
+                    height: 11px;
+                    stroke-width: 2px;
+                    commands: root.maximized ? IconPaths.restore : IconPaths.maximize;
+                }
+            }
+            close := Button {
+                label: KitText.close;
+                width: 32px;
+                danger: true;
+                trigger => { root.chrome("close"); }
+                Glyph { x: 10px; y: 8px; stroke: close.hovered ? #ffffff : Tokens.ink-body; stroke-width: 2px; commands: IconPaths.close; }
+            }
+        }
+    }
+
+    function start-rename() {
+        if root.can-rename { root.editing = true; }
+    }
+
+    suite := PopupWindow {
+        x: Tokens.rtl ? start.x + start.width - self.width : start.x;
+        y: 38px;
+        width: 236px;
+        height: 7 * 30px + 50px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Tokens.popover;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Tokens.border-control;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0000004d;
+        }
+        VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            Rectangle {
+                height: 30px;
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    text: KitText.switcher-title;
+                    color: Tokens.ink-muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border-card; }
+            }
+            for app[i] in Suite.apps: Rectangle {
+                property <bool> current: i == root.app;
+                property <bool> present: self.current || root.installed[i];
+                height: 28px;
+                border-radius: 5px;
+                background: self.current ? Tokens.control : item.has-hover ? Tokens.surface : transparent;
+                accessible-role: button;
+                accessible-label: (Tokens.rtl ? app.ar : app.en) + (self.present ? "" : " · " + KitText.not-installed-hint);
+                accessible-action-default => { root.launch(i); suite.close(); }
+                item := TouchArea {
+                    clicked => { root.launch(i); suite.close(); }
+                }
+                Row {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    gap: 8px;
+                    pack: space-between;
+                    Row {
+                        width: app-name.preferred-width + 26px;
+                        height: 28px;
+                        gap: 8px;
+                        Image { width: 18px; height: 18px; source: app.icon; opacity: present ? 1 : 0.55; }
+                        app-name := Text {
+                            text: Tokens.rtl ? app.ar : app.en;
+                            color: current || item.has-hover ? Tokens.ink : Tokens.ink-secondary;
+                            font-size: 12px;
+                            font-weight: current ? 600 : 400;
+                            vertical-alignment: center;
+                        }
+                    }
+                    Text {
+                        text: present ? app.tag : KitText.not-installed;
+                        color: Tokens.ink-muted;
+                        font-size: 10px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    palette := PopupWindow {
+        close-policy: close-on-click-outside;
+        width: min(440px, root.width - 32px);
+        x: (root.width - self.width) / 2;
+        y: 44px;
+        height: 52px + max(1, min(8, root.results.length)) * 32px + 8px;
+        Rectangle {
+            background: Tokens.popover;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Tokens.border-strong;
+            drop-shadow-blur: 32px;
+            drop-shadow-offset-y: 12px;
+            drop-shadow-color: #00000066;
+        }
+        keys := FocusScope {
+            // Keep the chosen row inside the list's visible part.
+            function reveal() {
+                if root.chosen * 32px + list.content-y < 0px {
+                    list.content-y = -root.chosen * 32px;
+                }
+                if (root.chosen + 1) * 32px + list.content-y > list.height {
+                    list.content-y = list.height - (root.chosen + 1) * 32px;
+                }
+            }
+            capture-key-pressed(e) => {
+                if e.text == Key.Escape {
+                    palette.close();
+                    return accept;
+                }
+                if e.text == Key.DownArrow {
+                    root.chosen = min(root.results.length - 1, root.chosen + 1);
+                    self.reveal();
+                    return accept;
+                }
+                if e.text == Key.UpArrow {
+                    root.chosen = max(0, root.chosen - 1);
+                    self.reveal();
+                    return accept;
+                }
+                if e.text == Key.Return {
+                    if root.chosen >= 0 && root.chosen < root.results.length {
+                        root.run(root.results[root.chosen].id);
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
+                padding: 4px;
+                Rectangle {
+                    height: 44px;
+                    Row {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        gap: 8px;
+                        pack: space-between;
+                        Row {
+                            width: parent.width - esc.width - 8px;
+                            height: 30px;
+                            gap: 8px;
+                            Glyph { width: 15px; height: 15px; stroke: Tokens.ink-muted; stroke-width: 2px; commands: IconPaths.search; }
+                            Rectangle {
+                                width: parent.width - 23px;
+                                height: 30px;
+                                input := TextInput {
+                                    init => { self.focus(); }
+                                    text <=> root.query;
+                                    edited => {
+                                        root.chosen = 0;
+                                        list.content-y = 0px;
+                                    }
+                                    color: Tokens.ink;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                    single-line: true;
+                                    accessible-label: KitText.type-command;
+                                }
+                                // Inset from the caret, which sits at the start edge.
+                                if root.query == "": Text {
+                                    text: KitText.type-command;
+                                    color: Tokens.ink-muted;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                    x: Tokens.rtl ? 0px : 4px;
+                                    width: parent.width - 4px;
+                                    horizontal-alignment: Tokens.rtl ? right : left;
+                                }
+                            }
+                        }
+                        esc := Chip { text: "ESC"; }
+                    }
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border-card; }
+                }
+                list := Flickable {
+                    content-height: max(1, root.results.length) * 32px;
+                    if root.results.length == 0: Text {
+                        width: list.width;
+                        height: 32px;
+                        text: KitText.no-match;
+                        color: Tokens.ink-muted;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    for item[i] in root.results: Rectangle {
+                        y: i * 32px;
+                        width: list.width;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: i == root.chosen ? Tokens.control : row-area.has-hover ? Tokens.surface : transparent;
+                        accessible-role: button;
+                        accessible-label: (Tokens.rtl ? item.ar : item.en) + (item.keys == "" ? "" : " (" + item.keys + ")");
+                        accessible-action-default => { root.run(item.id); }
+                        row-area := TouchArea {
+                            clicked => { root.run(item.id); }
+                        }
+                        Row {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            gap: 8px;
+                            pack: space-between;
+                            Text {
+                                width: parent.width - (item.keys == "" ? 0px : 60px);
+                                text: Tokens.rtl ? item.ar : item.en;
+                                color: i == root.chosen ? Tokens.ink : Tokens.ink-secondary;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                            }
+                            if item.keys != "": Chip { text: item.keys; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    function run(id: int) {
+        palette.close();
+        root.command(id);
+    }
+
+}
+
+/// Wraps the app's window content and opens the command field on Ctrl+K,
+/// wherever keyboard focus is inside it. Give it focus at startup
+/// (`forward-focus` on the window) so the shortcut works from the start.
+export component ChromeKeys inherits FocusScope {
+    callback open-palette();
+    // K, and the letter on the same key in the Arabic layout.
+    function handle(e: KeyEvent) -> EventResult {
+        if e.modifiers.control && !e.modifiers.alt
+            && (e.text == "k" || e.text == "K" || e.text == "ن" || e.text == "\u{b}") {
+            root.open-palette();
+            return accept;
+        }
+        return reject;
+    }
+    capture-key-pressed(e) => { return root.handle(e); }
+    key-pressed(e) => { return root.handle(e); }
+    @children
+}
+
+/// Invisible strips along the window edges that start an OS resize. Put it
+/// last in the window so it lies above the content; turn it off while the
+/// window is maximized.
+export component ResizeFrame inherits Rectangle {
+    in property <bool> enabled: true;
+    /// Edge thickness in logical px; corners are 2px larger.
+    in property <length> edge: 4px;
+    /// `resize0`..`resize7`: N, S, W, E, NW, NE, SW, SE.
+    callback chrome(string);
+    if root.enabled: Rectangle {
+        for index in 8: TouchArea {
+            property <length> corner: root.edge + 2px;
+            width: index < 2 ? parent.width - 2 * corner : index < 4 ? root.edge : corner;
+            height: index == 2 || index == 3 ? parent.height - 2 * corner : index < 2 ? root.edge : corner;
+            x: index < 2 ? corner : index == 3 || index == 5 || index == 7 ? parent.width - self.width : 0px;
+            y: index == 2 || index == 3 ? corner : index == 1 || index == 6 || index == 7 ? parent.height - self.height : 0px;
+            mouse-cursor: index < 2 ? ns-resize : index < 4 ? ew-resize : index == 4 || index == 7 ? nwse-resize : nesw-resize;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.chrome("resize" + index);
+                }
+            }
+        }
+    }
+}

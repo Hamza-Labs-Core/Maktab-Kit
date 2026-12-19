@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The gallery window, wired the way an app wires the kit.
+slint::include_modules!();
+
+use maktab_kit::{App, commands, snap, suite, window};
+use slint::{ComponentHandle, ModelRc, VecModel};
+
+/// The gallery stands in for the Maktab hub in the switcher.
+pub const APP: App = App::Maktab;
+
+/// Sample commands, as an app would list its existing ones.
+pub fn sample_commands() -> Vec<PaletteItem> {
+    [
+        (1, "تراجع", "Undo", "Ctrl+Z"),
+        (2, "إعادة", "Redo", "Ctrl+Y"),
+        (3, "حفظ", "Save", "Ctrl+S"),
+        (4, "تصدير PDF", "Export as PDF", ""),
+        (5, "بحث في المستند", "Find in document", "Ctrl+F"),
+        (6, "إدراج جدول", "Insert table", ""),
+        (7, "تبديل المظهر", "Switch appearance", ""),
+        (8, "التبديل إلى الإنجليزية", "Switch to Arabic", ""),
+        (9, "تكبير العرض", "Zoom in", "Ctrl++"),
+        (10, "تصغير العرض", "Zoom out", "Ctrl+-"),
+    ]
+    .into_iter()
+    .map(|(id, ar, en, keys)| PaletteItem {
+        id,
+        ar: ar.into(),
+        en: en.into(),
+        keys: keys.into(),
+    })
+    .collect()
+}
+
+/// Connect the title bar to the kit's behaviour.
+pub fn wire(ui: &Gallery) {
+    ui.global::<Tokens>()
+        .set_accent(ui.global::<Accents>().get_maktab());
+    ui.set_app(APP.index());
+    ui.set_commands(ModelRc::new(VecModel::from(sample_commands())));
+    ui.set_installed(suite::installed_model(APP));
+
+    let weak = ui.as_weak();
+    ui.on_chrome(move |action| window::act(&weak.unwrap(), &action));
+    ui.on_filter_commands(|items, query| {
+        commands::filter(&items, &query, |c: &PaletteItem| {
+            [c.ar.clone(), c.en.clone(), c.keys.clone()]
+        })
+    });
+    let weak = ui.as_weak();
+    ui.on_toggle_theme(move || {
+        let ui = weak.unwrap();
+        let tokens = ui.global::<Tokens>();
+        tokens.set_dark(!tokens.get_dark());
+    });
+    let weak = ui.as_weak();
+    ui.on_toggle_language(move || {
+        let ui = weak.unwrap();
+        let tokens = ui.global::<Tokens>();
+        tokens.set_rtl(!tokens.get_rtl());
+    });
+    let weak = ui.as_weak();
+    ui.on_save(move || weak.unwrap().set_saved(true));
+    let weak = ui.as_weak();
+    ui.on_rename(move |name| {
+        let ui = weak.unwrap();
+        ui.set_document(name);
+        ui.set_saved(false);
+    });
+    let weak = ui.as_weak();
+    ui.on_command(move |id| {
+        let ui = weak.unwrap();
+        let rtl = ui.global::<Tokens>().get_rtl();
+        if let Some(c) = sample_commands().into_iter().find(|c| c.id == id) {
+            ui.set_status(if rtl { c.ar } else { c.en });
+        }
+        match id {
+            7 => ui.invoke_toggle_theme(),
+            8 => ui.invoke_toggle_language(),
+            3 => ui.invoke_save(),
+            _ => {}
+        }
+    });
+    ui.on_launch(|index| suite::launch(APP, index));
+    snap::install(
+        ui,
+        snap::Hooks {
+            rect: |ui: &Gallery| snap::ButtonRect {
+                x: ui.get_maximize_x(),
+                y: ui.get_maximize_y(),
+                width: ui.get_maximize_width(),
+                height: ui.get_maximize_height(),
+            },
+            state: |ui: &Gallery, hovered, pressed| {
+                ui.set_maximize_hovered(hovered);
+                ui.set_maximize_pressed(pressed);
+            },
+            toggle: |ui: &Gallery| ui.invoke_chrome("maximize".into()),
+            covered: |_| false,
+        },
+    );
+}

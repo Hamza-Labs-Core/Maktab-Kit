@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: MPL-2.0
+// The kit's gallery: a frameless window with the shared title bar, sample
+// commands, the icon set and the token swatches.
+import {
+    Tokens, Accents, KitText, IconPaths, Glyph,
+    PaletteItem, Suite, TitleBar, ChromeKeys, ResizeFrame,
+} from "@maktab-kit/kit.slint";
+
+export { Tokens, Accents, KitText, PaletteItem }
+
+component Swatch inherits VerticalLayout {
+    in property <color> color;
+    in property <string> name;
+    spacing: 4px;
+    Rectangle {
+        height: 36px;
+        border-radius: Tokens.radius;
+        background: root.color;
+        border-width: 1px;
+        border-color: Tokens.border-card;
+    }
+    Text { text: root.name; color: Tokens.ink-body; font-size: 11px; horizontal-alignment: center; }
+}
+
+component IconTile inherits VerticalLayout {
+    in property <string> commands;
+    in property <string> name;
+    spacing: 6px;
+    alignment: center;
+    Rectangle {
+        height: 40px;
+        border-radius: Tokens.radius;
+        background: Tokens.surface;
+        Glyph {
+            width: 18px;
+            height: 18px;
+            stroke: Tokens.ink-secondary;
+            commands: root.commands;
+        }
+    }
+    Text { text: root.name; color: Tokens.ink-muted; font-size: 10px; horizontal-alignment: center; }
+}
+
+export component Gallery inherits Window {
+    in-out property <int> app: 0;
+    in-out property <string> document: Tokens.rtl ? "تقرير_المبيعات_الربع_الثالث.docx" : "Q3_sales_report.docx";
+    in-out property <bool> saved: true;
+    in property <[PaletteItem]> commands;
+    in property <[bool]> installed;
+    in-out property <bool> maximize-hovered;
+    in-out property <bool> maximize-pressed;
+    out property <length> maximize-x: bar.maximize-x;
+    out property <length> maximize-y: bar.maximize-y;
+    out property <length> maximize-width: bar.maximize-width;
+    out property <length> maximize-height: bar.maximize-height;
+    /// The last command the palette ran, for the status line.
+    in-out property <string> status;
+
+    callback chrome(string);
+    callback save();
+    callback rename(string);
+    callback toggle-theme();
+    callback toggle-language();
+    callback command(int);
+    callback launch(int);
+    pure callback filter-commands([PaletteItem], string) -> [PaletteItem];
+
+    public function open-palette() { bar.open-palette(); }
+    public function open-switcher() { bar.open-switcher(); }
+
+    title: KitText.switch-apps;
+    no-frame: true;
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 640px;
+    min-height: 400px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    forward-focus: keys;
+
+    keys := ChromeKeys {
+        open-palette => { bar.open-palette(); }
+        VerticalLayout {
+            bar := TitleBar {
+                app: root.app;
+                document: root.document;
+                saved: root.saved;
+                unsaved: !root.saved;
+                show-save: true;
+                show-language: true;
+                can-rename: true;
+                maximized: root.maximized;
+                commands: root.commands;
+                installed: root.installed;
+                maximize-hovered: root.maximize-hovered;
+                maximize-pressed: root.maximize-pressed;
+                chrome(action) => { root.chrome(action); }
+                save => { root.save(); }
+                rename(name) => { root.rename(name); }
+                toggle-theme => { root.toggle-theme(); }
+                toggle-language => { root.toggle-language(); }
+                command(id) => { root.command(id); }
+                launch(index) => { root.launch(index); }
+                filter(items, query) => { return root.filter-commands(items, query); }
+            }
+            // The document area: a click here is "elsewhere" for the title bar.
+            body := Rectangle {
+                background: Tokens.canvas;
+                accessible-role: groupbox;
+                accessible-label: "document";
+                TouchArea { clicked => { keys.focus(); } }
+                VerticalLayout {
+                    padding: 40px;
+                    spacing: 18px;
+                    alignment: start;
+                    Text {
+                        text: Tokens.rtl ? "عدة مكتب: شريط العنوان المشترك" : "Maktab Kit: the shared title bar";
+                        color: Tokens.ink;
+                        font-size: 22px;
+                        font-weight: 600;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                    Text {
+                        text: Tokens.rtl
+                            ? "اضغط Ctrl+K أو حقل الأوامر للبحث في أوامر التطبيق. زر التطبيق يفتح مبدّل حزمة مكتب."
+                            : "Press Ctrl+K or click the command field to search the app's commands. The app button opens the Maktab switcher.";
+                        color: Tokens.ink-body;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                    Text {
+                        text: root.status;
+                        color: Tokens.accent-ink;
+                        font-size: 12px;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                    Rectangle {
+                        height: 128px;
+                        border-radius: Tokens.radius;
+                        background: Tokens.panel;
+                        border-width: 1px;
+                        border-color: Tokens.border-card;
+                        HorizontalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            Swatch { color: Tokens.canvas; name: "canvas"; }
+                            Swatch { color: Tokens.base; name: "base"; }
+                            Swatch { color: Tokens.panel; name: "panel"; }
+                            Swatch { color: Tokens.surface; name: "surface"; }
+                            Swatch { color: Tokens.popover; name: "popover"; }
+                            Swatch { color: Tokens.valid-ink; name: "valid"; }
+                            Swatch { color: Tokens.warn-ink; name: "warn"; }
+                            Swatch { color: Tokens.err-ink; name: "error"; }
+                            Swatch { color: Accents.maktab; name: Tokens.rtl ? Suite.apps[0].ar : Suite.apps[0].en; }
+                            Swatch { color: Accents.nosos; name: Tokens.rtl ? Suite.apps[1].ar : Suite.apps[1].en; }
+                            Swatch { color: Accents.jadawel; name: Tokens.rtl ? Suite.apps[2].ar : Suite.apps[2].en; }
+                            Swatch { color: Accents.shara2e7; name: Tokens.rtl ? Suite.apps[3].ar : Suite.apps[3].en; }
+                            Swatch { color: Accents.wathaeq; name: Tokens.rtl ? Suite.apps[4].ar : Suite.apps[4].en; }
+                            Swatch { color: Accents.rosoom; name: Tokens.rtl ? Suite.apps[5].ar : Suite.apps[5].en; }
+                            Swatch { color: Accents.bareed; name: Tokens.rtl ? Suite.apps[6].ar : Suite.apps[6].en; }
+                        }
+                    }
+                    Rectangle {
+                        height: 104px;
+                        border-radius: Tokens.radius;
+                        background: Tokens.panel;
+                        border-width: 1px;
+                        border-color: Tokens.border-card;
+                        HorizontalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+                            IconTile { commands: IconPaths.undo; name: "undo"; }
+                            IconTile { commands: IconPaths.redo; name: "redo"; }
+                            IconTile { commands: IconPaths.sun; name: "sun"; }
+                            IconTile { commands: IconPaths.moon; name: "moon"; }
+                            IconTile { commands: IconPaths.minimize; name: "minimize"; }
+                            IconTile { commands: IconPaths.maximize; name: "maximize"; }
+                            IconTile { commands: IconPaths.restore; name: "restore"; }
+                            IconTile { commands: IconPaths.close; name: "close"; }
+                            IconTile { commands: IconPaths.chevron-down; name: "down"; }
+                            IconTile { commands: IconPaths.chevron-start; name: "start"; }
+                            IconTile { commands: IconPaths.chevron-end; name: "end"; }
+                            IconTile { commands: IconPaths.search; name: "search"; }
+                            IconTile { commands: IconPaths.save; name: "save"; }
+                            IconTile { commands: IconPaths.export; name: "export"; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ResizeFrame {
+        enabled: !root.maximized;
+        chrome(action) => { root.chrome(action); }
+    }
+}

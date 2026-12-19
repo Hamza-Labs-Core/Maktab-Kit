@@ -26,13 +26,19 @@ use windows_sys::Win32::{
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// A string as Windows wants it: UTF-16, ending in a 0. Exactly as given.
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
-    // Windows paths for the shell: no forward slashes from joined parts.
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// A file system path for the shell: as `wide`, with any forward slash
+/// from joined parts turned into a backslash. Only for paths: a URL or a
+/// description keeps its slashes.
+fn wide_path(path: impl AsRef<OsStr>) -> Vec<u16> {
     let slash = u16::from(b'/');
-    s.as_ref()
-        .encode_wide()
+    wide(path)
+        .into_iter()
         .map(|c| if c == slash { u16::from(b'\\') } else { c })
-        .chain([0])
         .collect()
 }
 
@@ -134,16 +140,17 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
         entry.exe
     };
     let uninstall = format!("\"{}\"", entry.uninstaller.display());
+    // (name, value, a path whose slashes become backslashes)
     let strings = [
-        ("DisplayName", entry.app.to_string()),
-        ("DisplayVersion", entry.version.to_string()),
-        ("Publisher", "Hamza Labs".to_string()),
-        ("DisplayIcon", icon.display().to_string()),
-        ("InstallLocation", entry.dir.display().to_string()),
-        ("UninstallString", uninstall.clone()),
-        ("QuietUninstallString", format!("{uninstall} --quiet")),
-        ("URLInfoAbout", entry.url.to_string()),
-        ("Comments", entry.arabic.to_string()),
+        ("DisplayName", entry.app.to_string(), false),
+        ("DisplayVersion", entry.version.to_string(), false),
+        ("Publisher", "Hamza Labs".to_string(), false),
+        ("DisplayIcon", icon.display().to_string(), true),
+        ("InstallLocation", entry.dir.display().to_string(), true),
+        ("UninstallString", uninstall.clone(), true),
+        ("QuietUninstallString", format!("{uninstall} --quiet"), true),
+        ("URLInfoAbout", entry.url.to_string(), false),
+        ("Comments", entry.arabic.to_string(), false),
     ];
     let dwords = [
         ("NoModify", 1u32),
@@ -172,8 +179,12 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
         return Err(format!("the registry refused the key (error {status})"));
     }
     let mut result = Ok(());
-    for (name, value) in strings {
-        let data = wide(&value);
+    for (name, value, path) in strings {
+        let data = if path {
+            wide_path(&value)
+        } else {
+            wide(&value)
+        };
         let status = unsafe {
             RegSetValueExW(
                 key,
@@ -266,7 +277,7 @@ pub fn delete_self_later(exe: &Path) {
 /// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
 /// without a script host or PowerShell that policies may block. From Bareed.
 mod shortcut {
-    use super::wide;
+    use super::{wide, wide_path};
     use std::{ffi::c_void, path::Path, ptr, ptr::NonNull};
     use windows_sys::{
         Win32::System::Com::{
@@ -336,11 +347,11 @@ mod shortcut {
                     // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
                     // SetIconLocation = 17, SetPath = 20.
                     check(
-                        method::<SetText>(shell, 20)(shell.as_ptr(), wide(target).as_ptr()),
+                        method::<SetText>(shell, 20)(shell.as_ptr(), wide_path(target).as_ptr()),
                         "Setting the shortcut target",
                     )?;
                     check(
-                        method::<SetText>(shell, 9)(shell.as_ptr(), wide(folder).as_ptr()),
+                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
                         "Setting the shortcut folder",
                     )?;
                     check(
@@ -348,7 +359,7 @@ mod shortcut {
                         "Setting the shortcut description",
                     )?;
                     check(
-                        method::<SetIcon>(shell, 17)(shell.as_ptr(), wide(icon).as_ptr(), 0),
+                        method::<SetIcon>(shell, 17)(shell.as_ptr(), wide_path(icon).as_ptr(), 0),
                         "Setting the shortcut icon",
                     )?;
                     let mut file: *mut c_void = ptr::null_mut();
@@ -362,7 +373,7 @@ mod shortcut {
                     })?;
                     // IPersistFile::Save = 6.
                     let saved = check(
-                        method::<Save>(file, 6)(file.as_ptr(), wide(link).as_ptr(), 1),
+                        method::<Save>(file, 6)(file.as_ptr(), wide_path(link).as_ptr(), 1),
                         "Saving the shortcut",
                     );
                     release(file);
@@ -374,5 +385,41 @@ mod shortcut {
             CoUninitialize();
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(units: &[u16]) -> String {
+        let (last, rest) = units.split_last().unwrap();
+        assert_eq!(*last, 0, "ends in a 0");
+        assert!(!rest.contains(&0), "one 0, at the end");
+        String::from_utf16(rest).unwrap()
+    }
+
+    #[test]
+    fn wide_keeps_every_character() {
+        for s in [
+            "https://github.com/Hamza-Labs-Core/Bareed",
+            "Bareed · بريد",
+            r"Software\Microsoft\Windows",
+            "",
+        ] {
+            assert_eq!(text(&wide(s)), s);
+        }
+    }
+
+    #[test]
+    fn wide_path_uses_backslashes_only() {
+        assert_eq!(
+            text(&wide_path(r"C:\Users\me/AppData/Local\Programs/بريد.exe")),
+            r"C:\Users\me\AppData\Local\Programs\بريد.exe"
+        );
+        assert_eq!(
+            text(&wide_path(Path::new(r"C:\a").join("b/c"))),
+            r"C:\a\b\c"
+        );
     }
 }

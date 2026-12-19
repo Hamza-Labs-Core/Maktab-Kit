@@ -98,8 +98,8 @@ fn install(layout: &Layout) -> Result<Option<String>, Error> {
 }
 
 /// Remove the app's folder, then its shortcut and Installed apps entry.
-fn remove(layout: &Layout) -> Result<(), Error> {
-    install::remove(layout)?;
+fn remove(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
+    install::remove(layout, checked)?;
     platform::unregister(APP).map_err(Error::Other)
 }
 
@@ -141,6 +141,16 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
         (Ok(me), Ok(dir)) => me.starts_with(dir),
         _ => false,
     };
+    // Check the folder before moving out of it: a partial install that has
+    // only this uninstaller would no longer look like the app afterwards.
+    let checked = if inside {
+        match install::check(layout) {
+            Ok(checked) => Some(checked),
+            Err(e) => return Some(fail(&e.to_string())),
+        }
+    } else {
+        None
+    };
     let parked = if inside {
         let parked = platform::worker_copy(APP);
         std::fs::rename(&me, &parked).ok()?;
@@ -148,7 +158,7 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     } else {
         None
     };
-    let result = remove(layout);
+    let result = remove(layout, checked);
     if let Some((me, parked)) = parked {
         if result.is_err() && layout.dir().is_dir() {
             // Still installed: put the uninstaller back for Installed apps.
@@ -199,7 +209,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     };
     platform::wait_for(parent, 15);
     let code = if args.quiet {
-        match remove(layout) {
+        match remove(layout, None) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e.to_string()),
         }
@@ -247,7 +257,7 @@ fn window(args: &Args, layout: Layout, uninstall: bool) -> ExitCode {
         let target = target.clone();
         std::thread::spawn(move || {
             let result = if uninstall {
-                remove(&target).map(|()| None)
+                remove(&target, None).map(|()| None)
             } else {
                 install(&target)
             };

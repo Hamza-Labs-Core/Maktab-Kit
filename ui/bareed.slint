@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MPL-2.0
+// Bareed's look, as a theme of its own: the palette, the direction helpers
+// and the sizes of Bareed, value for value. Only the Bareed-model parts
+// (`Action`, `TipBubble`, `DropMenu`, `MenuRow`, `StatusIcon`,
+// `StatusButton`, `WindowButtons`, `PlainTitleBar`) read it, and only an app
+// that uses those parts sees it. It is opt-in: `Tokens`, and every part of
+// the kit that reads `Tokens`, is untouched by anything here.
+//
+// An app that takes this theme sets `BareedTheme.dark` and `BareedTheme.rtl`
+// where another app sets `Tokens.dark` and `Tokens.rtl`.
+//
+// Importing this file also registers the Alexandria UI font.
+import "fonts/Alexandria-UI.ttf";
+
+export global BareedTheme {
+    /// Dark or light: the one property that switches the whole chrome.
+    in-out property <bool> dark: false;
+    /// Arabic, right to left (true) or English, left to right (false).
+    in-out property <bool> rtl: false;
+    /// The accent of buttons, links, focus rings and selections. It follows
+    /// `dark` until an app sets its own, e.g. `Accents.rosoom`.
+    in-out property <color> accent: dark ? #b3a2ff : #2a00e0;
+
+    // The palette. Panels, borders and text are kept clearly apart (WCAG AA
+    // or better for all text on every panel).
+    /// The page: reading panes, the title bar, menus and tooltips.
+    out property <color> paper: dark ? #17161c : #ffffff;
+    /// A strong divider that carries the accent's hue.
+    out property <color> rail: dark ? #3d3650 : #b9b0dd;
+    /// Side panes.
+    out property <color> sidebar: dark ? #211f28 : #eeecf2;
+    /// List panes.
+    out property <color> list: dark ? #1b1a21 : #f7f6f9;
+    /// Toolbars and ribbons.
+    out property <color> toolbar: dark ? #2a2733 : #e7e4ee;
+    /// Headings and icons.
+    out property <color> ink: dark ? #f8f6fc : #0a090d;
+    /// Running text and button labels.
+    out property <color> body: dark ? #e0dce8 : #2c2a31;
+    /// Secondary text.
+    out property <color> muted: dark ? #c6c0d2 : #4f4b57;
+    /// Borders and hairlines.
+    out property <color> edge: dark ? #55505f : #bcb6c8;
+    /// The fill under the pointer.
+    out property <color> hover: dark ? #3c3647 : #d6cfe8;
+    /// Chips and emphasized bars, with their text.
+    out property <color> chip: dark ? #40366a : #ddd4ff;
+    out property <color> chip-ink: dark ? #ebe5ff : #22127a;
+    out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
+    // States: something failed, something needs the reader, all is well.
+    out property <color> danger: dark ? #ff9288 : #b42318;
+    out property <color> warning: dark ? #ffd27d : #8a5a00;
+    out property <color> success: dark ? #8ad7a0 : #1a7f37;
+
+    // Reading direction: the alignment of the start and end edges, and the
+    // direction of a row that runs from the start edge.
+    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+    out property <FlexboxLayoutDirection> row: rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
+
+    // Sizes.
+    out property <length> radius: 6px;
+    /// The title bar, without the hairline under it.
+    out property <length> titlebar-height: 38px;
+    /// Running text and button labels.
+    out property <length> font-size: 13px;
+    /// Tooltips and notes.
+    out property <length> font-size-small: 12px;
+    /// The app name in the title bar.
+    out property <length> font-size-title: 16px;
+    out property <string> font: "Alexandria";
+}

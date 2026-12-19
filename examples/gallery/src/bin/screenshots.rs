@@ -75,6 +75,11 @@ fn main() {
     wire(&ui);
     ui.show().expect("show");
     let tokens = ui.global::<Tokens>();
+    // For comparing two builds pixel by pixel: the loading spinner, whose
+    // angle follows the clock, stands still.
+    if std::env::var_os("KIT_STILL").is_some() {
+        tokens.set_reduced_motion(true);
+    }
 
     for (name, rtl, dark) in [
         ("arabic-dark", true, true),

@@ -68,7 +68,7 @@ on:
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
-        default: v0.4.0
+        default: v0.6.0
     secrets:
       CERTUM_USERNAME:
         required: false

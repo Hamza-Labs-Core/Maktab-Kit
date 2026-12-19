@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "i-slint-backend-testing",
  "slint",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.4.0"
+version = "0.6.0"
 dependencies = [
  "embed-resource",
  "flate2",

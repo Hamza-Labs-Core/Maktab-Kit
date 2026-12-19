@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.4.0
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.6.0
     permissions:
       contents: write
     with:
-      kit-ref: v0.4.0                 # the same ref as in `uses:`
+      kit-ref: v0.6.0                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -143,7 +143,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.4.0
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.6.0
   with:
     files: |
       dist/app/App.exe

@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The Windows side of setup: per-user folders, the Start menu shortcut, the
+//! Installed apps entry (HKCU, so no administrator rights), the system's
+//! language and theme, and the uninstaller's hand-off to a temporary copy.
+use std::{
+    env,
+    ffi::OsStr,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Globalization::GetUserDefaultUILanguage,
+    System::{
+        Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+            RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
+            RegSetValueExW,
+        },
+        Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    },
+};
+
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A string as Windows wants it: UTF-16, ending in a 0. Exactly as given.
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// A file system path for the shell: as `wide`, with any forward slash
+/// from joined parts turned into a backslash. Only for paths: a URL or a
+/// description keeps its slashes.
+fn wide_path(path: impl AsRef<OsStr>) -> Vec<u16> {
+    let slash = u16::from(b'/');
+    wide(path)
+        .into_iter()
+        .map(|c| if c == slash { u16::from(b'\\') } else { c })
+        .collect()
+}
+
+fn known(name: &str) -> Result<PathBuf, String> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| format!("{name} is not set"))
+}
+
+/// `%LOCALAPPDATA%\Programs`, where per-user apps live.
+pub fn programs() -> Result<PathBuf, String> {
+    Ok(known("LOCALAPPDATA")?.join("Programs"))
+}
+
+fn shortcut_path(app: &str) -> Result<PathBuf, String> {
+    Ok(known("APPDATA")?
+        .join(r"Microsoft\Windows\Start Menu\Programs")
+        .join(format!("{app}.lnk")))
+}
+
+/// The user's Windows display language is Arabic.
+pub fn arabic() -> bool {
+    // PRIMARYLANGID: the low 10 bits. LANG_ARABIC = 0x01.
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x01 }
+}
+
+/// Apps use the dark theme.
+pub fn dark() -> bool {
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut value = 1u32;
+    let mut size = 4u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    status == ERROR_SUCCESS && value == 0
+}
+
+/// What Installed apps shows for the app.
+pub struct Entry<'a> {
+    pub app: &'a str,
+    pub arabic: &'a str,
+    pub version: &'a str,
+    pub url: &'a str,
+    pub dir: &'a Path,
+    pub exe: &'a Path,
+    pub icon: &'a Path,
+    pub uninstaller: &'a Path,
+    pub size_kib: u64,
+}
+
+fn key_name(app: &str) -> String {
+    format!(r"{UNINSTALL_KEY}\HamzaLabs.{app}")
+}
+
+/// Write the Start menu shortcut and the Installed apps entry. Both are
+/// attempted; the error names what failed.
+pub fn register(entry: &Entry) -> Result<(), String> {
+    let mut failed = Vec::new();
+    let icon = if entry.icon.is_file() {
+        entry.icon
+    } else {
+        entry.exe
+    };
+    let description = format!("{} · {}", entry.app, entry.arabic);
+    if let Err(e) = shortcut_path(entry.app).and_then(|link| {
+        std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        let (exe, icon, link) = (entry.exe.to_path_buf(), icon.to_path_buf(), link);
+        // COM wants a thread whose apartment it can own for the call.
+        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link))
+            .join()
+            .map_err(|_| "The shortcut writer stopped.".to_string())?
+    }) {
+        failed.push(format!("Start menu shortcut: {e}"));
+    }
+    if let Err(e) = write_entry(entry) {
+        failed.push(format!("Installed apps entry: {e}"));
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join(" "))
+    }
+}
+
+fn write_entry(entry: &Entry) -> Result<(), String> {
+    let icon = if entry.icon.is_file() {
+        entry.icon
+    } else {
+        entry.exe
+    };
+    let uninstall = format!("\"{}\"", entry.uninstaller.display());
+    // (name, value, a path whose slashes become backslashes)
+    let strings = [
+        ("DisplayName", entry.app.to_string(), false),
+        ("DisplayVersion", entry.version.to_string(), false),
+        ("Publisher", "Hamza Labs".to_string(), false),
+        ("DisplayIcon", icon.display().to_string(), true),
+        ("InstallLocation", entry.dir.display().to_string(), true),
+        ("UninstallString", uninstall.clone(), true),
+        ("QuietUninstallString", format!("{uninstall} --quiet"), true),
+        ("URLInfoAbout", entry.url.to_string(), false),
+        ("Comments", entry.arabic.to_string(), false),
+    ];
+    let dwords = [
+        ("NoModify", 1u32),
+        ("NoRepair", 1),
+        (
+            "EstimatedSize",
+            u32::try_from(entry.size_kib).unwrap_or(u32::MAX),
+        ),
+    ];
+    let path = wide(key_name(entry.app));
+    let mut key: HKEY = ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &mut key,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("the registry refused the key (error {status})"));
+    }
+    let mut result = Ok(());
+    for (name, value, path) in strings {
+        let data = if path {
+            wide_path(&value)
+        } else {
+            wide(&value)
+        };
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                wide(name).as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            result = Err(format!("the registry refused {name} (error {status})"));
+        }
+    }
+    for (name, value) in dwords {
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                wide(name).as_ptr(),
+                0,
+                REG_DWORD,
+                (&raw const value).cast(),
+                4,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            result = Err(format!("the registry refused {name} (error {status})"));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    result
+}
+
+/// Remove the Start menu shortcut and the Installed apps entry.
+pub fn unregister(app: &str) -> Result<(), String> {
+    let mut failed = Vec::new();
+    if let Ok(link) = shortcut_path(app)
+        && let Err(e) = std::fs::remove_file(&link)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        failed.push(format!("Start menu shortcut: {e}"));
+    }
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key_name(app)).as_ptr()) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        failed.push(format!("Installed apps entry: error {status}"));
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join(" "))
+    }
+}
+
+/// Wait up to `seconds` for a process to exit.
+pub fn wait_for(pid: u32, seconds: u32) {
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            WaitForSingleObject(process, seconds * 1000);
+            CloseHandle(process);
+        }
+    }
+}
+
+/// The name of the uninstaller's temporary copy.
+pub fn worker_copy(app: &str) -> PathBuf {
+    env::temp_dir().join(format!("{app}-uninstall-{}.exe", std::process::id()))
+}
+
+/// Start `exe` hidden, detached from this process.
+pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
+    command.creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ())
+}
+
+/// Delete this temporary copy of the uninstaller once it has exited.
+pub fn delete_self_later(exe: &Path) {
+    // The path goes in through the environment, not the command line, so a
+    // `%` in it is never expanded by cmd; a `"` would still end the quoting.
+    if exe.as_os_str().to_string_lossy().contains('"') {
+        return;
+    }
+    let _ = Command::new("cmd.exe")
+        .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
+        .env("MAKTAB_DEL", exe)
+        .current_dir(env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+/// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
+/// without a script host or PowerShell that policies may block. From Bareed.
+mod shortcut {
+    use super::{wide, wide_path};
+    use std::{ffi::c_void, path::Path, ptr, ptr::NonNull};
+    use windows_sys::{
+        Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        core::{GUID, HRESULT},
+    };
+    const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+    const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    type Call = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+    type SetIcon = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
+    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
+
+    /// The method at `index` in a COM object's vtable.
+    // SAFETY: `object` is non-null by type and must be a live COM interface
+    // pointer whose vtable has more than `index` entries.
+    unsafe fn method<T: Copy>(object: NonNull<c_void>, index: usize) -> T {
+        unsafe {
+            let table = *(object.as_ptr() as *const *const usize);
+            std::mem::transmute_copy(&*table.add(index))
+        }
+    }
+
+    fn check(hr: HRESULT, what: &str) -> Result<(), String> {
+        if hr < 0 {
+            return Err(format!("{what} failed (0x{:08X}).", hr as u32));
+        }
+        Ok(())
+    }
+
+    pub fn create(
+        target: &Path,
+        icon: &Path,
+        description: &str,
+        link: &Path,
+    ) -> Result<(), String> {
+        unsafe {
+            check(
+                CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),
+                "Starting the Windows shell",
+            )?;
+            let result = (|| {
+                let mut shell: *mut c_void = ptr::null_mut();
+                check(
+                    CoCreateInstance(
+                        &CLSID_SHELL_LINK,
+                        ptr::null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        &IID_SHELL_LINK_W,
+                        &mut shell,
+                    ),
+                    "Opening the shortcut writer",
+                )?;
+                // SAFETY: a success HRESULT should come with an object, but a null
+                // one is refused here so no null pointer reaches `method`.
+                let shell = NonNull::new(shell)
+                    .ok_or_else(|| "Opening the shortcut writer failed (no object).".to_string())?;
+                let release = |o: NonNull<c_void>| {
+                    method::<Call>(o, 2)(o.as_ptr());
+                };
+                let folder = target.parent().unwrap_or(target);
+                let steps = (|| {
+                    // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
+                    // SetIconLocation = 17, SetPath = 20.
+                    check(
+                        method::<SetText>(shell, 20)(shell.as_ptr(), wide_path(target).as_ptr()),
+                        "Setting the shortcut target",
+                    )?;
+                    check(
+                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
+                        "Setting the shortcut folder",
+                    )?;
+                    check(
+                        method::<SetText>(shell, 7)(shell.as_ptr(), wide(description).as_ptr()),
+                        "Setting the shortcut description",
+                    )?;
+                    check(
+                        method::<SetIcon>(shell, 17)(shell.as_ptr(), wide_path(icon).as_ptr(), 0),
+                        "Setting the shortcut icon",
+                    )?;
+                    let mut file: *mut c_void = ptr::null_mut();
+                    check(
+                        method::<Query>(shell, 0)(shell.as_ptr(), &IID_PERSIST_FILE, &mut file),
+                        "Preparing the shortcut file",
+                    )?;
+                    // SAFETY: as above, a null interface is refused before use.
+                    let file = NonNull::new(file).ok_or_else(|| {
+                        "Preparing the shortcut file failed (no object).".to_string()
+                    })?;
+                    // IPersistFile::Save = 6.
+                    let saved = check(
+                        method::<Save>(file, 6)(file.as_ptr(), wide_path(link).as_ptr(), 1),
+                        "Saving the shortcut",
+                    );
+                    release(file);
+                    saved
+                })();
+                release(shell);
+                steps
+            })();
+            CoUninitialize();
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(units: &[u16]) -> String {
+        let (last, rest) = units.split_last().unwrap();
+        assert_eq!(*last, 0, "ends in a 0");
+        assert!(!rest.contains(&0), "one 0, at the end");
+        String::from_utf16(rest).unwrap()
+    }
+
+    #[test]
+    fn wide_keeps_every_character() {
+        for s in [
+            "https://github.com/Hamza-Labs-Core/Bareed",
+            "Bareed · بريد",
+            r"Software\Microsoft\Windows",
+            "",
+        ] {
+            assert_eq!(text(&wide(s)), s);
+        }
+    }
+
+    #[test]
+    fn wide_path_uses_backslashes_only() {
+        assert_eq!(
+            text(&wide_path(r"C:\Users\me/AppData/Local\Programs/بريد.exe")),
+            r"C:\Users\me\AppData\Local\Programs\بريد.exe"
+        );
+        assert_eq!(
+            text(&wide_path(Path::new(r"C:\a").join("b/c"))),
+            r"C:\a\b\c"
+        );
+    }
+}

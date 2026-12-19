@@ -19,6 +19,17 @@ export global EditIcons {
     out property <IconShape> toggle-off: { path: "M7 5.5 H13 A4.5 4.5 0 0 1 17.5 10 V10 A4.5 4.5 0 0 1 13 14.5 H7 A4.5 4.5 0 0 1 2.5 10 V10 A4.5 4.5 0 0 1 7 5.5 Z M7 8 A2 2 0 1 0 7 12 A2 2 0 1 0 7 8 Z", mirrored: "M13 5.5 H7 A4.5 4.5 0 0 0 2.5 10 V10 A4.5 4.5 0 0 0 7 14.5 H13 A4.5 4.5 0 0 0 17.5 10 V10 A4.5 4.5 0 0 0 13 5.5 Z M13 8 A2 2 0 1 1 13 12 A2 2 0 1 1 13 8 Z" };
     out property <IconShape> filter: { path: "M3 4.5 H17 L11.5 11 V16 L8.5 14.5 V11 Z" };
     out property <IconShape> sort: { path: "M6 4 V16 M3 13 L6 16 L9 13 M14 16 V4 M11 7 L14 4 L17 7" };
+    out property <IconShape> copy: { path: "M8 7 H15 A1 1 0 0 1 16 8 V16 A1 1 0 0 1 15 17 H8 A1 1 0 0 1 7 16 V8 A1 1 0 0 1 8 7 Z M4 13 V4.5 A1 1 0 0 1 5 3.5 H12.5" };
+    // Rotation turns the same way in any language: never mirrored.
+    out property <IconShape> rotate-cw: { path: "M10 16 A6 6 0 1 1 16 10 M13.5 7.75 L16 10.25 L18.5 7.75" };
+    out property <IconShape> rotate-ccw: { path: "M10 16 A6 6 0 1 0 4 10 M1.5 7.75 L4 10.25 L6.5 7.75" };
+    // Undo points back along the reading direction, redo forward.
+    out property <IconShape> undo: { path: "M7.5 5 L4 8.5 L7.5 12 M4 8.5 H12 A4 4 0 0 1 12 16.5 H9", mirrored: "M12.5 5 L16 8.5 L12.5 12 M16 8.5 H8 A4 4 0 0 0 8 16.5 H11" };
+    out property <IconShape> redo: { path: "M12.5 5 L16 8.5 L12.5 12 M16 8.5 H8 A4 4 0 0 0 8 16.5 H11", mirrored: "M7.5 5 L4 8.5 L7.5 12 M4 8.5 H12 A4 4 0 0 1 12 16.5 H9" };
+    // A drag handle.
+    out property <IconShape> grip: { path: "M7.5 5 V5.25 M12.5 5 V5.25 M7.5 10 V10.25 M12.5 10 V10.25 M7.5 15 V15.25 M12.5 15 V15.25" };
+    out property <IconShape> crop: { path: "M5.5 2.5 V14.5 H17.5 M2.5 5.5 H14.5 V17.5" };
+    out property <IconShape> merge: { path: "M5 3.5 V6.5 C5 10 10 10 10 13 V16.5 M15 3.5 V6.5 C15 10 10 10 10 13 M7.5 14 L10 16.5 L12.5 14" };
     /// Every icon of the group, in gallery order.
     out property <[IconInfo]> all: [
         { name: "new", icon: new },
@@ -33,5 +44,13 @@ export global EditIcons {
         { name: "toggle-off", icon: toggle-off },
         { name: "filter", icon: filter },
         { name: "sort", icon: sort },
+        { name: "copy", icon: copy },
+        { name: "rotate-cw", icon: rotate-cw },
+        { name: "rotate-ccw", icon: rotate-ccw },
+        { name: "undo", icon: undo },
+        { name: "redo", icon: redo },
+        { name: "grip", icon: grip },
+        { name: "crop", icon: crop },
+        { name: "merge", icon: merge },
     ];
 }

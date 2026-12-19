@@ -267,7 +267,7 @@ pub fn delete_self_later(exe: &Path) {
 /// without a script host or PowerShell that policies may block. From Bareed.
 mod shortcut {
     use super::wide;
-    use std::{ffi::c_void, path::Path, ptr};
+    use std::{ffi::c_void, path::Path, ptr, ptr::NonNull};
     use windows_sys::{
         Win32::System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -285,9 +285,11 @@ mod shortcut {
     type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
 
     /// The method at `index` in a COM object's vtable.
-    unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
+    // SAFETY: `object` is non-null by type and must be a live COM interface
+    // pointer whose vtable has more than `index` entries.
+    unsafe fn method<T: Copy>(object: NonNull<c_void>, index: usize) -> T {
         unsafe {
-            let table = *(object as *const *const usize);
+            let table = *(object.as_ptr() as *const *const usize);
             std::mem::transmute_copy(&*table.add(index))
         }
     }
@@ -322,37 +324,44 @@ mod shortcut {
                     ),
                     "Opening the shortcut writer",
                 )?;
-                let release = |o: *mut c_void| {
-                    method::<Call>(o, 2)(o);
+                // SAFETY: a success HRESULT should come with an object, but a null
+                // one is refused here so no null pointer reaches `method`.
+                let shell = NonNull::new(shell)
+                    .ok_or_else(|| "Opening the shortcut writer failed (no object).".to_string())?;
+                let release = |o: NonNull<c_void>| {
+                    method::<Call>(o, 2)(o.as_ptr());
                 };
                 let folder = target.parent().unwrap_or(target);
                 let steps = (|| {
                     // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
                     // SetIconLocation = 17, SetPath = 20.
                     check(
-                        method::<SetText>(shell, 20)(shell, wide(target).as_ptr()),
+                        method::<SetText>(shell, 20)(shell.as_ptr(), wide(target).as_ptr()),
                         "Setting the shortcut target",
                     )?;
                     check(
-                        method::<SetText>(shell, 9)(shell, wide(folder).as_ptr()),
+                        method::<SetText>(shell, 9)(shell.as_ptr(), wide(folder).as_ptr()),
                         "Setting the shortcut folder",
                     )?;
                     check(
-                        method::<SetText>(shell, 7)(shell, wide(description).as_ptr()),
+                        method::<SetText>(shell, 7)(shell.as_ptr(), wide(description).as_ptr()),
                         "Setting the shortcut description",
                     )?;
                     check(
-                        method::<SetIcon>(shell, 17)(shell, wide(icon).as_ptr(), 0),
+                        method::<SetIcon>(shell, 17)(shell.as_ptr(), wide(icon).as_ptr(), 0),
                         "Setting the shortcut icon",
                     )?;
                     let mut file: *mut c_void = ptr::null_mut();
                     check(
-                        method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file),
+                        method::<Query>(shell, 0)(shell.as_ptr(), &IID_PERSIST_FILE, &mut file),
                         "Preparing the shortcut file",
                     )?;
+                    // SAFETY: as above, a null interface is refused before use.
+                    let file = NonNull::new(file)
+                        .ok_or_else(|| "Preparing the shortcut file failed (no object).".to_string())?;
                     // IPersistFile::Save = 6.
                     let saved = check(
-                        method::<Save>(file, 6)(file, wide(link).as_ptr(), 1),
+                        method::<Save>(file, 6)(file.as_ptr(), wide(link).as_ptr(), 1),
                         "Saving the shortcut",
                     );
                     release(file);

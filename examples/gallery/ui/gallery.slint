@@ -9,7 +9,7 @@ import {
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
 } from "@maktab-kit/kit.slint";
 
-export { Tokens, Accents, KitText, PaletteItem, TooltipState }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
@@ -419,6 +419,9 @@ export component BareedModel inherits Window {
     in-out property <bool> maximize-hovered;
     in-out property <bool> maximize-pressed;
     in-out property <bool> menu-open;
+    /// The row the keyboard is on in the open menu, and the row last taken.
+    in-out property <int> menu-current: -1;
+    in-out property <int> activated: -1;
     out property <length> maximize-x: bar.maximize-x;
     out property <length> maximize-width: bar.maximize-width;
     callback chrome(string);
@@ -467,7 +470,7 @@ export component BareedModel inherits Window {
                     height: 32px;
                     icon: Icons.more;
                     hint: BareedTheme.rtl ? "المزيد" : "More";
-                    trigger => { root.menu-open = true; }
+                    trigger => { root.menu-current = -1; root.menu-open = true; }
                 }
                 StatusIcon { kind: "on"; tip: BareedTheme.rtl ? "مفعّل" : "On"; }
                 StatusButton { kind: "off"; size: 20px; tip: BareedTheme.rtl ? "تشغيل" : "Turn on"; }
@@ -481,13 +484,15 @@ export component BareedModel inherits Window {
         count: 2;
         title: BareedTheme.rtl ? "المزيد" : "More";
         menu-id: "More";
+        current <=> root.menu-current;
         printable(text) => { return false; }
         search(text, current) => { return current; }
-        activate(index) => { root.menu-open = false; }
+        activate(index) => { root.activated = index; root.menu-open = false; }
         close => { root.menu-open = false; }
         MenuRow {
             item-index: 0;
             item-count: 2;
+            active: root.menu-current == 0;
             text: BareedTheme.rtl ? "طباعة" : "Print";
             icon: Icons.print;
             rtl: BareedTheme.rtl;
@@ -496,6 +501,7 @@ export component BareedModel inherits Window {
         MenuRow {
             item-index: 1;
             item-count: 2;
+            active: root.menu-current == 1;
             divider: true;
             text: BareedTheme.rtl ? "حذف" : "Delete";
             icon: Icons.delete;

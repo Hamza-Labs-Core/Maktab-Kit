@@ -23,7 +23,6 @@
 //
 // `TitleBar` is the suite bar, with the app switcher and the command field.
 import { BareedTheme } from "bareed.slint";
-import { KitText } from "strings.slint";
 import { Icons } from "image-icons.slint";
 import { Label, Action } from "action.slint";
 
@@ -32,10 +31,12 @@ export component WindowButtons inherits FlexboxLayout {
     /// Snap Layouts handler on Windows, where the system owns that button.
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
-    /// The tooltips, which are also the accessible names.
-    in property <string> minimize-text: KitText.minimize;
-    in property <string> maximize-text: KitText.maximize;
-    in property <string> close-text: KitText.close;
+    /// The tooltips, which are also the accessible names. They follow
+    /// `BareedTheme.rtl`, as everything of the Bareed model does; an app
+    /// with translations of its own gives its own.
+    in property <string> minimize-text: BareedTheme.rtl ? "تصغير" : "Minimize";
+    in property <string> maximize-text: BareedTheme.rtl ? "تكبير أو استعادة" : "Maximize or restore";
+    in property <string> close-text: BareedTheme.rtl ? "إغلاق" : "Close";
     /// The maximize button's rectangle in window coordinates (logical px),
     /// for the native Snap Layouts hit test.
     out property <length> maximize-x: maximize-button.absolute-position.x;
@@ -61,9 +62,9 @@ export component PlainTitleBar inherits Rectangle {
     in property <string> title;
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
-    in property <string> minimize-text: KitText.minimize;
-    in property <string> maximize-text: KitText.maximize;
-    in property <string> close-text: KitText.close;
+    in property <string> minimize-text: BareedTheme.rtl ? "تصغير" : "Minimize";
+    in property <string> maximize-text: BareedTheme.rtl ? "تكبير أو استعادة" : "Maximize or restore";
+    in property <string> close-text: BareedTheme.rtl ? "إغلاق" : "Close";
     out property <length> maximize-x: buttons.maximize-x;
     out property <length> maximize-y: buttons.maximize-y;
     out property <length> maximize-width: buttons.maximize-width;

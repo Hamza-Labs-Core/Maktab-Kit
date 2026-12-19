@@ -410,6 +410,7 @@ the snippet above).
 ```sh
 cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
+cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
 cargo test --workspace
 ```
 

@@ -28,6 +28,8 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --locked
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
+      # The Bareed model, in its own theme: new pictures, beside the ones above.
+      - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

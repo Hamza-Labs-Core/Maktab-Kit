@@ -14,12 +14,12 @@
 //         close => { root.menu-open = false; }
 //         for item[i] in root.items: MenuRow {
 //             item-index: i; item-count: root.items.length;
-//             text: item; icon: Icons.more; rtl: Tokens.rtl;
+//             text: item; icon: Icons.more; rtl: BareedTheme.rtl;
 //             trigger => { root.take(i); }
 //         }
 //     }
 import { ScrollView } from "std-widgets.slint";
-import { Tokens } from "tokens.slint";
+import { BareedTheme } from "bareed.slint";
 import { Label } from "action.slint";
 
 // Slint 1.19 has no menu-item role. Expose an actionable list item with
@@ -36,20 +36,20 @@ export component MenuRow inherits Rectangle {
     in property <bool> rtl;
     in property <bool> active;
     in property <bool> divider;
-    in property <color> tint: Tokens.ink;
+    in property <color> tint: BareedTheme.ink;
     in property <bool> checkable;
     in property <bool> checked;
     callback trigger;
     height: 32px; border-radius: 4px;
     callback hover;
-    background: active ? Tokens.hover : transparent;
+    background: active ? BareedTheme.hover : transparent;
     // The fill alone is faint. The outline is in the accent colour, which
     // stands out from the menu and from the fill in both themes.
-    border-width: active ? 2px : 0px; border-color: Tokens.accent;
+    border-width: active ? 2px : 0px; border-color: BareedTheme.accent;
     accessible-role: list-item; accessible-label: text;
     accessible-checkable: checkable; accessible-checked: checked;
     accessible-action-default => { root.trigger(); }
-    if divider: Rectangle { height: 1px; y: 0px; background: Tokens.edge; }
+    if divider: Rectangle { height: 1px; y: 0px; background: BareedTheme.edge; }
     Image {
         x: root.rtl ? parent.width - 24px : 8px; y: 8px;
         width: 16px; height: 16px; source: root.icon; colorize: root.tint;
@@ -119,7 +119,7 @@ export component DropMenu inherits FocusScope {
     Rectangle {
         x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: clamp(root.top, 6px, max(6px, parent.height - self.height - 6px));
         width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
-        background: Tokens.paper; border-color: Tokens.edge; border-width: 1px; border-radius: Tokens.radius;
+        background: BareedTheme.paper; border-color: BareedTheme.edge; border-width: 1px; border-radius: BareedTheme.radius;
         drop-shadow-blur: 12px; drop-shadow-color: #0003;
         accessible-role: list; accessible-label: root.title; accessible-item-count: root.count;
         TouchArea {}

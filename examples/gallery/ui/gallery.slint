@@ -6,7 +6,7 @@ import {
     PaletteItem, Suite, TitleBar, ChromeKeys, ResizeFrame,
     IconInfo, EditIcons, NavIcons, FormatIcons, InsertIcons, MailIcons, AppIcons, StateIcons,
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
-    Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
+    BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
 } from "@maktab-kit/kit.slint";
 
 export { Tokens, Accents, KitText, PaletteItem, TooltipState }
@@ -131,9 +131,6 @@ export component Gallery inherits Window {
     public function open-palette() { bar.open-palette(); }
     public function open-switcher() { bar.open-switcher(); }
 
-    // The kit starts light and in English, as Bareed does; the gallery
-    // starts dark and in Arabic.
-    init => { Tokens.dark = true; Tokens.rtl = true; }
     title: KitText.switch-apps;
     no-frame: true;
     preferred-width: 1440px;
@@ -414,7 +411,8 @@ export component Gallery inherits Window {
 }
 
 /// The Bareed model in one window: its title bar with the app's own controls,
-/// a ribbon of `Action`s, state marks, a menu and the tooltip. The build
+/// a ribbon of `Action`s, state marks, a menu and the tooltip, in
+/// `BareedTheme`. The build
 /// compiles it, so a change to those parts that no longer fits together
 /// fails here.
 export component BareedModel inherits Window {
@@ -424,26 +422,26 @@ export component BareedModel inherits Window {
     out property <length> maximize-x: bar.maximize-x;
     out property <length> maximize-width: bar.maximize-width;
     callback chrome(string);
-    title: Tokens.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
+    title: BareedTheme.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
     no-frame: true;
     preferred-width: 1180px;
     preferred-height: 740px;
-    background: Tokens.paper;
-    default-font-family: Tokens.font;
+    background: BareedTheme.paper;
+    default-font-family: BareedTheme.font;
     VerticalLayout {
         bar := PlainTitleBar {
             icon: Suite.apps[6].icon;
-            title: Tokens.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
+            title: BareedTheme.rtl ? Suite.apps[6].ar : Suite.apps[6].en;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
             chrome(action) => { root.chrome(action); }
-            Action { text: Tokens.rtl ? "مزامنة" : "Sync"; height: 28px; }
+            Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; }
             Rectangle { horizontal-stretch: 1; }
         }
-        Rectangle { height: 1px; background: Tokens.edge; }
+        Rectangle { height: 1px; background: BareedTheme.edge; }
         Rectangle {
             height: 44px;
-            background: Tokens.toolbar;
+            background: BareedTheme.toolbar;
             HorizontalLayout {
                 padding: 6px;
                 spacing: 4px;
@@ -454,34 +452,34 @@ export component BareedModel inherits Window {
                     width: self.ribbon-width;
                     height: 32px;
                     icon: Icons.compose;
-                    text: Tokens.rtl ? "رسالة جديدة" : "New mail";
+                    text: BareedTheme.rtl ? "رسالة جديدة" : "New mail";
                 }
                 Action {
                     ribbon: true;
                     width: self.ribbon-width;
                     height: 32px;
                     icon: Icons.archive;
-                    tint: Tokens.success;
-                    text: Tokens.rtl ? "أرشفة" : "Archive";
+                    tint: BareedTheme.success;
+                    text: BareedTheme.rtl ? "أرشفة" : "Archive";
                 }
                 Action {
                     width: 34px;
                     height: 32px;
                     icon: Icons.more;
-                    hint: Tokens.rtl ? "المزيد" : "More";
+                    hint: BareedTheme.rtl ? "المزيد" : "More";
                     trigger => { root.menu-open = true; }
                 }
-                StatusIcon { kind: "on"; tip: Tokens.rtl ? "مفعّل" : "On"; }
-                StatusButton { kind: "off"; size: 20px; tip: Tokens.rtl ? "تشغيل" : "Turn on"; }
+                StatusIcon { kind: "on"; tip: BareedTheme.rtl ? "مفعّل" : "On"; }
+                StatusButton { kind: "off"; size: 20px; tip: BareedTheme.rtl ? "تشغيل" : "Turn on"; }
             }
         }
-        Rectangle { background: Tokens.list; }
+        Rectangle { background: BareedTheme.list; }
     }
     if root.menu-open: DropMenu {
         anchor: 100px;
         menu-width: 240px;
         count: 2;
-        title: Tokens.rtl ? "المزيد" : "More";
+        title: BareedTheme.rtl ? "المزيد" : "More";
         menu-id: "More";
         printable(text) => { return false; }
         search(text, current) => { return current; }
@@ -490,19 +488,19 @@ export component BareedModel inherits Window {
         MenuRow {
             item-index: 0;
             item-count: 2;
-            text: Tokens.rtl ? "طباعة" : "Print";
+            text: BareedTheme.rtl ? "طباعة" : "Print";
             icon: Icons.print;
-            rtl: Tokens.rtl;
+            rtl: BareedTheme.rtl;
             trigger => { root.menu-open = false; }
         }
         MenuRow {
             item-index: 1;
             item-count: 2;
             divider: true;
-            text: Tokens.rtl ? "حذف" : "Delete";
+            text: BareedTheme.rtl ? "حذف" : "Delete";
             icon: Icons.delete;
-            tint: Tokens.danger;
-            rtl: Tokens.rtl;
+            tint: BareedTheme.danger;
+            rtl: BareedTheme.rtl;
             trigger => { root.menu-open = false; }
         }
     }

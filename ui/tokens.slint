@@ -3,11 +3,6 @@
 // title bar, toolbars, side panes, dialogs and status bar. Document content
 // (text, cells, slides, pages, diagrams) never takes these colours.
 //
-// Bareed is the design model: the palette, the direction helpers and the
-// type sizes here are Bareed's own, value for value. The names the kit had
-// before 0.5 (`canvas`, `card`, `surface`, `ink-body`, …) stay and now give
-// the Bareed colour that plays the same part.
-//
 // Importing this file also registers the Alexandria UI font.
 import "fonts/Alexandria-UI.ttf";
 
@@ -24,106 +19,61 @@ export global Accents {
 
 export global Tokens {
     /// Dark or light: the one property that switches the whole chrome.
-    in-out property <bool> dark: false;
+    in-out property <bool> dark: true;
     /// Arabic, right to left (true) or English, left to right (false).
-    in-out property <bool> rtl: false;
-    /// The accent of buttons, links, focus rings and selections. It follows
-    /// `dark` until an app sets its own, e.g. `Accents.rosoom`.
-    in-out property <color> accent: dark ? #b3a2ff : #2a00e0;
+    in-out property <bool> rtl: true;
+    /// This app's accent. Set it once at startup, e.g. `Accents.rosoom`.
+    in-out property <color> accent: Accents.maktab;
     /// The system asks for less motion: spinners stand still. Set it at
     /// startup from `maktab_kit::motion::reduced()`.
     in-out property <bool> reduced-motion: false;
 
-    // The palette. Panels, borders and text are kept clearly apart (WCAG AA
-    // or better for all text on every panel).
-    /// The page: reading panes, the title bar, menus and tooltips.
-    out property <color> paper: dark ? #17161c : #ffffff;
-    /// A strong divider that carries the accent's hue.
-    out property <color> rail: dark ? #3d3650 : #b9b0dd;
-    /// Side panes.
-    out property <color> sidebar: dark ? #211f28 : #eeecf2;
-    /// List panes.
-    out property <color> list: dark ? #1b1a21 : #f7f6f9;
-    /// Toolbars and ribbons.
-    out property <color> toolbar: dark ? #2a2733 : #e7e4ee;
-    /// Headings and icons.
-    out property <color> ink: dark ? #f8f6fc : #0a090d;
-    /// Running text and button labels.
-    out property <color> body: dark ? #e0dce8 : #2c2a31;
-    /// Secondary text.
-    out property <color> muted: dark ? #c6c0d2 : #4f4b57;
-    /// Borders and hairlines.
-    out property <color> edge: dark ? #55505f : #bcb6c8;
-    /// The fill under the pointer.
-    out property <color> hover: dark ? #3c3647 : #d6cfe8;
-    /// Chips and emphasized bars, with their text.
-    out property <color> chip: dark ? #40366a : #ddd4ff;
-    out property <color> chip-ink: dark ? #ebe5ff : #22127a;
-    out property <color> chip-disabled: dark ? #aba2d2 : #5d5480;
-    // States: something failed, something needs the reader, all is well.
-    out property <color> danger: dark ? #ff9288 : #b42318;
-    out property <color> warning: dark ? #ffd27d : #8a5a00;
-    out property <color> success: dark ? #8ad7a0 : #1a7f37;
-
-    // Reading direction: the alignment of the start and end edges, and the
-    // direction of a row that runs from the start edge.
-    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
-    out property <FlexboxLayoutDirection> row: rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
-
-    // The names of the kit before 0.5, on the palette above.
-    out property <color> canvas: list;
-    out property <color> base: paper;
-    out property <color> card: paper;
-    out property <color> panel: sidebar;
-    out property <color> stack: sidebar;
-    out property <color> surface: toolbar;
-    out property <color> row-alt: toolbar;
-    out property <color> control: hover;
-    out property <color> popover: paper;
-    out property <color> glass: paper.with-alpha(dark ? 0.72 : 0.78);
+    // Surface scale.
+    out property <color> canvas: dark ? #191c22 : #edf0f5;
+    out property <color> base: dark ? #1a1d23 : #f5f7fa;
+    out property <color> card: dark ? #1b1e24 : #ffffff;
+    out property <color> panel: dark ? #1c1f26 : #ffffff;
+    out property <color> stack: dark ? #1f232b : #ffffff;
+    out property <color> surface: dark ? #21252d : #e8ecf2;
+    out property <color> row-alt: dark ? #2d333c : #eef1f6;
+    out property <color> control: dark ? #333943 : #e2e7ef;
+    out property <color> popover: dark ? #242933 : #ffffff;
+    out property <color> glass: dark ? #21252db8 : #ffffffc7;
     out property <color> scrim: #0a0c107a;
 
-    // Hairline borders: Bareed has one border colour.
-    out property <color> border-stage: edge;
-    out property <color> border-card: edge;
-    out property <color> border-control: edge;
-    out property <color> border-strong: edge;
+    // Hairline borders.
+    out property <color> border-stage: dark ? #2d333c : #d5dce6;
+    out property <color> border-card: dark ? #333943 : #dce2ea;
+    out property <color> border-control: dark ? #414955 : #cbd4e1;
+    out property <color> border-strong: dark ? #4e5866 : #b8c4d4;
 
     // Ink levels.
-    out property <color> ink-secondary: body;
-    out property <color> ink-body: muted;
-    out property <color> ink-muted: muted;
+    out property <color> ink: dark ? #f5f7fa : #111827;
+    out property <color> ink-secondary: dark ? #dce2ea : #1f2937;
+    out property <color> ink-body: dark ? #9ba7b6 : #4b5563;
+    out property <color> ink-muted: dark ? #6b7785 : #6b7280;
 
-    // Accent derivatives and the focus ring, which is the accent.
-    out property <color> accent-hover: accent.darker(0.09);
+    // Accent derivatives and the shared focus ring.
+    out property <color> accent-hover: accent.darker(0.12);
     out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.12);
-    out property <color> accent-ink: accent;
-    out property <color> focus: accent;
+    out property <color> accent-ink: dark ? accent.brighter(0.25) : accent.darker(0.25);
+    out property <color> focus: dark ? #6d8ef0 : #3f6df0;
 
     // Status.
-    out property <color> valid-bg: success.with-alpha(dark ? 0.14 : 0.12);
-    out property <color> valid-border: success.with-alpha(dark ? 0.32 : 0.3);
-    out property <color> valid-ink: success;
-    out property <color> warn-bg: warning.with-alpha(dark ? 0.14 : 0.12);
-    out property <color> warn-border: warning.with-alpha(dark ? 0.32 : 0.3);
-    out property <color> warn-ink: warning;
-    out property <color> err-bg: danger.with-alpha(dark ? 0.14 : 0.1);
-    out property <color> err-border: danger.with-alpha(dark ? 0.32 : 0.28);
-    out property <color> err-ink: danger;
+    out property <color> valid-bg: dark ? #34d39924 : #10b9811f;
+    out property <color> valid-border: dark ? #34d39952 : #10b9814d;
+    out property <color> valid-ink: dark ? #34d399 : #047857;
+    out property <color> warn-bg: dark ? #f59e0b24 : #f59e0b1f;
+    out property <color> warn-border: dark ? #f59e0b52 : #f59e0b4d;
+    out property <color> warn-ink: dark ? #fbbf24 : #b45309;
+    out property <color> err-bg: dark ? #ef444424 : #ef44441a;
+    out property <color> err-border: dark ? #ef444452 : #ef444447;
+    out property <color> err-ink: dark ? #f87171 : #b91c1c;
     out property <color> close-hover: #ef4444e0;
     // Neutral and in-progress states (state icons).
-    out property <color> info-ink: accent;
+    out property <color> info-ink: dark ? #7ea0f5 : #2f5bd3;
 
-    // Sizes.
     out property <length> radius: 6px;
-    /// The title bar, without the hairline under it.
-    out property <length> titlebar-height: 38px;
-    /// Running text and button labels.
-    out property <length> font-size: 13px;
-    /// Tooltips and notes.
-    out property <length> font-size-small: 12px;
-    /// The app name in the title bar.
-    out property <length> font-size-title: 16px;
+    out property <length> titlebar-height: 40px;
     out property <string> font: "Alexandria";
 }

@@ -5,12 +5,13 @@ Everything that is the same in every app lives here once:
 
 | Part | Where |
 | --- | --- |
-| Design tokens (`Tokens`: Bareed's palette, dark and light, one `dark` switch; reading direction; sizes), the seven app accents (`Accents`) | `ui/tokens.slint` |
+| Design tokens (`Tokens`, dark and light, one `dark` switch), the seven app accents (`Accents`) | `ui/tokens.slint` |
+| Bareed's look as an opt-in theme (`BareedTheme`: its palette, reading direction and sizes), read only by the Bareed-model parts | `ui/bareed.slint` |
 | The Bareed model's title bar (`PlainTitleBar`, `WindowButtons`): app icon and name, the app's own controls, window buttons | `ui/caption.slint` |
 | The Bareed model's button and tooltip (`Action`, `Label`, `Tips`, `TipBubble`, `Modal`, `ActionMetrics`) | `ui/action.slint` |
 | The Bareed model's menu (`DropMenu`, `MenuRow`) and state mark (`StatusIcon`, `StatusButton`) | `ui/menu.slint`, `ui/status.slint` |
 | The image icons (`Icons`): 87 SVGs on a 24×24 grid, tinted by the control | `ui/image-icons.slint`, `ui/icons/svg/` |
-| The suite title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
+| The 40px title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
 | Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
 | The icon set, one global per group (`EditIcons`, `NavIcons`, `FormatIcons`, `InsertIcons`, `MailIcons`, `AppIcons`, `StateIcons`) | `ui/icons/*.slint` |
@@ -194,20 +195,28 @@ snap::install(&ui, snap::Hooks {
 
 ## The Bareed model
 
-Bareed is the design model of the suite. Since 0.5 the kit holds Bareed's own chrome, value
-for value, and Bareed draws its window with it: a build of Bareed on the kit is compared with
-a build without it, pixel by pixel, in Bareed's `Kit comparison` workflow.
+**The Bareed theme is opt-in; the defaults are unchanged.** `Tokens` and every part of the kit
+from before 0.5 (`TitleBar`, `IconButton`, `IconLabelButton`, `StateIcon`, `Tooltip`, the path
+icons) have exactly the values and the look of 0.3.0: an app that used the kit before draws the
+same pixels with 0.5. The kit's CI proves it on every push: the `unchanged` job draws the
+gallery at `v0.3.0` and at the new commit and fails if one pixel differs.
+
+Next to them, the kit holds Bareed's own chrome, value for value, as separate parts with a
+theme of their own, `BareedTheme`. Bareed draws its window with them: a build of Bareed on the
+kit is compared with a build without it, pixel by pixel, in Bareed's `Kit comparison`
+workflow. Nothing reads `BareedTheme` but these parts, so an app gets Bareed's look only by
+using them.
 
 ```slint
 import {
-    Tokens, Icons, Label, Action, Tips, TipBubble, Modal,
+    BareedTheme, Icons, Label, Action, Tips, TipBubble, Modal,
     PlainTitleBar, DropMenu, MenuRow, StatusIcon, StatusButton,
 } from "@maktab-kit/kit.slint";
 
 export component AppWindow inherits Window {
     no-frame: true;
-    background: Tokens.paper;
-    default-font-family: Tokens.font;
+    background: BareedTheme.paper;
+    default-font-family: BareedTheme.font;
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
     out property <length> maximize-x: bar.maximize-x;   // and -y, -width, -height, for Snap Layouts
@@ -221,8 +230,8 @@ export component AppWindow inherits Window {
             Action { text: "Sync"; height: 28px; trigger => { /* … */ } }
             Rectangle { horizontal-stretch: 1; }
         }
-        Rectangle { height: 1px; background: Tokens.edge; }
-        Rectangle { height: 44px; background: Tokens.toolbar;
+        Rectangle { height: 1px; background: BareedTheme.edge; }
+        Rectangle { height: 44px; background: BareedTheme.toolbar;
             HorizontalLayout { padding: 6px; alignment: start;
                 Action { ribbon: true; primary: true; width: self.ribbon-width; height: 32px;
                     icon: Icons.compose; text: "New mail"; hint: "New mail (Ctrl+N)"; }
@@ -236,7 +245,7 @@ export component AppWindow inherits Window {
 }
 ```
 
-- **`Tokens`** has Bareed's palette under Bareed's names: `paper`, `list`, `sidebar`,
+- **`BareedTheme`** has Bareed's palette under Bareed's names: `paper`, `list`, `sidebar`,
   `toolbar`, `hover`, `edge`, `rail`, `ink`, `body`, `muted`, `accent`, `chip`, `chip-ink`,
   `chip-disabled`, `danger`, `warning`, `success`; the reading direction as `start`, `end`
   (text alignment) and `row` (a row from the start edge); and the sizes `radius`,
@@ -263,11 +272,14 @@ export component AppWindow inherits Window {
   The ones that point along the reading direction come in pairs the app picks from
   (`reply` and `forward`, `sent` and `sent-rtl`, `undo` and `undo-rtl`, `previous` and `next`).
 
+  It has its own `dark`, `rtl` and `accent`: an app on this theme sets `BareedTheme.dark` and
+  `BareedTheme.rtl` where another app sets `Tokens.dark` and `Tokens.rtl`.
+
 `IconButton`, `IconLabelButton`, `StateIcon`, `Tooltip`/`TooltipLayer` and the suite `TitleBar`
-below are the kit's parts from before 0.5. They now take Bareed's colours through `Tokens`,
-and are otherwise unchanged; they draw path icons and keep their own tooltip bubble. An app
-uses one tooltip family in a window: `TipBubble` with `Action`, `StatusIcon` and `DropMenu`,
-or `TooltipLayer` with `IconButton`, `StateIcon` and `TitleBar`.
+below are the kit's parts from before 0.5, unchanged. They read `Tokens`, draw path icons and
+keep their own tooltip bubble. An app uses one tooltip family in a window: `TipBubble` with
+`Action`, `StatusIcon` and `DropMenu`, or `TooltipLayer` with `IconButton`, `StateIcon` and
+`TitleBar`.
 
 ## Icons, buttons, states and tooltips
 
@@ -366,23 +378,14 @@ file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 
 ## Upgrading to 0.5
 
-No API was removed: an app moves to 0.5 by changing the tag. What it will look like changes,
-because the defaults are now Bareed's:
+Nothing was removed and no default changed: an app moves to 0.5 by changing the tag, and looks
+exactly as it did with 0.3.0. Every `Tokens` value, the accent, the start-up state (dark,
+Arabic), `titlebar-height` (40px) and the suite `TitleBar` are as they were. The `unchanged`
+job in the kit's CI compares the gallery at `v0.3.0` with the new commit and allows no changed
+pixel.
 
-- **Colours.** Every `Tokens` colour is now from Bareed's palette. `base`, `card` and
-  `popover` are `paper` (#17161c dark, #ffffff light); `canvas` is `list`; `panel` and `stack`
-  are `sidebar`; `surface` and `row-alt` are `toolbar`; `control` is `hover`; the four
-  `border-*` are the one `edge`; `ink-secondary` is `body`; `ink-body` and `ink-muted` are
-  `muted`; `valid-ink`, `warn-ink` and `err-ink` are `success`, `warning` and `danger`, and
-  their `-bg` and `-border` are tints of those; `info-ink` and `accent-ink` are the accent.
-- **Accent and focus ring.** `Tokens.accent` starts as Bareed's (#b3a2ff dark, #2a00e0
-  light) instead of `Accents.maktab`; an app that sets its own accent at startup keeps it.
-  `Tokens.focus` is now the accent (it was a fixed blue), and `accent-hover` is the accent
-  9% darker (it was 12%).
-- **Start-up state.** `Tokens.dark` and `Tokens.rtl` now start `false` (light, English), as
-  in Bareed. An app that relied on the old start (dark, Arabic) must set both at startup.
-- **Title bar height.** `Tokens.titlebar-height` is 38px (it was 40px), and the suite
-  `TitleBar` centres its command field in it.
+0.5 only adds: the Bareed-model parts and their theme, `BareedTheme` (see "The Bareed model").
+They are opt-in, and today only Bareed uses them.
 
 ## Upgrading to 0.3
 

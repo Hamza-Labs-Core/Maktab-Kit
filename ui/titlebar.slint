@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// The Maktab suite title bar: a frameless caption (`Tokens.titlebar-height`)
-// with the app switcher and the command field.
+// The Maktab title bar: a 40px frameless caption shared by every suite app.
 //
 // Start: the app icon that opens the suite switcher, an optional quick save,
 // the document title (bidi-isolated, optionally renamed in place) and the
@@ -336,7 +335,7 @@ export component TitleBar inherits Rectangle {
     // Center zone: the command field.
     if root.show-field: field := Rectangle {
         x: (parent.width - root.center-width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: 7px;
         width: root.center-width;
         height: 26px;
         border-radius: Tokens.radius;

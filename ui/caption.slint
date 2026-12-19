@@ -19,10 +19,10 @@
 //         LineEdit { preferred-width: 320px; height: 28px; }
 //         Rectangle { horizontal-stretch: 1; }
 //     }
-//     // The hairline under the bar is the app's: Rectangle { height: 1px; background: Tokens.edge; }
+//     // The hairline under the bar is the app's: Rectangle { height: 1px; background: BareedTheme.edge; }
 //
 // `TitleBar` is the suite bar, with the app switcher and the command field.
-import { Tokens } from "tokens.slint";
+import { BareedTheme } from "bareed.slint";
 import { KitText } from "strings.slint";
 import { Icons } from "image-icons.slint";
 import { Label, Action } from "action.slint";
@@ -44,7 +44,7 @@ export component WindowButtons inherits FlexboxLayout {
     out property <length> maximize-height: maximize-button.height;
     /// `minimize`, `maximize` or `close`.
     callback chrome(string);
-    flex-direction: Tokens.row; flex-wrap: no-wrap; alignment: start;
+    flex-direction: BareedTheme.row; flex-wrap: no-wrap; alignment: start;
     Action { icon: Icons.minimize; hint: root.minimize-text; trigger => { root.chrome("minimize"); } }
     maximize-button := Action {
         icon: Icons.maximize; hint: root.maximize-text;
@@ -71,11 +71,11 @@ export component PlainTitleBar inherits Rectangle {
     /// A window action: `drag` (a press on the empty bar), `minimize`,
     /// `maximize` or `close`.
     callback chrome(string);
-    height: Tokens.titlebar-height; background: Tokens.paper;
+    height: BareedTheme.titlebar-height; background: BareedTheme.paper;
     TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
-    FlexboxLayout { flex-direction: Tokens.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Tokens.rtl ? 0px : 16px; padding-right: Tokens.rtl ? 16px : 0px; spacing: 10px;
+    FlexboxLayout { flex-direction: BareedTheme.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: BareedTheme.rtl ? 0px : 16px; padding-right: BareedTheme.rtl ? 16px : 0px; spacing: 10px;
         Image { width: 24px; height: 24px; source: root.icon; }
-        Label { text: root.title; width: max(54px, self.preferred-width); font-weight: 700; font-size: Tokens.font-size-title; }
+        Label { text: root.title; width: max(54px, self.preferred-width); font-weight: 700; font-size: BareedTheme.font-size-title; }
         @children
         buttons := WindowButtons {
             maximize-hovered: root.maximize-hovered;

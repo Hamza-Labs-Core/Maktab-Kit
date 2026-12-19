@@ -15,7 +15,9 @@ export { StateIcons } from "icons/state.slint";
 export { TooltipState, Tooltip, TooltipLayer } from "tooltip.slint";
 export { Icon, IconButton, IconLabelButton, StateKind, StateIcon } from "controls.slint";
 export { PaletteItem, SuiteApp, Suite, TitleBar, ChromeKeys, ResizeFrame } from "titlebar.slint";
-// The Bareed model: its button, tooltip, menu, state mark, title bar and icons.
+// The Bareed model: its button, tooltip, menu, state mark, title bar and icons,
+// and the theme they are drawn in. Opt-in: nothing above reads any of it.
+export { BareedTheme } from "bareed.slint";
 export { Icons } from "image-icons.slint";
 export { Label, Modal, Tips, ActionMetrics, Action, TipBubble } from "action.slint";
 export { MenuRow, DropMenu } from "menu.slint";

@@ -12,7 +12,7 @@
 //
 // `StateIcon` is the kit's older state icon, with its own states and the
 // `TooltipLayer` tooltip.
-import { Tokens } from "tokens.slint";
+import { BareedTheme } from "bareed.slint";
 import { Tips } from "action.slint";
 
 export component StatusIcon inherits Rectangle {
@@ -24,15 +24,15 @@ export component StatusIcon inherits Rectangle {
     callback clicked;
     width: root.size; height: root.size;
     border-radius: 4px;
-    background: root.actionable && hit.has-hover ? Tokens.hover : transparent;
+    background: root.actionable && hit.has-hover ? BareedTheme.hover : transparent;
     accessible-role: image;
     accessible-label: root.tip;
     accessible-action-default => { root.clicked(); }
-    property <color> tint: kind == "error" ? Tokens.danger
-        : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? Tokens.warning
-        : kind == "on" ? Tokens.success
-        : kind == "off" || kind == "unsupported" || kind == "locked" ? Tokens.muted
-        : Tokens.accent;
+    property <color> tint: kind == "error" ? BareedTheme.danger
+        : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? BareedTheme.warning
+        : kind == "on" ? BareedTheme.success
+        : kind == "off" || kind == "unsupported" || kind == "locked" ? BareedTheme.muted
+        : BareedTheme.accent;
     // Drawn on a 24-unit grid, as the image icons are.
     if root.kind == "on": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
         commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12.5l2.5 2.5 5.5-6"; }

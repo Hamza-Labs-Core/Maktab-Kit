@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+# A small window that shows the kit's title bar, and the test bed that drives
+# it with pointer and key events. It depends on the kit exactly as an app does.
+[package]
+name = "maktab-kit-gallery"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+maktab-kit = { path = "../.." }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
+png = "0.17"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"

@@ -1,0 +1,28 @@
+<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2=".45" y2="1">
+      <stop stop-color="#fda4af"/>
+      <stop offset=".5" stop-color="#e11d48"/>
+      <stop offset="1" stop-color="#881337"/>
+    </linearGradient>
+    <linearGradient id="sheet" x2=".2" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffe4e6"/>
+    </linearGradient>
+    <linearGradient id="seal" x2="0" y2="1">
+      <stop stop-color="#4c0519"/>
+      <stop offset="1" stop-color="#2a030f"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#bg)" d="M64 2C90 2 103 2 114 13S126 38 126 64 125 104 114 115 90 126 64 126 25 126 14 115 2 90 2 64 3 24 14 13 38 2 64 2Z"/>
+  <!-- Crisp folded legal document -->
+  <path fill="url(#sheet)" d="M24 31Q24 20 35 20H72L96 44V93Q96 104 85 104H35Q24 104 24 93Z"/>
+  <path fill="#f43f5e" d="M72 20L96 44H81Q72 44 72 35Z"/>
+  <rect x="36" y="40" width="26" height="6.5" rx="3.2" fill="#9f1239"/>
+  <rect x="36" y="54" width="44" height="6" rx="3" fill="#fda4af"/>
+  <rect x="36" y="67" width="30" height="6" rx="3" fill="#fecdd3"/>
+  <!-- Iconic cryptographic verification seal (ختم) + crisp check -->
+  <circle cx="84" cy="84" r="24" fill="url(#seal)"/>
+  <circle cx="84" cy="84" r="18" fill="none" stroke="#fda4af" stroke-width="2.5" stroke-dasharray="4 3"/>
+  <path fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" d="M75 84.5L81.5 91L94 77.5"/>
+</svg>

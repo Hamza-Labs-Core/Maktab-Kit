@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MPL-2.0
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The kit alone, without the native window parts.
+      - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo test -p maktab-kit --no-default-features --locked
+      # Render the gallery with the software renderer; no window is opened.
+      - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gallery-screenshots
+          path: screenshots/*.png
+          if-no-files-found: error

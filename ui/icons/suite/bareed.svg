@@ -1,0 +1,26 @@
+<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2=".45" y2="1">
+      <stop stop-color="#c4b5fd"/>
+      <stop offset=".5" stop-color="#7c3aed"/>
+      <stop offset="1" stop-color="#4c1d95"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#2e1065"/>
+      <stop offset="1" stop-color="#170733"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".2" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ede9fe"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#bg)" d="M64 2C90 2 103 2 114 13S126 38 126 64 125 104 114 115 90 126 64 126 25 126 14 115 2 90 2 64 3 24 14 13 38 2 64 2Z"/>
+  <!-- Crisp elevated white letter peeking out of sculpted envelope-Ba (ب) -->
+  <path fill="url(#paper)" d="M30 27Q30 21 36 21H92Q98 21 98 27V44L64 64L30 44Z"/>
+  <rect x="44" y="31" width="40" height="5.5" rx="2.75" fill="#7c3aed"/>
+  <rect x="52" y="41" width="24" height="5" rx="2.5" fill="#c4b5fd"/>
+  <!-- Sculpted Ba-curve envelope body -->
+  <path fill="url(#ink)" d="M19 42Q19 37 23 39.5L56 60Q64 65 72 60L105 39.5Q109 37 109 42V58C109 78 96 86 75 86H53C32 86 19 78 19 58Z"/>
+  <!-- Signature Ba (ب) diamond nuqta -->
+  <path fill="#ffffff" d="M61 93Q64 90 67 93L73 99Q76 102 73 105L67 111Q64 114 61 111L55 105Q52 102 55 99Z"/>
+</svg>

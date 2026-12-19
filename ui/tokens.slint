@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MPL-2.0
+// Maktab design language tokens, shared by the chrome of every suite app:
+// title bar, toolbars, side panes, dialogs and status bar. Document content
+// (text, cells, slides, pages, diagrams) never takes these colours.
+//
+// Importing this file also registers the Alexandria UI font.
+import "fonts/Alexandria-UI.ttf";
+
+/// The seven suite accents from the approved spec (`--accent-<app>`).
+export global Accents {
+    out property <color> maktab: #6d8ef0;
+    out property <color> nosos: #2563eb;
+    out property <color> jadawel: #10b981;
+    out property <color> shara2e7: #f97316;
+    out property <color> wathaeq: #e11d48;
+    out property <color> rosoom: #06b6d4;
+    out property <color> bareed: #7c3aed;
+}
+
+export global Tokens {
+    /// Dark or light: the one property that switches the whole chrome.
+    in-out property <bool> dark: true;
+    /// Arabic, right to left (true) or English, left to right (false).
+    in-out property <bool> rtl: true;
+    /// This app's accent. Set it once at startup, e.g. `Accents.rosoom`.
+    in-out property <color> accent: Accents.maktab;
+
+    // Surface scale.
+    out property <color> canvas: dark ? #191c22 : #edf0f5;
+    out property <color> base: dark ? #1a1d23 : #f5f7fa;
+    out property <color> card: dark ? #1b1e24 : #ffffff;
+    out property <color> panel: dark ? #1c1f26 : #ffffff;
+    out property <color> stack: dark ? #1f232b : #ffffff;
+    out property <color> surface: dark ? #21252d : #e8ecf2;
+    out property <color> row-alt: dark ? #2d333c : #eef1f6;
+    out property <color> control: dark ? #333943 : #e2e7ef;
+    out property <color> popover: dark ? #242933 : #ffffff;
+    out property <color> glass: dark ? #21252db8 : #ffffffc7;
+    out property <color> scrim: #0a0c107a;
+
+    // Hairline borders.
+    out property <color> border-stage: dark ? #2d333c : #d5dce6;
+    out property <color> border-card: dark ? #333943 : #dce2ea;
+    out property <color> border-control: dark ? #414955 : #cbd4e1;
+    out property <color> border-strong: dark ? #4e5866 : #b8c4d4;
+
+    // Ink levels.
+    out property <color> ink: dark ? #f5f7fa : #111827;
+    out property <color> ink-secondary: dark ? #dce2ea : #1f2937;
+    out property <color> ink-body: dark ? #9ba7b6 : #4b5563;
+    out property <color> ink-muted: dark ? #6b7785 : #6b7280;
+
+    // Accent derivatives and the shared focus ring.
+    out property <color> accent-hover: accent.darker(0.12);
+    out property <color> accent-soft: accent.with-alpha(dark ? 0.16 : 0.12);
+    out property <color> accent-ink: dark ? accent.brighter(0.25) : accent.darker(0.25);
+    out property <color> focus: dark ? #6d8ef0 : #3f6df0;
+
+    // Status.
+    out property <color> valid-bg: dark ? #34d39924 : #10b9811f;
+    out property <color> valid-border: dark ? #34d39952 : #10b9814d;
+    out property <color> valid-ink: dark ? #34d399 : #047857;
+    out property <color> warn-bg: dark ? #f59e0b24 : #f59e0b1f;
+    out property <color> warn-border: dark ? #f59e0b52 : #f59e0b4d;
+    out property <color> warn-ink: dark ? #fbbf24 : #b45309;
+    out property <color> err-bg: dark ? #ef444424 : #ef44441a;
+    out property <color> err-border: dark ? #ef444452 : #ef444447;
+    out property <color> err-ink: dark ? #f87171 : #b91c1c;
+    out property <color> close-hover: #ef4444e0;
+
+    out property <length> radius: 6px;
+    out property <length> titlebar-height: 40px;
+    out property <string> font: "Alexandria";
+}

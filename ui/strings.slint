@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: MPL-2.0
+// Chrome strings in Arabic and English. They follow `Tokens.rtl`, which the
+// app sets from its own language setting.
+import { Tokens } from "tokens.slint";
+
+export global KitText {
+    out property <string> switch-apps: Tokens.rtl ? "التبديل بين تطبيقات مكتب" : "Switch Maktab apps";
+    out property <string> switcher-title: Tokens.rtl ? "حزمة مكتب · التبديل السريع (7 تطبيقات)" : "Maktab Suite · Quick Switch (7 Apps)";
+    out property <string> not-installed: Tokens.rtl ? "غير مثبت" : "Not installed";
+    out property <string> not-installed-hint: Tokens.rtl ? "غير مثبت، افتح maktab.hamzalabs.dev" : "not installed, open maktab.hamzalabs.dev";
+    out property <string> save: Tokens.rtl ? "حفظ" : "Save";
+    out property <string> save-hint: Tokens.rtl ? "حفظ (Ctrl+S)" : "Save (Ctrl+S)";
+    out property <string> document-title: Tokens.rtl ? "عنوان المستند" : "Document title";
+    out property <string> saved: Tokens.rtl ? "محفوظ على جهازك" : "Saved on this device";
+    out property <string> unsaved: Tokens.rtl ? "تغييرات غير محفوظة" : "Unsaved changes";
+    out property <string> command-field: Tokens.rtl ? "بحث أو أمر سريع…" : "Search or run a command…";
+    out property <string> command-field-label: Tokens.rtl ? "بحث أو أمر سريع (Ctrl+K)" : "Search or run a command (Ctrl+K)";
+    out property <string> type-command: Tokens.rtl ? "اكتب أمراً…" : "Type a command…";
+    out property <string> no-match: Tokens.rtl ? "لا توجد أوامر مطابقة" : "No matching commands";
+    out property <string> theme: Tokens.rtl ? "المظهر" : "Theme";
+    out property <string> theme-hint: Tokens.rtl ? "تبديل المظهر الداكن والفاتح" : "Switch dark and light appearance";
+    /// The language pill names the current language; its action names the other.
+    out property <string> language: Tokens.rtl ? "عربي" : "English";
+    out property <string> language-hint: Tokens.rtl ? "Switch to English" : "التبديل إلى العربية";
+    out property <string> minimize: Tokens.rtl ? "تصغير" : "Minimize";
+    out property <string> maximize: Tokens.rtl ? "تكبير" : "Maximize";
+    out property <string> restore: Tokens.rtl ? "استعادة" : "Restore";
+    out property <string> close: Tokens.rtl ? "إغلاق" : "Close";
+    out property <string> window-controls: Tokens.rtl ? "أزرار التحكم بالنافذة" : "Window controls";
+}

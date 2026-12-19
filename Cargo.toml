@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "maktab-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher and command field."
+repository = "https://github.com/Hamza-Labs-Core/Maktab-Kit"
+publish = false
+# The build script hands the `ui` folder to the build scripts of the apps
+# that depend on this crate, as DEP_MAKTAB_KIT_UI_DIR.
+links = "maktab_kit"
+build = "build.rs"
+include = ["/src", "/ui", "/build.rs", "/LICENSE", "/README.md"]
+
+[features]
+default = ["winit"]
+# Move, resize and Snap Layouts through the native window. Turn it off only
+# for a UI crate that never opens a desktop window.
+winit = ["slint/unstable-winit-030", "dep:windows-sys"]
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemServices",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
+# The winit backend needs a renderer; apps bring their own, tests use this one.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software"] }
+
+[workspace]
+members = ["examples/gallery"]
+# The kit has no renderer of its own (apps choose theirs): build it together
+# with the gallery, which brings one.
+default-members = [".", "examples/gallery"]
+resolver = "3"

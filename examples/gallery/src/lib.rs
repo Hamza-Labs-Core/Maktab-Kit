@@ -36,6 +36,8 @@ pub fn sample_commands() -> Vec<PaletteItem> {
 pub fn wire(ui: &Gallery) {
     ui.global::<Tokens>()
         .set_accent(ui.global::<Accents>().get_maktab());
+    ui.global::<Tokens>()
+        .set_reduced_motion(maktab_kit::motion::reduced());
     ui.set_app(APP.index());
     ui.set_commands(ModelRc::new(VecModel::from(sample_commands())));
     ui.set_installed(suite::installed_model(APP));

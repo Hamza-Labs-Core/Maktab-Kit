@@ -4,41 +4,88 @@
 import {
     Tokens, Accents, KitText, IconPaths, Glyph,
     PaletteItem, Suite, TitleBar, ChromeKeys, ResizeFrame,
+    IconInfo, EditIcons, NavIcons, FormatIcons, InsertIcons, MailIcons, AppIcons, StateIcons,
+    TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
 } from "@maktab-kit/kit.slint";
 
-export { Tokens, Accents, KitText, PaletteItem }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
     in property <string> name;
-    spacing: 4px;
+    spacing: 3px;
     Rectangle {
-        height: 36px;
+        height: 26px;
         border-radius: Tokens.radius;
         background: root.color;
         border-width: 1px;
         border-color: Tokens.border-card;
     }
-    Text { text: root.name; color: Tokens.ink-body; font-size: 11px; horizontal-alignment: center; }
+    Text { text: root.name; color: Tokens.ink-body; font-size: 10px; horizontal-alignment: center; }
 }
 
-component IconTile inherits VerticalLayout {
-    in property <string> commands;
-    in property <string> name;
-    spacing: 6px;
-    alignment: center;
-    Rectangle {
-        height: 40px;
-        border-radius: Tokens.radius;
-        background: Tokens.surface;
-        Glyph {
-            width: 18px;
-            height: 18px;
-            stroke: Tokens.ink-secondary;
-            commands: root.commands;
-        }
+/// A row that runs from the start edge, mirrored in Arabic.
+component Line inherits Rectangle {
+    in property <length> gap: 4px;
+    height: 32px;
+    FlexboxLayout {
+        flex-direction: Tokens.rtl ? row-reverse : row;
+        flex-wrap: no-wrap;
+        alignment: start;
+        cross-axis-alignment: center;
+        spacing: root.gap;
+        @children
     }
-    Text { text: root.name; color: Tokens.ink-muted; font-size: 10px; horizontal-alignment: center; }
+}
+
+/// A card with a heading.
+component Panel inherits Rectangle {
+    in property <string> title;
+    border-radius: Tokens.radius;
+    background: Tokens.panel;
+    border-width: 1px;
+    border-color: Tokens.border-card;
+    VerticalLayout {
+        padding: 12px;
+        padding-top: 8px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            color: Tokens.ink-secondary;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        @children
+    }
+}
+
+/// One icon group: its name, then every icon as a button whose tooltip is
+/// "group · icon".
+component Group inherits Line {
+    in property <string> name;
+    in property <[IconInfo]> icons;
+    Text {
+        text: root.name;
+        width: 78px;
+        color: Tokens.ink-muted;
+        font-size: 11px;
+        vertical-alignment: center;
+        horizontal-alignment: Tokens.rtl ? right : left;
+    }
+    for info in root.icons: IconButton {
+        icon: info.icon;
+        text: root.name + " · " + info.name;
+        directional: info.icon.mirrored != "";
+    }
+}
+
+/// The 24-grid line icons the title bar uses (`IconPaths`).
+component LegacyTile inherits Rectangle {
+    in property <string> commands;
+    width: 28px;
+    height: 28px;
+    Glyph { width: 16px; height: 16px; stroke: Tokens.ink-body; commands: root.commands; }
 }
 
 export component Gallery inherits Window {
@@ -53,6 +100,21 @@ export component Gallery inherits Window {
     out property <length> maximize-y: bar.maximize-y;
     out property <length> maximize-width: bar.maximize-width;
     out property <length> maximize-height: bar.maximize-height;
+    /// What some controls draw now, for the tests.
+    out property <string> previous-drawn: previous.drawn;
+    out property <string> next-drawn: next.drawn;
+    out property <string> settings-drawn: settings.drawn;
+    out property <bool> loading-spins: loading.spinning;
+    out property <string> loading-arc: loading.arc;
+    /// Where the one tooltip bubble is, for the tests.
+    out property <bool> tip-shown: tips.shown;
+    out property <string> tip-text: tips.bubble-text;
+    out property <bool> tip-below: tips.below;
+    out property <bool> tip-at-start: tips.at-start;
+    out property <length> tip-x: tips.bubble-x;
+    out property <length> tip-y: tips.bubble-y;
+    out property <length> tip-width: tips.bubble-width;
+    out property <length> tip-height: tips.bubble-height;
     /// The last command the palette ran, for the status line.
     in-out property <string> status;
 
@@ -110,22 +172,23 @@ export component Gallery inherits Window {
                 accessible-label: "document";
                 TouchArea { clicked => { keys.focus(); } }
                 VerticalLayout {
-                    padding: 40px;
-                    spacing: 18px;
+                    padding: 48px;
+                    padding-top: 14px;
+                    spacing: 10px;
                     alignment: start;
                     Text {
-                        text: Tokens.rtl ? "عدة مكتب: شريط العنوان المشترك" : "Maktab Kit: the shared title bar";
+                        text: Tokens.rtl ? "عدة مكتب: شريط العنوان والأيقونات والتلميحات" : "Maktab Kit: title bar, icons and tooltips";
                         color: Tokens.ink;
-                        font-size: 22px;
+                        font-size: 20px;
                         font-weight: 600;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
                     Text {
                         text: Tokens.rtl
-                            ? "اضغط Ctrl+K أو حقل الأوامر للبحث في أوامر التطبيق. زر التطبيق يفتح مبدّل حزمة مكتب."
-                            : "Press Ctrl+K or click the command field to search the app's commands. The app button opens the Maktab switcher.";
+                            ? "اضغط Ctrl+K للأوامر. مرّر المؤشر فوق أي أيقونة أو انتقل إليها بـ Tab لترى تلميحها؛ Esc يخفيه."
+                            : "Press Ctrl+K for commands. Hover any icon, or reach it with Tab, to see its tooltip; Esc hides it.";
                         color: Tokens.ink-body;
-                        font-size: 13px;
+                        font-size: 12.5px;
                         wrap: word-wrap;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
@@ -135,15 +198,175 @@ export component Gallery inherits Window {
                         font-size: 12px;
                         horizontal-alignment: Tokens.rtl ? right : left;
                     }
-                    Rectangle {
-                        height: 128px;
-                        border-radius: Tokens.radius;
-                        background: Tokens.panel;
-                        border-width: 1px;
-                        border-color: Tokens.border-card;
+                    Panel {
+                        title: Tokens.rtl ? "الأيقونات" : "Icons";
+                        Group { name: "edit"; icons: EditIcons.all; }
+                        Group { name: "navigation"; icons: NavIcons.all; }
+                        Group { name: "format"; icons: FormatIcons.all; }
+                        Group { name: "insert"; icons: InsertIcons.all; }
+                        Group { name: "mail"; icons: MailIcons.all; }
+                        Group { name: "app"; icons: AppIcons.all; }
+                        Group { name: "state"; icons: StateIcons.all; }
+                        Line {
+                            Text {
+                                text: "title bar";
+                                width: 78px;
+                                color: Tokens.ink-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                            }
+                            LegacyTile { commands: IconPaths.undo; }
+                            LegacyTile { commands: IconPaths.redo; }
+                            LegacyTile { commands: IconPaths.sun; }
+                            LegacyTile { commands: IconPaths.moon; }
+                            LegacyTile { commands: IconPaths.minimize; }
+                            LegacyTile { commands: IconPaths.maximize; }
+                            LegacyTile { commands: IconPaths.restore; }
+                            LegacyTile { commands: IconPaths.close; }
+                            LegacyTile { commands: IconPaths.chevron-down; }
+                            LegacyTile { commands: IconPaths.chevron-start; }
+                            LegacyTile { commands: IconPaths.chevron-end; }
+                            LegacyTile { commands: IconPaths.search; }
+                            LegacyTile { commands: IconPaths.save; }
+                            LegacyTile { commands: IconPaths.export; }
+                        }
+                    }
+                    Panel {
+                        title: Tokens.rtl ? "الأزرار" : "Buttons";
+                        Line {
+                            gap: 6px;
+                            IconButton {
+                                icon: EditIcons.new;
+                                text: Tokens.rtl ? "جديد" : "New";
+                                shortcut: "Ctrl+N";
+                                clicked => { root.status = self.tooltip; }
+                            }
+                            bold := IconButton {
+                                icon: FormatIcons.bold;
+                                text: Tokens.rtl ? "غامق" : "Bold";
+                                shortcut: "Ctrl+B";
+                                checkable: true;
+                                checked: true;
+                                clicked => { root.status = self.tooltip + (self.checked ? " ✓" : ""); }
+                            }
+                            IconButton {
+                                icon: FormatIcons.italic;
+                                text: Tokens.rtl ? "مائل" : "Italic";
+                                shortcut: "Ctrl+I";
+                                checkable: true;
+                            }
+                            IconButton {
+                                icon: EditIcons.delete;
+                                text: Tokens.rtl ? "حذف" : "Delete";
+                                shortcut: "Del";
+                                destructive: true;
+                                clicked => { root.status = self.tooltip; }
+                            }
+                            IconButton {
+                                icon: MailIcons.send;
+                                text: Tokens.rtl ? "إرسال" : "Send";
+                                shortcut: "Ctrl+Enter";
+                                primary: true;
+                                directional: true;
+                                clicked => { root.status = self.tooltip; }
+                            }
+                            IconButton {
+                                icon: EditIcons.refresh;
+                                text: Tokens.rtl ? "تحديث (غير متاح الآن)" : "Refresh (not available now)";
+                                enabled: false;
+                            }
+                            Rectangle { width: 10px; }
+                            previous := IconButton {
+                                icon: NavIcons.previous;
+                                text: Tokens.rtl ? "الصفحة السابقة" : "Previous page";
+                                shortcut: "PgUp";
+                                directional: true;
+                                size: 32px;
+                            }
+                            next := IconButton {
+                                icon: NavIcons.next;
+                                text: Tokens.rtl ? "الصفحة التالية" : "Next page";
+                                shortcut: "PgDn";
+                                directional: true;
+                                size: 32px;
+                            }
+                            settings := IconButton {
+                                icon: AppIcons.settings;
+                                text: Tokens.rtl ? "الإعدادات" : "Settings";
+                                size: 32px;
+                            }
+                            IconButton {
+                                icon: AppIcons.info;
+                                text: Tokens.rtl
+                                    ? "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائماً."
+                                    : "A long tooltip: long text wraps onto several lines at a fixed maximum width and always stays inside the window.";
+                                size: 32px;
+                            }
+                            Rectangle { width: 10px; }
+                            IconLabelButton {
+                                icon: EditIcons.new;
+                                label: Tokens.rtl ? "جديد" : "New";
+                                shortcut: "Ctrl+N";
+                                primary: true;
+                                clicked => { root.status = self.label; }
+                            }
+                            IconLabelButton {
+                                icon: AppIcons.present;
+                                label: Tokens.rtl ? "عرض" : "Present";
+                                tooltip: Tokens.rtl ? "عرض الشرائح من البداية" : "Present from the first slide";
+                                shortcut: "F5";
+                                size: 32px;
+                                clicked => { root.status = self.label; }
+                            }
+                            IconLabelButton {
+                                icon: EditIcons.delete;
+                                label: Tokens.rtl ? "حذف الكل" : "Delete all";
+                                destructive: true;
+                            }
+                            IconLabelButton {
+                                icon: AppIcons.export;
+                                label: Tokens.rtl ? "تصدير" : "Export";
+                                enabled: false;
+                            }
+                        }
+                    }
+                    Panel {
+                        title: Tokens.rtl ? "الحالات" : "States";
+                        Line {
+                            gap: 10px;
+                            StateIcon { state: StateKind.enabled; focusable: true; }
+                            StateIcon { state: StateKind.disabled; focusable: true; }
+                            loading := StateIcon { state: StateKind.loading; focusable: true; }
+                            StateIcon { state: StateKind.error; text: Tokens.rtl ? "تعذّر الاتصال بالخادم" : "Could not reach the server"; focusable: true; }
+                            StateIcon { state: StateKind.warning; focusable: true; }
+                            StateIcon { state: StateKind.needs-permission; focusable: true; }
+                            StateIcon { state: StateKind.reconnect; focusable: true; }
+                            StateIcon { state: StateKind.conflict; focusable: true; }
+                            StateIcon { state: StateKind.unsupported; focusable: true; }
+                            StateIcon { state: StateKind.synced; focusable: true; }
+                            StateIcon { state: StateKind.syncing; focusable: true; }
+                            StateIcon { state: StateKind.offline; focusable: true; }
+                            StateIcon { state: StateKind.saved; focusable: true; }
+                            StateIcon { state: StateKind.unsaved; text: Tokens.rtl ? "لم تُحفظ التغييرات بعد" : "Changes not saved yet"; focusable: true; }
+                            StateIcon { state: StateKind.locked; focusable: true; }
+                            StateIcon { state: StateKind.signed; focusable: true; }
+                            StateIcon {
+                                state: StateKind.custom;
+                                icon: MailIcons.flag;
+                                color: Accents.shara2e7;
+                                text: Tokens.rtl ? "حالة مخصّصة" : "A custom state";
+                                focusable: true;
+                            }
+                            Rectangle { width: 10px; }
+                            StateIcon { state: StateKind.saved; size: 20px; text: Tokens.rtl ? "محفوظ (20px)" : "Saved (20px)"; }
+                            StateIcon { state: StateKind.loading; size: 20px; text: Tokens.rtl ? "جارٍ التحميل (20px)" : "Loading (20px)"; }
+                        }
+                    }
+                    Panel {
+                        title: Tokens.rtl ? "الألوان" : "Colours";
                         HorizontalLayout {
-                            padding: 16px;
-                            spacing: 10px;
+                            spacing: 8px;
                             Swatch { color: Tokens.canvas; name: "canvas"; }
                             Swatch { color: Tokens.base; name: "base"; }
                             Swatch { color: Tokens.panel; name: "panel"; }
@@ -152,6 +375,7 @@ export component Gallery inherits Window {
                             Swatch { color: Tokens.valid-ink; name: "valid"; }
                             Swatch { color: Tokens.warn-ink; name: "warn"; }
                             Swatch { color: Tokens.err-ink; name: "error"; }
+                            Swatch { color: Tokens.info-ink; name: "info"; }
                             Swatch { color: Accents.maktab; name: Tokens.rtl ? Suite.apps[0].ar : Suite.apps[0].en; }
                             Swatch { color: Accents.nosos; name: Tokens.rtl ? Suite.apps[1].ar : Suite.apps[1].en; }
                             Swatch { color: Accents.jadawel; name: Tokens.rtl ? Suite.apps[2].ar : Suite.apps[2].en; }
@@ -161,31 +385,18 @@ export component Gallery inherits Window {
                             Swatch { color: Accents.bareed; name: Tokens.rtl ? Suite.apps[6].ar : Suite.apps[6].en; }
                         }
                     }
-                    Rectangle {
-                        height: 104px;
-                        border-radius: Tokens.radius;
-                        background: Tokens.panel;
-                        border-width: 1px;
-                        border-color: Tokens.border-card;
-                        HorizontalLayout {
-                            padding: 16px;
-                            spacing: 10px;
-                            IconTile { commands: IconPaths.undo; name: "undo"; }
-                            IconTile { commands: IconPaths.redo; name: "redo"; }
-                            IconTile { commands: IconPaths.sun; name: "sun"; }
-                            IconTile { commands: IconPaths.moon; name: "moon"; }
-                            IconTile { commands: IconPaths.minimize; name: "minimize"; }
-                            IconTile { commands: IconPaths.maximize; name: "maximize"; }
-                            IconTile { commands: IconPaths.restore; name: "restore"; }
-                            IconTile { commands: IconPaths.close; name: "close"; }
-                            IconTile { commands: IconPaths.chevron-down; name: "down"; }
-                            IconTile { commands: IconPaths.chevron-start; name: "start"; }
-                            IconTile { commands: IconPaths.chevron-end; name: "end"; }
-                            IconTile { commands: IconPaths.search; name: "search"; }
-                            IconTile { commands: IconPaths.save; name: "save"; }
-                            IconTile { commands: IconPaths.export; name: "export"; }
-                        }
-                    }
+                }
+                // One button in each corner, for tooltips that must flip to
+                // stay inside the window.
+                for corner in 4: IconButton {
+                    property <bool> top: corner < 2;
+                    property <bool> start: mod(corner, 2) == 0;
+                    x: (self.start != Tokens.rtl) ? 10px : parent.width - self.width - 10px;
+                    y: self.top ? 10px : parent.height - self.height - 10px;
+                    icon: AppIcons.info;
+                    text: Tokens.rtl
+                        ? (self.top ? "الزاوية العليا " : "الزاوية السفلى ") + (self.start ? "عند البداية" : "عند النهاية") + ": تلميح عند حافة النافذة"
+                        : (self.top ? "Top " : "Bottom ") + (self.start ? "start" : "end") + " corner: a tooltip at the window edge";
                 }
             }
         }
@@ -194,4 +405,6 @@ export component Gallery inherits Window {
         enabled: !root.maximized;
         chrome(action) => { root.chrome(action); }
     }
+    // Last, so the one tooltip bubble lies above everything.
+    tips := TooltipLayer { width: 100%; height: 100%; }
 }

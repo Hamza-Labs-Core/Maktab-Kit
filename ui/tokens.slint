@@ -24,6 +24,9 @@ export global Tokens {
     in-out property <bool> rtl: true;
     /// This app's accent. Set it once at startup, e.g. `Accents.rosoom`.
     in-out property <color> accent: Accents.maktab;
+    /// The system asks for less motion: spinners stand still. Set it at
+    /// startup from `maktab_kit::motion::reduced()`.
+    in-out property <bool> reduced-motion: false;
 
     // Surface scale.
     out property <color> canvas: dark ? #191c22 : #edf0f5;
@@ -67,6 +70,8 @@ export global Tokens {
     out property <color> err-border: dark ? #ef444452 : #ef444447;
     out property <color> err-ink: dark ? #f87171 : #b91c1c;
     out property <color> close-hover: #ef4444e0;
+    // Neutral and in-progress states (state icons).
+    out property <color> info-ink: dark ? #7ea0f5 : #2f5bd3;
 
     out property <length> radius: 6px;
     out property <length> titlebar-height: 40px;

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MPL-2.0"
-description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher and command field."
+description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips."
 repository = "https://github.com/Hamza-Labs-Core/Maktab-Kit"
 publish = false
 # The build script hands the `ui` folder to the build scripts of the apps

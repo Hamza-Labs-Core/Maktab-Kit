@@ -2,12 +2,12 @@
 //! Render the gallery with the software renderer, without opening a window:
 //! `cargo run -p maktab-kit-gallery --bin screenshots -- <folder> [width height]`.
 //!
-//! Writes Arabic and English, dark and light, plus the open command palette
-//! and the open suite switcher, as PNG files.
-use maktab_kit_gallery::{Gallery, Tokens, wire};
+//! Writes Arabic and English, dark and light, plus the open command palette,
+//! the open suite switcher, and tooltips near each window edge, as PNG files.
+use maktab_kit_gallery::{Gallery, Tokens, TooltipState, wire};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, PlatformError, WindowAdapter};
-use slint::{ComponentHandle, Rgb8Pixel};
+use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Rgb8Pixel};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -36,6 +36,18 @@ fn save(window: &MinimalSoftwareWindow, width: u32, height: u32, path: &Path) {
         .and_then(|mut w| w.write_image_data(&bytes))
         .expect("write screenshot");
     println!("{}", path.display());
+}
+
+/// Rest the pointer at (x, y) for longer than the tooltip delay.
+fn hover(ui: &Gallery, x: f32, y: f32) {
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(x, y),
+    });
+    // Let the tooltip's timer see that it should run, then wait it out.
+    slint::platform::update_timers_and_animations();
+    let delay = ui.global::<TooltipState>().get_delay();
+    std::thread::sleep(std::time::Duration::from_millis(delay.max(0) as u64 + 50));
+    slint::platform::update_timers_and_animations();
 }
 
 fn main() {
@@ -101,6 +113,78 @@ fn main() {
         );
         maktab_kit::window::close_popups(ui.window());
     }
+
+    // Tooltips, shown by resting the pointer on a control: the four corner
+    // buttons (the bubble flips above at the bottom and to the end at the
+    // far edge), the close button at the top edge, and a long wrapped tip.
+    let (w, h) = (width as f32, height as f32);
+    for (lang, rtl) in [("arabic", true), ("english", false)] {
+        for dark in [true, false] {
+            let theme = if dark { "dark" } else { "light" };
+            tokens.set_rtl(rtl);
+            tokens.set_dark(dark);
+            ui.set_document(
+                if rtl {
+                    "تقرير_المبيعات_الربع_الثالث.docx"
+                } else {
+                    "Q3_sales_report.docx"
+                }
+                .into(),
+            );
+            // Corner buttons are 28px, 10px in from the body (below the 40px bar).
+            let (start, end) = if rtl { (w - 24., 24.) } else { (24., w - 24.) };
+            let close = if rtl { 16. } else { w - 16. };
+            for (name, x, y) in [
+                ("top-start", start, 64.),
+                ("top-end", end, 64.),
+                ("bottom-start", start, h - 24.),
+                ("bottom-end", end, h - 24.),
+                ("titlebar-close", close, 20.),
+            ] {
+                hover(&ui, x, y);
+                save(
+                    &window,
+                    width,
+                    height,
+                    &folder.join(format!("tooltip-{name}-{lang}-{theme}.png")),
+                );
+            }
+            hover(&ui, w / 2., h / 2.);
+        }
+        // A long tooltip wraps at the bubble's maximum width.
+        tokens.set_dark(true);
+        let tips = ui.global::<TooltipState>();
+        let text = if rtl {
+            "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائماً."
+        } else {
+            "A long tooltip: long text wraps onto several lines at a fixed maximum width and always stays inside the window."
+        };
+        let id = tips.invoke_claim();
+        let x = if rtl { 30. } else { w - 58. };
+        tips.invoke_request(id, text.into(), x, h / 2., 28., 28., true);
+        save(
+            &window,
+            width,
+            height,
+            &folder.join(format!("tooltip-wrapped-{lang}-dark.png")),
+        );
+        tips.invoke_release(id);
+    }
+
+    // Twice the pixels, to check the icon drawings up close.
+    for (name, rtl, dark) in [("english-light", false, false), ("arabic-dark", true, true)] {
+        tokens.set_rtl(rtl);
+        tokens.set_dark(dark);
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2. });
+        window.set_size(slint::PhysicalSize::new(width * 2, height * 2));
+        save(
+            &window,
+            width * 2,
+            height * 2,
+            &folder.join(format!("{name}-2x.png")),
+        );
+    }
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
 
     // A narrow window, to check the zones do not overlap.
     tokens.set_rtl(true);

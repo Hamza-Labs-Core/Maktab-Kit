@@ -5,8 +5,12 @@ Everything that is the same in every app lives here once:
 
 | Part | Where |
 | --- | --- |
-| Design tokens (`Tokens`, dark and light, one `dark` switch), the seven app accents (`Accents`) | `ui/tokens.slint` |
-| The 40px title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
+| Design tokens (`Tokens`: Bareed's palette, dark and light, one `dark` switch; reading direction; sizes), the seven app accents (`Accents`) | `ui/tokens.slint` |
+| The Bareed model's title bar (`PlainTitleBar`, `WindowButtons`): app icon and name, the app's own controls, window buttons | `ui/caption.slint` |
+| The Bareed model's button and tooltip (`Action`, `Label`, `Tips`, `TipBubble`, `Modal`, `ActionMetrics`) | `ui/action.slint` |
+| The Bareed model's menu (`DropMenu`, `MenuRow`) and state mark (`StatusIcon`, `StatusButton`) | `ui/menu.slint`, `ui/status.slint` |
+| The image icons (`Icons`): 87 SVGs on a 24×24 grid, tinted by the control | `ui/image-icons.slint`, `ui/icons/svg/` |
+| The suite title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
 | Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
 | The icon set, one global per group (`EditIcons`, `NavIcons`, `FormatIcons`, `InsertIcons`, `MailIcons`, `AppIcons`, `StateIcons`) | `ui/icons/*.slint` |
@@ -32,7 +36,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.3.0" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.5.0" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -60,6 +64,11 @@ fn main() {
 
 Cargo only gives `DEP_MAKTAB_KIT_UI_DIR` to the build script of a crate that depends on the kit
 **directly**, so add the dependency to the crate whose `build.rs` compiles the `.slint` files.
+
+A `slint!` macro can import the kit only from a literal path, under a name that is one Rust
+token (`#[library_path(maktab_kit) = "target/maktab-kit-ui"]`). Bareed's tests do that: its
+`build.rs` copies the kit's `ui` folder to that fixed place and registers the library as
+`maktab_kit`.
 
 **Apps that use the `slint!` macro today** (Nosos, Rosoom, Shara2e7, Wathaeq) must move their
 `.slint` code to files compiled by `build.rs` as above, then `slint::include_modules!()`. The
@@ -183,6 +192,83 @@ snap::install(&ui, snap::Hooks {
   `%LOCALAPPDATA%\Programs\<App>\`. Otherwise it is shown as not installed and the pick opens
   https://maktab.hamzalabs.dev.
 
+## The Bareed model
+
+Bareed is the design model of the suite. Since 0.5 the kit holds Bareed's own chrome, value
+for value, and Bareed draws its window with it: a build of Bareed on the kit is compared with
+a build without it, pixel by pixel, in Bareed's `Kit comparison` workflow.
+
+```slint
+import {
+    Tokens, Icons, Label, Action, Tips, TipBubble, Modal,
+    PlainTitleBar, DropMenu, MenuRow, StatusIcon, StatusButton,
+} from "@maktab-kit/kit.slint";
+
+export component AppWindow inherits Window {
+    no-frame: true;
+    background: Tokens.paper;
+    default-font-family: Tokens.font;
+    in property <bool> maximize-hovered;
+    in property <bool> maximize-pressed;
+    out property <length> maximize-x: bar.maximize-x;   // and -y, -width, -height, for Snap Layouts
+    callback chrome(string);
+    VerticalLayout {
+        bar := PlainTitleBar {
+            icon: @image-url("logo.svg"); title: "Bareed";
+            maximize-hovered: root.maximize-hovered; maximize-pressed: root.maximize-pressed;
+            chrome(action) => { root.chrome(action); }     // drag, minimize, maximize, close
+            // The app's own controls, in the same row as the icon, the name and the buttons.
+            Action { text: "Sync"; height: 28px; trigger => { /* … */ } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { height: 1px; background: Tokens.edge; }
+        Rectangle { height: 44px; background: Tokens.toolbar;
+            HorizontalLayout { padding: 6px; alignment: start;
+                Action { ribbon: true; primary: true; width: self.ribbon-width; height: 32px;
+                    icon: Icons.compose; text: "New mail"; hint: "New mail (Ctrl+N)"; }
+                Action { icon: Icons.delete; hint: "Delete (Del)"; width: 34px; height: 32px; }
+                StatusIcon { kind: "error"; tip: "Could not reach the server"; }
+            }
+        }
+    }
+    // Last, above everything: the window's one tooltip.
+    TipBubble { bounds-width: root.width; bounds-height: root.height; }
+}
+```
+
+- **`Tokens`** has Bareed's palette under Bareed's names: `paper`, `list`, `sidebar`,
+  `toolbar`, `hover`, `edge`, `rail`, `ink`, `body`, `muted`, `accent`, `chip`, `chip-ink`,
+  `chip-disabled`, `danger`, `warning`, `success`; the reading direction as `start`, `end`
+  (text alignment) and `row` (a row from the start edge); and the sizes `radius`,
+  `titlebar-height`, `font-size`, `font-size-small`, `font-size-title`.
+- **`Action`** is one button for every place. `text` alone: an outlined text button. `icon`
+  (an image, tinted with the ink): an icon button, whose `hint` is its tooltip and accessible
+  name. `ribbon`: an 18px icon in `tint`, a label and, with `menu-indicator`, a menu arrow;
+  `ribbon-width` is the width it asks for. `primary` fills it with the accent, `selected`
+  with the paper, `round` makes a pill, `checkable`/`checked` a toggle, `joined` and
+  `chevron` the two halves of a split button. `native-hovered` and `native-pressed` take
+  hover and press from outside (the maximize button under Snap Layouts). `focus-id`,
+  `modal` and `preserve-focus` say how it shares the keyboard with a form (`Modal`).
+- **`Tips`** is the state of the one tooltip and **`TipBubble`** draws it: under the control
+  (above it near the bottom edge), centred on it, kept inside the window, one line, cut short
+  at 460px, after 500ms of hover or focus. A control of your own asks as `Action` does: take
+  `Tips.generation` after `Tips.dismiss()`, and when your own 500ms timer runs out and the
+  generation is still yours, write `Tips.center`, `Tips.top`, `Tips.bottom` and
+  `Tips.message`.
+- **`DropMenu`** and **`MenuRow`** are the menu: see the head of `ui/menu.slint`.
+- **`StatusIcon`** and **`StatusButton`** draw a state by name (`kind`: `on`, `off`,
+  `loading`, `error`, `reconnect`, `conflict`, `unsupported`, `app-password`, `local`,
+  `server`, `locked`) in the colour of its kind, with `tip` as tooltip and accessible name.
+- **`Icons`** has the 87 image icons, e.g. `Icons.reply`, `Icons.archive`, `Icons.settings`.
+  The ones that point along the reading direction come in pairs the app picks from
+  (`reply` and `forward`, `sent` and `sent-rtl`, `undo` and `undo-rtl`, `previous` and `next`).
+
+`IconButton`, `IconLabelButton`, `StateIcon`, `Tooltip`/`TooltipLayer` and the suite `TitleBar`
+below are the kit's parts from before 0.5. They now take Bareed's colours through `Tokens`,
+and are otherwise unchanged; they draw path icons and keep their own tooltip bubble. An app
+uses one tooltip family in a window: `TipBubble` with `Action`, `StatusIcon` and `DropMenu`,
+or `TooltipLayer` with `IconButton`, `StateIcon` and `TitleBar`.
+
 ## Icons, buttons, states and tooltips
 
 Every toolbar, ribbon, side-rail, status-bar, dialog-secondary and list-row
@@ -277,6 +363,26 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading to 0.5
+
+No API was removed: an app moves to 0.5 by changing the tag. What it will look like changes,
+because the defaults are now Bareed's:
+
+- **Colours.** Every `Tokens` colour is now from Bareed's palette. `base`, `card` and
+  `popover` are `paper` (#17161c dark, #ffffff light); `canvas` is `list`; `panel` and `stack`
+  are `sidebar`; `surface` and `row-alt` are `toolbar`; `control` is `hover`; the four
+  `border-*` are the one `edge`; `ink-secondary` is `body`; `ink-body` and `ink-muted` are
+  `muted`; `valid-ink`, `warn-ink` and `err-ink` are `success`, `warning` and `danger`, and
+  their `-bg` and `-border` are tints of those; `info-ink` and `accent-ink` are the accent.
+- **Accent and focus ring.** `Tokens.accent` starts as Bareed's (#b3a2ff dark, #2a00e0
+  light) instead of `Accents.maktab`; an app that sets its own accent at startup keeps it.
+  `Tokens.focus` is now the accent (it was a fixed blue), and `accent-hover` is the accent
+  9% darker (it was 12%).
+- **Start-up state.** `Tokens.dark` and `Tokens.rtl` now start `false` (light, English), as
+  in Bareed. An app that relied on the old start (dark, Arabic) must set both at startup.
+- **Title bar height.** `Tokens.titlebar-height` is 38px (it was 40px), and the suite
+  `TitleBar` centres its command field in it.
 
 ## Upgrading to 0.3
 

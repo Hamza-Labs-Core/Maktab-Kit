@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MPL-2.0
+// The Bareed model's state mark: a state drawn as a small icon in the colour
+// of its kind. Pointing at it shows the sentence it stands for (through
+// `Tips`), which is also its name to a screen reader.
+//
+// `kind` is one of "on", "off", "loading", "error", "reconnect", "conflict",
+// "unsupported", "app-password", "local", "server" or "locked"; any other
+// kind draws nothing and takes the accent.
+//
+//     StatusIcon { kind: "error"; tip: "Could not reach the server"; }
+//     StatusButton { kind: rule.on ? "on" : "off"; tip: "Turn the rule off"; clicked => { … } }
+//
+// `StateIcon` is the kit's older state icon, with its own states and the
+// `TooltipLayer` tooltip.
+import { Tokens } from "tokens.slint";
+import { Tips } from "action.slint";
+
+export component StatusIcon inherits Rectangle {
+    in property <string> kind;
+    in property <string> tip;
+    in property <length> size: 16px;
+    // A button too: clicking it changes the state (its tip says how).
+    in property <bool> actionable;
+    callback clicked;
+    width: root.size; height: root.size;
+    border-radius: 4px;
+    background: root.actionable && hit.has-hover ? Tokens.hover : transparent;
+    accessible-role: image;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    property <color> tint: kind == "error" ? Tokens.danger
+        : kind == "reconnect" || kind == "conflict" || kind == "app-password" ? Tokens.warning
+        : kind == "on" ? Tokens.success
+        : kind == "off" || kind == "unsupported" || kind == "locked" ? Tokens.muted
+        : Tokens.accent;
+    // Drawn on a 24-unit grid, as the image icons are.
+    if root.kind == "on": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12.5l2.5 2.5 5.5-6"; }
+    if root.kind == "off": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M8 12h8"; }
+    if root.kind == "loading": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M6 3h12M6 21h12M7.5 3c0 5 9 5 9 9s-9 4-9 9M16.5 3c0 5-9 5-9 9s9 4 9 9"; }
+    if root.kind == "error": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M12 3L2 20h20ZM12 9v5M12 17v.5"; }
+    if root.kind == "reconnect": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M9 9l4-4a4.3 4.3 0 0 1 6 6l-4 4M11 19a4.3 4.3 0 0 1-6-6l2-2M4 4l16 16"; }
+    if root.kind == "conflict": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M4 8h14l-4-4M20 16H6l4 4"; }
+    if root.kind == "unsupported": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0M5.6 5.6l12.8 12.8"; }
+    if root.kind == "app-password": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0M11 12h10M18 12v3M21 12v3"; }
+    if root.kind == "local": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M3 4h18v12H3ZM8 20h8M12 16v4"; }
+    if root.kind == "server": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M7 19a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 17.8 9 5 5 0 0 1 17 19Z"; }
+    if root.kind == "locked": Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; stroke: root.tint; stroke-width: 1.75px;
+        commands: "M5 11h14v10H5ZM8 11V7.5a4 4 0 0 1 8 0V11"; }
+    property <bool> hovered: hit.has-hover;
+    property <int> request: -1;
+    changed hovered => {
+        if (self.hovered && root.tip != "") { Tips.dismiss(); request = Tips.generation; }
+        else if (request == Tips.generation) { Tips.dismiss(); }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && root.hovered) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.tip;
+            }
+        }
+    }
+    hit := TouchArea { mouse-cursor: root.actionable ? pointer : default; clicked => { Tips.dismiss(); root.clicked(); } }
+}
+// A state icon that is also a button: clicking it changes the state, and
+// its tip says how.
+export component StatusButton inherits StatusIcon {
+    actionable: true;
+    accessible-role: button;
+}

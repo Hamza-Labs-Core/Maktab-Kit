@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MPL-2.0
+// The Bareed model's button and its tooltip, as Bareed drew them:
+//
+// - `Label`: the text of the chrome, at the start edge.
+// - `Action`: one button for every place: a text button, an icon (an image
+//   from `Icons`, tinted), a ribbon button with icon, label and menu arrow,
+//   a primary button, a toggle and a window button.
+// - `Tips` and `TipBubble`: the one tooltip of the window. A control asks by
+//   taking `Tips.generation` and, when its own timer runs out, writing the
+//   text and the place; `TipBubble` draws it, centred on the control.
+// - `Modal`: which form is open, and which control gets the keyboard back
+//   when it closes.
+//
+// Nothing here knows which app it is in.
+import { Tokens } from "tokens.slint";
+import { Icons } from "image-icons.slint";
+
+/// A line of chrome text: 13px ink, centred on its line, at the start edge
+/// (left in English, right in Arabic), cut short with an ellipsis.
+export component Label inherits Text {
+    color: Tokens.ink; font-size: Tokens.font-size; vertical-alignment: center; horizontal-alignment: Tokens.start; overflow: elide;
+}
+
+/// The open form, and the control that opened it. `Action` reads it so that
+/// the controls under a form take no keys, and so that closing the form gives
+/// the keyboard back to the button that opened it (`focus-id`).
+export global Modal {
+    in-out property <string> form;
+    out property <bool> open: form != "";
+    in-out property <string> opener;
+    in-out property <string> pending-restore;
+    in-out property <int> restore-seq;
+}
+
+// A single overlay above all scroll views. A new request invalidates the old
+// owner's timer so a late leave event cannot hide the next control's tip.
+export global Tips {
+    in-out property <int> generation;
+    in-out property <string> message;
+    // Shown before the message and never cut short: the host a link leads to.
+    in-out property <string> lead;
+    in-out property <length> center;
+    in-out property <length> top;
+    in-out property <length> bottom;
+    // Who put the tip up: 1 the pointer over a link of a message, 2 the
+    // link the keyboard is on, 0 anything else or nobody. Each of the two
+    // takes away only a tip that is its own, whatever the tip says.
+    in-out property <int> owner;
+    // 0 = toolbar/control/other tip; an app gives its own badges 1, 2, ….
+    // Set when scheduled (pending) as well as when shown so owner-scoped dismissal
+    // cancels pending timers and visible tooltips for that owner without clobbering others.
+    in-out property <int> badge-kind;
+    public function dismiss() { generation += 1; message = ""; lead = ""; owner = 0; badge-kind = 0; }
+    public function dismiss-non-badge() { if (badge-kind == 0) { dismiss(); } }
+    public function dismiss-except-badge(kind: int) { if (badge-kind != kind) { dismiss(); } }
+    public function dismiss-badge(kind: int) { if (badge-kind == kind) { dismiss(); } }
+}
+
+/// The sizes of a ribbon `Action`, for apps that lay a ribbon out before
+/// its buttons exist.
+export global ActionMetrics {
+    /// The width of a ribbon button: an 18px icon alone is 43px wide; with a
+    /// label it is icon, 6px, label, the menu arrow if any, and its padding.
+    public pure function ribbon-width(label-width: length, menu: bool, primary: bool) -> length {
+        return label-width == 0px ? 43px : 18px + 6px + label-width + (menu ? 16px : 0px) + (primary ? 18px : 12px);
+    }
+}
+
+export component Action inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> selected;
+    in property <bool> round;
+    in property <bool> checkable;
+    in property <bool> checked;
+    in property <length> min-btn-width: 52px;
+    in property <string> hint: text;
+    in property <string> description;
+    callback trigger;
+    accessible-role: button; accessible-label: hint; accessible-description: root.description; accessible-checkable: root.checkable; accessible-checked: root.checked;
+    in property <bool> enabled: true;
+    accessible-enabled: enabled;
+    opacity: enabled ? 1 : 0.5;
+    accessible-action-default => { root.activate(true); }
+    preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
+    border-radius: round ? self.height/2 : Tokens.radius;
+    // Text buttons get an outline so they read as buttons; focus is a
+    // thicker accent ring.
+    border-color: root.enabled && keys.has-focus ? (primary ? Tokens.ink : Tokens.accent) : Tokens.edge;
+    border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
+    in property <bool> native-hovered;
+    in property <bool> native-pressed;
+    background: joined ? transparent : primary ? (down ? Tokens.accent.darker(0.18) : hovered ? Tokens.accent.darker(0.09) : Tokens.accent)
+        : down ? Tokens.hover.darker(0.1) : hovered ? Tokens.hover : selected ? Tokens.paper : transparent;
+    horizontal-stretch: 0;
+    clip: true;
+    forward-focus: keys;
+    in property <bool> ribbon;
+    in property <bool> joined;
+    in property <bool> chevron;
+    out property <bool> hovered: root.enabled && (hit.has-hover || native-hovered);
+    out property <bool> down: root.enabled && (hit.pressed || native-pressed);
+    // Match the icon, label and optional dropdown glyph with 6px gaps.
+    out property <length> ribbon-width: ActionMetrics.ribbon-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
+    in property <bool> menu-indicator;
+    in property <color> tint: Tokens.ink;
+    if root.ribbon: FlexboxLayout {
+        flex-direction: Tokens.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
+        Rectangle { width: 18px;
+            Image { source: root.icon; width: 18px; height: 18px;
+                colorize: root.primary ? (Tokens.dark ? #1d1633 : white) : root.tint; }
+        }
+        if root.text != "": Label { text: root.text; font-size: Tokens.rtl ? 12px : 13px; color: root.primary ? (Tokens.dark ? #1d1633 : white) : Tokens.body;
+            font-weight: root.primary ? 600 : 400; }
+        if root.menu-indicator: Rectangle { width: 10px;
+            Image { source: Icons.drop; width: 10px; height: 10px; colorize: Tokens.body; }
+        }
+    }
+    txt := Label { visible: false; font-size: root.ribbon && Tokens.rtl ? 12px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    if !root.ribbon: HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 8px;
+        padding-right: root.text == "" ? 0px : 8px;
+        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Tokens.dark ? #1d1633 : white) : Tokens.body; font-weight: 500; }
+    }
+    if !root.ribbon && root.icon.width > 0: Image {
+        width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
+        colorize: root.primary ? (Tokens.dark ? #1d1633 : white) : Tokens.ink; }
+    in property <bool> show-tip: root.icon.width > 0;
+    property <int> request: -1;
+    function schedule() {
+        if (show-tip && hint != "" && !down) {
+            Tips.dismiss();
+            request = Tips.generation;
+        }
+    }
+    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    changed hovered => { if (hovered) { schedule(); } else { cancel(); } }
+    changed native-pressed => { if (native-pressed) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && (root.hovered || keys.has-focus)) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.hint;
+            }
+        }
+    }
+    in property <bool> modal: false;
+    in property <string> focus-id;
+    property <int> modal-restore: Modal.restore-seq;
+    changed modal-restore => {
+        if (!Modal.open && !root.modal && root.focus-id != "" && Modal.pending-restore == root.focus-id) {
+            keys.focus();
+            Modal.pending-restore = "";
+        }
+    }
+    function activate(focus-self: bool) {
+        if (!root.enabled) { return; }
+        Tips.dismiss();
+        if (focus-self && !root.preserve-focus) { keys.focus(); }
+        if (!root.modal && !Modal.open) {
+            Modal.opener = root.focus-id;
+            Modal.pending-restore = "";
+        }
+        root.trigger();
+    }
+    keys := FocusScope {
+        enabled: root.enabled && (root.modal || !Modal.open);
+        changed has-focus => {
+            if (self.has-focus && !root.hovered) { root.schedule(); }
+            else if (!self.has-focus) {
+                root.cancel();
+                if (!Modal.open && !root.modal && root.focus-id != "" && Modal.opener == root.focus-id) {
+                    Modal.opener = "";
+                }
+            }
+        }
+        key-pressed(e) => {
+            if (!root.enabled) { return reject; }
+            if (e.text == Key.Escape) { Tips.dismiss(); }
+            if (e.text == Key.Return || e.text == " ") {
+                root.activate(false);
+                return accept;
+            }
+            return reject;
+        }
+    }
+    in property <bool> preserve-focus;
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
+        clicked => { root.activate(true); }
+    }
+}
+
+/// The window's one tooltip. Put it last in the window, above everything,
+/// and give it the window's size as its bounds. It shows `Tips.message`
+/// under the control that asked (above it near the bottom edge), centred on
+/// it and kept inside the window; a long message is cut short at 460px.
+export component TipBubble inherits Rectangle {
+    in property <length> bounds-width; in property <length> bounds-height;
+    visible: Tips.message != "";
+    // The lead takes the room it needs first, up to the whole tip: it is
+    // the host a link leads to, and its end says whose it is. Only the
+    // message is cut short.
+    property <length> lead-width: Tips.lead == "" ? 0px : min(lead-whole.preferred-width, 432px, max(0px, bounds-width - 36px)) + 8px;
+    width: min(bounds-width - 8px, 460px, self.lead-width + caption.preferred-width + 20px);
+    height: 30px;
+    x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
+    y: clamp(Tips.bottom + self.height + 10px <= bounds-height ? Tips.bottom + 6px : Tips.top - self.height - 6px,
+             4px, bounds-height - self.height - 4px);
+    background: Tokens.paper; border-color: Tokens.edge; border-width: 1px; border-radius: 5px;
+    drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
+    // The host at the width it asks for, never painted: what the lead is held to.
+    lead-whole := Text { x: 10px; text: Tips.lead; width: self.preferred-width; font-size: Tokens.font-size-small; font-weight: 600; opacity: 0; accessible-role: none; }
+    lead := Label { x: 10px; text: Tips.lead; width: max(0px, root.lead-width - 8px); font-size: Tokens.font-size-small; font-weight: 600; horizontal-alignment: left; }
+    caption := Label { x: 10px + root.lead-width; text: Tips.message; width: max(0px, parent.width - 20px - root.lead-width); font-size: Tokens.font-size-small; horizontal-alignment: left; }
+}

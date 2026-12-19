@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MPL-2.0
+// Editing a list, a document or a row.
+// Drawn on a 20×20 grid for the 16px and 20px sizes, with a 1.5px round
+// stroke. To add an icon: add its property, then its row in `all`.
+// A directional icon also gets `mirrored` (x → 20 − x, arc sweeps flipped);
+// `cargo test` checks it and prints the right value.
+import { IconShape, IconInfo } from "../icon-types.slint";
+
+export global EditIcons {
+    out property <IconShape> new: { path: "M10 4 V16 M4 10 H16" };
+    out property <IconShape> edit: { path: "M13.25 3.75 L16.25 6.75 L7 16 H4 V13 Z M11.25 5.75 L14.25 8.75" };
+    out property <IconShape> duplicate: { path: "M13 3.5 H5 A1.5 1.5 0 0 0 3.5 5 V13 M8.5 7 H15 A1.5 1.5 0 0 1 16.5 8.5 V15 A1.5 1.5 0 0 1 15 16.5 H8.5 A1.5 1.5 0 0 1 7 15 V8.5 A1.5 1.5 0 0 1 8.5 7 Z" };
+    out property <IconShape> delete: { path: "M3.5 5.5 H16.5 M8 5.5 V3.5 H12 V5.5 M5 5.5 L6 16.5 H14 L15 5.5 M8.5 8.5 V13.5 M11.5 8.5 V13.5" };
+    out property <IconShape> refresh: { path: "M16 10 A6 6 0 1 1 14.24 5.76 M14.75 2.5 L14.24 5.76 L11 5.5" };
+    out property <IconShape> move-up: { path: "M10 16 V4 M5 9 L10 4 L15 9" };
+    out property <IconShape> move-down: { path: "M10 4 V16 M5 11 L10 16 L15 11" };
+    out property <IconShape> play: { path: "M6.5 4 L16 10 L6.5 16 Z" };
+    out property <IconShape> toggle-on: { path: "M7 5.5 H13 A4.5 4.5 0 0 1 17.5 10 V10 A4.5 4.5 0 0 1 13 14.5 H7 A4.5 4.5 0 0 1 2.5 10 V10 A4.5 4.5 0 0 1 7 5.5 Z M13 8 A2 2 0 1 0 13 12 A2 2 0 1 0 13 8 Z", mirrored: "M13 5.5 H7 A4.5 4.5 0 0 0 2.5 10 V10 A4.5 4.5 0 0 0 7 14.5 H13 A4.5 4.5 0 0 0 17.5 10 V10 A4.5 4.5 0 0 0 13 5.5 Z M7 8 A2 2 0 1 1 7 12 A2 2 0 1 1 7 8 Z" };
+    out property <IconShape> toggle-off: { path: "M7 5.5 H13 A4.5 4.5 0 0 1 17.5 10 V10 A4.5 4.5 0 0 1 13 14.5 H7 A4.5 4.5 0 0 1 2.5 10 V10 A4.5 4.5 0 0 1 7 5.5 Z M7 8 A2 2 0 1 0 7 12 A2 2 0 1 0 7 8 Z", mirrored: "M13 5.5 H7 A4.5 4.5 0 0 0 2.5 10 V10 A4.5 4.5 0 0 0 7 14.5 H13 A4.5 4.5 0 0 0 17.5 10 V10 A4.5 4.5 0 0 0 13 5.5 Z M13 8 A2 2 0 1 1 13 12 A2 2 0 1 1 13 8 Z" };
+    out property <IconShape> filter: { path: "M3 4.5 H17 L11.5 11 V16 L8.5 14.5 V11 Z" };
+    out property <IconShape> sort: { path: "M6 4 V16 M3 13 L6 16 L9 13 M14 16 V4 M11 7 L14 4 L17 7" };
+    /// Every icon of the group, in gallery order.
+    out property <[IconInfo]> all: [
+        { name: "new", icon: new },
+        { name: "edit", icon: edit },
+        { name: "duplicate", icon: duplicate },
+        { name: "delete", icon: delete },
+        { name: "refresh", icon: refresh },
+        { name: "move-up", icon: move-up },
+        { name: "move-down", icon: move-down },
+        { name: "play", icon: play },
+        { name: "toggle-on", icon: toggle-on },
+        { name: "toggle-off", icon: toggle-off },
+        { name: "filter", icon: filter },
+        { name: "sort", icon: sort },
+    ];
+}

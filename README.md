@@ -8,7 +8,10 @@ Everything that is the same in every app lives here once:
 | Design tokens (`Tokens`, dark and light, one `dark` switch), the seven app accents (`Accents`) | `ui/tokens.slint` |
 | The 40px title bar (`TitleBar`): app switcher, quick save, title with rename, saved state, command field, theme and language pills, window buttons | `ui/titlebar.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
-| Line icons the UI font lacks (`IconPaths`, `Glyph`) | `ui/icons.slint` |
+| Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
+| The icon set, one global per group (`EditIcons`, `NavIcons`, `FormatIcons`, `InsertIcons`, `MailIcons`, `AppIcons`, `StateIcons`) | `ui/icons/*.slint` |
+| Icon controls with tooltips (`Icon`, `IconButton`, `IconLabelButton`, `StateIcon`, `StateKind`) | `ui/controls.slint` |
+| Tooltips (`Tooltip`, `TooltipLayer`, `TooltipState`) | `ui/tooltip.slint` |
 | Chrome strings in Arabic and English (`KitText`) | `ui/strings.slint` |
 | The Alexandria UI font and its licence, registered by importing the kit | `ui/fonts/` |
 | The seven suite icons, unchanged from each app's logo | `ui/icons/suite/` |
@@ -16,6 +19,7 @@ Everything that is the same in every app lives here once:
 | Finding and launching the other suite apps | `src/suite.rs` |
 | The command field's filter | `src/commands.rs` |
 | Windows 11 Snap Layouts on the custom maximize button | `src/snap.rs` |
+| The system's reduce-motion setting | `src/motion.rs` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.
@@ -28,7 +32,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.1.0" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.2.0" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -121,6 +125,8 @@ export component AppWindow inherits Window {
         enabled: !root.maximized;
         chrome(action) => { root.chrome(action); }
     }
+    // The window's one tooltip bubble, above everything.
+    TooltipLayer { width: 100%; height: 100%; }
 }
 ```
 
@@ -137,6 +143,7 @@ const APP: App = App::Rosoom;
 
 let ui = AppWindow::new()?;
 ui.global::<Tokens>().set_accent(APP.accent());
+ui.global::<Tokens>().set_reduced_motion(maktab_kit::motion::reduced());
 ui.set_commands(ModelRc::new(VecModel::from(existing_commands)));
 ui.set_installed(suite::installed_model(APP));
 
@@ -176,6 +183,92 @@ snap::install(&ui, snap::Hooks {
   `%LOCALAPPDATA%\Programs\<App>\`. Otherwise it is shown as not installed and the pick opens
   https://maktab.hamzalabs.dev.
 
+## Icons, buttons, states and tooltips
+
+Every toolbar, ribbon, side-rail, status-bar, dialog-secondary and list-row
+control is a drawn icon with a tooltip, never a text label. The tooltip gives
+the full text and the shortcut, appears on hover after `TooltipState.delay`
+(600ms) and at once on keyboard focus, and hides on leave, blur, a press and
+Esc. Icon-only controls use the tooltip text as their accessible name. A
+primary action may keep its label (`IconLabelButton`).
+
+The window needs one `TooltipLayer`, last (see the window above). Exactly one
+bubble shows at a time; it sits below the control, or above it near the bottom
+edge, lines up with the control's start edge (right in Arabic), or its end edge
+near the far side, and always stays inside the window. Long text wraps at
+280px. The title bar's own buttons have tooltips too.
+
+```slint
+import {
+    IconButton, IconLabelButton, StateIcon, StateKind, Icon, Tooltip, Accents,
+    EditIcons, NavIcons, FormatIcons, MailIcons, AppIcons,
+} from "@maktab-kit/kit.slint";
+
+HorizontalLayout {
+    spacing: 4px;
+    // Primary action keeps its label; the tooltip adds the shortcut.
+    IconLabelButton { icon: EditIcons.new; label: "New"; shortcut: "Ctrl+N"; primary: true; clicked => { ... } }
+    // Icon-only: the tooltip "Delete (Del)" is also the accessible name.
+    IconButton { icon: EditIcons.delete; text: "Delete"; shortcut: "Del"; destructive: true; clicked => { ... } }
+    // A toggle: each press flips `checked`.
+    IconButton { icon: FormatIcons.bold; text: "Bold"; shortcut: "Ctrl+B"; checkable: true; checked <=> root.bold; }
+    // Mirrored in Arabic because it points along the reading direction.
+    IconButton { icon: NavIcons.next; text: "Next page"; directional: true; size: 32px; }
+    IconButton { icon: MailIcons.send; text: "Send"; primary: true; directional: true; }
+    IconButton { icon: EditIcons.refresh; text: "Refresh"; enabled: false; }   // still shows its tooltip
+    // States: coloured by the status tokens, tooltip = accessible name.
+    StateIcon { state: StateKind.offline; }                                   // "Offline" / "غير متصل"
+    StateIcon { state: StateKind.error; text: "Could not reach the server"; }
+    StateIcon { state: StateKind.loading; }                                   // turns, unless reduced motion
+    StateIcon { state: StateKind.custom; icon: MailIcons.flag; color: Accents.shara2e7; text: "Flagged"; }
+}
+```
+
+- **`IconButton`**: `icon`, `text`, `shortcut`, `enabled`, `checkable`/`checked`, `destructive`,
+  `primary`, `directional`, `size` (28px or 32px; icons 16px or 20px). Tab reaches it,
+  Return and Space press it, the focus ring shows on focus. Its focus scope lies under its
+  `TouchArea`, so a click always lands. Out: `tooltip`, `has-focus`, `hovered`, `tooltip-showing`,
+  `drawn` (the path drawn now). `focus-button()` moves focus to it.
+- **`IconLabelButton`**: `icon`, `label`, optional `tooltip` and `shortcut`, `primary`, `destructive`,
+  `enabled`, `directional`, `size`. The accessible name is the label; the tooltip is its
+  accessible description.
+- **`StateIcon`**: `state` (`StateKind`: `enabled`, `disabled`, `loading`, `error`, `warning`,
+  `needs-permission`, `reconnect`, `conflict`, `unsupported`, `synced`, `syncing`, `offline`,
+  `saved`, `unsaved`, `locked`, `signed`, `custom`), optional `text`, `icon`, `color`,
+  `size` (16px or 20px), `focusable`. Default texts are in `KitText.state-*`, in Arabic and English.
+  The spinner is drawn from the animation clock (the software renderer cannot rotate a path) and
+  stands still when `Tokens.reduced-motion` is set.
+- **`Icon`**: draws one `IconShape` at any size with the 1.5px stroke; `directional` mirrors it in
+  Arabic.
+- **`Tooltip`**: gives any other control a tooltip. Put it inside the control, filling it:
+  `Tooltip { width: 100%; height: 100%; text: "…"; hovered: area.has-hover; focused: fs.has-focus; }`;
+  call its `dismiss()` on Esc and `hide()` on press.
+
+### The icon set
+
+Vector paths on a 20×20 grid, drawn with a 1.5px round stroke at 16px or 20px, one file
+per group in `ui/icons/`. Each icon is an `IconShape { path, mirrored }`; only directional
+icons have `mirrored`.
+
+| Group | Icons |
+| --- | --- |
+| `EditIcons` | new, edit, duplicate, delete, refresh, move-up, move-down, play (test), toggle-on, toggle-off, filter, sort |
+| `NavIcons` | first-page, previous, next, last-page, expand, collapse |
+| `FormatIcons` | bold, italic, underline, strikethrough, align-start, align-center, align-end, justify, paragraph-rtl, paragraph-ltr, bullets, numbering |
+| `InsertIcons` | table, image, link, shape, text-box, comment |
+| `MailIcons` | mail, reply, reply-all, forward, archive, flag, pin, mark-read, mark-unread, attach, send, print |
+| `AppIcons` | settings, zoom-in, zoom-out, present, export, import, share, lock, sign, account, reconnect, info, warning, error, check |
+| `StateIcons` | enabled, disabled, loading, loading-still, error, warning, needs-permission, reconnect, conflict, unsupported, synced, syncing, offline, saved, unsaved, locked, signed |
+
+Directional (mirrored in Arabic): toggle-on/off, first-page, previous, next, last-page,
+align-start, align-end, bullets, numbering, reply, reply-all, forward, send.
+
+**Adding an icon:** add `out property <IconShape> name: { path: "…" };` to its group file and
+a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `all`). For a
+directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
+exact left-right flip, and its failure message prints the value to paste. A new group is a new
+file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
 ## Gallery and checks
 
 `examples/gallery` is a small window that uses the kit exactly as an app does (its `build.rs` is
@@ -191,6 +284,15 @@ cargo test --workspace
 through the window event API, in Arabic and English: every control, Ctrl+K, palette keyboard
 navigation, double-click right after a click elsewhere, drag, edge resize, zone placement at
 several widths, and the Snap Layouts rectangle.
+
+`examples/gallery/tests/controls.rs` does the same for the icon controls, with the testing
+backend's mock clock: the hover delay, focus showing the tooltip at once, Esc, one bubble at a
+time, every button's accessible name against its tooltip, clicks, toggles, disabled buttons,
+edge flipping in all four corners in both directions, wrapping, state icons, the spinner and
+reduced motion, and mirroring. `tests/icons.rs` checks the icon files.
+
+The screenshots include each tooltip near each window edge, in Arabic and English, dark and
+light, and the gallery at twice the pixels.
 
 ## Licence
 

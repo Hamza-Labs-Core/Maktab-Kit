@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+// State indicators, used by StateIcon.
+// Drawn on a 20×20 grid for the 16px and 20px sizes, with a 1.5px round
+// stroke. To add an icon: add its property, then its row in `all`.
+// A directional icon also gets `mirrored` (x → 20 − x, arc sweeps flipped);
+// `cargo test` checks it and prints the right value.
+import { IconShape, IconInfo } from "../icon-types.slint";
+
+export global StateIcons {
+    out property <IconShape> enabled: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M7 10.25 L9.25 12.5 L13 8.25" };
+    out property <IconShape> disabled: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M6.75 10 H13.25" };
+    out property <IconShape> loading: { path: "M10 3 A7 7 0 1 1 3 10" };
+    out property <IconShape> loading-still: { path: "M5.5 9.25 A0.75 0.75 0 1 0 5.5 10.75 A0.75 0.75 0 1 0 5.5 9.25 Z M10 9.25 A0.75 0.75 0 1 0 10 10.75 A0.75 0.75 0 1 0 10 9.25 Z M14.5 9.25 A0.75 0.75 0 1 0 14.5 10.75 A0.75 0.75 0 1 0 14.5 9.25 Z" };
+    out property <IconShape> error: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M10 6.5 V10.75 M10 13.25 V13.5" };
+    out property <IconShape> warning: { path: "M10 3.5 L17.5 16.5 H2.5 Z M10 8.5 V12 M10 14.25 V14.5" };
+    out property <IconShape> needs-permission: { path: "M6.5 10.5 A3 3 0 1 0 6.5 16.5 A3 3 0 1 0 6.5 10.5 Z M8.6 11.4 L16 4 M13 7 L15 9 M14.75 5.25 L16.5 7" };
+    out property <IconShape> reconnect: { path: "M7.5 3 V6.5 M12.5 3 V6.5 M5 6.5 H15 V9 A5 5 0 0 1 5 9 Z M10 14 V17.5" };
+    out property <IconShape> conflict: { path: "M3 7 H13 M10 4 L13 7 L10 10 M17 13 H7 M10 10 L7 13 L10 16" };
+    out property <IconShape> unsupported: { path: "M10 3 A7 7 0 1 0 10 17 A7 7 0 1 0 10 3 Z M5.05 5.05 L14.95 14.95" };
+    out property <IconShape> synced: { path: "M6 15.5 A3.5 3.5 0 0 1 5.4 8.55 A4.75 4.75 0 0 1 14.4 7.6 A3.95 3.95 0 0 1 14.5 15.5 Z M7.75 11.75 L9.5 13.5 L12.5 10.5" };
+    out property <IconShape> syncing: { path: "M4 10 A6 6 0 0 1 14.6 6.15 M15 2.75 L14.6 6.15 L11.25 5.75 M16 10 A6 6 0 0 1 5.4 13.85 M5 17.25 L5.4 13.85 L8.75 14.25" };
+    out property <IconShape> offline: { path: "M6 15.5 A3.5 3.5 0 0 1 5.4 8.55 A4.75 4.75 0 0 1 14.4 7.6 A3.95 3.95 0 0 1 14.5 15.5 Z M3 3 L17 17" };
+    out property <IconShape> saved: { path: "M4.5 3.5 H13 L16.5 7 V15.5 A1 1 0 0 1 15.5 16.5 H4.5 A1 1 0 0 1 3.5 15.5 V4.5 A1 1 0 0 1 4.5 3.5 Z M7 10.5 L9 12.5 L13 8.5" };
+    out property <IconShape> unsaved: { path: "M4.5 3.5 H13 L16.5 7 V15.5 A1 1 0 0 1 15.5 16.5 H4.5 A1 1 0 0 1 3.5 15.5 V4.5 A1 1 0 0 1 4.5 3.5 Z M10 9.5 A1.5 1.5 0 1 0 10 12.5 A1.5 1.5 0 1 0 10 9.5 Z" };
+    out property <IconShape> locked: { path: "M6.5 9 V6.5 A3.5 3.5 0 0 1 13.5 6.5 V9 M5.25 9 H14.75 A1.25 1.25 0 0 1 16 10.25 V15.75 A1.25 1.25 0 0 1 14.75 17 H5.25 A1.25 1.25 0 0 1 4 15.75 V10.25 A1.25 1.25 0 0 1 5.25 9 Z M10 12 V14" };
+    out property <IconShape> signed: { path: "M10 3 A5 5 0 1 0 10 13 A5 5 0 1 0 10 3 Z M7 12 L6 17 L10 15 L14 17 L13 12 M7.75 8 L9.25 9.5 L12.25 6.5" };
+    /// Every icon of the group, in gallery order.
+    out property <[IconInfo]> all: [
+        { name: "enabled", icon: enabled },
+        { name: "disabled", icon: disabled },
+        { name: "loading", icon: loading },
+        { name: "loading-still", icon: loading-still },
+        { name: "error", icon: error },
+        { name: "warning", icon: warning },
+        { name: "needs-permission", icon: needs-permission },
+        { name: "reconnect", icon: reconnect },
+        { name: "conflict", icon: conflict },
+        { name: "unsupported", icon: unsupported },
+        { name: "synced", icon: synced },
+        { name: "syncing", icon: syncing },
+        { name: "offline", icon: offline },
+        { name: "saved", icon: saved },
+        { name: "unsaved", icon: unsaved },
+        { name: "locked", icon: locked },
+        { name: "signed", icon: signed },
+    ];
+}

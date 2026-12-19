@@ -12,6 +12,7 @@
 import { Tokens } from "tokens.slint";
 import { KitText } from "strings.slint";
 import { IconPaths, Glyph } from "icons.slint";
+import { Tooltip, TooltipState } from "tooltip.slint";
 
 /// One existing app command, as listed by the command field.
 export struct PaletteItem {
@@ -88,13 +89,25 @@ component Button inherits Rectangle {
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " { root.trigger(); return accept; }
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
             return reject;
         }
     }
     @children
     area := TouchArea {
         enabled: root.enabled;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { tip.hide(); }
+        }
         clicked => { root.trigger(); }
+    }
+    // The label is the tooltip, as on every icon control of the kit.
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        hovered: area.has-hover;
+        focused: focus.has-focus;
     }
     if focus.has-focus: Rectangle {
         border-radius: root.border-radius;
@@ -708,7 +721,11 @@ export component ChromeKeys inherits FocusScope {
         return reject;
     }
     capture-key-pressed(e) => { return root.handle(e); }
-    key-pressed(e) => { return root.handle(e); }
+    key-pressed(e) => {
+        // Esc that no control took hides a tooltip shown by hover.
+        if e.text == Key.Escape && TooltipState.hide() { return accept; }
+        return root.handle(e);
+    }
     @children
 }
 

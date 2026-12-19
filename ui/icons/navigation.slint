@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MPL-2.0
+// Pages, steps and tree rows. Previous and next follow the reading direction.
+// Drawn on a 20×20 grid for the 16px and 20px sizes, with a 1.5px round
+// stroke. To add an icon: add its property, then its row in `all`.
+// A directional icon also gets `mirrored` (x → 20 − x, arc sweeps flipped);
+// `cargo test` checks it and prints the right value.
+import { IconShape, IconInfo } from "../icon-types.slint";
+
+export global NavIcons {
+    out property <IconShape> first-page: { path: "M14 5 L9 10 L14 15 M6 5 V15", mirrored: "M6 5 L11 10 L6 15 M14 5 V15" };
+    out property <IconShape> previous: { path: "M12.5 5 L7.5 10 L12.5 15", mirrored: "M7.5 5 L12.5 10 L7.5 15" };
+    out property <IconShape> next: { path: "M7.5 5 L12.5 10 L7.5 15", mirrored: "M12.5 5 L7.5 10 L12.5 15" };
+    out property <IconShape> last-page: { path: "M6 5 L11 10 L6 15 M14 5 V15", mirrored: "M14 5 L9 10 L14 15 M6 5 V15" };
+    out property <IconShape> expand: { path: "M5 7.5 L10 12.5 L15 7.5" };
+    out property <IconShape> collapse: { path: "M5 12.5 L10 7.5 L15 12.5" };
+    /// Every icon of the group, in gallery order.
+    out property <[IconInfo]> all: [
+        { name: "first-page", icon: first-page },
+        { name: "previous", icon: previous },
+        { name: "next", icon: next },
+        { name: "last-page", icon: last-page },
+        { name: "expand", icon: expand },
+        { name: "collapse", icon: collapse },
+    ];
+}

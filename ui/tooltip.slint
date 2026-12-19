@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MPL-2.0
+// Tooltips: one bubble per window, drawn by `TooltipLayer`, asked for by any
+// number of `Tooltip` sources (every `IconButton`, `StateIcon` and
+// `IconLabelButton` has one).
+//
+// A source asks on hover (the bubble appears after `TooltipState.delay`) and
+// on keyboard focus (at once). Leaving, blurring or Esc hides it. Only the
+// source that showed the bubble can hide it, so moving from one control to the
+// next never leaves two bubbles or hides the wrong one.
+import { Tokens } from "tokens.slint";
+
+export global TooltipState {
+    /// How long the pointer rests on a control before its tooltip appears.
+    in-out property <duration> delay: 600ms;
+
+    /// The bubble is on screen.
+    out property <bool> visible;
+    /// The text of the bubble that is shown or about to be.
+    out property <string> text;
+    /// The asking control's rectangle, in window coordinates.
+    out property <length> anchor-x;
+    out property <length> anchor-y;
+    out property <length> anchor-width;
+    out property <length> anchor-height;
+    /// The source that owns the bubble (0: none).
+    out property <int> owner;
+    /// The hover delay is running for `owner`.
+    out property <bool> waiting;
+
+    property <int> last-id;
+
+    /// A new source id; each `Tooltip` takes one when it is created.
+    public function claim() -> int {
+        last-id += 1;
+        return last-id;
+    }
+
+    /// Show `text` for source `id`, next to the given rectangle: at once
+    /// (keyboard focus, or a bubble is already up) or after the delay (hover).
+    public function request(id: int, tip: string, x: length, y: length, w: length, h: length, immediate: bool) {
+        // Moving from one control to the next while a bubble is up: no delay.
+        let now = immediate || (visible && owner != id);
+        text = tip;
+        anchor-x = x;
+        anchor-y = y;
+        anchor-width = w;
+        anchor-height = h;
+        owner = id;
+        visible = now;
+        waiting = !now;
+    }
+
+    /// Hide the bubble if source `id` owns it.
+    public function release(id: int) {
+        if owner == id {
+            hide();
+        }
+    }
+
+    /// Hide whatever bubble is shown or pending (Esc, a click, a scroll).
+    /// Returns whether there was one.
+    public function hide() -> bool {
+        if visible || waiting {
+            visible = false;
+            waiting = false;
+            owner = 0;
+            return true;
+        }
+        owner = 0;
+        return false;
+    }
+
+    /// The hover delay ran out (called by the layer's timer).
+    public function delay-elapsed() {
+        if waiting {
+            waiting = false;
+            visible = true;
+        }
+    }
+}
+
+/// Put inside a control, filling it (the bubble lines up with this
+/// element's rectangle), to give it a tooltip. The control reports its
+/// pointer hover and keyboard focus; the bubble itself is drawn by the
+/// window's `TooltipLayer`.
+///
+///     area := TouchArea { }
+///     fs := FocusScope { }
+///     Tooltip {
+///         width: 100%; height: 100%;
+///         text: "Delete (Del)";
+///         hovered: area.has-hover;
+///         focused: fs.has-focus;
+///     }
+export component Tooltip {
+    /// The full tooltip text, shortcut included, e.g. "Delete (Del)". Use the
+    /// same text as the control's accessible name.
+    in property <string> text;
+    in property <bool> hovered;
+    in property <bool> focused;
+    /// The bubble is showing for this control now.
+    out property <bool> showing: TooltipState.visible && TooltipState.owner == self.id;
+
+    property <int> id;
+    init => { self.id = TooltipState.claim(); }
+
+    /// Hide this control's bubble (e.g. when it is pressed). It comes back on
+    /// the next hover or focus.
+    public function hide() {
+        TooltipState.release(self.id);
+    }
+
+    /// Esc: hide this control's bubble. Returns whether one was shown.
+    public function dismiss() -> bool {
+        if TooltipState.owner == self.id {
+            return TooltipState.hide();
+        }
+        return false;
+    }
+
+    function update(immediate: bool) {
+        if (root.hovered || root.focused) && root.text != "" {
+            TooltipState.request(
+                self.id, root.text,
+                root.absolute-position.x, root.absolute-position.y, root.width, root.height,
+                immediate || root.focused);
+        } else {
+            TooltipState.release(self.id);
+        }
+    }
+
+    changed hovered => { self.update(false); }
+    changed focused => { self.update(root.focused); }
+    changed text => {
+        if TooltipState.owner == self.id { self.update(TooltipState.visible); }
+    }
+    accessible-role: none;
+}
+
+/// The window's one tooltip bubble. Put it last in the window, after the
+/// content (and after `ResizeFrame`), filling the window
+/// (`TooltipLayer { width: 100%; height: 100%; }`). It never takes a
+/// pointer event.
+///
+/// The bubble sits below the control, or above it when there is no room
+/// below. It lines up with the control's start edge (left in English, right
+/// in Arabic), or with its end edge when the start would run past the window,
+/// and is always kept inside the window. Long text wraps at `wrap-width`.
+export component TooltipLayer {
+    /// Gap between the control and the bubble.
+    in property <length> gap: 6px;
+    /// The bubble keeps at least this far from the window edges.
+    in property <length> margin: 6px;
+    /// Text wider than this wraps onto more lines.
+    in property <length> wrap-width: 280px;
+
+    /// Where the bubble is, for tests and for apps that need to avoid it.
+    out property <bool> shown: TooltipState.visible;
+    out property <bool> below: fits-below || !fits-above;
+    out property <bool> at-start: fits-start || !fits-end;
+    out property <length> bubble-x: max(root.margin, min(root.at-start ? start-x : end-x, root.width - root.margin - bubble-width));
+    out property <length> bubble-y: root.below
+        ? max(root.margin, min(TooltipState.anchor-y + TooltipState.anchor-height + root.gap, root.height - root.margin - bubble-height))
+        : max(root.margin, TooltipState.anchor-y - root.gap - bubble-height);
+    out property <length> bubble-width: text-width + 2 * pad-x;
+    out property <length> bubble-height: label.preferred-height + 2 * pad-y;
+    out property <string> bubble-text: TooltipState.text;
+
+    property <length> pad-x: 8px;
+    property <length> pad-y: 5px;
+    property <length> text-width: min(measure.preferred-width + 1px, root.wrap-width - 2 * pad-x);
+    property <bool> fits-below: TooltipState.anchor-y + TooltipState.anchor-height + root.gap + bubble-height <= root.height - root.margin;
+    property <bool> fits-above: TooltipState.anchor-y - root.gap - bubble-height >= root.margin;
+    // Start and end edges in the reading direction.
+    property <length> start-x: Tokens.rtl ? TooltipState.anchor-x + TooltipState.anchor-width - bubble-width : TooltipState.anchor-x;
+    property <length> end-x: Tokens.rtl ? TooltipState.anchor-x : TooltipState.anchor-x + TooltipState.anchor-width - bubble-width;
+    property <bool> fits-start: start-x >= root.margin && start-x + bubble-width <= root.width - root.margin;
+    property <bool> fits-end: end-x >= root.margin && end-x + bubble-width <= root.width - root.margin;
+
+    Timer {
+        interval: TooltipState.delay;
+        running: TooltipState.waiting;
+        triggered => { TooltipState.delay-elapsed(); }
+    }
+
+    // One line, unwrapped, to measure the natural width.
+    measure := Text {
+        visible: false;
+        text: TooltipState.text;
+        font-size: 12px;
+        font-family: Tokens.font;
+        accessible-role: none;
+        accessible-label: "";
+    }
+
+    if TooltipState.visible: Rectangle {
+        x: root.bubble-x;
+        y: root.bubble-y;
+        width: root.bubble-width;
+        height: root.bubble-height;
+        border-radius: Tokens.radius;
+        background: Tokens.popover;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #0000003d;
+    }
+    // Outside the `if`, so its height can be measured before it shows.
+    label := Text {
+        visible: TooltipState.visible;
+        x: root.bubble-x + root.pad-x;
+        y: root.bubble-y + root.pad-y;
+        width: root.text-width;
+        height: self.preferred-height;
+        text: TooltipState.text;
+        font-size: 12px;
+        font-family: Tokens.font;
+        color: Tokens.ink-secondary;
+        wrap: word-wrap;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        // The control itself carries the same text as its accessible name.
+        accessible-role: none;
+        accessible-label: "";
+    }
+}

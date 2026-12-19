@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MPL-2.0
+// The shape of one vector icon, shared by the icon groups and the controls.
+
+/// One line icon on the kit's 20×20 grid. `mirrored` is the same drawing
+/// flipped left to right, given only for directional icons (arrows that
+/// point along the reading direction, list and alignment icons). Controls
+/// draw it instead of `path` when they are `directional` and the chrome is
+/// right to left; leave it empty for icons that never mirror.
+export struct IconShape { path: string, mirrored: string }
+
+/// A named icon, for galleries and pickers.
+export struct IconInfo { name: string, icon: IconShape }

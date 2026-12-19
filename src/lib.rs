@@ -11,10 +11,12 @@
 //! - [`suite`]: the seven apps, where to find them and how to launch them.
 //! - [`commands`]: the command field's filter.
 //! - [`snap`]: Windows 11 Snap Layouts on the custom maximize button.
+//! - [`motion`]: the system's reduce-motion setting, for the spinners.
 //!
 //! Desktop UI crates only: nothing here is meant for an app's wasm32 crates.
 
 pub mod commands;
+pub mod motion;
 pub mod snap;
 pub mod suite;
 pub mod window;

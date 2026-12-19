@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: MPL-2.0
+// Icon controls with tooltips, for toolbars, ribbons, side rails, status
+// bars, dialogs and list rows in every suite app:
+//
+// - `Icon`: one vector icon from an icon group, mirrored in Arabic only
+//   when it is directional.
+// - `IconButton`: an icon-only button. Its tooltip ("Delete (Del)") is also
+//   its accessible name.
+// - `IconLabelButton`: an icon and a label, for primary actions that keep
+//   their label ("New", "Present"), with an optional tooltip.
+// - `StateIcon`: a small coloured icon with a tooltip for a state (saved,
+//   offline, error, …).
+//
+// Every control here has a `Tooltip`; the window needs one `TooltipLayer`.
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { IconShape } from "icon-types.slint";
+import { StateIcons } from "icons/state.slint";
+import { Tooltip, TooltipState } from "tooltip.slint";
+
+/// One icon of the kit's 20×20 grid, drawn with a 1.5px round stroke.
+export component Icon inherits Path {
+    in property <IconShape> icon;
+    /// Mirror in right-to-left mode (only icons that point along the reading
+    /// direction: previous/next, reply, send, list and alignment icons).
+    in property <bool> directional;
+    in property <color> color: Tokens.ink-body;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    commands: root.directional && Tokens.rtl && root.icon.mirrored != "" ? root.icon.mirrored : root.icon.path;
+    stroke: root.color;
+    stroke-width: 1.5px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: transparent;
+    accessible-role: none;
+}
+
+/// The ring drawn around a control that has keyboard focus. It has no pointer
+/// handling, so it never takes a click from the control below it.
+component FocusRing inherits Rectangle {
+    border-width: 2px;
+    border-color: Tokens.focus;
+    background: transparent;
+}
+
+/// An icon-only button with a tooltip.
+///
+///     IconButton {
+///         icon: EditIcons.delete;
+///         text: "Delete";
+///         shortcut: "Del";          // the tooltip reads "Delete (Del)"
+///         destructive: true;
+///         clicked => { ... }
+///     }
+export component IconButton inherits Rectangle {
+    in property <IconShape> icon;
+    /// What the button does, e.g. "Delete". Without the shortcut.
+    in property <string> text;
+    /// Shortcut text such as "Del" or "Ctrl+B"; empty when there is none.
+    in property <string> shortcut;
+    in property <bool> enabled: true;
+    /// A toggle (bold, pin, show pane): each press flips `checked`.
+    in property <bool> checkable;
+    in-out property <bool> checked;
+    /// Deletes or discards something: drawn in the error colour.
+    in property <bool> destructive;
+    /// The main action of its group: filled with the app accent.
+    in property <bool> primary;
+    /// Mirror the icon in right-to-left mode.
+    in property <bool> directional;
+    /// 28px (toolbars, rows) or 32px (ribbons, title areas).
+    in property <length> size: 28px;
+
+    /// The tooltip and the accessible name: "Delete (Del)".
+    out property <string> tooltip: root.shortcut == "" ? root.text : root.text + " (" + root.shortcut + ")";
+    out property <bool> has-focus: focus.has-focus;
+    out property <bool> hovered: area.has-hover;
+    out property <bool> tooltip-showing: tip.showing;
+    /// The path drawn now: `icon.mirrored` when directional in Arabic.
+    out property <string> drawn: root.directional && Tokens.rtl && root.icon.mirrored != "" ? root.icon.mirrored : root.icon.path;
+
+    callback clicked();
+
+    public function focus-button() { focus.focus(); }
+
+    function activate() {
+        if root.enabled {
+            if root.checkable { root.checked = !root.checked; }
+            root.clicked();
+        }
+    }
+
+    property <bool> hot: area.has-hover && root.enabled;
+    property <bool> down: area.pressed && root.enabled;
+
+    width: root.size;
+    height: root.size;
+    border-radius: Tokens.radius;
+    background: root.primary ? (root.down ? Tokens.accent-hover.darker(0.1) : root.hot ? Tokens.accent-hover : Tokens.accent)
+        : root.checked ? (root.hot ? Tokens.accent-soft.with-alpha(0.28) : Tokens.accent-soft)
+        : root.destructive && root.hot ? Tokens.err-bg
+        : root.down ? Tokens.control
+        : root.hot ? Tokens.surface
+        : transparent;
+    border-width: root.checked && !root.primary ? 1px : 0px;
+    border-color: Tokens.accent.with-alpha(0.45);
+    opacity: root.enabled ? 1 : 0.4;
+
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.activate(); }
+
+    // The focus scope lies under the TouchArea: a focus element on top would
+    // take every click (the lesson of the first title bars).
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.activate();
+                return accept;
+            }
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
+            return reject;
+        }
+    }
+    Icon {
+        icon: { path: root.drawn };
+        width: root.size >= 32px ? 20px : 16px;
+        height: self.width;
+        color: root.primary ? #ffffff
+            : root.destructive ? Tokens.err-ink
+            : root.checked ? Tokens.accent-ink
+            : root.hot ? Tokens.ink
+            : Tokens.ink-body;
+    }
+    // Always enabled, so a disabled button still explains itself on hover.
+    area := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { tip.hide(); }
+        }
+        clicked => { root.activate(); }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.tooltip;
+        hovered: area.has-hover;
+        focused: focus.has-focus;
+    }
+    if focus.has-focus: FocusRing { border-radius: root.border-radius; }
+}
+
+/// A button with an icon and a label, for primary actions that keep their
+/// label. The tooltip is optional: give `tooltip` for a longer explanation;
+/// a `shortcut` alone gives "New (Ctrl+N)".
+export component IconLabelButton inherits Rectangle {
+    in property <IconShape> icon;
+    in property <string> label;
+    in property <string> tooltip;
+    in property <string> shortcut;
+    in property <bool> enabled: true;
+    /// Filled with the app accent.
+    in property <bool> primary;
+    in property <bool> destructive;
+    in property <bool> directional;
+    /// 28px or 32px tall.
+    in property <length> size: 28px;
+
+    out property <string> tooltip-text: root.tooltip != "" ? (root.shortcut == "" ? root.tooltip : root.tooltip + " (" + root.shortcut + ")")
+        : root.shortcut != "" ? root.label + " (" + root.shortcut + ")" : "";
+    out property <bool> has-focus: focus.has-focus;
+    out property <bool> tooltip-showing: tip.showing;
+
+    callback clicked();
+
+    public function focus-button() { focus.focus(); }
+
+    function activate() {
+        if root.enabled { root.clicked(); }
+    }
+
+    property <bool> hot: area.has-hover && root.enabled;
+    property <bool> down: area.pressed && root.enabled;
+    property <length> pad: root.size >= 32px ? 12px : 10px;
+    property <length> icon-size: root.size >= 32px ? 18px : 16px;
+    property <color> ink: root.primary ? #ffffff : root.destructive ? Tokens.err-ink : Tokens.ink;
+
+    height: root.size;
+    width: 2 * root.pad + root.icon-size + 6px + text.preferred-width;
+    border-radius: Tokens.radius;
+    background: root.primary ? (root.down ? Tokens.accent-hover.darker(0.1) : root.hot ? Tokens.accent-hover : Tokens.accent)
+        : root.destructive && root.hot ? Tokens.err-bg
+        : root.down ? Tokens.control
+        : root.hot ? Tokens.control
+        : Tokens.surface;
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.hot ? Tokens.border-strong : Tokens.border-control;
+    opacity: root.enabled ? 1 : 0.4;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.tooltip-text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.activate(); }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.activate();
+                return accept;
+            }
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
+            return reject;
+        }
+    }
+    Icon {
+        icon: root.icon;
+        directional: root.directional;
+        width: root.icon-size;
+        height: root.icon-size;
+        x: Tokens.rtl ? parent.width - root.pad - self.width : root.pad;
+        color: root.ink;
+    }
+    text := Text {
+        text: root.label;
+        x: Tokens.rtl ? root.pad : root.pad + root.icon-size + 6px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        font-size: root.size >= 32px ? 13px : 12.5px;
+        font-weight: 500;
+        color: root.ink;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { tip.hide(); }
+        }
+        clicked => { root.activate(); }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.tooltip-text;
+        hovered: area.has-hover;
+        focused: focus.has-focus;
+    }
+    if focus.has-focus: FocusRing { border-radius: root.border-radius; }
+}
+
+/// The states `StateIcon` knows. `custom` draws `StateIcon.icon` in
+/// `StateIcon.color`.
+export enum StateKind {
+    enabled, disabled, loading, error, warning, needs-permission, reconnect, conflict,
+    unsupported, synced, syncing, offline, saved, unsaved, locked, signed, custom,
+}
+
+/// A small coloured icon with a tooltip that shows a state.
+///
+///     StateIcon { state: StateKind.offline; }                      // "Offline"
+///     StateIcon { state: StateKind.error; text: "Could not sign in"; }
+///     StateIcon { state: StateKind.custom; icon: AppIcons.info; color: Tokens.accent-ink; text: "Beta"; }
+export component StateIcon {
+    in property <StateKind> state;
+    /// The tooltip and accessible name; empty: the state's own name.
+    in property <string> text;
+    /// For `custom`, or to replace a state's icon.
+    in property <IconShape> icon;
+    /// For `custom`, or to replace a state's colour; transparent: the state's.
+    in property <color> color: transparent;
+    /// The icon size, 16px or 20px.
+    in property <length> size: 16px;
+    /// Let Tab reach it, so keyboard users see its tooltip too.
+    in property <bool> focusable;
+    /// A click on the icon (it takes the pointer to show its tooltip).
+    callback clicked();
+
+    out property <string> tooltip: root.text != "" ? root.text : root.default-text;
+    out property <bool> tooltip-showing: tip.showing;
+    out property <bool> spinning: root.state == StateKind.loading && !Tokens.reduced-motion;
+
+    property <string> default-text:
+        root.state == StateKind.enabled ? KitText.state-enabled
+        : root.state == StateKind.disabled ? KitText.state-disabled
+        : root.state == StateKind.loading ? KitText.state-loading
+        : root.state == StateKind.error ? KitText.state-error
+        : root.state == StateKind.warning ? KitText.state-warning
+        : root.state == StateKind.needs-permission ? KitText.state-needs-permission
+        : root.state == StateKind.reconnect ? KitText.state-reconnect
+        : root.state == StateKind.conflict ? KitText.state-conflict
+        : root.state == StateKind.unsupported ? KitText.state-unsupported
+        : root.state == StateKind.synced ? KitText.state-synced
+        : root.state == StateKind.syncing ? KitText.state-syncing
+        : root.state == StateKind.offline ? KitText.state-offline
+        : root.state == StateKind.saved ? KitText.state-saved
+        : root.state == StateKind.unsaved ? KitText.state-unsaved
+        : root.state == StateKind.locked ? KitText.state-locked
+        : root.state == StateKind.signed ? KitText.state-signed
+        : "";
+    property <IconShape> state-icon:
+        root.state == StateKind.enabled ? StateIcons.enabled
+        : root.state == StateKind.disabled ? StateIcons.disabled
+        : root.state == StateKind.loading ? (Tokens.reduced-motion ? StateIcons.loading-still : StateIcons.loading)
+        : root.state == StateKind.error ? StateIcons.error
+        : root.state == StateKind.warning ? StateIcons.warning
+        : root.state == StateKind.needs-permission ? StateIcons.needs-permission
+        : root.state == StateKind.reconnect ? StateIcons.reconnect
+        : root.state == StateKind.conflict ? StateIcons.conflict
+        : root.state == StateKind.unsupported ? StateIcons.unsupported
+        : root.state == StateKind.synced ? StateIcons.synced
+        : root.state == StateKind.syncing ? StateIcons.syncing
+        : root.state == StateKind.offline ? StateIcons.offline
+        : root.state == StateKind.saved ? StateIcons.saved
+        : root.state == StateKind.unsaved ? StateIcons.unsaved
+        : root.state == StateKind.locked ? StateIcons.locked
+        : root.state == StateKind.signed ? StateIcons.signed
+        : { path: "" };
+    property <color> state-color:
+        root.state == StateKind.enabled || root.state == StateKind.synced || root.state == StateKind.saved
+            || root.state == StateKind.signed ? Tokens.valid-ink
+        : root.state == StateKind.error ? Tokens.err-ink
+        : root.state == StateKind.warning || root.state == StateKind.needs-permission
+            || root.state == StateKind.reconnect || root.state == StateKind.conflict
+            || root.state == StateKind.unsaved ? Tokens.warn-ink
+        : root.state == StateKind.loading || root.state == StateKind.syncing ? Tokens.info-ink
+        : root.state == StateKind.locked ? Tokens.ink-body
+        : Tokens.ink-muted;
+    // The spinner's arc, redrawn each frame from the animation clock: the
+    // software renderer cannot rotate a path, so the arc is computed instead.
+    property <angle> turn: root.spinning ? mod(animation-tick() / 1ms, 900) / 900 * 360deg : 0deg;
+    out property <string> arc: "M" + (10 + 7 * cos(root.turn)) + " " + (10 + 7 * sin(root.turn))
+        + " A7 7 0 1 1 " + (10 + 7 * cos(root.turn + 270deg)) + " " + (10 + 7 * sin(root.turn + 270deg));
+
+    width: root.size;
+    height: root.size;
+    accessible-role: image;
+    accessible-label: root.tooltip;
+
+    focus := FocusScope {
+        enabled: root.focusable;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
+            return reject;
+        }
+    }
+    Icon {
+        width: root.size;
+        height: root.size;
+        icon: root.spinning ? { path: root.arc } : root.icon.path != "" ? root.icon : root.state-icon;
+        color: root.color != transparent ? root.color : root.state-color;
+    }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.tooltip;
+        hovered: area.has-hover;
+        focused: focus.has-focus;
+    }
+    if focus.has-focus: FocusRing {
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: 4px;
+    }
+}

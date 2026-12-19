@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "i-slint-backend-testing",
  "slint",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",

@@ -4,7 +4,8 @@
 //!
 //! Writes Arabic and English, dark and light, plus the open command palette,
 //! the open suite switcher, tooltips near each window edge, and the title
-//! bar's icon buttons and saved state with their tooltips, as PNG files.
+//! bar's icon buttons and saved state with their tooltips, and the title bar
+//! with Arabic, English and mixed file names, as PNG files.
 use i_slint_backend_testing::ElementHandle;
 use maktab_kit_gallery::{Gallery, KitText, Tokens, TooltipState, wire};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -21,13 +22,22 @@ impl Platform for Headless {
     }
 }
 
-fn save(window: &MinimalSoftwareWindow, width: u32, height: u32, path: &Path) {
+fn render(window: &MinimalSoftwareWindow, width: u32, height: u32) -> Vec<Rgb8Pixel> {
     slint::platform::update_timers_and_animations();
     let mut pixels = vec![Rgb8Pixel::default(); (width * height) as usize];
     window.request_redraw();
     window.draw_if_needed(|renderer| {
         renderer.render(&mut pixels, width as usize);
     });
+    pixels
+}
+
+fn save(window: &MinimalSoftwareWindow, width: u32, height: u32, path: &Path) {
+    let pixels = render(window, width, height);
+    write_png(&pixels, width, height, path);
+}
+
+fn write_png(pixels: &[Rgb8Pixel], width: u32, height: u32, path: &Path) {
     let file = std::fs::File::create(path).expect("create screenshot");
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgb);
@@ -232,4 +242,33 @@ fn main() {
     save(&window, 1000, 640, &folder.join("arabic-dark-1000.png"));
     tokens.set_rtl(false);
     save(&window, 1000, 640, &folder.join("english-dark-1000.png"));
+
+    // File names in the title bar: each one reads as typed, extension last.
+    window.set_size(slint::PhysicalSize::new(width, height));
+    let names = [
+        "تقرير_المبيعات_الربع_الثالث.docx",
+        "Q3_sales_report.docx",
+        "تقرير Q3 النهائي.pdf",
+        "Budget ميزانية 2025.xlsx",
+        "عقد_الإيجار",
+    ];
+    let bar = tokens.get_titlebar_height() as u32;
+    for (lang, rtl) in [("arabic", true), ("english", false)] {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            tokens.set_rtl(rtl);
+            tokens.set_dark(dark);
+            let mut strips = Vec::new();
+            for name in names {
+                ui.set_document(name.into());
+                let pixels = render(&window, width, height);
+                strips.extend_from_slice(&pixels[..(width * bar) as usize]);
+            }
+            write_png(
+                &strips,
+                width,
+                bar * names.len() as u32,
+                &folder.join(format!("filenames-{lang}-{theme}.png")),
+            );
+        }
+    }
 }

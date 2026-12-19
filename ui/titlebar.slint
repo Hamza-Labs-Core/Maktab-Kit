@@ -2,10 +2,10 @@
 // The Maktab title bar: a 40px frameless caption shared by every suite app.
 //
 // Start: the app icon that opens the suite switcher, an optional quick save,
-// the document title (bidi-isolated, optionally renamed in place) and the
-// saved state. Center: the command field (click or Ctrl+K). End: the theme
-// button, an optional language button, then minimize, maximize/restore and
-// close. Save, theme, language and the saved state are icons whose tooltip
+// the document title (isolated left to right, optionally renamed in place)
+// and the saved state. Center: the command field (click or Ctrl+K). End: the
+// theme button, an optional language button, then minimize, maximize/restore
+// and close. Save, theme, language and the saved state are icons whose tooltip
 // (with the shortcut) is also their accessible name.
 // Zones use logical start/end, so they mirror in right-to-left mode.
 //
@@ -281,12 +281,16 @@ export component TitleBar inherits Rectangle {
             accessible-role: text;
             accessible-label: KitText.document-title + ": " + root.document;
             accessible-action-default => { if root.can-rename { root.start-rename(); } }
-            // Isolate the name so its own direction cannot reorder the bar.
+            // A file name reads as it was typed, left to right, so the
+            // extension always comes last: "تقرير.docx", never "docx.تقرير".
+            // The left-to-right isolate (LRI … PDI) also keeps the name from
+            // reordering the bar; Arabic words inside it still read right to
+            // left.
             title-text := Text {
                 visible: !root.editing;
                 x: 6px;
                 width: parent.width - 12px;
-                text: "\u{2068}" + root.document + "\u{2069}";
+                text: "\u{2066}" + root.document + "\u{2069}";
                 color: Tokens.ink;
                 font-size: 12px;
                 font-weight: 500;

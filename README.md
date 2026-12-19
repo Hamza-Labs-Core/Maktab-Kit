@@ -32,7 +32,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.3.0" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.3.1" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -281,7 +281,7 @@ file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 ## Upgrading to 0.3
 
 No API change: every `TitleBar` property and callback of 0.2 is still there, so an app moves
-to 0.3 by changing the tag to `v0.3.0`.
+to 0.3 by changing the tag to `v0.3.1` (or `v0.3.0`).
 
 - The quick save, theme and language controls are now icon buttons, and the saved state an
   icon. Their accessible names are unchanged (`KitText.save-hint`, `theme-hint`,
@@ -292,6 +292,12 @@ to 0.3 by changing the tag to `v0.3.0`.
 - 36 icons Wathaeq drew for itself are now in the shared groups (see the table above).
   Wathaeq's `numbering` (page numbers) is `InsertIcons.page-numbers`, as `FormatIcons.numbering`
   is the numbered list; its `arrow-up` and `arrow-down` are `EditIcons.move-up` and `move-down`.
+
+### 0.3.1
+
+The document title reads as it was typed, left to right, so the extension always comes last:
+`تقرير_المبيعات.docx` used to show as `docx.تقرير_المبيعات` in Arabic. Arabic words inside the
+name still read right to left. Nothing changes for the app: keep passing the plain name.
 
 ## Gallery and checks
 
@@ -315,11 +321,13 @@ time, every button's accessible name against its tooltip, clicks, toggles, disab
 edge flipping in all four corners in both directions, wrapping, state icons, the spinner and
 reduced motion, and mirroring. `tests/icons.rs` checks the icon files.
 `titlebar.rs` also checks that save, theme, language and the saved state are icons whose
-tooltip is their accessible name.
+tooltip is their accessible name. `filename.rs` renders the title bar with Arabic, English and
+mixed file names in both languages and checks from the pixels that each name is drawn first and
+its extension last.
 
 The screenshots include each tooltip near each window edge, in Arabic and English, dark and
-light, the title bar's save, theme, language and saved-state tooltips, and the gallery at
-twice the pixels.
+light, the title bar's save, theme, language and saved-state tooltips, the title bar with
+Arabic, English and mixed file names (`filenames-*.png`), and the gallery at twice the pixels.
 
 ## Licence
 

@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: MPL-2.0
+# The suite's release, shared by every Maktab app. An app calls it from its
+# own .github/workflows/release.yml (see docs/RELEASING.md):
+#
+#   - builds the app on Windows, macOS and Linux;
+#   - Windows: signs <App>.exe and the uninstaller with the Certum
+#     certificate, packs them into <App>Setup-<version>-windows-x64.exe (the
+#     kit's per-user setup program), signs the setup, then installs,
+#     updates and uninstalls it on the runner and checks every signature;
+#   - macOS and Linux: <App>-<version>-<platform>.tar.gz, unsigned;
+#   - writes SHA256SUMS.txt over the signed files;
+#   - with publish: true on a v* tag, publishes the GitHub release with the
+#     notes in packaging/notes/v<version>.md. Otherwise (a dry run) it keeps
+#     everything as workflow artifacts and releases nothing.
+#
+# Signing runs only for v* tag pushes and manual runs (workflow_dispatch),
+# never for pull requests. If the login, signing or a signature check fails,
+# the run fails: nothing unsigned is ever published for Windows.
+name: Release
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: English name; also the install folder, <App>.exe and the file names (letters and digits, e.g. Wathaeq)
+        type: string
+        required: true
+      app-name-ar:
+        description: Arabic name (e.g. وثائق)
+        type: string
+        required: true
+      package:
+        description: The Cargo package that builds the app (cargo build -p)
+        type: string
+        required: true
+      binary:
+        description: Its binary target, if not named like the package
+        type: string
+        default: ''
+      icon:
+        description: The app's .ico, relative to the repository root
+        type: string
+        required: true
+      logo:
+        description: The app's logo (.png or .svg) for the setup window
+        type: string
+        required: true
+      accent:
+        description: The app's accent colour, #rrggbb (Accents.<app> in the kit)
+        type: string
+        required: true
+      homepage:
+        description: Web page for Installed apps and the signature; defaults to the repository
+        type: string
+        default: ''
+      extra-files:
+        description: Files shipped beside the app, one per line
+        type: string
+        default: LICENSE
+      linux-packages:
+        description: apt packages the Linux build needs
+        type: string
+        default: libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
+      publish:
+        description: Publish the GitHub release (v* tags only); false is a dry run that keeps artifacts
+        type: boolean
+        default: false
+      kit-ref:
+        description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
+        type: string
+        default: v0.4.0
+    secrets:
+      CERTUM_USERNAME:
+        required: false
+      CERTUM_TOTP_SECRET:
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+env:
+  APP: ${{ inputs.app-name }}
+  APP_AR: ${{ inputs.app-name-ar }}
+  PACKAGE: ${{ inputs.package }}
+  BINARY: ${{ inputs.binary || inputs.package }}
+  HOMEPAGE: ${{ inputs.homepage || format('https://github.com/{0}', github.repository) }}
+jobs:
+  check:
+    name: Check the version, tag and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Release only from a v* tag push or a manual run
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) ;;
+            push) [[ "$REF" == refs/tags/v* ]] || { echo "::error::Releases run for v* tags, not $REF"; exit 1; } ;;
+            *) echo "::error::The release workflow signs files, so it runs only for v* tag pushes and manual runs, not $EVENT"; exit 1 ;;
+          esac
+          if [[ "$PUBLISH" == true && "$REF" != refs/tags/v* ]]; then
+            echo "::error::publish: true needs a v* tag (this run is for $REF)"; exit 1
+          fi
+          [[ "$APP" =~ ^[A-Za-z0-9]{1,40}$ ]] || { echo "::error::app-name must be letters and digits"; exit 1; }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - id: version
+        name: Read the version from Cargo
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg p "$PACKAGE" '.packages[] | select(.name == $p) | .version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::No x.y.z version for package $PACKAGE (got '$version')"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $APP $version from ${GITHUB_REF}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the tag, its branch and the release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "$GITHUB_REF_NAME" = "v$VERSION" || { echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION"; exit 1; }
+            git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || { echo "::error::Tag $GITHUB_REF_NAME is not on $DEFAULT_BRANCH"; exit 1; }
+          fi
+          test -s "packaging/notes/v$VERSION.md" || { echo "::error::Write the release notes in packaging/notes/v$VERSION.md"; exit 1; }
+          for f in "${{ inputs.icon }}" "${{ inputs.logo }}"; do test -f "$f" || { echo "::error::$f is missing"; exit 1; }; done
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check out Maktab-Kit ${{ inputs.kit-ref }} (setup program and signing)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Hamza-Labs-Core/Maktab-Kit
+          ref: ${{ inputs.kit-ref }}
+          path: .maktab-kit
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.platform }}
+          workspaces: |
+            . -> target
+            .maktab-kit -> target
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y ${{ inputs.linux-packages }}
+      - name: Build ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
+        run: cargo build --release --locked -p "$PACKAGE" --bin "$BINARY"
+
+      - name: Package the macOS or Linux archive
+        if: runner.os != 'Windows'
+        env:
+          EXTRA: ${{ inputs.extra-files }}
+        run: |
+          name="$APP-$VERSION-$PLATFORM"
+          mkdir -p "dist/$name" dist/out
+          cp "target/release/$BINARY" "dist/$name/"
+          while IFS= read -r f; do [ -n "$f" ] && cp "$f" "dist/$name/"; done <<< "$EXTRA"
+          tar -czf "dist/out/$name.tar.gz" -C dist "$name"
+          tar -tzvf "dist/out/$name.tar.gz"
+
+      - name: Lay out the Windows app folder and build the uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          EXTRA: ${{ inputs.extra-files }}
+          MAKTAB_SETUP_APP: ${{ inputs.app-name }}
+          MAKTAB_SETUP_APP_AR: ${{ inputs.app-name-ar }}
+          MAKTAB_SETUP_ACCENT: ${{ inputs.accent }}
+          MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
+          MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MAKTAB_SETUP_VERSION = $env:VERSION
+          $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
+          $app = New-Item -ItemType Directory -Force dist/app
+          New-Item -ItemType Directory -Force dist/out | Out-Null
+          Copy-Item "target/release/$env:BINARY.exe" (Join-Path $app "$env:APP.exe")
+          Copy-Item $env:MAKTAB_SETUP_ICON (Join-Path $app "$env:APP.ico")
+          $env:EXTRA -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Copy-Item $_.Trim() $app }
+          # Built without a payload, the setup program is the uninstaller.
+          Push-Location .maktab-kit
+          cargo build --release --locked -p maktab-setup
+          if ($LASTEXITCODE) { throw 'Building the uninstaller failed' }
+          Pop-Location
+          Copy-Item .maktab-kit/target/release/maktab-setup.exe (Join-Path $app 'uninstall.exe')
+
+      - name: Sign the app and the uninstaller
+        if: runner.os == 'Windows'
+        uses: ./.maktab-kit/.github/actions/certum-sign
+        with:
+          files: |
+            dist/app/${{ inputs.app-name }}.exe
+            dist/app/uninstall.exe
+          username: ${{ secrets.CERTUM_USERNAME }}
+          totp-secret: ${{ secrets.CERTUM_TOTP_SECRET }}
+          description: ${{ inputs.app-name }}
+          url: ${{ env.HOMEPAGE }}
+
+      - name: Build the setup program around the signed app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MAKTAB_SETUP_APP: ${{ inputs.app-name }}
+          MAKTAB_SETUP_APP_AR: ${{ inputs.app-name-ar }}
+          MAKTAB_SETUP_ACCENT: ${{ inputs.accent }}
+          MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
+          MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MAKTAB_SETUP_VERSION = $env:VERSION
+          $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
+          tar -czf dist/payload.tgz -C dist/app .
+          if ($LASTEXITCODE) { throw 'Packing the app failed' }
+          tar -tzvf dist/payload.tgz
+          $env:MAKTAB_SETUP_PAYLOAD = (Resolve-Path dist/payload.tgz).Path
+          Push-Location .maktab-kit
+          cargo build --release --locked -p maktab-setup
+          if ($LASTEXITCODE) { throw 'Building the setup program failed' }
+          Pop-Location
+          Copy-Item .maktab-kit/target/release/maktab-setup.exe "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+
+      - name: Sign the setup program
+        if: runner.os == 'Windows'
+        uses: ./.maktab-kit/.github/actions/certum-sign
+        with:
+          files: dist/out/${{ inputs.app-name }}Setup-${{ needs.check.outputs.version }}-windows-x64.exe
+          username: ${{ secrets.CERTUM_USERNAME }}
+          totp-secret: ${{ secrets.CERTUM_TOTP_SECRET }}
+          description: ${{ inputs.app-name }} Setup
+          url: ${{ env.HOMEPAGE }}
+          disconnect: 'true'
+      - name: Close SimplySign
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: if (Test-Path .maktab-kit/.github/actions/certum-sign/simplysign.ps1) { ./.maktab-kit/.github/actions/certum-sign/simplysign.ps1 disconnect }
+
+      - name: Install, update and uninstall on this runner; check the installed signatures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe").Path
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\$env:APP"
+          $link = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$env:APP.lnk"
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HamzaLabs.$env:APP"
+          function Install-Quietly {
+            $p = Start-Process $setup -ArgumentList '--quiet' -Wait -PassThru
+            if ($p.ExitCode) { throw "Setup exited with $($p.ExitCode)" }
+          }
+          $rows = @()
+          Install-Quietly
+          foreach ($file in "$env:APP.exe", "$env:APP.ico", 'uninstall.exe') {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $file))) { throw "$file is not in $dir" }
+          }
+          if (-not (Test-Path -LiteralPath $link)) { throw 'No Start menu shortcut' }
+          $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+          if ($target -ne (Join-Path $dir "$env:APP.exe")) { throw "The shortcut points at $target" }
+          $entry = Get-ItemProperty -LiteralPath $key
+          if ($entry.DisplayVersion -ne $env:VERSION) { throw "Installed apps shows version $($entry.DisplayVersion)" }
+          $rows += "| Install | $dir; shortcut; Installed apps: $($entry.DisplayName) $($entry.DisplayVersion) |"
+          # The copies setup put in place carry the signatures: check them there.
+          ./.maktab-kit/.github/actions/certum-sign/simplysign.ps1 verify (Join-Path $dir "$env:APP.exe") (Join-Path $dir 'uninstall.exe') $setup
+          $rows += "| Signatures | installed $env:APP.exe, installed uninstall.exe and the setup: valid, timestamped |"
+          # Running it again is the update path: it replaces the folder in place.
+          Install-Quietly
+          $rows += '| Update | setup over an existing install |'
+          $p = Start-Process (Join-Path $dir 'uninstall.exe') -ArgumentList '--quiet' -Wait -PassThru
+          if ($p.ExitCode) { throw "The uninstaller exited with $($p.ExitCode)" }
+          # The uninstaller hands over to a copy in %TEMP% that waits for it to exit.
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $link) -or (Test-Path -LiteralPath $key)) {
+            if ((Get-Date) -gt $deadline) { throw "Uninstall left: folder $(Test-Path $dir), shortcut $(Test-Path $link), entry $(Test-Path $key)" }
+            Start-Sleep -Seconds 1
+          }
+          $left = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -Force -Filter ".$env:APP-*" -ErrorAction SilentlyContinue)
+          if ($left) { throw "Uninstall left $($left.Name -join ', ')" }
+          Start-Sleep -Seconds 5
+          $copies = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter "$env:APP-uninstall-*.exe" -ErrorAction SilentlyContinue)
+          if ($copies) { Write-Host "::warning::The uninstaller's temporary copy is still there: $($copies.Name -join ', ')" }
+          $rows += '| Uninstall | folder, shortcut and Installed apps entry removed |'
+          @('### Setup on the runner', '', '| Step | Result |', '|---|---|') + $rows + '' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  release:
+    name: ${{ inputs.publish && 'Publish the release' || 'Collect the release files (dry run)' }}
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          pattern: '*-*64'
+          merge-multiple: true
+      - name: Write SHA256SUMS.txt
+        run: |
+          cd dist
+          ls -l
+          test "$(ls | wc -l)" -eq 3 || { echo "::error::Expected the Windows setup and two archives"; exit 1; }
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          { echo '### Release files'; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ needs.check.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Publish the GitHub release
+        if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::Release $GITHUB_REF_NAME already exists; delete it or tag a new version"; exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$APP $VERSION" \
+            --notes-file "packaging/notes/v$VERSION.md" dist/*

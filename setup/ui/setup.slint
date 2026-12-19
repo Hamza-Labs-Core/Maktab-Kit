@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MPL-2.0
+// The suite's setup and uninstall window: one small card in the kit's
+// tokens, in Arabic (right to left) or English. The app's logo and accent
+// come from the generated `@setup-brand/brand.slint` (see build.rs).
+import {
+    Tokens, KitText, AppIcons, EditIcons, StateIcons,
+    TooltipLayer, IconButton, IconLabelButton, Icon,
+} from "@maktab-kit/kit.slint";
+import { Brand } from "@setup-brand/brand.slint";
+
+export { Tokens }
+
+/// What the window is doing.
+export enum Phase { ready, busy, done, failed }
+
+/// A row that runs from the start edge, mirrored in Arabic.
+component Line inherits FlexboxLayout {
+    flex-direction: Tokens.rtl ? row-reverse : row;
+    flex-wrap: no-wrap;
+    cross-axis-alignment: center;
+}
+
+component Para inherits Text {
+    wrap: word-wrap;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    vertical-alignment: top;
+}
+
+export component Setup inherits Window {
+    /// Remove the app (the uninstaller) instead of installing it.
+    in property <bool> uninstall;
+    /// The app is already installed: setup updates it.
+    in property <bool> updating;
+    in property <string> app;
+    in property <string> app-ar;
+    in property <string> version;
+    in property <string> location;
+    in-out property <Phase> phase: Phase.ready;
+    /// The app was open and kept setup from finishing.
+    in property <bool> app-open;
+    /// The error as the system reported it, for a failed run.
+    in property <string> detail;
+    /// Installed, but the Start menu shortcut or the Installed apps entry
+    /// could not be written.
+    in property <string> notice;
+
+    callback go();
+    callback open-app();
+    callback quit();
+
+    property <string> name: Tokens.rtl ? root.app-ar : root.app;
+    property <bool> busy: root.phase == Phase.busy;
+
+    out property <string> heading:
+        root.uninstall
+        ? (root.phase == Phase.done ? (Tokens.rtl ? "تمت إزالة " + root.name : root.name + " was removed")
+            : (Tokens.rtl ? "إزالة " + root.name : "Remove " + root.name))
+        : (root.phase == Phase.done ? (Tokens.rtl ? root.name + " جاهز" : root.name + " is ready")
+            : root.updating ? (Tokens.rtl ? "تحديث " + root.name : "Update " + root.name)
+            : (Tokens.rtl ? "تثبيت " + root.name : "Install " + root.name));
+    out property <string> summary:
+        root.uninstall
+        ? (Tokens.rtl ? "يزيل التطبيق واختصاره في قائمة ابدأ وإدخاله في قائمة التطبيقات المثبتة."
+            : "Removes the app, its Start menu shortcut and its entry in Installed apps.")
+        : (Tokens.rtl ? "الإصدار " + root.version + " لهذا المستخدم فقط، دون صلاحيات المسؤول."
+            : "Version " + root.version + ", for this user only. No administrator rights needed.");
+    out property <string> status:
+        root.phase == Phase.busy ? (root.uninstall ? (Tokens.rtl ? "جارٍ الإزالة…" : "Removing…") : (Tokens.rtl ? "جارٍ التثبيت…" : "Installing…"))
+        : root.phase == Phase.failed
+        ? (root.app-open
+            ? (Tokens.rtl ? root.name + " مفتوح. أغلقه ثم حاول مرة أخرى." : root.name + " is open. Close it, then try again.")
+            : (Tokens.rtl ? "لم يكتمل الإعداد." : "Setup didn't finish."))
+        : root.phase == Phase.done
+        ? (root.uninstall ? (Tokens.rtl ? "بقيت مستنداتك كما هي." : "Your documents were left as they are.")
+            : root.notice != "" ? (Tokens.rtl ? "تم التثبيت، لكن تعذّر إكمال بعض الخطوات:" : "Installed, but some steps could not be completed:")
+            : (Tokens.rtl ? "تم التثبيت. تجده في قائمة ابدأ." : "Installed. You'll find it in the Start menu."))
+        : (Tokens.rtl ? "تبقى مستنداتك وإعداداتك كما هي." : "Your documents and settings stay as they are.");
+
+    title: root.uninstall ? (Tokens.rtl ? "إزالة " + root.app-ar : root.app + " Uninstall") : (Tokens.rtl ? "إعداد " + root.app-ar : root.app + " Setup");
+    icon: Brand.logo;
+    width: 520px;
+    height: 330px;
+    background: Tokens.canvas;
+    default-font-family: Tokens.font;
+    init => { Tokens.accent = Brand.accent; }
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+
+        Line {
+            spacing: 14px;
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: 12px;
+                background: Tokens.card;
+                border-width: 1px;
+                border-color: Tokens.border-card;
+                Image { source: Brand.logo; width: 34px; height: 34px; image-fit: contain; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Para { text: root.heading; color: Tokens.ink; font-size: 20px; font-weight: 600; }
+                Para { text: root.summary; color: Tokens.ink-body; font-size: 12.5px; }
+            }
+            IconButton {
+                icon: AppIcons.language;
+                text: KitText.language-hint;
+                enabled: !root.busy;
+                clicked => { Tokens.rtl = !Tokens.rtl; }
+            }
+        }
+
+        Rectangle {
+            border-radius: Tokens.radius;
+            background: Tokens.card;
+            border-width: 1px;
+            border-color: Tokens.border-card;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 8px;
+                Para {
+                    text: root.uninstall ? (Tokens.rtl ? "مكان التطبيق" : "Installed in") : (Tokens.rtl ? "مكان التثبيت" : "Install location");
+                    color: Tokens.ink-muted;
+                    font-size: 11px;
+                }
+                // A path reads left to right in both languages.
+                Text {
+                    text: root.location;
+                    color: Tokens.ink-secondary;
+                    font-size: 12px;
+                    overflow: elide;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    accessible-role: text;
+                }
+                Rectangle { height: 1px; background: Tokens.border-card; }
+                Line {
+                    spacing: 8px;
+                    Icon {
+                        icon: root.phase == Phase.failed ? StateIcons.error : root.phase == Phase.done ? AppIcons.check : AppIcons.info;
+                        color: root.phase == Phase.failed ? Tokens.err-ink : root.phase == Phase.done ? Tokens.accent-ink : Tokens.ink-muted;
+                        width: 16px;
+                        height: 16px;
+                    }
+                    Para {
+                        horizontal-stretch: 1;
+                        text: root.status;
+                        color: root.phase == Phase.failed ? Tokens.err-ink : Tokens.ink-secondary;
+                        font-size: 12.5px;
+                    }
+                }
+                // The system's own words, selectable so they can be copied.
+                if (root.phase == Phase.failed && !root.app-open && root.detail != "") || root.notice != "": TextInput {
+                    text: root.phase == Phase.failed ? root.detail : root.notice;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-size: 11.5px;
+                    color: Tokens.ink-body;
+                    horizontal-alignment: left;
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        Line {
+            spacing: 8px;
+            flex-direction: Tokens.rtl ? row : row-reverse;
+            if root.phase != Phase.done: IconLabelButton {
+                primary: true;
+                destructive: root.uninstall;
+                size: 32px;
+                enabled: !root.busy;
+                icon: root.uninstall ? EditIcons.delete : AppIcons.import;
+                label: root.uninstall
+                    ? (Tokens.rtl ? "إزالة" : "Remove")
+                    : root.updating ? (Tokens.rtl ? "تحديث" : "Update") : (Tokens.rtl ? "تثبيت" : "Install");
+                tooltip: root.uninstall
+                    ? (Tokens.rtl ? "إزالة " + root.name + " من هذا الجهاز" : "Remove " + root.name + " from this device")
+                    : (Tokens.rtl ? "التثبيت في " : "Install into ") + root.location;
+                clicked => { root.go(); }
+            }
+            if root.phase == Phase.done && !root.uninstall: IconLabelButton {
+                primary: true;
+                size: 32px;
+                icon: AppIcons.export;
+                label: Tokens.rtl ? "فتح " + root.name : "Open " + root.name;
+                clicked => { root.open-app(); }
+            }
+            IconLabelButton {
+                size: 32px;
+                enabled: !root.busy;
+                icon: AppIcons.close;
+                label: root.phase == Phase.done ? KitText.close : (Tokens.rtl ? "إلغاء" : "Cancel");
+                clicked => { root.quit(); }
+            }
+        }
+    }
+    // Last, so the one tooltip bubble lies above everything.
+    TooltipLayer { width: 100%; height: 100%; }
+}

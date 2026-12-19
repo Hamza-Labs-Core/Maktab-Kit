@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Certum sign
+description: >
+  Authenticode-sign Windows files with the owner's Certum open-source
+  code-signing certificate (SimplySign cloud key), timestamped by
+  http://time.certum.pl, then verify each signature and timestamp.
+  Windows runners only; refuses to run for pull requests. Calling it again in
+  the same job reuses the SimplySign session, so no new one-time code is used.
+inputs:
+  files:
+    description: Files to sign, one per line (paths relative to the workspace or absolute)
+    required: true
+  username:
+    description: The SimplySign account (pass secrets.CERTUM_USERNAME)
+    required: true
+  totp-secret:
+    description: The SimplySign TOTP seed or otpauth:// URI (pass secrets.CERTUM_TOTP_SECRET)
+    required: true
+  description:
+    description: Program name shown in the Windows signature prompt (signtool /d)
+    required: false
+    default: ''
+  url:
+    description: Program web page in the signature (signtool /du)
+    required: false
+    default: ''
+  disconnect:
+    description: Close SimplySign afterwards (set it on the last call of the job)
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Refuse pull requests and non-Windows runners
+      shell: pwsh
+      env:
+        EVENT: ${{ github.event_name }}
+      run: |
+        if ($env:EVENT -in 'pull_request', 'pull_request_target') { throw 'Signing never runs for pull requests' }
+        if (-not $IsWindows) { throw 'certum-sign runs on Windows runners only' }
+    - name: Install SimplySign Desktop
+      shell: pwsh
+      run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" install'
+    - name: Log in to SimplySign and find the Certum certificate
+      shell: pwsh
+      env:
+        CERTUM_USERNAME: ${{ inputs.username }}
+        CERTUM_TOTP_SECRET: ${{ inputs.totp-secret }}
+      run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" connect'
+    - name: Sign and verify
+      shell: pwsh
+      env:
+        FILES: ${{ inputs.files }}
+        SIGN_DESCRIPTION: ${{ inputs.description }}
+        SIGN_URL: ${{ inputs.url }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $files = @($env:FILES -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not $files) { throw 'No files to sign' }
+        $files = @($files | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
+        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" sign @files
+        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" verify @files
+    - name: Close SimplySign
+      if: inputs.disconnect == 'true'
+      shell: pwsh
+      run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" disconnect'

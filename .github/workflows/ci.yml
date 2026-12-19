@@ -28,9 +28,13 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --locked
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
+      # The setup window in its states, Arabic and English.
+      - run: cargo test -p maktab-setup --locked -- --ignored --exact tests::screenshots
+        env:
+          MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gallery-screenshots
-          path: screenshots/*.png
+          path: screenshots/
           if-no-files-found: error

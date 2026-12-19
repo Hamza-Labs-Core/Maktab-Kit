@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MPL-2.0
+# The per-user Windows setup program every suite app ships, and its
+# uninstaller. One source, built twice by the release workflow:
+#
+# - without MAKTAB_SETUP_PAYLOAD it is the uninstaller (`uninstall.exe`),
+#   which the app's payload carries;
+# - with MAKTAB_SETUP_PAYLOAD (a .tgz of the app folder) it is the setup.
+#
+# The UI is built from the kit's own `ui` folder in this repository.
+# The app's names, version, icon, logo and accent come from MAKTAB_SETUP_*
+# variables at build time (see build.rs and docs/RELEASING.md).
+[package]
+name = "maktab-setup"
+version = "0.4.0"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "maktab-setup"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
+# The ignored `screenshots` test writes the window as PNG files.
+png = "0.17"
+
+[build-dependencies]
+slint-build = "=1.19.1"
+embed-resource = "3.0"

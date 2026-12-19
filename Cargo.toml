@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
-description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips."
+description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips; and their setup program and release workflow."
 repository = "https://github.com/Hamza-Labs-Core/Maktab-Kit"
 publish = false
 # The build script hands the `ui` folder to the build scripts of the apps
@@ -39,7 +39,7 @@ i-slint-backend-testing = "=1.19.1"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software"] }
 
 [workspace]
-members = ["examples/gallery"]
+members = ["examples/gallery", "setup"]
 # The kit has no renderer of its own (apps choose theirs): build it together
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]

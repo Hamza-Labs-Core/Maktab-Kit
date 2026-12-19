@@ -1,0 +1,199 @@
+# Releasing a Maktab app
+
+Every suite app releases the same way, through the kit's reusable workflow
+`.github/workflows/release.yml`. On a version tag it:
+
+1. builds the app on Windows, macOS and Linux;
+2. on Windows, signs `<App>.exe` and `uninstall.exe` with the owner's Certum
+   certificate, packs them into the kit's per-user setup program, then signs
+   `<App>Setup-<version>-windows-x64.exe` (`.github/actions/certum-sign`);
+3. installs, updates and uninstalls that setup on the Windows runner and checks
+   the signatures of the installed copies;
+4. packs `<App>-<version>-macos-arm64.tar.gz` and `<App>-<version>-linux-x64.tar.gz`
+   (not signed);
+5. writes `SHA256SUMS.txt` over the final (signed) files;
+6. publishes the GitHub release `v<version>` with the notes in
+   `packaging/notes/v<version>.md`.
+
+Nothing is built or signed on anyone's own machine.
+
+## Adopting it in an app
+
+An app adds **two files** and changes **one**:
+
+| File | What |
+| --- | --- |
+| `.github/workflows/release.yml` | new: calls the kit's workflow (below) |
+| `packaging/notes/v<version>.md` | new: the release notes for that version |
+| `Cargo.toml` (and `Cargo.lock`) | the version bump |
+
+The app needs an `.ico` and a logo (`.png` or `.svg`) in the repository; every
+suite app already has `assets/<app>.ico` and `assets/logo.png`. The app's own
+code does not change.
+
+### `.github/workflows/release.yml`
+
+Copy this and change the six `with:` values marked `# app`:
+
+```yaml
+# SPDX-License-Identifier: MPL-2.0
+# Release <App> with the suite's shared release workflow in Maktab-Kit.
+# See Maktab-Kit's docs/RELEASING.md.
+name: Release
+on:
+  push:
+    tags: ['v*']
+    # A dry run, while this workflow is not on main yet (GitHub runs only
+    # workflows on the default branch by hand). Never publishes.
+    branches: ['dry-run/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release (only from a v* tag); leave off for a dry run
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  release:
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.4.0
+    permissions:
+      contents: write
+    with:
+      kit-ref: v0.4.0                 # the same ref as in `uses:`
+      app-name: Nosos                 # app: English name, letters and digits
+      app-name-ar: نصوص               # app
+      package: nosos                  # app: the Cargo package of the desktop binary
+      icon: assets/nosos.ico          # app
+      logo: assets/logo.png           # app
+      accent: '#2563eb'               # app: Accents.<app> in ui/tokens.slint
+      publish: ${{ startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || inputs.publish) }}
+    secrets: inherit
+```
+
+The values for the other apps:
+
+| App | `app-name` | `app-name-ar` | `package` | `icon` | `accent` |
+| --- | --- | --- | --- | --- | --- |
+| Nosos | `Nosos` | `نصوص` | `nosos` | `assets/nosos.ico` | `'#2563eb'` |
+| Jadawel | `Jadawel` | `جداول` | `jadawel` | `assets/jadawel.ico` | `'#10b981'` |
+| Shara2e7 | `Shara2e7` | `شرائح` | `shara2e7` | `assets/shara2e7.ico` | `'#f97316'` |
+| Rosoom | `Rosoom` | `رسوم` | `rosoom-slint`, with `binary: rosoom` | `assets/rosoom.ico` | `'#06b6d4'` |
+| Wathaeq | `Wathaeq` | `وثائق` | `wathaeq` | `assets/wathaeq.ico` | `'#e11d48'` |
+
+These are from each app's main today; check `package` with `cargo metadata --no-deps --format-version 1` (the package
+whose `targets` include the desktop `bin`). Optional inputs:
+
+| Input | Default | When to set it |
+| --- | --- | --- |
+| `binary` | the package name | the binary target is named differently from its package |
+| `linux-packages` | `libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev` | the Linux build needs more, e.g. Jadawel's `libdbus-1-dev`: copy the list from the app's `ci.yml` |
+| `extra-files` | `LICENSE` | more files to ship beside the app, one per line |
+| `homepage` | the GitHub repository | another page for Installed apps and the signature |
+
+`secrets: inherit` passes the organisation secrets `CERTUM_USERNAME` and
+`CERTUM_TOTP_SECRET`; the app needs no secrets of its own.
+
+### `packaging/notes/v<version>.md`
+
+What changed, for the people who download it: no tech-stack talk, nothing the
+version does not do. Say that Windows files are signed and installed per user,
+that macOS and Linux archives are not signed, and that the app does not update
+itself yet. Wathaeq's `packaging/notes/v0.1.4.md` is an example.
+
+## Releasing
+
+1. Bump the version in `Cargo.toml` (`cargo update --workspace` refreshes
+   `Cargo.lock`) and add `packaging/notes/v<version>.md`, in a PR. Merge it
+   once checks pass.
+2. Tag the merge commit on main and push the tag:
+   `git tag v<version> && git push origin v<version>`.
+3. The Release workflow checks that the tag matches the version and is on the
+   default branch, and that the notes exist, then builds, signs and publishes.
+
+If the release already exists, the run fails instead of changing it.
+
+## Dry runs
+
+A dry run builds and signs exactly like a release, tests the setup on the
+runner, and keeps every file (`windows-x64`, `macos-arm64`, `linux-x64`, and
+`release-<version>` with `SHA256SUMS.txt`) as workflow artifacts. It never
+publishes.
+
+- **Release workflow on main:** Actions → Release → Run workflow on any
+  branch, with **publish** off (`gh workflow run release.yml --ref <branch>`).
+- **First adoption, before the workflow is on main:** GitHub only runs
+  workflows on the default branch by hand, so push the branch as
+  `dry-run/<anything>`: `git push origin HEAD:refs/heads/dry-run/release-<version>`.
+  Delete that branch afterwards.
+
+The run summary shows each signature (signer and timestamp authority) and the
+install, update and uninstall checks.
+
+## Signing
+
+`.github/actions/certum-sign` signs files on a Windows runner:
+
+```yaml
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.4.0
+  with:
+    files: |
+      dist/app/App.exe
+    username: ${{ secrets.CERTUM_USERNAME }}
+    totp-secret: ${{ secrets.CERTUM_TOTP_SECRET }}
+    description: App
+    url: https://github.com/Hamza-Labs-Core/App
+```
+
+It installs SimplySign Desktop 9.4.3.90 (pinned SHA-256, and the installer's
+own Asseco/Certum signature checked), logs in with a one-time code computed
+from `CERTUM_TOTP_SECRET` (at most three codes, each from a fresh 30-second
+period, so a wrong secret never locks the account), signs with signtool
+(SHA-256, RFC 3161 timestamp from `http://time.certum.pl`, retried), then
+checks each file with `signtool verify /pa` and `Get-AuthenticodeSignature`:
+valid, signed by the logged-in Certum certificate, timestamped. A second call
+in the same job reuses the session. Neither secret nor any code is printed;
+each derived value is masked. The action refuses `pull_request` events, and the
+release workflow runs only for `v*` tags, manual runs and `dry-run/*` pushes.
+Any failure fails the run, so nothing unsigned is published for Windows.
+
+## The setup program
+
+`setup/` (the `maktab-setup` crate) is built twice per release from the app's
+inputs: without a payload it is `uninstall.exe`, which goes inside the app
+folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
+
+- Installs for the current user to `%LOCALAPPDATA%\Programs\<App>\<App>.exe`
+  (where the suite switcher looks), with `<App>.ico`, `uninstall.exe` and
+  `LICENSE`. No administrator rights; the manifest keeps Windows from asking.
+- Adds the Start menu shortcut `<App>.lnk` and the Installed apps entry
+  `HKCU\...\Uninstall\HamzaLabs.<App>` (version, publisher, icon, size, quiet
+  uninstall).
+- Running a newer setup over an installed app updates it: the new folder is
+  unpacked beside the old one and swapped in, so a failure leaves the
+  previous version in place. If the app is open, setup asks to close it.
+- The window is Arabic or English (following Windows; the globe button
+  switches), light or dark, in the kit's tokens with the app's logo and accent.
+- `--quiet` installs or uninstalls without a window; `--lang=ar|en` picks the
+  language.
+- Uninstalling removes the folder, the shortcut and the entry. The user's
+  documents and the app's settings are never touched.
+
+To see the window: `cargo test -p maktab-setup -- --ignored --exact tests::screenshots`
+with `MAKTAB_SETUP_SCREENSHOTS=<folder>` (and optionally the `MAKTAB_SETUP_*`
+variables in `setup/build.rs`). CI uploads them with the gallery screenshots.
+
+### Not yet
+
+- **In-app updates.** Apps do not check for or install updates yet; people
+  download the newer setup. A later step adds a signed update feed like
+  Bareed's (`src/update.rs` there), which this setup can already apply by
+  running over the installed copy.
+- Signed and notarized macOS builds, and Linux packages.
+
+## Releasing the kit
+
+Bump `version` in `Cargo.toml`, `setup/Cargo.toml` and
+`examples/gallery/Cargo.toml`, and the `kit-ref` default in
+`.github/workflows/release.yml` to the new tag, in a PR. After it merges, tag
+it `v<version>`. Apps move by changing both `@v<version>` and `kit-ref`.

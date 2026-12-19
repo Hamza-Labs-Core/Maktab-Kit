@@ -19,6 +19,9 @@ Everything that is the same in every app lives here once:
 | Finding and launching the other suite apps | `src/suite.rs` |
 | The command field's filter | `src/commands.rs` |
 | Windows 11 Snap Layouts on the custom maximize button | `src/snap.rs` |
+| The per-user Windows setup program and uninstaller (`maktab-setup`) | `setup/` |
+| Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
+| The release workflow every app calls | `.github/workflows/release.yml` |
 | The system's reduce-motion setting | `src/motion.rs` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
@@ -292,6 +295,14 @@ to 0.3 by changing the tag to `v0.3.0`.
 - 36 icons Wathaeq drew for itself are now in the shared groups (see the table above).
   Wathaeq's `numbering` (page numbers) is `InsertIcons.page-numbers`, as `FormatIcons.numbering`
   is the numbered list; its `arrow-up` and `arrow-down` are `EditIcons.move-up` and `move-down`.
+
+## Releasing an app
+
+Every app releases through the kit: a signed per-user Windows setup, macOS and
+Linux archives, `SHA256SUMS.txt` and the GitHub release, from one small
+`.github/workflows/release.yml` in the app. Adopting it is two new files and a
+version bump; see [docs/RELEASING.md](docs/RELEASING.md). In-app updates are a
+later step: for now people download the newer setup.
 
 ## Gallery and checks
 

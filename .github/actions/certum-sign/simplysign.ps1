@@ -39,6 +39,12 @@ function Set-Env([string]$Name, [string]$Value) {
 }
 
 function Install-SimplySign {
+    # A later call in the same job: SimplySign is running and logged in.
+    # Touching its settings now makes it drop the key from signtool's view.
+    if ((Get-Process SimplySignDesktop -ErrorAction SilentlyContinue) -and "$env:MAKTAB_SIGNTOOL") {
+        Write-Host 'SimplySign Desktop is already running; leaving it as it is'
+        return
+    }
     if (-not (Test-Path -LiteralPath $Exe)) {
         $file = Join-Path ([IO.Path]::GetTempPath()) "SimplySignDesktop-$Version.msi"
         for ($i = 1; ; $i++) {
@@ -240,7 +246,10 @@ function Invoke-Sign([string[]]$Paths) {
             & $env:MAKTAB_SIGNTOOL @arguments $path
             if ($LASTEXITCODE -eq 0) { break }
             if ($attempt -ge 4) { throw "signtool could not sign $path" }
-            Write-Host "Signing $path failed (attempt $attempt); retrying"
+            $running = [bool](Get-Process SimplySignDesktop -ErrorAction SilentlyContinue)
+            $present = [bool](Find-Certificate)
+            Write-Host "Signing $path failed (attempt $attempt; SimplySign running: $running; certificate in store: $present); retrying"
+            if (-not $present) { [void](Wait-Certificate 30) }
             Start-Sleep -Seconds (10 * $attempt)
         }
         & $env:MAKTAB_SIGNTOOL verify /pa /tw $path

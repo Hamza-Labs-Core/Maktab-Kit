@@ -121,6 +121,12 @@ itself yet. Wathaeq's `packaging/notes/v0.1.4.md` is an example.
 
 If the release already exists, the run fails instead of changing it.
 
+Release suite apps one after another, not all at once: every app's Windows
+job logs in to the same Certum SimplySign account, and two jobs hitting the
+same 30-second TOTP window collide. Retries recover from an occasional
+collision, but they do not prevent collisions and repeated rejections across
+concurrent runs risk locking the Certum account.
+
 ## Dry runs
 
 A dry run builds and signs exactly like a release, tests the setup on the
@@ -155,9 +161,10 @@ install, update and uninstall checks.
 
 It installs SimplySign Desktop 9.4.3.90 (pinned SHA-256, and the installer's
 own Asseco/Certum signature checked), logs in with a one-time code computed
-from `CERTUM_TOTP_SECRET` (retrying up to 3 times on fresh 30-second TOTP
-windows with a clean client reset between attempts, so concurrent cross-repo
-releases do not collide and a wrong secret never locks the account), signs
+from `CERTUM_TOTP_SECRET` (at most three codes in all — initial login plus up
+to 2 retries on fresh 30-second TOTP windows with a clean client reset between
+attempts — so an occasional cross-repo collision can recover without risking
+account lockout), signs
 with signtool
 (SHA-256, RFC 3161 timestamp from `http://time.certum.pl`, retried), then
 checks each file with `signtool verify /pa` and `Get-AuthenticodeSignature`:

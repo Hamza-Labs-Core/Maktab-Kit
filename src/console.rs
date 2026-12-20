@@ -130,6 +130,11 @@ pub fn attach() {
 /// to show its window, so that Ctrl+C in the terminal, or closing it, does
 /// not end the app and lose what is being edited. From here on an error is
 /// shown in a message box, unless standard error was redirected.
+///
+/// Stop any background thread that writes to standard error (or the other
+/// standard streams) before calling `detach`: on Windows, closing the console
+/// handles while another thread is still writing to them can race with the
+/// system reusing those handle numbers.
 pub fn detach() {
     console().detach();
 }

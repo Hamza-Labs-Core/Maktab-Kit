@@ -191,33 +191,32 @@ function Connect-SimplySign {
         return
     }
 
-    # Initial login plus up to 3 retries on fresh 30-second TOTP windows (at
-    # most 4 codes in all, staying below Certum's account-lockout threshold
-    # while recovering when concurrent cross-repo releases consume the same
-    # 30-second window).
-    $maxRetries = 3
+    # At most three codes in all (initial login plus up to 2 retries on fresh
+    # 30-second TOTP windows): Certum locks the whole account after repeated
+    # rejected codes, and cross-repo collisions multiply attempts across
+    # runners. Retries recover from an occasional collision; they do not
+    # prevent concurrent cross-repo runs from colliding.
+    $maxRetries = 2
     $maxAttempts = 1 + $maxRetries
     for ($attempt = 1; $attempt -le $maxAttempts -and -not $cert; $attempt++) {
         if ($attempt -gt 1) {
             # Reset SimplySign Desktop cleanly so a lingering process from the
             # previous failed login cannot interfere with the next /autologin.
             Stop-SimplySign
-            # On retry 2+, randomly stagger by 0 or 1 extra TOTP window so two
+            # Randomly stagger retries by 0 or 1 extra TOTP window so two
             # concurrent runners that collided on the same window do not stay
             # in lockstep.
-            if ($attempt -gt 2) {
-                $extraWindows = Get-Random -Minimum 0 -Maximum 2
-                if ($extraWindows -gt 0) {
-                    $extraSeconds = $extraWindows * $otp.Period
-                    Write-Host "Staggering retry by ${extraSeconds}s before the next TOTP window"
-                    Start-Sleep -Seconds $extraSeconds
-                }
+            $extraWindows = Get-Random -Minimum 0 -Maximum 2
+            if ($extraWindows -gt 0) {
+                $extraSeconds = $extraWindows * $otp.Period
+                Write-Host "Staggering retry by ${extraSeconds}s before the next TOTP window"
+                Start-Sleep -Seconds $extraSeconds
             }
         }
         $code = Get-FreshCode $otp
         Write-Host "SimplySign login attempt $attempt of $maxAttempts (/autologin)"
         Start-Process -FilePath $Exe -ArgumentList @('/autologin', $user, $code) | Out-Null
-        $cert = Wait-Certificate 45
+        $cert = Wait-Certificate 60
         if (-not $cert) {
             if ($attempt -lt $maxAttempts) {
                 Write-Host "SimplySign login attempt $attempt of $maxAttempts failed: no Certum code-signing certificate appeared in CurrentUser\My; retrying on the next TOTP window"

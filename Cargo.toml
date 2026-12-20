@@ -44,7 +44,7 @@ windows-sys = { version = "0.61", optional = true, features = [
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 # The winit backend needs a renderer; apps bring their own, tests use this one.
-slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [workspace]
 members = ["examples/gallery", "setup"]

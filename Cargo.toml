@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MPL-2.0"
-description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their setup program and release workflow."
+description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
 repository = "https://github.com/Hamza-Labs-Core/Maktab-Kit"
 publish = false
 # The build script hands the `ui` folder to the build scripts of the apps
@@ -15,12 +15,20 @@ include = ["/src", "/ui", "/build.rs", "/LICENSE", "/README.md"]
 
 [features]
 default = ["winit"]
+# Desktop chrome built on Slint: window behaviour, suite switcher, command
+# filter and Snap Layouts. Disable default features and enable only `console`
+# for a crate that does not depend on Slint.
+slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
-winit = ["slint/unstable-winit-030", "dep:windows-sys"]
+winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
+# Attach a GUI-subsystem Windows binary to its parent terminal, detach before
+# showing the window, and fall back to a message box when stderr leads
+# nowhere. Pulls no external dependencies (no Slint).
+console = []
 
 [dependencies]
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2"] }
+slint = { version = "=1.19.1", optional = true, default-features = false, features = ["std", "compat-1-2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = [
@@ -36,7 +44,7 @@ windows-sys = { version = "0.61", optional = true, features = [
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 # The winit backend needs a renderer; apps bring their own, tests use this one.
-slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [workspace]
 members = ["examples/gallery", "setup"]

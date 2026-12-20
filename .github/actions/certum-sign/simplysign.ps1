@@ -129,7 +129,9 @@ function New-Code($Otp, [long]$Counter) {
 }
 
 # A code from a period no earlier attempt used, with at least 20 seconds left:
-# Certum refuses a second try within a period whose code it already rejected.
+# Certum refuses a second try within a period whose code it already rejected
+# (including when a concurrent release job in another repository just consumed
+# the same 30-second code).
 $script:LastPeriod = -1L
 function Get-FreshCode($Otp) {
     while ($true) {
@@ -137,10 +139,20 @@ function Get-FreshCode($Otp) {
         $period = [long][Math]::Floor($now / $Otp.Period)
         $left = $Otp.Period - ($now % $Otp.Period)
         if ($period -gt $script:LastPeriod -and $left -ge 20) { break }
-        Start-Sleep -Seconds ($left + 1)
+        $wait = $left + 1
+        Write-Host "Waiting ${wait}s for the next $($Otp.Period)s TOTP window"
+        Start-Sleep -Seconds $wait
     }
     $script:LastPeriod = $period
     New-Code $Otp $period
+}
+
+function Stop-SimplySign {
+    if (Test-Path -LiteralPath $Exe) {
+        Start-Process -FilePath $Exe -ArgumentList '/close' -ErrorAction SilentlyContinue | Out-Null
+        Start-Sleep -Seconds 3
+    }
+    Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 # The one valid Certum code-signing certificate with a key, or $null.
@@ -179,42 +191,42 @@ function Connect-SimplySign {
         return
     }
 
-    # At most three codes in all: repeated wrong codes lock the Certum account.
-    # 1) The client's own unattended login. It runs as a separate process, so
-    #    the code is on its command line only on this disposable runner.
-    for ($attempt = 1; $attempt -le 2 -and -not $cert; $attempt++) {
-        Write-Host "SimplySign login attempt $attempt (/autologin)"
-        Start-Process -FilePath $Exe -ArgumentList @('/autologin', $user, (Get-FreshCode $otp)) | Out-Null
+    # At most three codes in all (initial login plus up to 2 retries on fresh
+    # 30-second TOTP windows): Certum locks the whole account after repeated
+    # rejected codes, and cross-repo collisions multiply attempts across
+    # runners. Retries recover from an occasional collision; they do not
+    # prevent concurrent cross-repo runs from colliding.
+    $maxRetries = 2
+    $maxAttempts = 1 + $maxRetries
+    for ($attempt = 1; $attempt -le $maxAttempts -and -not $cert; $attempt++) {
+        if ($attempt -gt 1) {
+            # Reset SimplySign Desktop cleanly so a lingering process from the
+            # previous failed login cannot interfere with the next /autologin.
+            Stop-SimplySign
+            # Randomly stagger retries by 0 or 1 extra TOTP window so two
+            # concurrent runners that collided on the same window do not stay
+            # in lockstep.
+            $extraWindows = Get-Random -Minimum 0 -Maximum 2
+            if ($extraWindows -gt 0) {
+                $extraSeconds = $extraWindows * $otp.Period
+                Write-Host "Staggering retry by ${extraSeconds}s before the next TOTP window"
+                Start-Sleep -Seconds $extraSeconds
+            }
+        }
+        $code = Get-FreshCode $otp
+        Write-Host "SimplySign login attempt $attempt of $maxAttempts (/autologin)"
+        Start-Process -FilePath $Exe -ArgumentList @('/autologin', $user, $code) | Out-Null
         $cert = Wait-Certificate 60
-    }
-    # 2) Fallback: type into the login dialog on the runner's own desktop.
-    if (-not $cert) {
-        Write-Host 'Falling back to the SimplySign login dialog'
-        Start-Process -FilePath $Exe -ArgumentList '/close' -ErrorAction SilentlyContinue | Out-Null
-        Start-Sleep -Seconds 3
-        Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force
-        New-ItemProperty -Path 'HKCU:\Software\Certum\SimplySign' -Name ShowLoginDialogOnStart -Value 1 -PropertyType DWord -Force | Out-Null
-        Start-Process -FilePath $Exe | Out-Null
-        $shell = New-Object -ComObject WScript.Shell
-        $window = $false
-        for ($i = 0; $i -lt 30 -and -not $window; $i++) {
-            Start-Sleep -Seconds 1
-            $p = Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
-            if ($p) { $window = $shell.AppActivate($p.Id) }
-        }
-        if ($window) {
-            Start-Sleep -Milliseconds 500
-            $escape = { param($s) $s -replace '([+^%~(){}\[\]])', '{$1}' }
-            $shell.SendKeys('^a'); $shell.SendKeys((& $escape $user)); Start-Sleep -Milliseconds 300
-            $shell.SendKeys('{TAB}'); Start-Sleep -Milliseconds 300
-            $shell.SendKeys('^a'); $shell.SendKeys((Get-FreshCode $otp)); Start-Sleep -Milliseconds 300
-            $shell.SendKeys('{ENTER}')
-            $cert = Wait-Certificate 60
-        } else {
-            Write-Host 'The SimplySign login dialog did not appear'
+        if (-not $cert) {
+            if ($attempt -lt $maxAttempts) {
+                Write-Host "SimplySign login attempt $attempt of $maxAttempts failed: no Certum code-signing certificate appeared in CurrentUser\My; retrying on the next TOTP window"
+            } else {
+                Write-Host "SimplySign login attempt $attempt of $maxAttempts failed: no Certum code-signing certificate appeared in CurrentUser\My"
+            }
         }
     }
     if (-not $cert) {
+        Stop-SimplySign
         throw 'SimplySign login failed: no Certum code-signing certificate appeared in CurrentUser\My. Check CERTUM_USERNAME, CERTUM_TOTP_SECRET and that the certificate is active.'
     }
 
@@ -284,8 +296,5 @@ switch ($Action) {
     'connect' { Connect-SimplySign }
     'sign' { Invoke-Sign $Files }
     'verify' { Test-Signed $Files }
-    'disconnect' {
-        if (Test-Path -LiteralPath $Exe) { Start-Process -FilePath $Exe -ArgumentList '/close' -ErrorAction SilentlyContinue | Out-Null; Start-Sleep -Seconds 3 }
-        Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    }
+    'disconnect' { Stop-SimplySign }
 }

@@ -4,21 +4,32 @@
 //! The `.slint` half lives in this crate's `ui` folder and is compiled by each
 //! app's own build script (see the README). This Rust half is the behaviour
 //! behind it, written against `slint::Window` and the generated component of
-//! whichever app uses it:
+//! whichever app uses it (behind the `slint` feature, on by default):
 //!
-//! - [`window`]: move, resize, minimize, maximize and close for the
-//!   frameless window, with double-click pairing on the empty title bar.
-//! - [`suite`]: the seven apps, where to find them and how to launch them.
-//! - [`commands`]: the command field's filter.
-//! - [`snap`]: Windows 11 Snap Layouts on the custom maximize button.
-//! - [`motion`]: the system's reduce-motion setting, for the spinners.
+//! - `window`: move, resize, minimize, maximize and close for the frameless
+//!   window, with double-click pairing on the empty title bar.
+//! - `suite`: the seven apps, where to find them and how to launch them.
+//! - `commands`: the command field's filter.
+//! - `snap`: Windows 11 Snap Layouts on the custom maximize button.
+//! - `motion`: the system's reduce-motion setting, for the spinners.
+//! - `console` (behind the `console` feature; pulls no external dependencies
+//!   and no Slint): attach a GUI-subsystem Windows binary to its parent
+//!   terminal, detach before showing the window, and fall back to a message
+//!   box when standard error leads nowhere.
 //!
-//! Desktop UI crates only: nothing here is meant for an app's wasm32 crates.
+//! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
+#[cfg(feature = "slint")]
 pub mod commands;
+#[cfg(feature = "console")]
+pub mod console;
 pub mod motion;
+#[cfg(feature = "slint")]
 pub mod snap;
+#[cfg(feature = "slint")]
 pub mod suite;
+#[cfg(feature = "slint")]
 pub mod window;
 
+#[cfg(feature = "slint")]
 pub use suite::App;

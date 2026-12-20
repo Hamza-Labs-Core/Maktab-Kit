@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.6.0
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.7.0
     permissions:
       contents: write
     with:
-      kit-ref: v0.6.0                 # the same ref as in `uses:`
+      kit-ref: v0.7.0                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -121,6 +121,12 @@ itself yet. Wathaeq's `packaging/notes/v0.1.4.md` is an example.
 
 If the release already exists, the run fails instead of changing it.
 
+Release suite apps one after another, not all at once: every app's Windows
+job logs in to the same Certum SimplySign account, and two jobs hitting the
+same 30-second TOTP window collide. Retries recover from an occasional
+collision, but they do not prevent collisions and repeated rejections across
+concurrent runs risk locking the Certum account.
+
 ## Dry runs
 
 A dry run builds and signs exactly like a release, tests the setup on the
@@ -143,7 +149,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.6.0
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.7.0
   with:
     files: |
       dist/app/App.exe
@@ -155,8 +161,11 @@ install, update and uninstall checks.
 
 It installs SimplySign Desktop 9.4.3.90 (pinned SHA-256, and the installer's
 own Asseco/Certum signature checked), logs in with a one-time code computed
-from `CERTUM_TOTP_SECRET` (at most three codes, each from a fresh 30-second
-period, so a wrong secret never locks the account), signs with signtool
+from `CERTUM_TOTP_SECRET` (at most three codes in all — initial login plus up
+to 2 retries on fresh 30-second TOTP windows with a clean client reset between
+attempts — so an occasional cross-repo collision can recover without risking
+account lockout), signs
+with signtool
 (SHA-256, RFC 3161 timestamp from `http://time.certum.pl`, retried), then
 checks each file with `signtool verify /pa` and `Get-AuthenticodeSignature`:
 valid, signed by the logged-in Certum certificate, timestamped. A second call

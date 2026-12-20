@@ -68,7 +68,7 @@ on:
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
-        default: v0.6.0
+        default: v0.7.0
     secrets:
       CERTUM_USERNAME:
         required: false
@@ -174,6 +174,17 @@ jobs:
             platform: linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    concurrency:
+      # Within one repository, serialize the whole Windows job (build, setup
+      # packaging and signing, since it uses the Certum SimplySign identity)
+      # while letting macOS/Linux builds run independently per ref. Note that
+      # GitHub keeps only one pending job per concurrency group, so a third
+      # queued Windows release in the same repo cancels the waiting one.
+      # Across repositories, the TOTP window retries in certum-sign recover
+      # from occasional collisions but do not prevent them (release suite apps
+      # one after another). Never include secret values here.
+      group: ${{ matrix.platform == 'windows-x64' && format('certum-sign-{0}', github.repository) || format('release-build-{0}-{1}-{2}', github.repository, github.ref, matrix.platform) }}
+      cancel-in-progress: false
     env:
       VERSION: ${{ needs.check.outputs.version }}
       PLATFORM: ${{ matrix.platform }}

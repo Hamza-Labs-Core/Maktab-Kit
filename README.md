@@ -28,6 +28,7 @@ Everything that is the same in every app lives here once:
 | Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
 | The release workflow every app calls | `.github/workflows/release.yml` |
 | The system's reduce-motion setting | `src/motion.rs` |
+| Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.
@@ -40,7 +41,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.6.0" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.7.0" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 

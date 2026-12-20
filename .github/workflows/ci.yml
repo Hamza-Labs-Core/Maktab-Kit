@@ -22,10 +22,40 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The kit alone, without the native window parts.
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The kit alone, without the native window parts (Slint chrome only).
+      - run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
+      # The console helper alone, without Slint or windows-sys.
+      - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
+      - name: Verify the console feature pulls no Slint or external crates
+        shell: bash
+        run: |
+          tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
+          echo "$tree"
+          lines=$(printf '%s\n' "$tree" | wc -l)
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.7\.0(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.7.0'"
+            exit 1
+          fi
+      - name: Check simplysign.ps1 PowerShell syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path '.github/actions/certum-sign/simplysign.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
       - run: cargo test --workspace --locked
-      - run: cargo test -p maktab-kit --no-default-features --locked
+      - run: cargo test -p maktab-kit --no-default-features --features slint --locked
+      - run: cargo test -p maktab-kit --no-default-features --features console --locked
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The setup window in its states, Arabic and English.

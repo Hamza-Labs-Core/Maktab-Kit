@@ -153,18 +153,17 @@ pub enum InstallDirSafety {
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn has_user_document_extension(path: &Path) -> bool {
@@ -483,7 +482,60 @@ pub fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
         return true;
     }
 
+    // 5. On Windows, non-verbatim Win32 APIs (CreateFileW, etc.) collapse `..`
+    //    lexically BEFORE traversing junctions/symlinks (so
+    //    `Install\junc_out\..\sibling.xlsx` resolves to `Install\sibling.xlsx`).
+    #[cfg(windows)]
+    {
+        if let Some(collapsed) = lexical_collapse_win32(&abs_path) {
+            if let Some(resolved) = resolve_path_preserving_symlinks(&collapsed)
+                && normalized_starts_with(&resolved, &canon_dir)
+            {
+                return true;
+            }
+            if let Some(parent) = collapsed.parent()
+                && let Some(canon_parent) = resolve_path_preserving_symlinks(parent)
+                && normalized_starts_with(&canon_parent, &canon_dir)
+            {
+                return true;
+            }
+        }
+    }
+
     false
+}
+
+#[cfg(windows)]
+fn lexical_collapse_win32(path: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+    let mut has_parent = false;
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if matches!(
+                    p.kind(),
+                    Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
+                ) {
+                    return None;
+                }
+                out.push(comp);
+            }
+            Component::RootDir => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                has_parent = true;
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(_) => out.push(comp),
+        }
+    }
+    if !has_parent || out.is_empty() {
+        return None;
+    }
+    Some(out.into_iter().collect())
 }
 
 /// Default per-user installation folder for `app_name`:

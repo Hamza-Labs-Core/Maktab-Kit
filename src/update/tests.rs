@@ -1438,6 +1438,21 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
         other => panic!("expected ContainsUserFiles, got {other:?}"),
     }
 
+    // Non-UTF-8 stem with an ASCII user-document extension must still be detected on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_dir = temp.path().join("non-utf8-doc");
+        fs::create_dir_all(&non_utf8_dir).unwrap();
+        let bad_name = non_utf8_dir.join(OsStr::from_bytes(b"\xff\xfe-notes.docx"));
+        fs::write(&bad_name, b"doc").unwrap();
+        match scan_install_dir_safety(&non_utf8_dir) {
+            InstallDirSafety::ContainsUserFiles(found) => assert_eq!(found, vec![bad_name]),
+            other => panic!("expected ContainsUserFiles for non-UTF-8 .docx, got {other:?}"),
+        }
+    }
+
     // Depth cap exceeded (> MAX_INSTALL_SCAN_DEPTH = 16) -> Incomplete.
     let deep_root = temp.path().join("deep");
     let mut cur = deep_root.clone();
@@ -1742,6 +1757,17 @@ fn path_is_inside_dir_checks_ancestors_symlinks_and_platform_normalization() {
             &dir_link_out.join("../escaped.docx"),
             &install_dir
         ));
+
+        // Directory symlink outside pointing to `install_dir/sub`, followed by
+        // `../into-install.docx`: resolves symlink FIRST, then `..` -> inside `install_dir`!
+        let install_sub = install_dir.join("sub");
+        fs::create_dir_all(&install_sub).unwrap();
+        let alias_into_sub = outside_dir.join("alias-into-sub");
+        std::os::unix::fs::symlink(&install_sub, &alias_into_sub).unwrap();
+        assert!(path_is_inside_dir(
+            &alias_into_sub.join("../into-install.docx"),
+            &install_dir
+        ));
     }
     #[cfg(windows)]
     {
@@ -1762,10 +1788,16 @@ fn path_is_inside_dir_checks_ancestors_symlinks_and_platform_normalization() {
             &install_dir
         ));
 
-        // Junction inside `install_dir` pointing outside -> junction itself is inside.
+        // Junction inside `install_dir` pointing outside -> junction itself is inside,
+        // AND Win32 collapses `junc-out\..` lexically before traversing the junction so
+        // `Install\junc-out\..\sibling.xlsx` resolves to `Install\sibling.xlsx` (inside!).
         let junc_out = install_dir.join("junc-out");
         create_windows_junction(&outside_sub, &junc_out);
         assert!(path_is_inside_dir(&junc_out, &install_dir));
+        assert!(path_is_inside_dir(
+            &junc_out.join("..\\sibling.xlsx"),
+            &install_dir
+        ));
 
         // File symlinks when privileges permit.
         let link_in = outside_dir.join("link-in.bin");

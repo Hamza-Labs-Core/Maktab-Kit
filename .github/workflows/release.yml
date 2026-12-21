@@ -65,6 +65,18 @@ on:
         description: Publish the GitHub release (v* tags only); false is a dry run that keeps artifacts
         type: boolean
         default: false
+      publish-feed:
+        description: Generate and sign release.json for in-app self-update (requires RELEASE_SIGNING_KEY secret)
+        type: boolean
+        default: false
+      feed-public-key:
+        description: Optional path in the caller repo to the 64-hex Ed25519 public key (e.g. packaging/release.pub) to verify against RELEASE_SIGNING_KEY
+        type: string
+        default: ''
+      feed-url:
+        description: Optional HTTPS URL where the signed release.json is hosted (shown in the run summary)
+        type: string
+        default: ''
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
@@ -73,6 +85,8 @@ on:
       CERTUM_USERNAME:
         required: false
       CERTUM_TOTP_SECRET:
+        required: false
+      RELEASE_SIGNING_KEY:
         required: false
 permissions:
   contents: read
@@ -151,6 +165,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           ICON: ${{ inputs.icon }}
           LOGO: ${{ inputs.logo }}
+          FEED_PUB: ${{ inputs.feed-public-key }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             test "$GITHUB_REF_NAME" = "v$VERSION" || { echo "::error::Tag $GITHUB_REF_NAME does not match version $VERSION"; exit 1; }
@@ -158,6 +173,9 @@ jobs:
           fi
           test -s "packaging/notes/v$VERSION.md" || { echo "::error::Write the release notes in packaging/notes/v$VERSION.md"; exit 1; }
           for f in "$ICON" "$LOGO"; do test -f "$f" || { echo "::error::$f is missing"; exit 1; }; done
+          if [[ -n "$FEED_PUB" ]]; then
+            test -s "$FEED_PUB" || { echo "::error::feed-public-key file $FEED_PUB is missing or empty"; exit 1; }
+          fi
 
   build:
     name: Build (${{ matrix.platform }})
@@ -379,6 +397,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (feed signer)
+        if: inputs.publish-feed
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Hamza-Labs-Core/Maktab-Kit
+          ref: ${{ job.workflow_sha }}
+          path: .maktab-kit
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
@@ -392,6 +418,33 @@ jobs:
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           { echo '### Release files'; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign release.json update feed
+        if: inputs.publish-feed
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          FEED_PUBLIC_KEY: ${{ inputs.feed-public-key }}
+          FEED_URL: ${{ inputs.feed-url }}
+        run: |
+          if [[ -z "$RELEASE_SIGNING_KEY" ]]; then
+            echo "::error::publish-feed is true but RELEASE_SIGNING_KEY secret is not set"
+            exit 1
+          fi
+          extra=()
+          if [[ -n "$FEED_PUBLIC_KEY" ]]; then
+            extra=(--public-key "$FEED_PUBLIC_KEY")
+          fi
+          python3 .maktab-kit/.github/release-feed/sign_feed.py \
+            --dist dist \
+            --app "$APP" \
+            --version "$VERSION" \
+            --output dist/release.json \
+            "${extra[@]}"
+          effective_url="${FEED_URL:-https://github.com/$GITHUB_REPOSITORY/releases/latest/download/release.json}"
+          {
+            echo '### Signed update feed'
+            echo "- File: \`release.json\` (Ed25519 verified)"
+            echo "- Feed URL: \`$effective_url\`"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ needs.check.outputs.version }}

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MPL-2.0
+// Reusable, opt-in in-app update banner in the kit's tokens, respecting
+// Arabic (RTL) and English (LTR), dark and light appearance, and reduced
+// motion. Apps that do not import `UpdateBanner` are completely unaffected.
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { AppIcons } from "icons/app.slint";
+import { EditIcons } from "icons/edit.slint";
+import { IconButton, IconLabelButton, StateIcon, StateKind } from "controls.slint";
+
+/// Lifecycle phase shown by [`UpdateBanner`], matching `maktab_kit::update::StatusState`.
+export enum UpdatePhase {
+    idle,
+    checking,
+    downloading,
+    latest,
+    available,
+    paused,
+    blocked,
+    waiting,
+    closing,
+    relaunch-failed,
+    failed,
+}
+
+/// A compact, full-width update banner that sits under the title bar (or in
+/// Settings). Takes zero height when `phase == UpdatePhase.idle`.
+///
+///     UpdateBanner {
+///         phase: root.update-phase;
+///         message: root.update-message;
+///         available-version: root.update-version;
+///         busy: root.update-busy;
+///         check-updates => { root.check-updates(); }
+///         install-update => { root.install-update(); }
+///         dismiss => { root.dismiss-update(); }
+///     }
+export component UpdateBanner inherits Rectangle {
+    in property <UpdatePhase> phase: UpdatePhase.idle;
+    /// Formatted bilingual status text from `maktab_kit::update::format_status`.
+    /// When empty, falls back to the built-in `KitText.update-*` string.
+    in property <string> message;
+    /// Version string for `UpdatePhase.available`, e.g. `"0.8.0"`.
+    in property <string> available-version;
+    /// Disables interactive action buttons while a check or install is running.
+    in property <bool> busy;
+    /// Whether the user may dismiss non-busy notices.
+    in property <bool> dismissible: true;
+
+    callback check-updates();
+    callback install-update();
+    callback dismiss();
+
+    out property <bool> shown: root.phase != UpdatePhase.idle;
+    out property <string> display-message: root.message != "" ? root.message
+        : root.phase == UpdatePhase.checking ? KitText.update-checking
+        : root.phase == UpdatePhase.downloading ? KitText.update-downloading
+        : root.phase == UpdatePhase.latest ? KitText.update-latest
+        : root.phase == UpdatePhase.available ? (
+            Tokens.rtl
+                ? (root.available-version != "" ? "الإصدار " + root.available-version + " متاح الآن." : "يتوفر تحديث جديد.")
+                : (root.available-version != "" ? "Version " + root.available-version + " is available." : "An update is available.")
+        )
+        : root.phase == UpdatePhase.paused ? KitText.update-paused
+        : root.phase == UpdatePhase.blocked ? KitText.update-blocked
+        : root.phase == UpdatePhase.waiting ? KitText.update-waiting
+        : root.phase == UpdatePhase.closing ? KitText.update-closing
+        : root.phase == UpdatePhase.relaunch-failed ? KitText.update-relaunch-failed
+        : root.phase == UpdatePhase.failed ? KitText.update-failed
+        : "";
+
+    property <bool> is-error: root.phase == UpdatePhase.failed || root.phase == UpdatePhase.relaunch-failed;
+    property <bool> is-warn: root.phase == UpdatePhase.paused || root.phase == UpdatePhase.blocked;
+    property <bool> is-success: root.phase == UpdatePhase.latest;
+    property <bool> is-loading: root.phase == UpdatePhase.checking || root.phase == UpdatePhase.downloading
+        || root.phase == UpdatePhase.waiting || root.phase == UpdatePhase.closing;
+    property <bool> is-available: root.phase == UpdatePhase.available;
+    property <bool> can-retry: root.phase == UpdatePhase.paused || root.phase == UpdatePhase.failed
+        || root.phase == UpdatePhase.relaunch-failed || root.phase == UpdatePhase.blocked;
+
+    visible: root.shown;
+    height: root.shown ? 42px : 0px;
+    clip: true;
+    background: root.is-error ? Tokens.err-bg
+        : root.is-warn ? Tokens.warn-bg
+        : root.is-success ? Tokens.valid-bg
+        : root.is-available ? Tokens.accent-soft
+        : Tokens.surface;
+    border-width: root.shown ? 1px : 0px;
+    border-color: root.is-error ? Tokens.err-border
+        : root.is-warn ? Tokens.warn-border
+        : root.is-success ? Tokens.valid-border
+        : root.is-available ? Tokens.accent.with-alpha(0.35)
+        : Tokens.border-card;
+
+    if root.shown: FlexboxLayout {
+        width: 100%;
+        height: 100%;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        flex-direction: Tokens.rtl ? row-reverse : row;
+        flex-wrap: no-wrap;
+        cross-axis-alignment: center;
+
+        StateIcon {
+            state: root.is-loading ? StateKind.loading
+                : root.is-error ? StateKind.error
+                : root.is-warn ? StateKind.warning
+                : root.is-success ? StateKind.enabled
+                : StateKind.signed;
+            text: root.display-message;
+            size: 16px;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.display-message;
+            color: root.is-error ? Tokens.err-ink
+                : root.is-warn ? Tokens.warn-ink
+                : root.is-success ? Tokens.valid-ink
+                : Tokens.ink;
+            font-size: 12.5px;
+            font-weight: root.is-available ? 500 : 400;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if root.is-available: IconLabelButton {
+            primary: true;
+            enabled: !root.busy;
+            icon: AppIcons.import;
+            label: KitText.update-now;
+            tooltip: root.available-version != ""
+                ? (Tokens.rtl ? "تثبيت الإصدار " + root.available-version : "Install version " + root.available-version)
+                : KitText.update-now;
+            clicked => { root.install-update(); }
+        }
+
+        if root.can-retry: IconLabelButton {
+            enabled: !root.busy;
+            icon: EditIcons.refresh;
+            label: root.phase == UpdatePhase.paused ? KitText.check-for-updates : KitText.update-retry;
+            tooltip: KitText.check-for-updates;
+            clicked => { root.check-updates(); }
+        }
+
+        if root.dismissible && !root.is-loading: IconButton {
+            icon: AppIcons.close;
+            text: KitText.update-dismiss;
+            enabled: !root.busy;
+            clicked => { root.dismiss(); }
+        }
+    }
+}

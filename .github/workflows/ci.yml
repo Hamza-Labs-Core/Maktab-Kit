@@ -27,6 +27,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
       # The console helper alone, without Slint or windows-sys.
       - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
+      # The updater alone, without Slint.
+      - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
       - name: Verify the console feature pulls no Slint or external crates
         shell: bash
@@ -56,6 +58,30 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test -p maktab-kit --no-default-features --features update --locked
+      - run: cargo test -p maktab-kit --features update --locked
+      - name: Verify live sign_feed.py output with Rust updater
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          mkdir -p "$tmp/dist"
+          printf 'win' > "$tmp/dist/NososSetup-0.8.0-windows-x64.exe"
+          printf 'mac' > "$tmp/dist/Nosos-0.8.0-macos-arm64.tar.gz"
+          printf 'lin' > "$tmp/dist/Nosos-0.8.0-linux-x64.tar.gz"
+          seed=$(openssl rand -hex 32)
+          python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "302e020100300506032b657004220420$seed" > "$tmp/priv.der"
+          pub_hex=$(openssl pkey -inform DER -in "$tmp/priv.der" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          printf '%s\n' "$pub_hex" > "$tmp/release.pub"
+          RELEASE_SIGNING_KEY="$seed" python3 .github/release-feed/sign_feed.py \
+            --dist "$tmp/dist" \
+            --app Nosos \
+            --version 0.8.0 \
+            --output "$tmp/release.json" \
+            --public-key "$tmp/release.pub"
+          MAKTAB_LIVE_FEED_JSON="$tmp/release.json" MAKTAB_LIVE_FEED_PUB="$pub_hex" \
+            cargo test -p maktab-kit --no-default-features --features update --locked workflow_sign_feed_py_output_verifies_with_rust_updater
+          rm -rf "$tmp"
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The setup window in its states, Arabic and English.

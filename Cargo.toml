@@ -26,15 +26,56 @@ winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
 # showing the window, and fall back to a message box when stderr leads
 # nowhere. Pulls no external dependencies (no Slint).
 console = []
+# Signed in-app self-update support: Ed25519 feed verification, HTTPS-only
+# streaming downloads with SHA-256 checks, background scheduling, bilingual
+# status formatting, and safe setup / archive install handoff. Off by default
+# so crates that only want UI chrome or `console` stay lean.
+update = [
+    "dep:ed25519-dalek",
+    "dep:flate2",
+    "dep:getrandom",
+    "dep:libc",
+    "dep:semver",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:tracing",
+    "dep:ureq",
+    "dep:url",
+    "dep:windows-sys",
+]
 
 [dependencies]
+ed25519-dalek = { version = "3.0", optional = true }
+flate2 = { version = "1", optional = true }
+getrandom = { version = "0.3", optional = true }
+semver = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 slint = { version = "=1.19.1", optional = true, default-features = false, features = ["std", "compat-1-2"] }
+tar = { version = "0.4", default-features = false, optional = true }
+tempfile = { version = "3", optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+ureq = { version = "3.1", default-features = false, features = ["rustls"], optional = true }
+url = { version = "2.5", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
     "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

@@ -2556,3 +2556,74 @@ fn staged_payload_exceeding_limits_fails_before_touching_install_dir() {
     );
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
 }
+
+#[test]
+fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_files() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Manifest-listed file replaced by a directory must return Incomplete and block replacement.
+    let install_dir = temp.path().join("opt").join("Nosos");
+    let archive_v1 = build_tar_gz(&[
+        (
+            "Nosos-0.9.0-linux-x64/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.0",
+            None,
+        ),
+        (
+            "Nosos-0.9.0-linux-x64/settings.json",
+            tar::EntryType::Regular,
+            b"{\"v\":1}",
+            None,
+        ),
+    ]);
+    let p1 = temp.path().join("v1.tar.gz");
+    fs::write(&p1, &archive_v1).unwrap();
+    let staged_v1 = StagedUpdate {
+        version: "0.9.0".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: p1,
+        asset: ReleaseAsset {
+            size: archive_v1.len() as u64,
+            sha256: sha256_hex(&archive_v1),
+            url: None,
+            filename: None,
+        },
+    };
+    install_tar_gz_atomically(
+        &staged_v1,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    let settings = install_dir.join("settings.json");
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("custom.bin"), b"keep-me").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("replaced by directory")
+    ));
+
+    // 2. Dropping a wrapped VerifiedTempDir whose payload subdir has a modified
+    //    manifest-tracked settings.json must stop rather than rescanning parent!
+    let mut stage = handoff::VerifiedTempDir::new_in(temp.path(), ".Nosos-new-").unwrap();
+    let stage_root = stage.path().to_path_buf();
+    let sub = stage_root.join("Nosos-0.9.1-linux-x64");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("nosos"), b"v0.9.1").unwrap();
+    fs::write(sub.join("settings.json"), b"{\"v\":1}").unwrap();
+    handoff::write_install_manifest(&sub).unwrap();
+    stage.set_manifest_subdir(sub.clone());
+    // User/external modification of settings.json inside wrapped subdir.
+    fs::write(sub.join("settings.json"), b"{\"v\":2,\"user\":true}").unwrap();
+    drop(stage);
+    assert_eq!(
+        fs::read(sub.join("settings.json")).unwrap(),
+        b"{\"v\":2,\"user\":true}",
+        "wrapped staging drop must NOT fall back to parent scan and delete modified settings.json"
+    );
+}

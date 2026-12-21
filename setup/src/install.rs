@@ -757,6 +757,21 @@ fn scan_install_dir_snapshot(
                 )));
             }
             if meta.is_dir() {
+                let is_manifest_file = manifest.as_ref().is_some_and(|map| {
+                    let Some(rel) = path.strip_prefix(&norm_dir).ok() else {
+                        return false;
+                    };
+                    let Some(display) = manifest_rel_display(rel) else {
+                        return false;
+                    };
+                    map.contains_key(&manifest_lookup_key(&display))
+                });
+                if is_manifest_file {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "manifest-listed file replaced by directory: {}",
+                        path.display()
+                    )));
+                }
                 let next_depth = depth + 1;
                 if next_depth > max_depth {
                     return Err(InstallDirSafety::Incomplete(format!(
@@ -1421,22 +1436,6 @@ fn settle(ops: &impl Ops, mut step: impl FnMut() -> io::Result<()>) -> io::Resul
     }
 }
 
-fn settle_remove(
-    ops: &impl Ops,
-    mut step: impl FnMut() -> Result<(), RemoveDirError>,
-) -> Result<(), RemoveDirError> {
-    let mut tries = 0;
-    loop {
-        match step() {
-            Err(RemoveDirError::Io(e)) if busy(&e) && tries < 20 => {
-                tries += 1;
-                ops.pause();
-            }
-            other => return other,
-        }
-    }
-}
-
 /// A step on the app's own folder that stays held: the app is most likely
 /// open.
 fn in_use(e: io::Error) -> Error {
@@ -1518,7 +1517,7 @@ impl<'a, O: Ops> VerifiedTempDir<'a, O> {
 impl<O: Ops> Drop for VerifiedTempDir<'_, O> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = settle_remove(self.ops, || self.ops.remove_verified_dir(&path));
+            let _ = self.ops.remove_verified_dir(&path);
         }
     }
 }
@@ -1613,17 +1612,18 @@ fn install_with_limits(
         return Err(Error::Other(message));
     }
     let _ = stage.into_path();
-    // Non-recursive verified cleanup of `aside`: if a concurrent writer adds or
-    // modifies files during cleanup, stop rather than falling back to
-    // `remove_dir_all`, preserving any concurrently added or modified files in
-    // the leftover backup directory (while previously verified installer files
-    // may have already been removed).
+    // Non-recursive verified cleanup of `aside`: if a concurrent writer adds
+    // files or edits user/manifest-tracked files during cleanup, stop rather
+    // than falling back to `remove_dir_all`, preserving concurrently added
+    // files, user documents, or modified manifest-tracked files in the leftover
+    // backup directory (while previously verified installer files may have
+    // already been removed).
     if aside_clean
         && let Some(aside) = aside
-        && let Err(err) = settle_remove(ops, || ops.remove_verified_dir(&aside))
+        && let Err(err) = ops.remove_verified_dir(&aside)
     {
         eprintln!(
-            "Preserving leftover backup folder {} after update (any concurrently added or modified files remain there): {err:?}",
+            "Preserving leftover backup folder {} after update (concurrently added files, user documents, or modified manifest-tracked files remain there): {err:?}",
             aside.display()
         );
     }
@@ -1664,7 +1664,7 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
             return Err(Error::Other(message));
         }
     }
-    match settle_remove(ops, || ops.remove_verified_dir(&aside)) {
+    match ops.remove_verified_dir(&aside) {
         Ok(()) => Ok(()),
         Err(RemoveDirError::Unsafe(unsafe_state)) => {
             let reason = describe_unsafety(&unsafe_state);
@@ -1857,10 +1857,12 @@ mod tests {
         }
 
         fn remove_verified_dir(&self, dir: &Path) -> Result<(), RemoveDirError> {
-            match (self.0)("remove", dir) {
-                Some(e) => Err(RemoveDirError::Io(e)),
-                None => remove_verified_install_dir(dir, self),
-            }
+            settle(self, || match (self.0)("remove", dir) {
+                Some(e) => Err(e),
+                None => Ok(()),
+            })
+            .map_err(RemoveDirError::Io)?;
+            remove_verified_install_dir(dir, self)
         }
 
         fn pause(&self) {}
@@ -2817,5 +2819,28 @@ mod tests {
             "install_dir must never be renamed when staging fails"
         );
         assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+    }
+
+    #[test]
+    fn manifest_listed_file_replaced_by_directory_fails_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"one"), ("settings.json", b"{\"v\":1}")]),
+        )
+        .unwrap();
+        let settings = layout.dir().join("settings.json");
+        fs::remove_file(&settings).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(settings.join("custom.bin"), b"keep-me").unwrap();
+
+        assert!(matches!(
+            scan_install_dir_safety(&layout.dir()),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("replaced by directory")
+        ));
+        let err = install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap_err();
+        assert!(err.to_string().contains("replaced by directory"), "{err}");
+        assert_eq!(fs::read(settings.join("custom.bin")).unwrap(), b"keep-me");
     }
 }

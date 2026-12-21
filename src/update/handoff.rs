@@ -710,6 +710,21 @@ fn scan_install_dir_snapshot(
                 )));
             }
             if meta.is_dir() {
+                let is_manifest_file = manifest.as_ref().is_some_and(|map| {
+                    let Some(rel) = path.strip_prefix(&norm_dir).ok() else {
+                        return false;
+                    };
+                    let Some(display) = manifest_rel_display(rel) else {
+                        return false;
+                    };
+                    map.contains_key(&manifest_lookup_key(&display))
+                });
+                if is_manifest_file {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "manifest-listed file replaced by directory: {}",
+                        path.display()
+                    )));
+                }
                 let next_depth = depth + 1;
                 if next_depth > max_depth {
                     return Err(InstallDirSafety::Incomplete(format!(
@@ -966,13 +981,13 @@ pub(crate) fn remove_verified_install_dir_for_retry_test(
 /// `tempfile::TempDir`'s implicit `fs::remove_dir_all` via `TempDir::keep()`
 /// and cleans up via [`remove_verified_install_dir`] on drop unless disarmed
 /// by [`Self::into_path`].
-struct VerifiedTempDir {
+pub(crate) struct VerifiedTempDir {
     path: Option<PathBuf>,
     manifest_subdir: Option<PathBuf>,
 }
 
 impl VerifiedTempDir {
-    fn new_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+    pub(crate) fn new_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
         let path = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in(parent)?
@@ -983,13 +998,13 @@ impl VerifiedTempDir {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.path
             .as_deref()
             .expect("VerifiedTempDir path accessed after into_path")
     }
 
-    fn set_manifest_subdir(&mut self, subdir: PathBuf) {
+    pub(crate) fn set_manifest_subdir(&mut self, subdir: PathBuf) {
         self.manifest_subdir = Some(subdir);
     }
 
@@ -1006,8 +1021,10 @@ impl Drop for VerifiedTempDir {
         let Some(root) = self.path.take() else {
             return;
         };
-        if let Some(sub) = self.manifest_subdir.take() {
-            let _ = remove_verified_install_dir(&sub);
+        if let Some(sub) = self.manifest_subdir.take()
+            && remove_verified_install_dir(&sub).is_err()
+        {
+            return;
         }
         let _ = remove_verified_install_dir(&root);
     }
@@ -1997,9 +2014,9 @@ fn install_tar_gz_atomically_inner(
     // regular files and removes subdirectories strictly bottom-up via
     // `fs::remove_dir`. If a concurrent writer adds or modifies files inside
     // `aside`, cleanup stops rather than falling back to `remove_dir_all`, so
-    // any concurrently added or modified files are preserved in the leftover
-    // backup directory (while previously verified installer files may have
-    // already been removed).
+    // any concurrently added files, user documents, or modified manifest-tracked
+    // files are preserved in the leftover backup directory (while previously
+    // verified installer files may have already been removed).
     if aside_verified_clean && let Some(aside) = backup_path {
         let cleanup_res = if let Some(cb) = before_cleanup_delete {
             remove_verified_install_dir_with_hook(&aside, || cb(&aside))
@@ -2012,7 +2029,7 @@ fn install_tar_gz_atomically_inner(
                 "WARN",
                 "old_install_cleanup_preserved",
                 &format!(
-                    "preserved leftover backup {} (any concurrently added or modified files remain there): {reason}",
+                    "preserved leftover backup {} (concurrently added files, user documents, or modified manifest-tracked files remain there): {reason}",
                     aside.display()
                 ),
             );

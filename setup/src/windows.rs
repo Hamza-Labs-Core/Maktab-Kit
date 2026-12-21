@@ -59,11 +59,26 @@ pub fn programs() -> Result<PathBuf, String> {
     Ok(known("LOCALAPPDATA")?.join("Programs"))
 }
 
-/// Safe working directory for Start menu shortcuts and launched apps:
-/// the user's Documents folder (`FOLDERID_Documents`), falling back to
-/// `%USERPROFILE%\Documents`, `%USERPROFILE%`, or `%TEMP%` — never the
-/// managed installation folder under `%LOCALAPPDATA%\Programs\<App>`.
-pub fn working_dir() -> PathBuf {
+/// Selects the first existing absolute directory from `candidates` that does
+/// not lie inside any directory in `managed_dirs` (checking symlinks,
+/// junctions, case-insensitivity, and `\\?\` normalization).
+fn working_dir_from(candidates: &[PathBuf], managed_dirs: &[&Path]) -> Option<PathBuf> {
+    for candidate in candidates {
+        if !candidate.is_absolute() || !candidate.is_dir() {
+            continue;
+        }
+        if managed_dirs
+            .iter()
+            .any(|managed| crate::install::path_is_inside_dir(candidate, managed))
+        {
+            continue;
+        }
+        return Some(candidate.clone());
+    }
+    None
+}
+
+fn known_documents_dir() -> Option<PathBuf> {
     let mut raw: *mut u16 = ptr::null_mut();
     // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 buffer
     // via COM task allocator when it returns S_OK (0); we free it with `CoTaskMemFree`.
@@ -79,23 +94,53 @@ pub fn working_dir() -> PathBuf {
             CoTaskMemFree(raw.cast());
             p
         };
-        if path.is_absolute() && path.is_dir() {
-            return path;
+        Some(path)
+    } else {
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw.cast()) };
         }
-    } else if !raw.is_null() {
-        unsafe { CoTaskMemFree(raw.cast()) };
+        None
+    }
+}
+
+fn system_drive_root() -> Option<PathBuf> {
+    let mut raw = env::var_os("SystemDrive")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let s = raw.to_string_lossy();
+    if !s.ends_with('\\') && !s.ends_with('/') {
+        raw.push("\\");
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+/// Safe working directory for Start menu shortcuts and launched apps:
+/// validates `FOLDERID_Documents`, `%USERPROFILE%\Documents`, `%USERPROFILE%`,
+/// `%TEMP%`, and `%SystemDrive%\` against `install_dir` and
+/// `%LOCALAPPDATA%\Programs`. Returns `None` if no candidate lies outside the
+/// managed installation directories so callers skip setting a working dir.
+pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(5);
+    if let Some(docs) = known_documents_dir() {
+        candidates.push(docs);
+    }
+    if let Ok(profile) = known("USERPROFILE") {
+        candidates.push(profile.join("Documents"));
+        candidates.push(profile);
+    }
+    candidates.push(env::temp_dir());
+    if let Some(root) = system_drive_root() {
+        candidates.push(root);
     }
 
-    if let Ok(profile) = known("USERPROFILE") {
-        let docs = profile.join("Documents");
-        if docs.is_dir() {
-            return docs;
-        }
-        if profile.is_dir() {
-            return profile;
-        }
+    let progs = programs().ok();
+    let mut excluded: Vec<&Path> = vec![install_dir];
+    if let Some(ref p) = progs {
+        excluded.push(p.as_path());
     }
-    env::temp_dir()
+    working_dir_from(&candidates, &excluded)
 }
 
 fn shortcut_path(app: &str) -> Result<PathBuf, String> {
@@ -159,9 +204,14 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     let description = format!("{} · {}", entry.app, entry.arabic);
     if let Err(e) = shortcut_path(entry.app).and_then(|link| {
         std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
-        let (exe, icon, link) = (entry.exe.to_path_buf(), icon.to_path_buf(), link);
+        let (exe, icon, link, dir) = (
+            entry.exe.to_path_buf(),
+            icon.to_path_buf(),
+            link,
+            entry.dir.to_path_buf(),
+        );
         // COM wants a thread whose apartment it can own for the call.
-        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link))
+        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link, &dir))
             .join()
             .map_err(|_| "The shortcut writer stopped.".to_string())?
     }) {
@@ -361,6 +411,7 @@ mod shortcut {
         icon: &Path,
         description: &str,
         link: &Path,
+        install_dir: &Path,
     ) -> Result<(), String> {
         unsafe {
             check(
@@ -386,7 +437,7 @@ mod shortcut {
                 let release = |o: NonNull<c_void>| {
                     method::<Call>(o, 2)(o.as_ptr());
                 };
-                let folder = super::working_dir();
+                let folder = super::working_dir(install_dir);
                 let steps = (|| {
                     // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
                     // SetIconLocation = 17, SetPath = 20.
@@ -394,10 +445,12 @@ mod shortcut {
                         method::<SetText>(shell, 20)(shell.as_ptr(), wide_path(target).as_ptr()),
                         "Setting the shortcut target",
                     )?;
-                    check(
-                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(&folder).as_ptr()),
-                        "Setting the shortcut folder",
-                    )?;
+                    if let Some(ref folder) = folder {
+                        check(
+                            method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
+                            "Setting the shortcut folder",
+                        )?;
+                    }
                     check(
                         method::<SetText>(shell, 7)(shell.as_ptr(), wide(description).as_ptr()),
                         "Setting the shortcut description",
@@ -469,15 +522,69 @@ mod tests {
 
     #[test]
     fn working_dir_is_outside_managed_programs_dir() {
-        let dir = working_dir();
+        let progs = programs().unwrap_or_else(|_| PathBuf::from(r"C:\Managed\Programs"));
+        let install_dir = progs.join("Demo");
+        let dir = working_dir(&install_dir).expect("live system should provide a safe cwd");
         assert!(dir.is_absolute(), "expected absolute working dir: {dir:?}");
-        if let Ok(progs) = programs() {
-            let dir_lower = dir.to_string_lossy().to_lowercase();
-            let progs_lower = progs.to_string_lossy().to_lowercase();
-            assert!(
-                !dir_lower.starts_with(&progs_lower),
-                "working_dir {dir:?} must never be inside {progs:?}"
-            );
-        }
+        assert!(
+            !crate::install::path_is_inside_dir(&dir, &progs),
+            "working_dir {dir:?} must never be inside {progs:?}"
+        );
+        assert!(
+            !crate::install::path_is_inside_dir(&dir, &install_dir),
+            "working_dir {dir:?} must never be inside {install_dir:?}"
+        );
+    }
+
+    #[test]
+    fn working_dir_from_rejects_all_candidates_inside_managed_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("Programs");
+        let docs = managed.join("Demo").join("Documents");
+        let profile = managed.join("Demo").join("Profile");
+        let redirected_temp = managed.join("Temp");
+        let safe_outside = temp.path().join("OutsideDocs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&redirected_temp).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+
+        // Also test a junction outside `managed` that redirects INTO `managed`.
+        let junc_into_managed = temp.path().join("DocsJunction");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junc_into_managed)
+            .arg(&docs)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+
+        // Every candidate (Documents, junction -> managed, USERPROFILE, TEMP) inside
+        // managed dir -> returns None (never falls back into managed dir!).
+        let all_bad = vec![
+            docs.clone(),
+            junc_into_managed.clone(),
+            profile.clone(),
+            redirected_temp.clone(),
+            managed.clone(),
+        ];
+        assert_eq!(working_dir_from(&all_bad, &[managed.as_path()]), None);
+
+        // With uppercase / verbatim prefix variant of managed dir -> still rejected!
+        let canon_managed = std::fs::canonicalize(&managed).unwrap();
+        let upper_docs = PathBuf::from(docs.to_string_lossy().to_uppercase());
+        assert_eq!(
+            working_dir_from(&[upper_docs, redirected_temp.clone()], &[&canon_managed]),
+            None
+        );
+
+        // Once a safe candidate outside managed dir is available, it is selected.
+        let mut with_safe = all_bad;
+        with_safe.push(safe_outside.clone());
+        assert_eq!(
+            working_dir_from(&with_safe, &[managed.as_path()]),
+            Some(safe_outside)
+        );
     }
 }

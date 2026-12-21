@@ -143,7 +143,9 @@ fn main() -> ExitCode {
                 if args.relaunch {
                     let exe = layout.exe();
                     let mut command = Command::new(&exe);
-                    command.current_dir(platform::working_dir());
+                    if let Some(cwd) = platform::working_dir(&layout.dir()) {
+                        command.current_dir(cwd);
+                    }
                     if let Err(e) = platform::spawn_detached(&mut command) {
                         let relaunch_err = format!("Unable to open {APP}: {e}");
                         let message = match notice {
@@ -175,7 +177,9 @@ fn main() -> ExitCode {
 /// then hands over as the window does.
 fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     let me = env::current_exe().ok()?;
-    let _ = env::set_current_dir(env::temp_dir());
+    if let Some(cwd) = platform::working_dir(&layout.dir()) {
+        let _ = env::set_current_dir(cwd);
+    }
     let inside = match (me.canonicalize(), layout.dir().canonicalize()) {
         (Ok(me), Ok(dir)) => me.starts_with(dir),
         _ => false,
@@ -239,7 +243,10 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
                     Some(false) => command.arg("--lang=en"),
                     None => &mut command,
                 };
-                platform::spawn_detached(command.current_dir(env::temp_dir()))
+                if let Some(cwd) = platform::working_dir(&layout.dir()) {
+                    command.current_dir(cwd);
+                }
+                platform::spawn_detached(&mut command)
             });
         return match started {
             Ok(()) => ExitCode::SUCCESS,
@@ -333,9 +340,12 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
     });
     let weak = ui.as_weak();
     let exe = layout.exe();
+    let dir = layout.dir();
     ui.on_open_app(move || {
         let mut command = Command::new(&exe);
-        command.current_dir(platform::working_dir());
+        if let Some(cwd) = platform::working_dir(&dir) {
+            command.current_dir(cwd);
+        }
         match command.spawn() {
             Ok(_) => {
                 let _ = slint::quit_event_loop();

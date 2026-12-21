@@ -11,11 +11,34 @@ pub fn programs() -> Result<PathBuf, String> {
     Err("This setup program is for Windows.".into())
 }
 
-pub fn working_dir() -> PathBuf {
-    std::env::var_os("HOME")
+fn working_dir_from(candidates: &[PathBuf], managed_dirs: &[&Path]) -> Option<PathBuf> {
+    for candidate in candidates {
+        if !candidate.is_absolute() || !candidate.is_dir() {
+            continue;
+        }
+        if managed_dirs
+            .iter()
+            .any(|managed| crate::install::path_is_inside_dir(candidate, managed))
+        {
+            continue;
+        }
+        return Some(candidate.clone());
+    }
+    None
+}
+
+pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(std::env::temp_dir)
+    {
+        candidates.push(home.join("Documents"));
+        candidates.push(home);
+    }
+    candidates.push(std::env::temp_dir());
+    candidates.push(PathBuf::from("/"));
+    working_dir_from(&candidates, &[install_dir])
 }
 
 pub fn arabic() -> bool {
@@ -59,4 +82,33 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 
 pub fn delete_self_later(exe: &Path) {
     let _ = std::fs::remove_file(exe);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_dir_from_rejects_all_candidates_inside_managed_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("Programs");
+        let docs = managed.join("Demo").join("Documents");
+        let profile = managed.join("Demo").join("Profile");
+        let redirected_temp = managed.join("Temp");
+        let safe_outside = temp.path().join("OutsideDocs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&redirected_temp).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+
+        let all_bad = vec![docs, profile, redirected_temp, managed.clone()];
+        assert_eq!(working_dir_from(&all_bad, &[managed.as_path()]), None);
+
+        let mut with_safe = all_bad;
+        with_safe.push(safe_outside.clone());
+        assert_eq!(
+            working_dir_from(&with_safe, &[managed.as_path()]),
+            Some(safe_outside)
+        );
+    }
 }

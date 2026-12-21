@@ -683,7 +683,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
             if status == 206 {
                 if fresh {
                     drop(file);
-                    forget_partial(req.staging_dir, req.app_name, req.target);
+                    let _ = fs::remove_file(&partial_path);
+                    partial.tag = None;
+                    let _ = partial.save(req.staging_dir, req.app_name);
                     return Err(TransferError::settled(UpdateError::ChecksumMismatch));
                 }
                 if !continues_range(&response, have, req.asset.size, partial.tag.as_deref()) {

@@ -69,14 +69,16 @@ jobs:
           printf 'win' > "$tmp/dist/NososSetup-0.8.0-windows-x64.exe"
           printf 'mac' > "$tmp/dist/Nosos-0.8.0-macos-arm64.tar.gz"
           printf 'lin' > "$tmp/dist/Nosos-0.8.0-linux-x64.tar.gz"
-          openssl genpkey -algorithm ED25519 -out "$tmp/priv.pem"
-          pub_hex=$(openssl pkey -in "$tmp/priv.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
-          RELEASE_SIGNING_KEY=$(cat "$tmp/priv.pem") python3 .github/release-feed/sign_feed.py \
+          seed=$(openssl rand -hex 32)
+          python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))' "302e020100300506032b657004220420$seed" > "$tmp/priv.der"
+          pub_hex=$(openssl pkey -inform DER -in "$tmp/priv.der" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          printf '%s\n' "$pub_hex" > "$tmp/release.pub"
+          RELEASE_SIGNING_KEY="$seed" python3 .github/release-feed/sign_feed.py \
             --dist "$tmp/dist" \
             --app Nosos \
             --version 0.8.0 \
             --output "$tmp/release.json" \
-            --public-key "$pub_hex"
+            --public-key "$tmp/release.pub"
           MAKTAB_LIVE_FEED_JSON="$tmp/release.json" MAKTAB_LIVE_FEED_PUB="$pub_hex" \
             cargo test -p maktab-kit --no-default-features --features update --locked workflow_sign_feed_py_output_verifies_with_rust_updater
           rm -rf "$tmp"

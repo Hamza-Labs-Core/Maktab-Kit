@@ -1019,10 +1019,17 @@ fn atomic_tar_gz_install_refuses_unmanaged_directory_and_recovers_backup() {
         b"keep-me"
     );
 
-    // Interrupted backup recovery restores `.Nosos-old-*` when install_dir is missing.
+    // Interrupted backup recovery restores `.Nosos-old-*` when install_dir is missing,
+    // ignores unmarked directories, and fails safely when multiple marked backups exist.
     let recovery_parent = temp.path().join("recovery");
     fs::create_dir_all(&recovery_parent).unwrap();
     let missing_install = recovery_parent.join("app");
+    let unmarked = recovery_parent.join(".Nosos-old-unmarked");
+    fs::create_dir_all(&unmarked).unwrap();
+    fs::write(unmarked.join("other.txt"), b"leave-alone").unwrap();
+    assert!(!recover_interrupted_install(&missing_install, "Nosos").unwrap());
+    assert!(!missing_install.exists());
+
     let backup = recovery_parent.join(".Nosos-old-abcdef123456");
     fs::create_dir_all(&backup).unwrap();
     fs::write(backup.join("nosos"), b"v0.7.0").unwrap();
@@ -1031,6 +1038,19 @@ fn atomic_tar_gz_install_refuses_unmanaged_directory_and_recovers_backup() {
     assert!(recover_interrupted_install(&missing_install, "Nosos").unwrap());
     assert_eq!(fs::read(missing_install.join("nosos")).unwrap(), b"v0.7.0");
     assert!(!backup.exists());
+
+    // Multiple marked backups refuse ambiguously picking a random one.
+    let multi_parent = temp.path().join("recovery-multi");
+    fs::create_dir_all(&multi_parent).unwrap();
+    for suffix in ["111111111111", "222222222222"] {
+        let dir = multi_parent.join(format!(".Nosos-old-{suffix}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(INSTALL_MARKER), b"app=Nosos\nversion=0.7.0\n").unwrap();
+    }
+    assert!(matches!(
+        recover_interrupted_install(&multi_parent.join("app"), "Nosos"),
+        Err(UpdateError::Io(_))
+    ));
 }
 
 #[test]

@@ -151,9 +151,15 @@ pub fn recover_interrupted_install(
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(&prefix))
+                && p.join(INSTALL_MARKER).is_file()
         })
         .collect();
-    backups.sort();
+    if backups.len() > 1 {
+        return Err(UpdateError::Io(format!(
+            "multiple interrupted install backups found for {app_name} under {}",
+            parent.display()
+        )));
+    }
     if let Some(aside) = backups.pop() {
         settle_fs(|| fs::rename(&aside, install_dir))?;
         return Ok(true);

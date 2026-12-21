@@ -2630,7 +2630,7 @@ fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_
 
 #[test]
 fn presentation_slideshow_and_template_extensions_trigger_rollback() {
-    for ext in ["ppsx", "pps", "potx", "otp"] {
+    for ext in ["ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml"] {
         let temp = tempfile::tempdir().unwrap();
         let install_dir = temp.path().join("opt").join("Shara2e7");
         fs::create_dir_all(&install_dir).unwrap();

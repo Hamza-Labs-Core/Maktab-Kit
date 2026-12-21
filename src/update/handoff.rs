@@ -149,8 +149,8 @@ const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
     "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
     "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
     "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
-    "vsdm", "vssx", "vstx", "vdx", "svg", "drawio", "pdf", "eml", "msg", "png", "jpg", "jpeg",
-    "webp",
+    "vsdm", "vssx", "vstx", "vdx", "odg", "fodg", "mxfile", "xml", "svg", "drawio", "pdf", "eml",
+    "msg", "png", "jpg", "jpeg", "webp",
 ];
 
 /// Result of fail-closed scanning of an installation directory before

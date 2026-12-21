@@ -35,8 +35,8 @@ const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
     "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
     "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
     "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
-    "vsdm", "vssx", "vstx", "vdx", "svg", "drawio", "pdf", "eml", "msg", "png", "jpg", "jpeg",
-    "webp",
+    "vsdm", "vssx", "vstx", "vdx", "odg", "fodg", "mxfile", "xml", "svg", "drawio", "pdf", "eml",
+    "msg", "png", "jpg", "jpeg", "webp",
 ];
 
 /// Minimal pure-Rust FIPS 180-4 SHA-256 implementation so `maktab-setup` gains
@@ -2853,7 +2853,7 @@ mod tests {
 
     #[test]
     fn presentation_slideshow_and_template_extensions_trigger_rollback() {
-        for ext in ["ppsx", "pps", "potx", "otp"] {
+        for ext in ["ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml"] {
             let temp = tempfile::tempdir().unwrap();
             let layout = layout(temp.path());
             install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();

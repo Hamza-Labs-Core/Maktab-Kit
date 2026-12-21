@@ -48,6 +48,12 @@ pub struct WindowsHandoffOptions {
     pub wait_for_exit: bool,
     /// Authenticode verification policy on Windows.
     pub authenticode: AuthenticodePolicy,
+    /// Optional parent process id (`--wait-pid <PID>`) for `maktab-setup` to
+    /// wait on before swapping the installation directory.
+    pub wait_pid: Option<u32>,
+    /// Pass `--relaunch` so `maktab-setup` relaunches `<App>.exe` after a
+    /// quiet update succeeds and opens the setup error UI if it fails.
+    pub relaunch: bool,
 }
 
 impl Default for WindowsHandoffOptions {
@@ -57,6 +63,24 @@ impl Default for WindowsHandoffOptions {
             lang: Lang::Ar,
             wait_for_exit: false,
             authenticode: AuthenticodePolicy::VerifyIfSigned,
+            wait_pid: None,
+            relaunch: false,
+        }
+    }
+}
+
+impl WindowsHandoffOptions {
+    /// Recommended options for an in-app self-update handoff: quiet install
+    /// that waits for the current process to exit, relaunches the updated app
+    /// on success, and surfaces the setup window if installation fails.
+    pub fn for_in_app_update(lang: Lang, authenticode: AuthenticodePolicy) -> Self {
+        Self {
+            quiet: true,
+            lang,
+            wait_for_exit: false,
+            authenticode,
+            wait_pid: Some(std::process::id()),
+            relaunch: true,
         }
     }
 }
@@ -199,11 +223,28 @@ pub fn default_staging_dir(app_name: &str) -> Result<PathBuf, UpdateError> {
 /// (`setup/src/main.rs`): optional `--quiet` followed by `--lang=ar` or
 /// `--lang=en`.
 pub fn build_windows_setup_args(quiet: bool, lang: Lang) -> Vec<String> {
-    let mut args = Vec::with_capacity(2);
-    if quiet {
+    build_windows_setup_args_for_options(WindowsHandoffOptions {
+        quiet,
+        lang,
+        ..WindowsHandoffOptions::default()
+    })
+}
+
+/// Builds the full `maktab-setup` command-line arguments for `options`,
+/// including optional `--wait-pid <PID>` and `--relaunch`.
+pub fn build_windows_setup_args_for_options(options: WindowsHandoffOptions) -> Vec<String> {
+    let mut args = Vec::with_capacity(5);
+    if options.quiet {
         args.push("--quiet".to_owned());
     }
-    args.push(lang.setup_flag().to_owned());
+    args.push(options.lang.setup_flag().to_owned());
+    if let Some(pid) = options.wait_pid {
+        args.push("--wait-pid".to_owned());
+        args.push(pid.to_string());
+    }
+    if options.relaunch {
+        args.push("--relaunch".to_owned());
+    }
     args
 }
 
@@ -309,7 +350,7 @@ pub fn launch_windows_setup(
 
     verify_authenticode(&staged.path, options.authenticode)?;
 
-    let args = build_windows_setup_args(options.quiet, options.lang);
+    let args = build_windows_setup_args_for_options(options);
     log_event(
         log_file,
         "INFO",

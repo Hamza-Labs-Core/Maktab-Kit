@@ -38,8 +38,9 @@ pub mod verify;
 
 pub use handoff::{
     AuthenticodePolicy, DEFAULT_MAX_UNPACKED_BYTES, INSTALL_MARKER, StagedUpdate,
-    WindowsHandoffOptions, WindowsHandoffResult, build_windows_setup_args, default_install_dir,
-    default_staging_dir, extract_tar_gz_safely, install_tar_gz_atomically, launch_windows_setup,
+    WindowsHandoffOptions, WindowsHandoffResult, build_windows_setup_args,
+    build_windows_setup_args_for_options, default_install_dir, default_staging_dir,
+    extract_tar_gz_safely, install_tar_gz_atomically, launch_windows_setup,
     recover_interrupted_install, verify_authenticode,
 };
 pub use net::{
@@ -344,6 +345,16 @@ impl Updater {
     /// Returns `Ok(Some(update))` when a newer version is available, or
     /// `Ok(None)` when already up to date.
     pub fn check_for_update(&self) -> Result<Option<VerifiedUpdate>, TransferError> {
+        self.check_for_update_internal(None)
+    }
+
+    fn check_for_update_internal(
+        &self,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<VerifiedUpdate>, TransferError> {
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         let key = verifying_key_from_bytes(&self.config.verifying_key)?;
         let data = fetch_feed_bytes(
             &self.config.feed_url,
@@ -354,6 +365,9 @@ impl Updater {
             self.config.allow_insecure_loopback,
             self.config.log_file.as_deref(),
         )?;
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         let verified = verify_feed_bytes(
             &data,
             &key,
@@ -361,6 +375,9 @@ impl Updater {
             &self.config.target,
             &self.config.verify_options(),
         )?;
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         if verified.is_none() {
             forget_partial(
                 &self.config.staging_dir,
@@ -377,6 +394,27 @@ impl Updater {
         update: &VerifiedUpdate,
         asked: &AtomicBool,
     ) -> Result<StagedUpdate, TransferError> {
+        self.download_update_internal(update, asked, None)
+    }
+
+    /// Downloads and verifies the asset for `update` into `staging_dir`,
+    /// stopping cooperatively when `cancelled` becomes `true` while preserving
+    /// partial progress for resume.
+    pub fn download_update_with_cancel(
+        &self,
+        update: &VerifiedUpdate,
+        asked: &AtomicBool,
+        cancelled: &AtomicBool,
+    ) -> Result<StagedUpdate, TransferError> {
+        self.download_update_internal(update, asked, Some(cancelled))
+    }
+
+    fn download_update_internal(
+        &self,
+        update: &VerifiedUpdate,
+        asked: &AtomicBool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<StagedUpdate, TransferError> {
         let url = self.config.resolve_download_url(update)?;
         let version = update.version.to_string();
         let req = DownloadRequest {
@@ -388,6 +426,7 @@ impl Updater {
             staging_dir: &self.config.staging_dir,
             allowed_hosts: &self.config.allowed_download_hosts,
             asked,
+            cancelled,
             idle_timeout: self.config.download_idle_timeout,
             user_agent: &self.config.user_agent(),
             allow_insecure_loopback: self.config.allow_insecure_loopback,
@@ -415,6 +454,24 @@ impl Updater {
         self.download_update(&update, asked).map(Some)
     }
 
+    /// Checks the signed feed and, if a newer version is available, downloads
+    /// and verifies it into `staging_dir`, checking `cancelled` cooperatively.
+    pub fn check_and_stage_with_cancel(
+        &self,
+        asked: &AtomicBool,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<StagedUpdate>, TransferError> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
+        self.cleanup_stale();
+        let Some(update) = self.check_for_update_internal(Some(cancelled))? else {
+            return Ok(None);
+        };
+        self.download_update_with_cancel(&update, asked, cancelled)
+            .map(Some)
+    }
+
     /// Launches a verified Windows `maktab-setup` update installer.
     pub fn handoff_windows(
         &self,
@@ -430,7 +487,25 @@ impl Updater {
                 lang,
                 wait_for_exit,
                 authenticode: self.config.authenticode_policy,
+                wait_pid: None,
+                relaunch: false,
             },
+            self.config.log_file.as_deref(),
+        )
+    }
+
+    /// Launches a verified Windows `maktab-setup` installer configured for an
+    /// in-app self-update: waits for this process to exit (`--wait-pid`),
+    /// installs quietly, relaunches the updated app on success (`--relaunch`),
+    /// and shows the setup error window if installation fails.
+    pub fn handoff_windows_in_app(
+        &self,
+        staged: &StagedUpdate,
+        lang: Lang,
+    ) -> Result<WindowsHandoffResult, UpdateError> {
+        launch_windows_setup(
+            staged,
+            WindowsHandoffOptions::for_in_app_update(lang, self.config.authenticode_policy),
             self.config.log_file.as_deref(),
         )
     }

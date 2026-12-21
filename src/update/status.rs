@@ -173,6 +173,8 @@ pub enum UpdateError {
     ChecksumMismatch,
     /// Background download reached its metered data cap and paused.
     BackgroundPaused,
+    /// The check or download was cancelled before completion.
+    Cancelled,
     /// Windows Authenticode signature verification failed.
     AuthenticodeFailed(String),
     /// An archive contained an unsafe path, escaping symlink, or exceeded the size cap.
@@ -273,6 +275,9 @@ impl UpdateError {
             (UpdateError::BackgroundPaused, Lang::Ar) => {
                 "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه.".to_owned()
             }
+
+            (UpdateError::Cancelled, Lang::En) => "Update check was cancelled.".to_owned(),
+            (UpdateError::Cancelled, Lang::Ar) => "تم إلغاء التحقق من التحديث.".to_owned(),
 
             (UpdateError::AuthenticodeFailed(_), Lang::En) => {
                 "Installer digital signature could not be verified.".to_owned()

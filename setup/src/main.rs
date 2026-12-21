@@ -46,6 +46,13 @@ struct Args {
     /// The uninstaller's temporary copy, started by the installed one,
     /// which has this process id.
     worker: Option<u32>,
+    /// Optional parent app process id to wait for before swapping the
+    /// installation during an in-app self-update.
+    wait_pid: Option<u32>,
+    /// After a quiet install succeeds, relaunch the installed app; if the
+    /// quiet install fails (for example another instance is open), open the
+    /// setup window showing the error so the failure is never invisible.
+    relaunch: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
@@ -54,11 +61,16 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--quiet" | "/quiet" | "/S") => parsed.quiet = true,
+            Some("--relaunch") => parsed.relaunch = true,
             Some("--lang=ar") => parsed.arabic = Some(true),
             Some("--lang=en") => parsed.arabic = Some(false),
             Some("--uninstall-worker") => {
                 let pid = args.next().and_then(|p| p.to_str()?.parse().ok());
                 parsed.worker = Some(pid.ok_or("--uninstall-worker needs a process id")?);
+            }
+            Some("--wait-pid") => {
+                let pid = args.next().and_then(|p| p.to_str()?.parse().ok());
+                parsed.wait_pid = Some(pid.ok_or("--wait-pid needs a process id")?);
             }
             _ => return Err(format!("Unknown option {}", arg.to_string_lossy())),
         }
@@ -97,6 +109,11 @@ fn install(layout: &Layout) -> Result<Option<String>, Error> {
     Ok(platform::register(&entry).err())
 }
 
+enum InitialWindow {
+    Ready,
+    Failed(Error),
+    InstalledWithNotice(String),
+}
 /// Remove the app's folder, then its shortcut and Installed apps entry.
 fn remove(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
     install::remove(layout, checked)?;
@@ -115,17 +132,41 @@ fn main() -> ExitCode {
     if PAYLOAD.is_empty() {
         uninstaller(&args, &layout)
     } else if args.quiet {
+        if let Some(pid) = args.wait_pid {
+            platform::wait_for(pid, 15);
+        }
         match install(&layout) {
-            Ok(None) => ExitCode::SUCCESS,
-            // Installed; the app runs without the shortcut. Say so, but succeed.
-            Ok(Some(notice)) => {
-                eprintln!("{APP} installed. {notice}");
+            Ok(notice) => {
+                if let Some(ref notice) = notice {
+                    eprintln!("{APP} installed. {notice}");
+                }
+                if args.relaunch {
+                    let exe = layout.exe();
+                    let mut command = Command::new(&exe);
+                    if let Some(dir) = exe.parent() {
+                        command.current_dir(dir);
+                    }
+                    if let Err(e) = platform::spawn_detached(&mut command) {
+                        let relaunch_err = format!("Unable to open {APP}: {e}");
+                        let message = match notice {
+                            Some(prev) => format!("{prev}\n{relaunch_err}"),
+                            None => relaunch_err,
+                        };
+                        return window(
+                            &args,
+                            layout,
+                            false,
+                            InitialWindow::InstalledWithNotice(message),
+                        );
+                    }
+                }
                 ExitCode::SUCCESS
             }
+            Err(e) if args.relaunch => window(&args, layout, false, InitialWindow::Failed(e)),
             Err(e) => fail(&e.to_string()),
         }
     } else {
-        window(&args, layout, false)
+        window(&args, layout, false, InitialWindow::Ready)
     }
 }
 
@@ -214,7 +255,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
             Err(e) => fail(&e.to_string()),
         }
     } else {
-        window(args, layout.clone(), true)
+        window(args, layout.clone(), true, InitialWindow::Ready)
     };
     if let Ok(me) = env::current_exe() {
         platform::delete_self_later(&me);
@@ -227,7 +268,7 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn window(args: &Args, layout: Layout, uninstall: bool) -> ExitCode {
+fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) -> ExitCode {
     let ui = match Setup::new() {
         Ok(ui) => ui,
         Err(e) => return fail(&e.to_string()),
@@ -241,6 +282,21 @@ fn window(args: &Args, layout: Layout, uninstall: bool) -> ExitCode {
     ui.set_app_ar(APP_AR.into());
     ui.set_version(VERSION.into());
     ui.set_location(layout.dir().display().to_string().into());
+    match initial {
+        InitialWindow::Ready => {}
+        InitialWindow::InstalledWithNotice(notice) => {
+            ui.set_notice(notice.into());
+            ui.set_phase(Phase::Done);
+        }
+        InitialWindow::Failed(Error::AppOpen) => {
+            ui.set_app_open(true);
+            ui.set_phase(Phase::Failed);
+        }
+        InitialWindow::Failed(Error::Other(message)) => {
+            ui.set_detail(message.into());
+            ui.set_phase(Phase::Failed);
+        }
+    }
 
     let weak = ui.as_weak();
     let target = layout.clone();
@@ -290,8 +346,8 @@ fn window(args: &Args, layout: Layout, uninstall: bool) -> ExitCode {
             }
             Err(e) => {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_detail(format!("Unable to open {APP}: {e}").into());
-                    ui.set_phase(Phase::Failed);
+                    ui.set_notice(format!("Unable to open {APP}: {e}").into());
+                    ui.set_phase(Phase::Done);
                 }
             }
         }
@@ -340,7 +396,19 @@ mod tests {
             Args {
                 quiet: true,
                 arabic: Some(true),
-                worker: None
+                worker: None,
+                wait_pid: None,
+                relaunch: false,
+            }
+        );
+        assert_eq!(
+            args(&["--quiet", "--lang=en", "--wait-pid", "1234", "--relaunch"]).unwrap(),
+            Args {
+                quiet: true,
+                arabic: Some(false),
+                worker: None,
+                wait_pid: Some(1234),
+                relaunch: true,
             }
         );
         assert_eq!(
@@ -348,11 +416,15 @@ mod tests {
             Args {
                 quiet: false,
                 arabic: Some(false),
-                worker: Some(42)
+                worker: Some(42),
+                wait_pid: None,
+                relaunch: false,
             }
         );
         assert!(args(&["--uninstall-worker"]).is_err());
         assert!(args(&["--uninstall-worker", "x"]).is_err());
+        assert!(args(&["--wait-pid"]).is_err());
+        assert!(args(&["--wait-pid", "abc"]).is_err());
         assert!(args(&["--bogus"]).is_err());
     }
 

@@ -11,7 +11,7 @@
 # variables at build time (see build.rs and docs/RELEASING.md).
 [package]
 name = "maktab-setup"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

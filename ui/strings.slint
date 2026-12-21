@@ -45,4 +45,19 @@ export global KitText {
     out property <string> state-unsaved: Tokens.rtl ? "تغييرات غير محفوظة" : "Unsaved changes";
     out property <string> state-locked: Tokens.rtl ? "مقفل" : "Locked";
     out property <string> state-signed: Tokens.rtl ? "موقّع" : "Signed";
+
+    // In-app updates: menu action, banner actions, and fallback status strings.
+    out property <string> check-for-updates: Tokens.rtl ? "التحقق من وجود تحديثات" : "Check for updates";
+    out property <string> update-now: Tokens.rtl ? "التحديث الآن" : "Update now";
+    out property <string> update-retry: Tokens.rtl ? "إعادة المحاولة" : "Try again";
+    out property <string> update-dismiss: Tokens.rtl ? "إغلاق إشعار التحديث" : "Dismiss update notice";
+    out property <string> update-checking: Tokens.rtl ? "جارٍ التحقق من وجود تحديثات..." : "Checking for updates...";
+    out property <string> update-downloading: Tokens.rtl ? "جارٍ تنزيل المثبّت والتحقق منه..." : "Downloading and verifying setup...";
+    out property <string> update-latest: Tokens.rtl ? "لديك أحدث إصدار." : "You have the latest version.";
+    out property <string> update-paused: Tokens.rtl ? "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه." : "An update is ready to download. Choose Check for updates to get it.";
+    out property <string> update-blocked: Tokens.rtl ? "أكمل الحفظ قبل التحديث." : "Finish saving before updating.";
+    out property <string> update-waiting: Tokens.rtl ? "بانتظار اكتمال المهام في الخلفية..." : "Waiting for background tasks...";
+    out property <string> update-closing: Tokens.rtl ? "جارٍ إغلاق التطبيق لإتمام التحديث..." : "Closing to finish the update...";
+    out property <string> update-relaunch-failed: Tokens.rtl ? "فشل التثبيت. تحقق من وجود تحديثات لإعادة المحاولة." : "Setup failed. Check for updates to retry.";
+    out property <string> update-failed: Tokens.rtl ? "فشل التحديث." : "Update failed.";
 }

@@ -7,9 +7,10 @@ import {
     IconInfo, EditIcons, NavIcons, FormatIcons, InsertIcons, MailIcons, AppIcons, StateIcons,
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
+    UpdatePhase, UpdateBanner,
 } from "@maktab-kit/kit.slint";
 
-export { Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme }
+export { Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
@@ -512,4 +513,39 @@ export component BareedModel inherits Window {
     }
     // Last, so the tooltip lies above everything.
     TipBubble { bounds-width: root.width; bounds-height: root.height; }
+}
+
+/// Standalone preview window for testing the opt-in `UpdateBanner` component
+/// without affecting a single pixel of `Gallery`.
+export component UpdateBannerPreview inherits Window {
+    in-out property <UpdatePhase> phase: UpdatePhase.idle;
+    in-out property <string> message;
+    in-out property <string> available-version;
+    in-out property <bool> busy;
+    in-out property <int> check-clicks;
+    in-out property <int> install-clicks;
+    in-out property <int> dismiss-clicks;
+
+    out property <bool> banner-shown: banner.shown;
+    out property <length> banner-height: banner.height;
+    out property <string> banner-message: banner.display-message;
+
+    width: 900px;
+    height: 200px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+
+    VerticalLayout {
+        banner := UpdateBanner {
+            phase: root.phase;
+            message: root.message;
+            available-version: root.available-version;
+            busy: root.busy;
+            check-updates => { root.check-clicks += 1; }
+            install-update => { root.install-clicks += 1; }
+            dismiss => { root.dismiss-clicks += 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+    TooltipLayer { width: 100%; height: 100%; }
 }

@@ -29,6 +29,7 @@ Everything that is the same in every app lives here once:
 | The release workflow every app calls | `.github/workflows/release.yml` |
 | The system's reduce-motion setting | `src/motion.rs` |
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
+| Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.

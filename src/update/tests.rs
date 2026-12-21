@@ -1,0 +1,981 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+use ed25519_dalek::SigningKey;
+use flate2::{Compression, write::GzEncoder};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+fn test_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    encode_hex(&Sha256::digest(data))
+}
+
+fn sample_manifest(
+    version: &str,
+    target: &str,
+    bytes: &[u8],
+    published: Option<u64>,
+) -> ReleaseManifest {
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        target.to_owned(),
+        ReleaseAsset {
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            url: None,
+            filename: None,
+        },
+    );
+    ReleaseManifest {
+        version: version.to_owned(),
+        published,
+        assets,
+    }
+}
+
+fn signed_feed_bytes(manifest: &ReleaseManifest, key: &SigningKey) -> Vec<u8> {
+    let env = sign_manifest(manifest, key).unwrap();
+    serde_json::to_vec(&env).unwrap()
+}
+
+fn build_tar_gz(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, kind, data, link) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(*kind);
+        header.set_mode(0o755);
+        header.set_size(if kind.is_file() { data.len() as u64 } else { 0 });
+        if let Some(target) = link {
+            // Write raw path bytes so we can test malicious paths (`..`, `/abs`).
+            let raw_name = path.as_bytes();
+            header.as_gnu_mut().unwrap().name[..raw_name.len()].copy_from_slice(raw_name);
+            let raw_link = target.as_bytes();
+            header.as_gnu_mut().unwrap().linkname[..raw_link.len()].copy_from_slice(raw_link);
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+        } else if path.contains("..") || path.starts_with('/') {
+            let raw_name = path.as_bytes();
+            header.as_gnu_mut().unwrap().name[..raw_name.len()].copy_from_slice(raw_name);
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        } else {
+            header.set_cksum();
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Feed signature, schema, semver, and anti-rollback tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn valid_ed25519_feed_verifies_and_matches_bareed_format() {
+    let key = test_key(7);
+    let payload = b"signed installer bytes";
+    let manifest = sample_manifest("0.8.0", "windows-x64", payload, Some(1_750_000_000));
+    let feed = signed_feed_bytes(&manifest, &key);
+    let temp = tempfile::tempdir().unwrap();
+    let opts = VerifyOptions {
+        watermark_dir: Some(temp.path().to_path_buf()),
+        release_floor: 1_700_000_000,
+        ..VerifyOptions::default()
+    };
+
+    let verified = verify_feed_bytes(&feed, &key.verifying_key(), "0.7.0", "windows-x64", &opts)
+        .unwrap()
+        .expect("should report newer version");
+    assert_eq!(verified.version, semver::Version::new(0, 8, 0));
+    assert_eq!(verified.asset.size, payload.len() as u64);
+    assert_eq!(verified.asset.sha256, sha256_hex(payload));
+
+    // Retrying the exact same signed release remains valid (e.g. after network drop).
+    let retry = verify_feed_bytes(&feed, &key.verifying_key(), "0.7.0", "windows-x64", &opts)
+        .unwrap()
+        .expect("retry of identical release succeeds");
+    assert_eq!(retry.version, verified.version);
+
+    // An older publication timestamp is rejected as rollback.
+    let older = sample_manifest("0.8.1", "windows-x64", payload, Some(1_749_999_999));
+    let older_feed = signed_feed_bytes(&older, &key);
+    assert_eq!(
+        verify_feed_bytes(
+            &older_feed,
+            &key.verifying_key(),
+            "0.7.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::OutdatedRelease
+    );
+}
+
+#[test]
+fn tampered_wrong_key_truncated_and_invalid_hex_signatures_are_rejected() {
+    let key = test_key(11);
+    let other_key = test_key(22);
+    let payload = b"hello";
+    let manifest = sample_manifest("1.0.0", "windows-x64", payload, Some(1_750_000_000));
+    let env = sign_manifest(&manifest, &key).unwrap();
+    let opts = VerifyOptions::default();
+
+    // Tampered payload
+    let tampered = ReleaseEnvelope {
+        body: env.body.replace("1.0.0", "1.0.1"),
+        signature: env.signature.clone(),
+    };
+    assert_eq!(
+        verify_feed_bytes(
+            &serde_json::to_vec(&tampered).unwrap(),
+            &key.verifying_key(),
+            "0.9.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::InvalidSignature
+    );
+
+    // Wrong verifying key
+    let raw = serde_json::to_vec(&env).unwrap();
+    assert_eq!(
+        verify_feed_bytes(
+            &raw,
+            &other_key.verifying_key(),
+            "0.9.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::InvalidSignature
+    );
+
+    // Truncated signature
+    let truncated = ReleaseEnvelope {
+        body: env.body.clone(),
+        signature: env.signature[..64].to_owned(),
+    };
+    assert_eq!(
+        verify_feed_bytes(
+            &serde_json::to_vec(&truncated).unwrap(),
+            &key.verifying_key(),
+            "0.9.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::MalformedSignature
+    );
+
+    // Invalid hex characters
+    let bad_hex = ReleaseEnvelope {
+        body: env.body.clone(),
+        signature: "z".repeat(128),
+    };
+    assert_eq!(
+        verify_feed_bytes(
+            &serde_json::to_vec(&bad_hex).unwrap(),
+            &key.verifying_key(),
+            "0.9.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::MalformedSignature
+    );
+}
+
+#[test]
+fn downgrade_same_version_malformed_semver_and_prerelease_rules() {
+    let key = test_key(33);
+    let payload = b"bin";
+    let opts = VerifyOptions::default();
+
+    // Downgrade returns None.
+    let older = signed_feed_bytes(
+        &sample_manifest("0.6.9", "windows-x64", payload, Some(100)),
+        &key,
+    );
+    assert_eq!(
+        verify_feed_bytes(&older, &key.verifying_key(), "0.7.0", "windows-x64", &opts).unwrap(),
+        None
+    );
+
+    // Same version returns None.
+    let same = signed_feed_bytes(
+        &sample_manifest("0.7.0", "windows-x64", payload, Some(100)),
+        &key,
+    );
+    assert_eq!(
+        verify_feed_bytes(&same, &key.verifying_key(), "0.7.0", "windows-x64", &opts).unwrap(),
+        None
+    );
+
+    // Malformed semver & build metadata rejected.
+    for bad in ["v0.8.0", "0.8", "not-a-version", "0.8.0+meta"] {
+        let feed = signed_feed_bytes(
+            &sample_manifest(bad, "windows-x64", payload, Some(100)),
+            &key,
+        );
+        assert!(
+            matches!(
+                verify_feed_bytes(&feed, &key.verifying_key(), "0.7.0", "windows-x64", &opts),
+                Err(UpdateError::InvalidVersion(_))
+            ),
+            "expected InvalidVersion for {bad}"
+        );
+    }
+
+    // Pre-release ignored when current is stable and allow_prerelease is false.
+    let pre = signed_feed_bytes(
+        &sample_manifest("0.8.0-beta.1", "windows-x64", payload, Some(100)),
+        &key,
+    );
+    assert_eq!(
+        verify_feed_bytes(&pre, &key.verifying_key(), "0.7.0", "windows-x64", &opts).unwrap(),
+        None
+    );
+
+    // Pre-release accepted when current is already a pre-release.
+    assert!(
+        verify_feed_bytes(
+            &pre,
+            &key.verifying_key(),
+            "0.8.0-alpha.1",
+            "windows-x64",
+            &opts
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // Pre-release accepted when explicitly opted in.
+    let opt_in = VerifyOptions {
+        allow_prerelease: true,
+        ..VerifyOptions::default()
+    };
+    assert!(
+        verify_feed_bytes(&pre, &key.verifying_key(), "0.7.0", "windows-x64", &opt_in)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn oversized_feed_and_invalid_asset_sizes_are_rejected() {
+    let key = test_key(44);
+    let opts = VerifyOptions {
+        max_feed_bytes: 128,
+        max_asset_bytes: 1024,
+        ..VerifyOptions::default()
+    };
+    let huge_feed = vec![b' '; 129];
+    assert_eq!(
+        verify_feed_bytes(
+            &huge_feed,
+            &key.verifying_key(),
+            "0.7.0",
+            "windows-x64",
+            &opts
+        )
+        .unwrap_err(),
+        UpdateError::FeedTooLarge
+    );
+
+    // Asset exceeding max_asset_bytes or zero size rejected.
+    let mut m = sample_manifest("0.8.0", "windows-x64", b"x", Some(100));
+    m.assets.get_mut("windows-x64").unwrap().size = 2048;
+    let env = sign_manifest(&m, &key).unwrap();
+    let opts_big_feed = VerifyOptions {
+        max_asset_bytes: 1024,
+        ..VerifyOptions::default()
+    };
+    assert_eq!(
+        verify_feed_bytes(
+            &serde_json::to_vec(&env).unwrap(),
+            &key.verifying_key(),
+            "0.7.0",
+            "windows-x64",
+            &opts_big_feed
+        )
+        .unwrap_err(),
+        UpdateError::InvalidAssetSize(2048)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. URL security, host allowlist, private IP, and streaming download tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn url_validation_enforces_https_public_ips_and_host_allowlist() {
+    let allowed: Vec<String> = DEFAULT_ALLOWED_DOWNLOAD_HOSTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    // Non-HTTPS rejected.
+    for bad in [
+        "http://github.com/Hamza-Labs-Core/Nosos/releases/latest/download/release.json",
+        "file:///C:/release.json",
+        "ftp://github.com/release.json",
+        "https://user:pass@github.com/release.json",
+        "not a url",
+    ] {
+        assert!(
+            matches!(
+                validate_feed_url(bad, false),
+                Err(UpdateError::InvalidUrl(_))
+            ),
+            "expected InvalidUrl for {bad}"
+        );
+        assert!(
+            matches!(
+                validate_download_url(bad, &allowed, false),
+                Err(UpdateError::InvalidUrl(_))
+            ),
+            "expected InvalidUrl for {bad}"
+        );
+    }
+
+    // Private/local addresses rejected without test override.
+    for priv_url in [
+        "https://127.0.0.1/release.json",
+        "https://10.0.0.1/release.json",
+        "https://192.168.1.5/release.json",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]/release.json",
+        "https://[fe80::1]/release.json",
+        "https://localhost/release.json",
+    ] {
+        assert!(
+            matches!(
+                validate_feed_url(priv_url, false),
+                Err(UpdateError::PrivateAddress(_))
+            ),
+            "expected PrivateAddress for {priv_url}"
+        );
+    }
+
+    // Disallowed download host rejected.
+    assert!(matches!(
+        validate_download_url("https://evil.example/NososSetup.exe", &allowed, false),
+        Err(UpdateError::DisallowedHost(_))
+    ));
+
+    // Allowed GitHub download hosts accepted.
+    for ok in [
+        "https://github.com/Hamza-Labs-Core/Nosos/releases/download/v0.8.0/NososSetup-0.8.0-windows-x64.exe",
+        "https://objects.githubusercontent.com/some/path",
+        "https://release-assets.githubusercontent.com/some/path",
+    ] {
+        validate_download_url(ok, &allowed, false).unwrap();
+    }
+}
+
+fn spawn_one_shot_server(responses: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for resp in responses {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let _ = sock.read(&mut req);
+            let _ = sock.write_all(&resp);
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn http_ok(body: &[u8], etag: Option<&str>) -> Vec<u8> {
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(tag) = etag {
+        head.push_str(&format!("ETag: {tag}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn end_to_end_check_and_stage_verifies_sha256_and_logs_to_file() {
+    let key = test_key(55);
+    let payload = b"MZ-verified-setup-payload-bytes-0123456789";
+    let manifest = sample_manifest("0.8.0", "windows-x64", payload, Some(1_760_000_000));
+    let feed_bytes = signed_feed_bytes(&manifest, &key);
+
+    let (base, server) = spawn_one_shot_server(vec![
+        http_ok(&feed_bytes, None),
+        http_ok(payload, Some("\"v080\"")),
+    ]);
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut cfg = UpdateConfig::with_dirs(
+        "Nosos",
+        "نصوص",
+        "0.7.0",
+        format!("{base}/release.json"),
+        key.verifying_key().to_bytes(),
+        temp.path().join("install"),
+        temp.path().join("staging"),
+    );
+    cfg.target = "windows-x64".to_owned();
+    cfg.download_base_url = Some(format!("{base}/releases/download"));
+    cfg.set_allow_insecure_loopback_for_tests(true);
+
+    let updater = Updater::new(cfg.clone());
+    let staged = updater
+        .check_and_stage(&AtomicBool::new(true))
+        .unwrap()
+        .expect("update staged");
+    server.join().unwrap();
+
+    assert_eq!(staged.version, "0.8.0");
+    assert_eq!(fs::read(&staged.path).unwrap(), payload);
+
+    // Diagnostic log file was written.
+    let log_text = fs::read_to_string(cfg.log_file.as_ref().unwrap()).unwrap();
+    assert!(log_text.contains("fetch_feed_ok"), "{log_text}");
+    assert!(log_text.contains("download_verified"), "{log_text}");
+}
+
+#[test]
+fn sha256_mismatch_and_oversized_download_clean_up_partial_file() {
+    let expected_payload = b"expected installer contents";
+    let bad_payload = b"tampered installer contents";
+    let asset = ReleaseAsset {
+        size: expected_payload.len() as u64,
+        sha256: sha256_hex(expected_payload),
+        url: None,
+        filename: None,
+    };
+
+    // 1. Wrong bytes of same length -> ChecksumMismatch and partial file deleted.
+    let (base, server) = spawn_one_shot_server(vec![http_ok(bad_payload, Some("\"bad\""))]);
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    let err = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: &format!("{base}/setup.exe"),
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(true),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    server.join().unwrap();
+    assert_eq!(err.error, UpdateError::ChecksumMismatch);
+    assert!(!staging.join("NososSetup-partial.exe").exists());
+    assert!(!staging.join("Nosos-partial.json").exists());
+
+    // 2. Oversized server response -> ChecksumMismatch and partial file deleted.
+    let oversized = vec![b'X'; expected_payload.len() + 1024];
+    let (base2, server2) = spawn_one_shot_server(vec![http_ok(&oversized, Some("\"big\""))]);
+    let err2 = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: &format!("{base2}/setup.exe"),
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(true),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    server2.join().unwrap();
+    assert_eq!(err2.error, UpdateError::ChecksumMismatch);
+    assert!(!staging.join("NososSetup-partial.exe").exists());
+}
+
+#[test]
+fn redirect_to_disallowed_host_is_blocked() {
+    let redirect = b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/payload.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    let (base, server) = spawn_one_shot_server(vec![redirect]);
+    let allowed = vec!["github.com".to_owned()];
+    let temp = tempfile::tempdir().unwrap();
+    let asset = ReleaseAsset {
+        size: 10,
+        sha256: sha256_hex(&[0u8; 10]),
+        url: None,
+        filename: None,
+    };
+    let err = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: &format!("{base}/setup.exe"),
+        asset: &asset,
+        staging_dir: &temp.path().join("staging"),
+        allowed_hosts: &allowed,
+        asked: &AtomicBool::new(true),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    server.join().unwrap();
+    assert!(
+        matches!(err.error, UpdateError::DisallowedHost(ref h) if h == "evil.example"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
+    let payload: Vec<u8> = (0..1024u32).map(|i| (i & 0xff) as u8).collect();
+    let asset = ReleaseAsset {
+        size: payload.len() as u64,
+        sha256: sha256_hex(&payload),
+        url: None,
+        filename: None,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    // Pre-seed a partial record whose background usage already hit 3x asset size.
+    let seeded = serde_json::json!({
+        "version": "0.8.0",
+        "sha256": asset.sha256,
+        "tag": "\"t1\"",
+        "used": asset.size * BACKGROUND_SHARE,
+    });
+    fs::write(
+        staging.join("Nosos-partial.json"),
+        serde_json::to_vec(&seeded).unwrap(),
+    )
+    .unwrap();
+    fs::write(staging.join("NososSetup-partial.exe"), &payload[..512]).unwrap();
+
+    // Unasked background call pauses without even making an HTTP request.
+    let err = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: "http://127.0.0.1:1/never-called",
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(false),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    assert_eq!(err.cause, TransferCause::Paused);
+    assert_eq!(err.error, UpdateError::BackgroundPaused);
+
+    // Manual user request (`asked = true`) resumes via 206 Partial Content and finishes.
+    let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 512\r\nContent-Range: bytes 512-1023/1024\r\nETag: \"t1\"\r\nConnection: close\r\n\r\n".to_vec();
+    resp.extend_from_slice(&payload[512..]);
+    let (base, server) = spawn_one_shot_server(vec![resp]);
+    let path = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: &format!("{base}/setup.exe"),
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(true),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), payload);
+}
+
+#[test]
+fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path();
+    let old_record = serde_json::json!({
+        "version": "0.7.0",
+        "sha256": "0".repeat(64),
+        "tag": null,
+        "used": 0,
+    });
+    fs::write(
+        staging.join("Nosos-partial.json"),
+        serde_json::to_vec(&old_record).unwrap(),
+    )
+    .unwrap();
+    fs::write(staging.join("NososSetup-partial.exe"), b"old").unwrap();
+    fs::write(staging.join("NososSetup-0.6.0-windows-x64.exe"), b"stale").unwrap();
+
+    cleanup_stale_downloads(staging, "Nosos", "windows-x64", "0.7.0");
+    assert!(!staging.join("NososSetup-partial.exe").exists());
+    assert!(!staging.join("Nosos-partial.json").exists());
+    assert!(!staging.join("NososSetup-0.6.0-windows-x64.exe").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bilingual Arabic + English status and error formatting tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bilingual_status_formatting_covers_all_states_in_arabic_and_english() {
+    let cases = [
+        (StatusState::Idle, "", ""),
+        (
+            StatusState::Checking,
+            "Checking for updates...",
+            "جارٍ التحقق من وجود تحديثات...",
+        ),
+        (
+            StatusState::Downloading,
+            "Downloading and verifying setup...",
+            "جارٍ تنزيل المثبّت والتحقق منه...",
+        ),
+        (
+            StatusState::Latest,
+            "You have the latest version.",
+            "لديك أحدث إصدار.",
+        ),
+        (
+            StatusState::Available("0.8.0".into()),
+            "Nosos 0.8.0 is available.",
+            "الإصدار 0.8.0 من نصوص متاح الآن.",
+        ),
+        (
+            StatusState::Paused,
+            "An update is ready to download. Choose Check for updates to get it.",
+            "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه.",
+        ),
+        (
+            StatusState::Blocked,
+            "Finish saving before updating.",
+            "أكمل الحفظ قبل التحديث.",
+        ),
+        (
+            StatusState::Waiting(3),
+            "Waiting for 3 background tasks.",
+            "بانتظار اكتمال 3 من المهام في الخلفية.",
+        ),
+        (
+            StatusState::Closing,
+            "Closing Nosos to finish the update...",
+            "جارٍ إغلاق نصوص لإتمام التحديث...",
+        ),
+        (
+            StatusState::RelaunchFailed,
+            "Setup failed. Check for updates to retry.",
+            "فشل التثبيت. تحقق من وجود تحديثات لإعادة المحاولة.",
+        ),
+        (
+            StatusState::Failed("Network error".into()),
+            "Update failed. Network error",
+            "فشل التحديث. Network error",
+        ),
+    ];
+
+    for (state, expected_en, expected_ar) in cases {
+        assert_eq!(
+            format_status(&state, Lang::En, "Nosos", "نصوص"),
+            expected_en
+        );
+        assert_eq!(
+            format_status(&state, Lang::Ar, "Nosos", "نصوص"),
+            expected_ar
+        );
+        assert_eq!(format_status_en(&state, "Nosos"), expected_en);
+        assert_eq!(format_status_ar(&state, "نصوص"), expected_ar);
+    }
+
+    // Verify all UpdateError variants have distinct non-empty English and Arabic messages.
+    let errors = [
+        UpdateError::InvalidUrl("x".into()),
+        UpdateError::PrivateAddress("127.0.0.1".into()),
+        UpdateError::DisallowedHost("evil.test".into()),
+        UpdateError::TooManyRedirects,
+        UpdateError::Network("timeout".into()),
+        UpdateError::HttpStatus(503),
+        UpdateError::FeedTooLarge,
+        UpdateError::MalformedFeed("eof".into()),
+        UpdateError::MalformedSignature,
+        UpdateError::InvalidSignature,
+        UpdateError::InvalidVersion("bad".into()),
+        UpdateError::NoBuildForPlatform("x".into()),
+        UpdateError::InvalidAssetSize(0),
+        UpdateError::MissingPublishedTime,
+        UpdateError::OutdatedRelease,
+        UpdateError::ChecksumMismatch,
+        UpdateError::BackgroundPaused,
+        UpdateError::AuthenticodeFailed("sig".into()),
+        UpdateError::UnsafeArchive("..".into()),
+        UpdateError::UnsafePath("link".into()),
+        UpdateError::MissingDownloadUrl,
+        UpdateError::LaunchFailed("err".into()),
+        UpdateError::Io("disk".into()),
+    ];
+    for err in errors {
+        let en = err.message(Lang::En);
+        let ar = err.message(Lang::Ar);
+        assert!(!en.is_empty(), "{err:?} missing English");
+        assert!(!ar.is_empty(), "{err:?} missing Arabic");
+        assert_ne!(en, ar, "{err:?} Arabic should differ from English");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Scheduler tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scheduler_enforces_floor_backoff_and_wake_reset() {
+    let ready = Gate {
+        installed: true,
+        ..Gate::default()
+    };
+    let mut r = Recheck::new();
+    let t0 = Duration::from_secs(10_000);
+    assert_eq!(r.allow_background(t0, ready), Ok(()));
+    assert_eq!(
+        r.allow_background(t0 + RECHECK_FLOOR - Duration::from_secs(1), ready),
+        Err(Skip::TooSoon)
+    );
+    assert_eq!(r.allow_background(t0 + RECHECK_FLOOR, ready), Ok(()));
+
+    // Offline exponential backoff: 1, 2, 4, 8, 16, 30 min.
+    let mut now = t0 + RECHECK_FLOOR;
+    for mins in [1u64, 2, 4, 8, 16, 30] {
+        r.plan(now, TransferCause::Offline, 0);
+        assert_eq!(r.next_check(), Some(now + Duration::from_secs(mins * 60)));
+        now += Duration::from_secs(mins * 60);
+    }
+
+    // Waking after sleep resets pending offline retry to run immediately.
+    r.due(now, now);
+    let slept = now + Duration::from_secs(15 * 60);
+    let awake_after = now + Duration::from_secs(60);
+    assert!(r.due(slept, awake_after));
+    assert_eq!(r.consecutive_failures(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Handoff argument & tar safety tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn windows_setup_handoff_args_match_maktab_setup_cli() {
+    assert_eq!(build_windows_setup_args(false, Lang::Ar), vec!["--lang=ar"]);
+    assert_eq!(build_windows_setup_args(false, Lang::En), vec!["--lang=en"]);
+    assert_eq!(
+        build_windows_setup_args(true, Lang::Ar),
+        vec!["--quiet", "--lang=ar"]
+    );
+    assert_eq!(
+        build_windows_setup_args(true, Lang::En),
+        vec!["--quiet", "--lang=en"]
+    );
+}
+
+#[test]
+fn authenticode_policy_handles_unsigned_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("UnsignedSetup.exe");
+    // Use a real unsigned PE executable on Windows so WinVerifyTrust returns
+    // TRUST_E_NOSIGNATURE rather than TRUST_E_SUBJECT_FORM_UNKNOWN.
+    #[cfg(windows)]
+    fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+    #[cfg(not(windows))]
+    fs::write(&file, b"unsigned executable bytes").unwrap();
+
+    verify_authenticode(&file, AuthenticodePolicy::Skip).unwrap();
+    verify_authenticode(&file, AuthenticodePolicy::VerifyIfSigned).unwrap();
+    assert!(matches!(
+        verify_authenticode(&file, AuthenticodePolicy::RequireValid),
+        Err(UpdateError::AuthenticodeFailed(_))
+    ));
+
+    // On Windows, a malformed non-PE file is rejected even under VerifyIfSigned.
+    #[cfg(windows)]
+    {
+        let garbage = temp.path().join("Garbage.exe");
+        fs::write(&garbage, b"not a PE binary").unwrap();
+        assert!(matches!(
+            verify_authenticode(&garbage, AuthenticodePolicy::VerifyIfSigned),
+            Err(UpdateError::AuthenticodeFailed(_))
+        ));
+    }
+}
+
+#[test]
+fn tar_extraction_rejects_traversal_absolute_and_escaping_links() {
+    // 1. Path traversal `..`
+    let temp = tempfile::tempdir().unwrap();
+    let traversal = build_tar_gz(&[("../escape.txt", tar::EntryType::Regular, b"pwn", None)]);
+    let archive = temp.path().join("traversal.tar.gz");
+    fs::write(&archive, traversal).unwrap();
+    let dest = temp.path().join("out1");
+    assert!(matches!(
+        extract_tar_gz_safely(&archive, &dest, DEFAULT_MAX_UNPACKED_BYTES, None),
+        Err(UpdateError::UnsafeArchive(_))
+    ));
+    assert!(!temp.path().join("escape.txt").exists());
+
+    // 2. Absolute path
+    let abs = build_tar_gz(&[("/etc/evil", tar::EntryType::Regular, b"pwn", None)]);
+    let archive2 = temp.path().join("abs.tar.gz");
+    fs::write(&archive2, abs).unwrap();
+    assert!(matches!(
+        extract_tar_gz_safely(
+            &archive2,
+            &temp.path().join("out2"),
+            DEFAULT_MAX_UNPACKED_BYTES,
+            None
+        ),
+        Err(UpdateError::UnsafeArchive(_))
+    ));
+
+    // 3. Symlink escaping root
+    let sym = build_tar_gz(&[(
+        "app/link",
+        tar::EntryType::Symlink,
+        b"",
+        Some("../../outside"),
+    )]);
+    let archive3 = temp.path().join("sym.tar.gz");
+    fs::write(&archive3, sym).unwrap();
+    assert!(matches!(
+        extract_tar_gz_safely(
+            &archive3,
+            &temp.path().join("out3"),
+            DEFAULT_MAX_UNPACKED_BYTES,
+            None
+        ),
+        Err(UpdateError::UnsafeArchive(_))
+    ));
+
+    // 4. Hard link rejected
+    let hard = build_tar_gz(&[("app/hard", tar::EntryType::Link, b"", Some("app/bin"))]);
+    let archive4 = temp.path().join("hard.tar.gz");
+    fs::write(&archive4, hard).unwrap();
+    assert!(matches!(
+        extract_tar_gz_safely(
+            &archive4,
+            &temp.path().join("out4"),
+            DEFAULT_MAX_UNPACKED_BYTES,
+            None
+        ),
+        Err(UpdateError::UnsafeArchive(_))
+    ));
+
+    // 5. Decompression bomb / size limit rejected
+    let big = build_tar_gz(&[("app/big.bin", tar::EntryType::Regular, &[0u8; 4096], None)]);
+    let archive5 = temp.path().join("big.tar.gz");
+    fs::write(&archive5, big).unwrap();
+    assert!(matches!(
+        extract_tar_gz_safely(&archive5, &temp.path().join("out5"), 1024, None),
+        Err(UpdateError::UnsafeArchive(_))
+    ));
+}
+
+#[test]
+fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
+    fs::write(install_dir.join("old-file.txt"), b"remove-me").unwrap();
+
+    let archive_bytes = build_tar_gz(&[
+        (
+            "Nosos-0.8.0-linux-x64/nosos",
+            tar::EntryType::Regular,
+            b"v0.8.0",
+            None,
+        ),
+        (
+            "Nosos-0.8.0-linux-x64/LICENSE",
+            tar::EntryType::Regular,
+            b"MPL-2.0",
+            None,
+        ),
+    ]);
+    let archive_path = temp.path().join("Nosos-partial.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+
+    let staged = StagedUpdate {
+        version: "0.8.0".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.8.0");
+    assert_eq!(fs::read(install_dir.join("LICENSE")).unwrap(), b"MPL-2.0");
+    assert!(!install_dir.join("old-file.txt").exists());
+}
+
+#[test]
+fn workflow_sign_feed_py_output_verifies_with_rust_updater() {
+    // Generated verbatim by `.github/release-feed/sign_feed.py` with seed = [7u8; 32].
+    let pub_hex = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    let key = verifying_key_from_hex(pub_hex).unwrap();
+    assert_eq!(key, test_key(7).verifying_key());
+    let feed = br#"{"body":"{\"assets\":{\"linux-x64\":{\"filename\":\"Nosos-0.8.0-linux-x64.tar.gz\",\"sha256\":\"2f48b881ea7073f1c6f083b296a360bd4c9cf51edaacba1cd9c34d8ae3d994ec\",\"size\":3},\"macos-arm64\":{\"filename\":\"Nosos-0.8.0-macos-arm64.tar.gz\",\"sha256\":\"348a629f5ceed032c3e8706ec47d9bfafb00fb4250b018dd965435ca50cb836e\",\"size\":3},\"windows-x64\":{\"filename\":\"NososSetup-0.8.0-windows-x64.exe\",\"sha256\":\"823a3180dad3c9c3c4dea43ab2baf9f04bac9c3a7711745ff5f702551496d735\",\"size\":3}},\"published\":1750000000,\"version\":\"0.8.0\"}","signature":"42d0a90d6dba8cef1829862dc1a4120f897456177dadfcb56de3f7d944183832c90544d5b4b739b5ff4bc45c3def729245d57299a7b61f4e14fa41c697d2e909"}"#;
+    let verified = verify_feed_bytes(
+        feed,
+        &key,
+        "0.7.0",
+        "windows-x64",
+        &VerifyOptions::default(),
+    )
+    .unwrap()
+    .expect("workflow-signed feed must verify");
+    assert_eq!(verified.version, semver::Version::new(0, 8, 0));
+    assert_eq!(
+        verified.asset.filename.as_deref(),
+        Some("NososSetup-0.8.0-windows-x64.exe")
+    );
+    assert_eq!(verified.asset.size, 3);
+}

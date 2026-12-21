@@ -93,9 +93,21 @@ whose `targets` include the desktop `bin`). Optional inputs:
 | `extra-files` | `LICENSE` | more files to ship beside the app, one per line |
 | `homepage` | the GitHub repository | another page for Installed apps and the signature |
 
-`secrets:` passes only the organisation secrets `CERTUM_USERNAME` and
-`CERTUM_TOTP_SECRET`, by name: do not use `secrets: inherit`, which would hand
-the kit every secret the app can see. The app needs no secrets of its own.
+### Optional in-app update feed inputs
+
+Apps that adopt Maktab-Kit's in-app self-update (see [In-app self-update](#in-app-self-update) below) also pass:
+
+| Input / Secret | Default | When to set it |
+| --- | --- | --- |
+| `publish-feed` | `false` | Set `true` to generate and sign `release.json` beside `SHA256SUMS.txt` and attach it to the GitHub release |
+| `feed-public-key` | `''` | Path to the committed 64-hex Ed25519 public key (e.g. `packaging/release.pub`) so CI fails if `RELEASE_SIGNING_KEY` does not match |
+| `feed-url` | `''` | Optional custom HTTPS feed URL shown in the run summary (defaults to `https://github.com/<owner>/<repo>/releases/latest/download/release.json`) |
+| `RELEASE_SIGNING_KEY` (secret) | — | 64-hex-char Ed25519 private signing seed used to sign `release.json` |
+
+Existing callers that omit these inputs and secret keep their exact previous behaviour.
+
+`secrets:` passes only the named secrets (`CERTUM_USERNAME`, `CERTUM_TOTP_SECRET`, and optionally `RELEASE_SIGNING_KEY`): do not use `secrets: inherit`, which would hand
+the kit every secret the app can see.
 
 `kit-ref` must be the same ref as the one after `@` in `uses:`. The workflow
 comes from the `uses:` ref, but the setup program and the signing action are
@@ -200,12 +212,98 @@ To see the window: `cargo test -p maktab-setup -- --ignored --exact tests::scree
 with `MAKTAB_SETUP_SCREENSHOTS=<folder>` (and optionally the `MAKTAB_SETUP_*`
 variables in `setup/build.rs`). CI uploads them with the gallery screenshots.
 
+## In-app self-update
+
+`maktab-kit` ships a shared, signed in-app updater behind the optional Cargo
+feature `update` (off by default so UI-only or `console`-only crates stay lean)
+together with the opt-in Slint `UpdateBanner` component in `ui/update.slint`.
+The feed format (`{"body": "<manifest>", "signature": "<hex>"}`) is 100%
+compatible with Bareed's `release.json`.
+
+### Adopting in-app self-update in Nosos, Jadawel, Shara2e7, Rosoom, and Wathaeq
+
+1. **Generate an Ed25519 release signing keypair (once per app):**
+   Create a 32-byte random seed (64 lowercase hex characters), store the seed as
+   the repository secret `RELEASE_SIGNING_KEY` in GitHub Actions, and commit
+   the matching 32-byte public key (64 lowercase hex characters) to
+   `packaging/release.pub`.
+
+2. **Enable signed feed generation in `.github/workflows/release.yml`:**
+   ```yaml
+   with:
+     publish-feed: true
+     feed-public-key: packaging/release.pub
+   secrets:
+     CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+     CERTUM_TOTP_SECRET: ${{ secrets.CERTUM_TOTP_SECRET }}
+     RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+   ```
+   The `release` job signs `dist/release.json` with Ed25519, cross-checks it
+   against `packaging/release.pub`, verifies the signature, and attaches
+   `release.json` to the GitHub release. Its HTTPS feed URL is automatically:
+
+   | App | Default signed feed URL |
+   | --- | --- |
+   | Nosos | `https://github.com/Hamza-Labs-Core/Nosos/releases/latest/download/release.json` |
+   | Jadawel | `https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json` |
+   | Shara2e7 | `https://github.com/Hamza-Labs-Core/Shara2e7/releases/latest/download/release.json` |
+   | Rosoom | `https://github.com/Hamza-Labs-Core/Rosoom/releases/latest/download/release.json` |
+   | Wathaeq | `https://github.com/Hamza-Labs-Core/Wathaeq/releases/latest/download/release.json` |
+
+   Apps with their own website can also mirror `release.json` at
+   `https://<app>.hamzalabs.dev/release.json` and pass that URL to `UpdateConfig`.
+
+3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
+   ```toml
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.8.0", features = ["update"] }
+   ```
+
+4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
+   ```rust
+   use maktab_kit::update::{
+       AuthenticodePolicy, Lang, StatusState, UpdateConfig, Updater, decode_hex,
+   };
+   use std::sync::atomic::AtomicBool;
+
+   const RELEASE_PUB_HEX: &str = include_str!("../packaging/release.pub");
+
+   let verifying_key = decode_hex::<32>(RELEASE_PUB_HEX.trim())?;
+   let mut config = UpdateConfig::for_github_repo(
+       "Nosos",
+       "نصوص",
+       env!("CARGO_PKG_VERSION"),
+       "Hamza-Labs-Core/Nosos",
+       verifying_key,
+   )?;
+   // Enforce Certum Authenticode trust on Windows releases.
+   config.authenticode_policy = AuthenticodePolicy::RequireValid;
+
+   let updater = Updater::new(config);
+   // On a background thread when the user triggers "Check for updates" (or on schedule):
+   let asked = AtomicBool::new(true);
+   if let Some(staged) = updater.check_and_stage(&asked)? {
+       // Show UpdateBanner (UpdatePhase::Available) with
+       // updater.config().format_status(&StatusState::Available(staged.version.clone()), lang)
+       // When the user clicks "Update now" and unsaved documents are saved:
+       #[cfg(windows)]
+       {
+           // Launches <App>Setup-<ver>-windows-x64.exe --quiet --lang=ar|en from %TEMP%;
+           // then exit the app so setup can swap %LOCALAPPDATA%\Programs\<App>.
+           updater.handoff_windows(&staged, true, Lang::from_rtl(is_rtl), false)?;
+       }
+       #[cfg(not(windows))]
+       {
+           updater.handoff_unix_archive(&staged, Some(std::path::Path::new("nosos")))?;
+       }
+   }
+   ```
+   In `.slint`, import `UpdateBanner`, `UpdatePhase`, and `KitText` from
+   `@maktab-kit/kit.slint`, place `UpdateBanner` below `TitleBar`, and add a
+   `PaletteItem` / menu action using `KitText.check-for-updates` ("Check for
+   updates" / "التحقق من وجود تحديثات") wired to `check-updates`.
+
 ### Not yet
 
-- **In-app updates.** Apps do not check for or install updates yet; people
-  download the newer setup. A later step adds a signed update feed like
-  Bareed's (`src/update.rs` there), which this setup can already apply by
-  running over the installed copy.
 - Signed and notarized macOS builds, and Linux packages.
 
 ## Releasing the kit

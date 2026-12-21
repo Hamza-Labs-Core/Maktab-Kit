@@ -27,6 +27,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
       # The console helper alone, without Slint or windows-sys.
       - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
+      # The updater alone, without Slint.
+      - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
       - name: Verify the console feature pulls no Slint or external crates
         shell: bash
@@ -56,6 +58,8 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test -p maktab-kit --no-default-features --features update --locked
+      - run: cargo test -p maktab-kit --features update --locked
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The setup window in its states, Arabic and English.

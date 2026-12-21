@@ -16,6 +16,10 @@
 //!   and no Slint): attach a GUI-subsystem Windows binary to its parent
 //!   terminal, detach before showing the window, and fall back to a message
 //!   box when standard error leads nowhere.
+//! - `update` (behind the `update` feature, off by default): signed in-app
+//!   self-update support matching Bareed's `release.json` format, with
+//!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
+//!   bilingual Arabic/English status formatting, and safe install handoff.
 //!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
@@ -28,6 +32,8 @@ pub mod motion;
 pub mod snap;
 #[cfg(feature = "slint")]
 pub mod suite;
+#[cfg(feature = "update")]
+pub mod update;
 #[cfg(feature = "slint")]
 pub mod window;
 

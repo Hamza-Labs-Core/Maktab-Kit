@@ -32,9 +32,11 @@ const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "docx", "doc", "docm", "dotx", "rtf", "odt", "txt", "md", "html", "htm", "xlsx", "xls", "xlsm",
-    "xlsb", "csv", "tsv", "ods", "pptx", "ppt", "pptm", "odp", "vsdx", "vsd", "svg", "drawio",
-    "pdf", "eml", "msg", "png", "jpg", "jpeg", "webp",
+    "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
+    "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
+    "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
+    "vsdm", "vssx", "vstx", "vdx", "svg", "drawio", "pdf", "eml", "msg", "png", "jpg", "jpeg",
+    "webp",
 ];
 
 /// Minimal pure-Rust FIPS 180-4 SHA-256 implementation so `maktab-setup` gains
@@ -1683,7 +1685,7 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
                 aside.display()
             );
             Err(Error::Other(format!(
-                "Stopped removing {} because files changed during removal ({detail}). Any concurrently added or modified files remain in {}.",
+                "Stopped removing {} because files changed during removal ({detail}). Concurrently added files, user documents, or modified manifest-tracked files remain in {}.",
                 dir.display(),
                 aside.display()
             )))
@@ -1857,12 +1859,17 @@ mod tests {
         }
 
         fn remove_verified_dir(&self, dir: &Path) -> Result<(), RemoveDirError> {
-            settle(self, || match (self.0)("remove", dir) {
+            match (self.0)("remove", dir) {
+                Some(e) => Err(RemoveDirError::Io(e)),
+                None => remove_verified_install_dir(dir, self),
+            }
+        }
+
+        fn remove_dir(&self, dir: &Path) -> io::Result<()> {
+            match (self.0)("remove_dir", dir) {
                 Some(e) => Err(e),
-                None => Ok(()),
-            })
-            .map_err(RemoveDirError::Io)?;
-            remove_verified_install_dir(dir, self)
+                None => fs::remove_dir(dir),
+            }
         }
 
         fn pause(&self) {}
@@ -2011,7 +2018,7 @@ mod tests {
         let tries = Cell::new(0);
         let ops = Faulty(|step: &str, dir: &Path| {
             let held_step = (step == "rename" && (scratch(dir, "new") || dir == layout.dir()))
-                || (step == "remove" && scratch(dir, "old"));
+                || (step == "remove_dir" && scratch(dir, "old"));
             if held_step && tries.get() % 4 < 3 {
                 tries.set(tries.get() + 1);
                 return Some(held());
@@ -2842,5 +2849,35 @@ mod tests {
         let err = install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap_err();
         assert!(err.to_string().contains("replaced by directory"), "{err}");
         assert_eq!(fs::read(settings.join("custom.bin")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn presentation_slideshow_and_template_extensions_trigger_rollback() {
+        for ext in ["ppsx", "pps", "potx", "otp"] {
+            let temp = tempfile::tempdir().unwrap();
+            let layout = layout(temp.path());
+            install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
+            let user_file = layout.dir().join(format!("deck.{ext}"));
+            fs::write(&user_file, b"keep-deck").unwrap();
+
+            assert!(matches!(
+                scan_install_dir_safety(&layout.dir()),
+                InstallDirSafety::ContainsUserFiles(ref found) if found == &vec![user_file.clone()]
+            ));
+            let err = install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap_err();
+            assert!(
+                err.to_string().contains("user or modified file"),
+                "{ext}: {err}"
+            );
+            assert_eq!(fs::read(&user_file).unwrap(), b"keep-deck");
+            assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+
+            let rm_err = remove(&layout, None).unwrap_err();
+            assert!(
+                rm_err.to_string().contains("user or modified file"),
+                "{ext}: {rm_err}"
+            );
+            assert_eq!(fs::read(&user_file).unwrap(), b"keep-deck");
+        }
     }
 }

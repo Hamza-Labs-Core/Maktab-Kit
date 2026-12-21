@@ -146,9 +146,11 @@ pub const MAX_INSTALL_SCAN_ENTRIES: usize = 8192;
 /// installation directory (unless an unmodified entry in `.maktab-manifest`
 /// proves the file was shipped by the installer).
 const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "docx", "doc", "docm", "dotx", "rtf", "odt", "txt", "md", "html", "htm", "xlsx", "xls", "xlsm",
-    "xlsb", "csv", "tsv", "ods", "pptx", "ppt", "pptm", "odp", "vsdx", "vsd", "svg", "drawio",
-    "pdf", "eml", "msg", "png", "jpg", "jpeg", "webp",
+    "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
+    "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
+    "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
+    "vsdm", "vssx", "vstx", "vdx", "svg", "drawio", "pdf", "eml", "msg", "png", "jpg", "jpeg",
+    "webp",
 ];
 
 /// Result of fail-closed scanning of an installation directory before
@@ -2012,11 +2014,12 @@ fn install_tar_gz_atomically_inner(
 
     // Non-recursive verified cleanup of `aside`: unlinks only the verified
     // regular files and removes subdirectories strictly bottom-up via
-    // `fs::remove_dir`. If a concurrent writer adds or modifies files inside
-    // `aside`, cleanup stops rather than falling back to `remove_dir_all`, so
-    // any concurrently added files, user documents, or modified manifest-tracked
-    // files are preserved in the leftover backup directory (while previously
-    // verified installer files may have already been removed).
+    // `fs::remove_dir`. If a concurrent writer adds files or edits
+    // user-document / manifest-tracked files inside `aside`, cleanup stops
+    // rather than falling back to `remove_dir_all`, preserving concurrently
+    // added files, user documents, and modified manifest-tracked files in the
+    // leftover backup directory (while previously verified installer files may
+    // have already been removed).
     if aside_verified_clean && let Some(aside) = backup_path {
         let cleanup_res = if let Some(cb) = before_cleanup_delete {
             remove_verified_install_dir_with_hook(&aside, || cb(&aside))

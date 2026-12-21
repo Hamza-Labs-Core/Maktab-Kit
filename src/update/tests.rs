@@ -2627,3 +2627,60 @@ fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_
         "wrapped staging drop must NOT fall back to parent scan and delete modified settings.json"
     );
 }
+
+#[test]
+fn presentation_slideshow_and_template_extensions_trigger_rollback() {
+    for ext in ["ppsx", "pps", "potx", "otp"] {
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path().join("opt").join("Shara2e7");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(
+            install_dir.join(INSTALL_MARKER),
+            b"app=Shara2e7\nversion=0.9.1\n",
+        )
+        .unwrap();
+        fs::write(install_dir.join("shara2e7"), b"v0.9.1").unwrap();
+        let deck = install_dir.join(format!("slides.{ext}"));
+        fs::write(&deck, b"keep-slides").unwrap();
+
+        assert!(matches!(
+            scan_install_dir_safety(&install_dir),
+            InstallDirSafety::ContainsUserFiles(ref found) if found == &vec![deck.clone()]
+        ));
+
+        let archive_bytes = build_tar_gz(&[(
+            "Shara2e7-0.9.2-linux-x64/shara2e7",
+            tar::EntryType::Regular,
+            b"v0.9.2",
+            None,
+        )]);
+        let archive_path = temp.path().join(format!("update-{ext}.tar.gz"));
+        fs::write(&archive_path, &archive_bytes).unwrap();
+        let staged = StagedUpdate {
+            version: "0.9.2".to_owned(),
+            target: "linux-x64".to_owned(),
+            path: archive_path,
+            asset: ReleaseAsset {
+                size: archive_bytes.len() as u64,
+                sha256: sha256_hex(&archive_bytes),
+                url: None,
+                filename: None,
+            },
+        };
+        let err = install_tar_gz_atomically(
+            &staged,
+            "Shara2e7",
+            &install_dir,
+            Some(Path::new("shara2e7")),
+            DEFAULT_MAX_UNPACKED_BYTES,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("user or modified file")),
+            "{ext}: expected UnsafePath refusal, got {err:?}"
+        );
+        assert_eq!(fs::read(&deck).unwrap(), b"keep-slides");
+        assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.1");
+    }
+}

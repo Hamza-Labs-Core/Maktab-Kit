@@ -16,6 +16,182 @@ use std::{
     time::Duration,
 };
 
+const MAX_SCAN_DEPTH: usize = 16;
+const MAX_SCAN_ENTRIES: usize = 8192;
+
+const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "docx", "doc", "docm", "dotx", "rtf", "odt", "txt", "md", "html", "htm", "xlsx", "xls", "xlsm",
+    "xlsb", "csv", "tsv", "ods", "pptx", "ppt", "pptm", "odp", "vsdx", "vsd", "svg", "drawio",
+    "pdf", "eml", "msg",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InstallDirSafety {
+    Clean,
+    ContainsUserFiles(Vec<PathBuf>),
+    Incomplete(String),
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_user_document_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    USER_DOCUMENT_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
+    scan_install_dir_safety_with_limits(dir, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES)
+}
+
+fn scan_install_dir_safety_with_limits(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> InstallDirSafety {
+    let root_meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return InstallDirSafety::Clean,
+        Err(e) => {
+            return InstallDirSafety::Incomplete(format!("cannot inspect {}: {e}", dir.display()));
+        }
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&root_meta) {
+        return InstallDirSafety::Incomplete(format!(
+            "symlink found in install directory: {}",
+            dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return InstallDirSafety::Incomplete(format!(
+            "install path is not a directory: {}",
+            dir.display()
+        ));
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut visited_entries: usize = 0;
+    let mut user_files: Vec<PathBuf> = Vec::new();
+
+    while let Some((current, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return InstallDirSafety::Incomplete(format!(
+                    "cannot read directory {}: {e}",
+                    current.display()
+                ));
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "error reading entry in {}: {e}",
+                        current.display()
+                    ));
+                }
+            };
+            visited_entries += 1;
+            if visited_entries > max_entries {
+                return InstallDirSafety::Incomplete(format!(
+                    "install directory exceeds maximum entry limit ({max_entries}): {}",
+                    dir.display()
+                ));
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "cannot inspect {}: {e}",
+                        path.display()
+                    ));
+                }
+            };
+            if is_symlink_or_reparse(&meta) {
+                return InstallDirSafety::Incomplete(format!(
+                    "symlink found in install directory: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return InstallDirSafety::Incomplete(format!(
+                        "install directory exceeds maximum scan depth ({max_depth}): {}",
+                        path.display()
+                    ));
+                }
+                stack.push((path, next_depth));
+            } else if meta.is_file() {
+                if has_user_document_extension(&path) {
+                    user_files.push(path);
+                }
+            } else {
+                return InstallDirSafety::Incomplete(format!(
+                    "unexpected non-regular entry in install directory: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if user_files.is_empty() {
+        InstallDirSafety::Clean
+    } else {
+        user_files.sort();
+        InstallDirSafety::ContainsUserFiles(user_files)
+    }
+}
+
+fn describe_unsafety(safety: &InstallDirSafety) -> String {
+    match safety {
+        InstallDirSafety::Clean => "clean".to_owned(),
+        InstallDirSafety::ContainsUserFiles(files) => {
+            if let Some(first) = files.first() {
+                if files.len() == 1 {
+                    format!("contains user document file {}", first.display())
+                } else {
+                    format!(
+                        "contains {} user document files (including {})",
+                        files.len(),
+                        first.display()
+                    )
+                }
+            } else {
+                "contains user document files".to_owned()
+            }
+        }
+        InstallDirSafety::Incomplete(reason) => reason.clone(),
+    }
+}
+
+fn dir_entry_exists(path: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Why an install or removal stopped.
 #[derive(Debug)]
 pub enum Error {
@@ -83,14 +259,23 @@ impl Layout {
         let Ok(entries) = fs::read_dir(&self.base) else {
             return;
         };
-        let prefixes = [self.scratch("new"), self.scratch("old")];
+        let new_prefix = self.scratch("new");
+        let old_prefix = self.scratch("old");
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let path = entry.path();
             // Real folders only: never follow a link or junction out of here.
-            let plain = entry.file_type().is_ok_and(|t| t.is_dir());
-            if plain && prefixes.iter().any(|p| name.starts_with(p.as_str())) {
-                let _ = fs::remove_dir_all(entry.path());
+            let plain =
+                fs::symlink_metadata(&path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
+            if !plain {
+                continue;
+            }
+            let safe_to_remove = name.starts_with(new_prefix.as_str())
+                || (name.starts_with(old_prefix.as_str())
+                    && scan_install_dir_safety(&path) == InstallDirSafety::Clean);
+            if safe_to_remove {
+                let _ = fs::remove_dir_all(&path);
             }
         }
     }
@@ -179,7 +364,9 @@ fn wait_closed(exe: &Path) -> Result<(), Error> {
 /// install and remove never move or delete someone else's files.
 fn check_holds_app(layout: &Layout, action: &str) -> Result<(), Error> {
     let dir = layout.dir();
-    if !fs::symlink_metadata(&dir)?.is_dir()
+    let meta = fs::symlink_metadata(&dir)?;
+    if is_symlink_or_reparse(&meta)
+        || !meta.is_dir()
         || !(layout.exe().is_file() || layout.uninstaller().is_file())
     {
         return Err(format!(
@@ -209,7 +396,7 @@ pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
 
 fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), Error> {
     fs::create_dir_all(&layout.base)?;
-    if layout.dir().exists() {
+    if dir_entry_exists(&layout.dir())? {
         check_holds_app(layout, "installed")?;
     }
     layout.tidy();
@@ -224,11 +411,36 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
         return Err(format!("This setup has no {exe}.").into());
     }
     let dir = layout.dir();
-    let aside = if dir.exists() {
+    let aside = if dir_entry_exists(&dir)? {
         wait_closed(&layout.exe())?;
         Some(layout.set_aside(ops)?)
     } else {
         None
+    };
+    // Post-rename fail-closed scan: once `aside` is moved out of `dir`, no
+    // concurrent writer targeting `dir` can race new files into `aside`.
+    let aside_clean = if let Some(ref aside) = aside {
+        match scan_install_dir_safety(aside) {
+            InstallDirSafety::Clean => true,
+            unsafe_state => {
+                let reason = describe_unsafety(&unsafe_state);
+                let mut message = format!(
+                    "Refusing to replace {}: {reason}. Move your files out of the app folder, then try again.",
+                    dir.display()
+                );
+                if let Err(back) = settle(ops, || ops.rename(aside, &dir)) {
+                    message += &format!(
+                        " The previous version could not be put back either ({back}); it is in {}.",
+                        aside.display()
+                    );
+                }
+                let stage = stage.keep();
+                let _ = ops.remove_all(&stage);
+                return Err(Error::Other(message));
+            }
+        }
+    } else {
+        false
     };
     let stage = stage.keep();
     // The new folder is setup's own: if it stays held, the app is not why.
@@ -247,7 +459,7 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
         return Err(Error::Other(message));
     }
     // Whatever stays behind is tidied on the next run.
-    if let Some(aside) = aside {
+    if aside_clean && let Some(aside) = aside {
         let _ = settle(ops, || ops.remove_all(&aside));
     }
     Ok(())
@@ -263,7 +475,7 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
 fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Result<(), Error> {
     let dir = layout.dir();
     layout.tidy();
-    if !dir.exists() {
+    if !dir_entry_exists(&dir)? {
         return Ok(());
     }
     if checked.is_none() {
@@ -271,6 +483,22 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
     }
     wait_closed(&layout.exe())?;
     let aside = layout.set_aside(ops)?;
+    // Post-rename fail-closed scan: refuse deletion and restore the folder if
+    // any user document, symlink, or unreadable entry is present.
+    match scan_install_dir_safety(&aside) {
+        InstallDirSafety::Clean => {}
+        unsafe_state => {
+            let reason = describe_unsafety(&unsafe_state);
+            let mut message = format!(
+                "Refusing to remove {}: {reason}. Move your files out of the app folder, then try again.",
+                dir.display()
+            );
+            if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
+                message += &format!(" What is left is in {} ({back}).", aside.display());
+            }
+            return Err(Error::Other(message));
+        }
+    }
     if let Err(e) = settle(ops, || ops.remove_all(&aside)) {
         // Put what is left back, so the app stays registered and removing
         // again finds it, instead of an orphaned folder beside it.
@@ -334,7 +562,7 @@ mod tests {
             &payload(&[
                 ("Demo.exe", b"one"),
                 ("uninstall.exe", b"u"),
-                ("old.txt", b"x"),
+                ("old.dat", b"x"),
             ]),
         )
         .unwrap();
@@ -348,7 +576,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
-        assert!(!layout.dir().join("old.txt").exists());
+        assert!(!layout.dir().join("old.dat").exists());
         // Nothing left beside it.
         assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 1);
 
@@ -639,5 +867,117 @@ mod tests {
         let error = remove_with(&layout, None, &ops).unwrap_err();
         assert!(matches!(error, Error::AppOpen), "{error}");
         assert!(layout.installed());
+    }
+
+    #[test]
+    fn install_and_remove_roll_back_and_preserve_user_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"one"), ("uninstall.exe", b"u")]),
+        )
+        .unwrap();
+        fs::create_dir_all(layout.dir().join("sub")).unwrap();
+        let report = layout.dir().join("sub").join("report.docx");
+        fs::write(&report, b"important user file").unwrap();
+
+        // Update refuses replacement, rolls back, and preserves the user file.
+        let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "{err}");
+        assert!(err.to_string().contains("Refusing to replace"), "{err}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        assert_eq!(fs::read(&report).unwrap(), b"important user file");
+        assert_eq!(names(&layout.base), ["Demo"]);
+
+        // Uninstall also refuses removal, rolls back, and preserves the user file.
+        let err = remove_with(&layout, None, &Real).unwrap_err();
+        assert!(matches!(err, Error::Other(_)), "{err}");
+        assert!(err.to_string().contains("Refusing to remove"), "{err}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        assert_eq!(fs::read(&report).unwrap(), b"important user file");
+        assert_eq!(names(&layout.base), ["Demo"]);
+    }
+
+    #[test]
+    fn install_and_remove_roll_back_when_symlink_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"one"), ("uninstall.exe", b"u")]),
+        )
+        .unwrap();
+
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_bin = outside.join("external.bin");
+        fs::write(&outside_bin, b"keep").unwrap();
+
+        #[cfg(unix)]
+        let link = {
+            let p = layout.dir().join("link.bin");
+            std::os::unix::fs::symlink(&outside_bin, &p).unwrap();
+            p
+        };
+        #[cfg(windows)]
+        let link = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let p = layout.dir().join("link.bin");
+            match std::os::windows::fs::symlink_file(&outside_bin, &p) {
+                Ok(()) => p,
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    let j = layout.dir().join("linked-dir");
+                    let out = std::process::Command::new("cmd.exe")
+                        .args(["/d", "/c", "mklink", "/J"])
+                        .arg(&j)
+                        .arg(&outside)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "{out:?}");
+                    j
+                }
+                Err(e) => panic!("unexpected symlink error: {e}"),
+            }
+        };
+
+        let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("symlink found in install directory"),
+            "{err}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert_eq!(fs::read(&outside_bin).unwrap(), b"keep");
+        assert_eq!(names(&layout.base), ["Demo"]);
+
+        let err = remove_with(&layout, None, &Real).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("symlink found in install directory"),
+            "{err}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert_eq!(names(&layout.base), ["Demo"]);
+    }
+
+    #[test]
+    fn tidy_preserves_old_leftover_containing_user_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let old_with_doc = layout.base.join(".Demo-old-keepme");
+        fs::create_dir_all(&old_with_doc).unwrap();
+        fs::write(old_with_doc.join("notes.md"), b"important").unwrap();
+        let old_clean = layout.base.join(".Demo-old-clean");
+        fs::create_dir_all(&old_clean).unwrap();
+        fs::write(old_clean.join("Demo.exe"), b"old").unwrap();
+
+        install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
+        assert!(old_with_doc.join("notes.md").is_file());
+        assert!(!old_clean.exists());
     }
 }

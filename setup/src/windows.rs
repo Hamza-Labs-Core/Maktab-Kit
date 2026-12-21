@@ -4,8 +4,11 @@
 //! language and theme, and the uninstaller's hand-off to a temporary copy.
 use std::{
     env,
-    ffi::OsStr,
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    ffi::{OsStr, OsString},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     ptr,
@@ -14,6 +17,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
     Globalization::GetUserDefaultUILanguage,
     System::{
+        Com::CoTaskMemFree,
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
             RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
@@ -21,6 +25,7 @@ use windows_sys::Win32::{
         },
         Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
+    UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath},
 };
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -52,6 +57,45 @@ fn known(name: &str) -> Result<PathBuf, String> {
 /// `%LOCALAPPDATA%\Programs`, where per-user apps live.
 pub fn programs() -> Result<PathBuf, String> {
     Ok(known("LOCALAPPDATA")?.join("Programs"))
+}
+
+/// Safe working directory for Start menu shortcuts and launched apps:
+/// the user's Documents folder (`FOLDERID_Documents`), falling back to
+/// `%USERPROFILE%\Documents`, `%USERPROFILE%`, or `%TEMP%` — never the
+/// managed installation folder under `%LOCALAPPDATA%\Programs\<App>`.
+pub fn working_dir() -> PathBuf {
+    let mut raw: *mut u16 = ptr::null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 buffer
+    // via COM task allocator when it returns S_OK (0); we free it with `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0, ptr::null_mut(), &mut raw) };
+    if hr == 0 && !raw.is_null() {
+        let path = unsafe {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw, len);
+            let p = PathBuf::from(OsString::from_wide(slice));
+            CoTaskMemFree(raw.cast());
+            p
+        };
+        if path.is_absolute() && path.is_dir() {
+            return path;
+        }
+    } else if !raw.is_null() {
+        unsafe { CoTaskMemFree(raw.cast()) };
+    }
+
+    if let Ok(profile) = known("USERPROFILE") {
+        let docs = profile.join("Documents");
+        if docs.is_dir() {
+            return docs;
+        }
+        if profile.is_dir() {
+            return profile;
+        }
+    }
+    env::temp_dir()
 }
 
 fn shortcut_path(app: &str) -> Result<PathBuf, String> {
@@ -342,7 +386,7 @@ mod shortcut {
                 let release = |o: NonNull<c_void>| {
                     method::<Call>(o, 2)(o.as_ptr());
                 };
-                let folder = target.parent().unwrap_or(target);
+                let folder = super::working_dir();
                 let steps = (|| {
                     // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
                     // SetIconLocation = 17, SetPath = 20.
@@ -351,7 +395,7 @@ mod shortcut {
                         "Setting the shortcut target",
                     )?;
                     check(
-                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
+                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(&folder).as_ptr()),
                         "Setting the shortcut folder",
                     )?;
                     check(
@@ -421,5 +465,19 @@ mod tests {
             text(&wide_path(Path::new(r"C:\a").join("b/c"))),
             r"C:\a\b\c"
         );
+    }
+
+    #[test]
+    fn working_dir_is_outside_managed_programs_dir() {
+        let dir = working_dir();
+        assert!(dir.is_absolute(), "expected absolute working dir: {dir:?}");
+        if let Ok(progs) = programs() {
+            let dir_lower = dir.to_string_lossy().to_lowercase();
+            let progs_lower = progs.to_string_lossy().to_lowercase();
+            assert!(
+                !dir_lower.starts_with(&progs_lower),
+                "working_dir {dir:?} must never be inside {progs:?}"
+            );
+        }
     }
 }

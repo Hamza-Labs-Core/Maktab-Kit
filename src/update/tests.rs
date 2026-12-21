@@ -1116,7 +1116,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     )
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
-    fs::write(install_dir.join("old-file.txt"), b"remove-me").unwrap();
+    fs::write(install_dir.join("old-file.dat"), b"remove-me").unwrap();
 
     let archive_bytes = build_tar_gz(&[
         (
@@ -1160,7 +1160,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.8.0");
     assert_eq!(fs::read(install_dir.join("LICENSE")).unwrap(), b"MPL-2.0");
     assert!(install_dir.join(INSTALL_MARKER).is_file());
-    assert!(!install_dir.join("old-file.txt").exists());
+    assert!(!install_dir.join("old-file.dat").exists());
 }
 
 #[test]
@@ -1351,5 +1351,430 @@ fn workflow_sign_feed_py_output_verifies_with_rust_updater() {
         .unwrap()
         .expect("live sign_feed.py output must verify with Rust updater");
         assert_eq!(live_verified.version, semver::Version::new(0, 8, 0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fail-closed install-dir safety scanner & path_is_inside_dir tests
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn create_windows_junction(target: &Path, link: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("invoke cmd mklink /J");
+    assert!(
+        status.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("unexpected symlink_file error: {e}"),
+    }
+}
+
+#[test]
+fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Nonexistent path -> Clean.
+    assert_eq!(
+        scan_install_dir_safety(&temp.path().join("does-not-exist")),
+        InstallDirSafety::Clean
+    );
+
+    // Non-directory path -> Incomplete.
+    let regular_file = temp.path().join("not-a-dir.bin");
+    fs::write(&regular_file, b"bytes").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&regular_file),
+        InstallDirSafety::Incomplete(_)
+    ));
+
+    // Clean managed install directory (binaries, DLLs, LICENSE, assets, marker).
+    let clean_dir = temp.path().join("clean");
+    fs::create_dir_all(clean_dir.join("assets")).unwrap();
+    fs::write(
+        clean_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(clean_dir.join("Nosos.exe"), b"exe").unwrap();
+    fs::write(clean_dir.join("helper.dll"), b"dll").unwrap();
+    fs::write(clean_dir.join("LICENSE"), b"MPL-2.0").unwrap();
+    fs::write(clean_dir.join("assets").join("Nosos.ico"), b"ico").unwrap();
+    assert_eq!(scan_install_dir_safety(&clean_dir), InstallDirSafety::Clean);
+
+    // User document files (case-insensitive, top-level & nested).
+    let user_dir = temp.path().join("with-user-docs");
+    fs::create_dir_all(user_dir.join("nested")).unwrap();
+    fs::write(user_dir.join("Nosos.exe"), b"exe").unwrap();
+    let pptx = user_dir.join("REPORT.PPTX");
+    let docx = user_dir.join("nested").join("thesis.docx");
+    let drawio = user_dir.join("nested").join("arch.drawio");
+    fs::write(&pptx, b"slides").unwrap();
+    fs::write(&docx, b"doc").unwrap();
+    fs::write(&drawio, b"xml").unwrap();
+    match scan_install_dir_safety(&user_dir) {
+        InstallDirSafety::ContainsUserFiles(found) => {
+            assert_eq!(found.len(), 3, "{found:?}");
+            assert!(found.contains(&pptx));
+            assert!(found.contains(&docx));
+            assert!(found.contains(&drawio));
+        }
+        other => panic!("expected ContainsUserFiles, got {other:?}"),
+    }
+
+    // Depth cap exceeded (> MAX_INSTALL_SCAN_DEPTH = 16) -> Incomplete.
+    let deep_root = temp.path().join("deep");
+    let mut cur = deep_root.clone();
+    for i in 0..=MAX_INSTALL_SCAN_DEPTH {
+        cur = cur.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&cur).unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&deep_root),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("depth")
+    ));
+
+    // Entry cap exceeded -> Incomplete.
+    let many_dir = temp.path().join("many");
+    fs::create_dir_all(&many_dir).unwrap();
+    for i in 0..8 {
+        fs::write(many_dir.join(format!("f{i}.bin")), b"x").unwrap();
+    }
+    assert_eq!(
+        handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 8),
+        InstallDirSafety::Clean
+    );
+    assert!(matches!(
+        handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 5),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("entry limit")
+    ));
+
+    // Symlink / junction inside install directory -> Incomplete (never Clean!).
+    let target_dir = temp.path().join("outside-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let target_bin = target_dir.join("real.bin");
+    fs::write(&target_bin, b"ok").unwrap();
+
+    let sym_dir = temp.path().join("with-symlink");
+    fs::create_dir_all(&sym_dir).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target_bin, sym_dir.join("resolvable.bin")).unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&sym_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Broken symlink also fails closed.
+        let broken_dir = temp.path().join("with-broken-symlink");
+        fs::create_dir_all(&broken_dir).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("missing"), broken_dir.join("broken.bin"))
+            .unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&broken_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Symlink as root `dir` itself fails closed.
+        let root_link = temp.path().join("root-link");
+        std::os::unix::fs::symlink(&clean_dir, &root_link).unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&root_link),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+    }
+    #[cfg(windows)]
+    {
+        // Windows directory junction inside install dir always works without admin.
+        create_windows_junction(&target_dir, &sym_dir.join("sub-junction"));
+        assert!(matches!(
+            scan_install_dir_safety(&sym_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Junction as root `dir` itself fails closed.
+        let root_junc = temp.path().join("root-junction");
+        create_windows_junction(&clean_dir, &root_junc);
+        assert!(matches!(
+            scan_install_dir_safety(&root_junc),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Also test a resolvable `.bin` file symlink when privileges permit.
+        let file_sym_dir = temp.path().join("with-file-symlink");
+        fs::create_dir_all(&file_sym_dir).unwrap();
+        if try_create_file_symlink(&target_bin, &file_sym_dir.join("resolvable.bin")) {
+            assert!(matches!(
+                scan_install_dir_safety(&file_sym_dir),
+                InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+            ));
+        }
+    }
+}
+
+#[test]
+fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(install_dir.join("nested")).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+    fs::write(install_dir.join("report.pptx"), b"user-slides").unwrap();
+    fs::write(install_dir.join("nested").join("doc.docx"), b"user-doc").unwrap();
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.9.1-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("refusing to replace install directory")),
+        "expected UnsafePath refusal, got {err:?}"
+    );
+
+    // Original installation and user documents are rolled back and completely untouched.
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    assert_eq!(
+        fs::read(install_dir.join("report.pptx")).unwrap(),
+        b"user-slides"
+    );
+    assert_eq!(
+        fs::read(install_dir.join("nested").join("doc.docx")).unwrap(),
+        b"user-doc"
+    );
+    // No leftover staging or backup folders beside `install_dir`.
+    let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(siblings, vec!["Nosos"]);
+}
+
+#[test]
+fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_bin = outside.join("shared.bin");
+    fs::write(&outside_bin, b"keep-outside").unwrap();
+
+    #[cfg(unix)]
+    let link_path = {
+        let p = install_dir.join("resolvable.bin");
+        std::os::unix::fs::symlink(&outside_bin, &p).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let link_path = {
+        let p = install_dir.join("resolvable.bin");
+        if try_create_file_symlink(&outside_bin, &p) {
+            p
+        } else {
+            let j = install_dir.join("linked-dir");
+            create_windows_junction(&outside, &j);
+            j
+        }
+    };
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.9.1-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("symlink found in install directory")),
+        "expected UnsafePath symlink refusal, got {err:?}"
+    );
+
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    assert!(fs::symlink_metadata(&link_path).is_ok());
+    assert_eq!(fs::read(&outside_bin).unwrap(), b"keep-outside");
+    let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(siblings, vec!["Nosos"]);
+}
+
+#[test]
+fn path_is_inside_dir_checks_ancestors_symlinks_and_platform_normalization() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("Programs").join("Nosos");
+    let outside_dir = temp.path().join("Documents");
+    let outside_sub = outside_dir.join("Sub");
+    let sibling_dir = temp.path().join("Programs").join("Nosos2");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&outside_sub).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+
+    let inside_existing = install_dir.join("existing.bin");
+    fs::write(&inside_existing, b"a").unwrap();
+    let outside_existing = outside_dir.join("real.docx");
+    fs::write(&outside_existing, b"b").unwrap();
+
+    // Basic containment & non-containment.
+    assert!(path_is_inside_dir(&install_dir, &install_dir));
+    assert!(path_is_inside_dir(&inside_existing, &install_dir));
+    assert!(path_is_inside_dir(
+        &install_dir.join("nonexistent/deep/report.docx"),
+        &install_dir
+    ));
+    assert!(!path_is_inside_dir(&outside_existing, &install_dir));
+    assert!(!path_is_inside_dir(
+        &sibling_dir.join("report.docx"),
+        &install_dir
+    ));
+
+    // Parent traversal (`..`) out of `install_dir` vs back inside.
+    assert!(!path_is_inside_dir(&install_dir.join(".."), &install_dir));
+    assert!(!path_is_inside_dir(
+        &install_dir.join("nonexistent/../../Documents/report.docx"),
+        &install_dir
+    ));
+    assert!(path_is_inside_dir(
+        &install_dir.join("nonexistent/../report.docx"),
+        &install_dir
+    ));
+
+    // Symlink / junction tests in both directions and with `..`.
+    #[cfg(unix)]
+    {
+        // Symlink inside `install_dir` pointing outside -> true (parent is inside).
+        let link_out = install_dir.join("link-out.docx");
+        std::os::unix::fs::symlink(&outside_existing, &link_out).unwrap();
+        assert!(path_is_inside_dir(&link_out, &install_dir));
+
+        // Symlink outside `install_dir` pointing inside -> true (target is inside).
+        let link_in = outside_dir.join("link-in.bin");
+        std::os::unix::fs::symlink(&inside_existing, &link_in).unwrap();
+        assert!(path_is_inside_dir(&link_in, &install_dir));
+
+        // Directory symlink outside pointing to `install_dir` -> true even for nonexistent child.
+        let dir_link_in = outside_dir.join("dir-link-in");
+        std::os::unix::fs::symlink(&install_dir, &dir_link_in).unwrap();
+        assert!(path_is_inside_dir(
+            &dir_link_in.join("new_sub/report.docx"),
+            &install_dir
+        ));
+
+        // Directory symlink inside `install_dir` pointing to `outside_sub`,
+        // followed by `../escaped.docx`: resolves symlink FIRST, then `..` -> outside!
+        let dir_link_out = install_dir.join("dir-link-out");
+        std::os::unix::fs::symlink(&outside_sub, &dir_link_out).unwrap();
+        assert!(!path_is_inside_dir(
+            &dir_link_out.join("../escaped.docx"),
+            &install_dir
+        ));
+    }
+    #[cfg(windows)]
+    {
+        // Windows case-insensitive + verbatim `\\?\` prefix normalization.
+        let canon = fs::canonicalize(&install_dir).unwrap();
+        let upper = PathBuf::from(install_dir.to_string_lossy().to_uppercase()).join("REPORT.DOCX");
+        assert!(path_is_inside_dir(&upper, &canon));
+        assert!(path_is_inside_dir(
+            &canon.join("nested\\doc.docx"),
+            &install_dir
+        ));
+
+        // Directory junction outside pointing into `install_dir`.
+        let junc_in = outside_dir.join("junc-in");
+        create_windows_junction(&install_dir, &junc_in);
+        assert!(path_is_inside_dir(
+            &junc_in.join("new_sub\\report.docx"),
+            &install_dir
+        ));
+
+        // Junction inside `install_dir` pointing outside -> junction itself is inside.
+        let junc_out = install_dir.join("junc-out");
+        create_windows_junction(&outside_sub, &junc_out);
+        assert!(path_is_inside_dir(&junc_out, &install_dir));
+
+        // File symlinks when privileges permit.
+        let link_in = outside_dir.join("link-in.bin");
+        if try_create_file_symlink(&inside_existing, &link_in) {
+            assert!(path_is_inside_dir(&link_in, &install_dir));
+        }
+        let link_out = install_dir.join("link-out.docx");
+        if try_create_file_symlink(&outside_existing, &link_out) {
+            assert!(path_is_inside_dir(&link_out, &install_dir));
+        }
     }
 }

@@ -120,6 +120,372 @@ fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
 /// updater swap never replaces an arbitrary directory containing user data.
 pub const INSTALL_MARKER: &str = ".maktab-install";
 
+/// Maximum directory recursion depth permitted by [`scan_install_dir_safety`].
+pub const MAX_INSTALL_SCAN_DEPTH: usize = 16;
+
+/// Maximum total directory entries permitted by [`scan_install_dir_safety`].
+pub const MAX_INSTALL_SCAN_ENTRIES: usize = 8192;
+
+/// User-document file extensions (lowercase, without leading dot) that must
+/// never be silently deleted when replacing a managed installation directory.
+const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "docx", "doc", "docm", "dotx", "rtf", "odt", "txt", "md", "html", "htm", "xlsx", "xls", "xlsm",
+    "xlsb", "csv", "tsv", "ods", "pptx", "ppt", "pptm", "odp", "vsdx", "vsd", "svg", "drawio",
+    "pdf", "eml", "msg",
+];
+
+/// Result of fail-closed scanning of an installation directory before
+/// destructive replacement.
+///
+/// Only [`InstallDirSafety::Clean`] permits removing an old installation
+/// directory after an atomic rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallDirSafety {
+    /// The directory does not exist, or every entry inside it was scanned
+    /// cleanly with no symlinks/reparse points and no user-document files.
+    Clean,
+    /// One or more regular files with user-document extensions were found.
+    ContainsUserFiles(Vec<PathBuf>),
+    /// The directory could not be verified clean (symlink/junction/reparse
+    /// point present, I/O error, non-directory, special file, or depth/entry
+    /// limit exceeded).
+    Incomplete(String),
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_user_document_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    USER_DOCUMENT_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+fn describe_install_dir_unsafety(safety: &InstallDirSafety) -> String {
+    match safety {
+        InstallDirSafety::Clean => "clean".to_owned(),
+        InstallDirSafety::ContainsUserFiles(files) => {
+            if let Some(first) = files.first() {
+                if files.len() == 1 {
+                    format!("contains user document file {}", first.display())
+                } else {
+                    format!(
+                        "contains {} user document files (including {})",
+                        files.len(),
+                        first.display()
+                    )
+                }
+            } else {
+                "contains user document files".to_owned()
+            }
+        }
+        InstallDirSafety::Incomplete(reason) => reason.clone(),
+    }
+}
+
+/// Fail-closed scanner verifying that `dir` contains no symlinks, Windows
+/// junctions/reparse points, unreadable entries, excessive nesting/size, or
+/// user-document files before an updater replaces or removes it.
+pub fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
+    scan_install_dir_safety_with_limits(dir, MAX_INSTALL_SCAN_DEPTH, MAX_INSTALL_SCAN_ENTRIES)
+}
+
+pub(crate) fn scan_install_dir_safety_with_limits(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> InstallDirSafety {
+    let _span = tracing::debug_span!(
+        "scan_install_dir_safety",
+        dir = %dir.display(),
+        max_depth,
+        max_entries
+    )
+    .entered();
+
+    let root_meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return InstallDirSafety::Clean,
+        Err(e) => {
+            return InstallDirSafety::Incomplete(format!(
+                "cannot inspect install directory {}: {e}",
+                dir.display()
+            ));
+        }
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&root_meta) {
+        return InstallDirSafety::Incomplete(format!(
+            "symlink found in install directory: {}",
+            dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return InstallDirSafety::Incomplete(format!(
+            "install path is not a directory: {}",
+            dir.display()
+        ));
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut visited_entries: usize = 0;
+    let mut user_files: Vec<PathBuf> = Vec::new();
+
+    while let Some((current, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return InstallDirSafety::Incomplete(format!(
+                    "cannot read directory {}: {e}",
+                    current.display()
+                ));
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "error reading entry in {}: {e}",
+                        current.display()
+                    ));
+                }
+            };
+            visited_entries += 1;
+            if visited_entries > max_entries {
+                return InstallDirSafety::Incomplete(format!(
+                    "install directory exceeds maximum entry limit ({max_entries}): {}",
+                    dir.display()
+                ));
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "cannot inspect {}: {e}",
+                        path.display()
+                    ));
+                }
+            };
+            if is_symlink_or_reparse(&meta) {
+                return InstallDirSafety::Incomplete(format!(
+                    "symlink found in install directory: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return InstallDirSafety::Incomplete(format!(
+                        "install directory exceeds maximum scan depth ({max_depth}): {}",
+                        path.display()
+                    ));
+                }
+                stack.push((path, next_depth));
+            } else if meta.is_file() {
+                if has_user_document_extension(&path) {
+                    user_files.push(path);
+                }
+            } else {
+                return InstallDirSafety::Incomplete(format!(
+                    "unexpected non-regular entry in install directory: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    if user_files.is_empty() {
+        InstallDirSafety::Clean
+    } else {
+        user_files.sort();
+        InstallDirSafety::ContainsUserFiles(user_files)
+    }
+}
+
+fn absolutize(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(env::current_dir().ok()?.join(path))
+    }
+}
+
+/// Resolves `path` by canonicalizing the deepest existing ancestor via
+/// `fs::canonicalize` BEFORE replaying nonexistent tail components, never
+/// lexically stripping `..` before resolving symlinks.
+fn resolve_path_preserving_symlinks(path: &Path) -> Option<PathBuf> {
+    let abs = absolutize(path)?;
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Some(canon);
+    }
+    let mut prefix_comps: Vec<Component<'_>> = abs.components().collect();
+    let mut tail: Vec<Component<'_>> = Vec::new();
+    while let Some(last) = prefix_comps.pop() {
+        tail.push(last);
+        if prefix_comps.is_empty() {
+            break;
+        }
+        let prefix: PathBuf = prefix_comps.iter().collect();
+        if let Ok(mut resolved) = fs::canonicalize(&prefix) {
+            for comp in tail.into_iter().rev() {
+                match comp {
+                    Component::Normal(part) => resolved.push(part),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => return None,
+                }
+            }
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum NormComp {
+        Disk(u8),
+        Unc(String, String),
+        Verbatim(String),
+        Device(String),
+        Root,
+        Normal(String),
+        Parent,
+    }
+    fn normalize(path: &Path) -> Vec<NormComp> {
+        use std::path::Prefix;
+        let mut out = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => match p.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        out.push(NormComp::Disk(d.to_ascii_lowercase()));
+                    }
+                    Prefix::VerbatimUNC(srv, shr) | Prefix::UNC(srv, shr) => {
+                        out.push(NormComp::Unc(
+                            srv.to_string_lossy().to_lowercase(),
+                            shr.to_string_lossy().to_lowercase(),
+                        ));
+                    }
+                    Prefix::Verbatim(v) => {
+                        out.push(NormComp::Verbatim(v.to_string_lossy().to_lowercase()));
+                    }
+                    Prefix::DeviceNS(v) => {
+                        out.push(NormComp::Device(v.to_string_lossy().to_lowercase()));
+                    }
+                },
+                Component::RootDir => out.push(NormComp::Root),
+                Component::CurDir => {}
+                Component::ParentDir => out.push(NormComp::Parent),
+                Component::Normal(part) => {
+                    out.push(NormComp::Normal(part.to_string_lossy().to_lowercase()));
+                }
+            }
+        }
+        out
+    }
+    let cand = normalize(candidate);
+    let base = normalize(base);
+    !base.is_empty() && cand.len() >= base.len() && cand[..base.len()] == base[..]
+}
+
+#[cfg(not(windows))]
+fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+    candidate.starts_with(base)
+}
+
+/// Returns `true` when `path` lies inside (or equals) `dir`.
+///
+/// Checks BOTH:
+/// - the independently canonicalized parent directory of `path` (walking up
+///   existing ancestors via `fs::canonicalize` before appending nonexistent
+///   tail components, never lexically stripping `..` before resolving
+///   symlinks), and
+/// - the canonicalized target `path` itself when it exists (catching symlinks
+///   in either direction), with case-insensitive and verbatim-prefix (`\\?\`)
+///   normalization on Windows.
+pub fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let Some(canon_dir) = resolve_path_preserving_symlinks(dir) else {
+        return false;
+    };
+    let Some(abs_path) = absolutize(path) else {
+        return false;
+    };
+
+    // 1. Canonicalized target path itself when it exists (catches symlinks
+    //    outside `dir` resolving to a target inside `dir`).
+    if let Ok(canon_target) = fs::canonicalize(&abs_path)
+        && normalized_starts_with(&canon_target, &canon_dir)
+    {
+        return true;
+    }
+
+    // 2. If `abs_path` is a symlink/reparse point whose target does not exist
+    //    yet, resolve the link target relative to its parent.
+    if fs::symlink_metadata(&abs_path).is_ok_and(|m| is_symlink_or_reparse(&m))
+        && let Ok(link_target) = fs::read_link(&abs_path)
+    {
+        let resolved_link = if link_target.is_absolute() {
+            resolve_path_preserving_symlinks(&link_target)
+        } else if let Some(parent) = abs_path.parent() {
+            resolve_path_preserving_symlinks(&parent.join(link_target))
+        } else {
+            None
+        };
+        if let Some(target) = resolved_link
+            && normalized_starts_with(&target, &canon_dir)
+        {
+            return true;
+        }
+    }
+
+    // 3. Independently canonicalized parent directory when `abs_path` names a
+    //    child entry (catches symlinks inside `dir` pointing outside `dir`).
+    let mut comps: Vec<Component<'_>> = abs_path.components().collect();
+    if matches!(comps.last(), Some(Component::Normal(_))) {
+        comps.pop();
+        if !comps.is_empty() {
+            let parent: PathBuf = comps.iter().collect();
+            if let Some(canon_parent) = resolve_path_preserving_symlinks(&parent)
+                && normalized_starts_with(&canon_parent, &canon_dir)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 4. Resolved path itself via its deepest existing ancestor.
+    if let Some(resolved) = resolve_path_preserving_symlinks(&abs_path)
+        && normalized_starts_with(&resolved, &canon_dir)
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Default per-user installation folder for `app_name`:
 /// - Windows: `%LOCALAPPDATA%\Programs\<App>` (matching `maktab-setup` and `suite.rs`)
 /// - macOS: `$HOME/Library/Application Support/HamzaLabs/<App>/app`
@@ -651,9 +1017,36 @@ pub fn install_tar_gz_atomically(
     // Restore any backup left behind by an interrupted prior swap.
     let _ = recover_interrupted_install(install_dir, app_name)?;
 
+    // Inspect `install_dir` without following symlinks so a symlink/junction
+    // (including a dangling one) is rejected before any rename or swap.
+    let existing_install_dir = match fs::symlink_metadata(install_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(UpdateError::UnsafePath(format!(
+                "cannot inspect install directory {}: {e}",
+                install_dir.display()
+            )));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(UpdateError::UnsafePath(format!(
+                    "refusing to replace install directory {}: symlink found",
+                    install_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(UpdateError::UnsafePath(format!(
+                    "refusing to replace install directory {}: not a directory",
+                    install_dir.display()
+                )));
+            }
+            true
+        }
+    };
+
     // Refuse to replace a non-empty directory that does not carry our ownership
     // marker, so an update never discards unrelated user data.
-    if install_dir.exists() {
+    if existing_install_dir {
         let is_empty = fs::read_dir(install_dir)?.next().is_none();
         if !is_empty && !install_dir.join(INSTALL_MARKER).is_file() {
             return Err(UpdateError::Io(format!(
@@ -668,12 +1061,39 @@ pub fn install_tar_gz_atomically(
         format!("app={app_name}\nversion={}\n", staged.version),
     )?;
 
-    let backup_path = if install_dir.exists() {
+    let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
         settle_fs(|| fs::rename(install_dir, &aside))?;
         Some(aside)
     } else {
         None
+    };
+
+    // Atomically post-rename: now that `aside` has been moved out of
+    // `install_dir`, no concurrent writer targeting `install_dir` can race
+    // a new file into `aside`. Scan fail-closed before swapping in the update.
+    let aside_verified_clean = if let Some(ref aside) = backup_path {
+        match scan_install_dir_safety(aside) {
+            InstallDirSafety::Clean => true,
+            unsafe_state => {
+                let reason = describe_install_dir_unsafety(&unsafe_state);
+                let mut detail = format!(
+                    "refusing to replace install directory {}: {reason}",
+                    install_dir.display()
+                );
+                if let Err(rb_err) = settle_fs(|| fs::rename(aside, install_dir)) {
+                    detail.push_str(&format!(
+                        "; rollback from {} also failed: {rb_err}",
+                        aside.display()
+                    ));
+                }
+                drop(stage_temp);
+                log_event(log_file, "WARN", "install_dir_refused", &detail);
+                return Err(UpdateError::UnsafePath(detail));
+            }
+        }
+    } else {
+        false
     };
 
     let stage_kept = stage_temp.keep();
@@ -702,7 +1122,7 @@ pub fn install_tar_gz_atomically(
         return Err(UpdateError::Io(detail));
     }
 
-    if let Some(aside) = backup_path {
+    if aside_verified_clean && let Some(aside) = backup_path {
         let _ = settle_fs(|| fs::remove_dir_all(&aside));
     }
 

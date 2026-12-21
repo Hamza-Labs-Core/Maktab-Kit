@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "embed-resource",
  "flate2",

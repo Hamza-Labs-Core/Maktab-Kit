@@ -11,6 +11,13 @@ pub fn programs() -> Result<PathBuf, String> {
     Err("This setup program is for Windows.".into())
 }
 
+pub fn working_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 pub fn arabic() -> bool {
     std::env::var("LANG").is_ok_and(|l| l.starts_with("ar"))
 }

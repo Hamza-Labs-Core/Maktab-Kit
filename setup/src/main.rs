@@ -143,9 +143,7 @@ fn main() -> ExitCode {
                 if args.relaunch {
                     let exe = layout.exe();
                     let mut command = Command::new(&exe);
-                    if let Some(dir) = exe.parent() {
-                        command.current_dir(dir);
-                    }
+                    command.current_dir(platform::working_dir());
                     if let Err(e) = platform::spawn_detached(&mut command) {
                         let relaunch_err = format!("Unable to open {APP}: {e}");
                         let message = match notice {
@@ -337,9 +335,7 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
     let exe = layout.exe();
     ui.on_open_app(move || {
         let mut command = Command::new(&exe);
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
-        }
+        command.current_dir(platform::working_dir());
         match command.spawn() {
             Ok(_) => {
                 let _ = slint::quit_event_loop();

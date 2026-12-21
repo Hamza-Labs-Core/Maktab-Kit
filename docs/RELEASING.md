@@ -161,7 +161,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.7.0
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.8.0
   with:
     files: |
       dist/app/App.exe

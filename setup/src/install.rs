@@ -1847,7 +1847,7 @@ mod tests {
     }
 
     /// The real file system, except for the steps `fault` fails. It is
-    /// asked with the step ("rename" or "remove") and the folder it acts on.
+    /// asked with the step ("rename", "remove", or "remove_dir") and the folder it acts on.
     struct Faulty<F>(F);
 
     impl<F: Fn(&str, &Path) -> Option<io::Error>> Ops for Faulty<F> {

@@ -891,11 +891,14 @@ fn download_stops_cooperatively_when_cancelled() {
     let cancel_arc = Arc::new(AtomicBool::new(false));
     let cancel_srv = Arc::clone(&cancel_arc);
     let payload_srv = payload.clone();
+    let partial_srv = sentinel_partial.clone();
     let (range_tx, range_rx) = mpsc::channel::<String>();
 
     let server = thread::spawn(move || {
-        // Request 1: send headers + first 65_536 bytes, then trigger cancellation
-        // and send a second small chunk so reader.read() returns and loop observes cancel.
+        // Request 1: send headers + first 65_536 bytes, wait until the client
+        // has actually written those bytes to the partial file, then trigger
+        // cancellation and send a small chunk so reader.read() returns and
+        // receive_stream observes cancel deterministically.
         let (mut s1, _) = listener.accept().unwrap();
         let mut req_buf = [0u8; 2048];
         let _ = s1.read(&mut req_buf);
@@ -906,7 +909,12 @@ fn download_stops_cooperatively_when_cancelled() {
         let _ = s1.write_all(head.as_bytes());
         let _ = s1.write_all(&payload_srv[..65_536]);
         let _ = s1.flush();
-        thread::sleep(Duration::from_millis(40));
+        let wait_start = std::time::Instant::now();
+        while fs::metadata(&partial_srv).map(|m| m.len()).unwrap_or(0) < 65_536
+            && wait_start.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
         cancel_srv.store(true, Ordering::Release);
         let _ = s1.write_all(&payload_srv[65_536..65_536 + 1024]);
         let _ = s1.flush();

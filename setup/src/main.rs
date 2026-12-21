@@ -346,8 +346,8 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
             }
             Err(e) => {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_detail(format!("Unable to open {APP}: {e}").into());
-                    ui.set_phase(Phase::Failed);
+                    ui.set_notice(format!("Unable to open {APP}: {e}").into());
+                    ui.set_phase(Phase::Done);
                 }
             }
         }

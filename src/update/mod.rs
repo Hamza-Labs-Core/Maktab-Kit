@@ -345,6 +345,16 @@ impl Updater {
     /// Returns `Ok(Some(update))` when a newer version is available, or
     /// `Ok(None)` when already up to date.
     pub fn check_for_update(&self) -> Result<Option<VerifiedUpdate>, TransferError> {
+        self.check_for_update_internal(None)
+    }
+
+    fn check_for_update_internal(
+        &self,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Option<VerifiedUpdate>, TransferError> {
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         let key = verifying_key_from_bytes(&self.config.verifying_key)?;
         let data = fetch_feed_bytes(
             &self.config.feed_url,
@@ -355,6 +365,9 @@ impl Updater {
             self.config.allow_insecure_loopback,
             self.config.log_file.as_deref(),
         )?;
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         let verified = verify_feed_bytes(
             &data,
             &key,
@@ -362,6 +375,9 @@ impl Updater {
             &self.config.target,
             &self.config.verify_options(),
         )?;
+        if cancelled.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         if verified.is_none() {
             forget_partial(
                 &self.config.staging_dir,
@@ -449,12 +465,9 @@ impl Updater {
             return Err(TransferError::stalled(UpdateError::Cancelled));
         }
         self.cleanup_stale();
-        let Some(update) = self.check_for_update()? else {
+        let Some(update) = self.check_for_update_internal(Some(cancelled))? else {
             return Ok(None);
         };
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(TransferError::stalled(UpdateError::Cancelled));
-        }
         self.download_update_with_cancel(&update, asked, cancelled)
             .map(Some)
     }

@@ -624,6 +624,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
         target = req.target
     )
     .entered();
+    if req.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(TransferError::stalled(UpdateError::Cancelled));
+    }
     ensure_private_dir(req.staging_dir)?;
     // Validate the initial URL before touching partial files.
     validate_download_url(req.url, req.allowed_hosts, req.allow_insecure_loopback)?;
@@ -680,6 +683,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
                 },
             )?;
             let status = response.status().as_u16();
+            if req.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(TransferError::stalled(UpdateError::Cancelled));
+            }
             if status == 416 && !fresh {
                 fresh = true;
                 continue;

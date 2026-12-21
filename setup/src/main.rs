@@ -109,6 +109,11 @@ fn install(layout: &Layout) -> Result<Option<String>, Error> {
     Ok(platform::register(&entry).err())
 }
 
+enum InitialWindow {
+    Ready,
+    Failed(Error),
+    InstalledWithNotice(String),
+}
 /// Remove the app's folder, then its shortcut and Installed apps entry.
 fn remove(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
     install::remove(layout, checked)?;
@@ -132,7 +137,7 @@ fn main() -> ExitCode {
         }
         match install(&layout) {
             Ok(notice) => {
-                if let Some(notice) = notice {
+                if let Some(ref notice) = notice {
                     eprintln!("{APP} installed. {notice}");
                 }
                 if args.relaunch {
@@ -142,21 +147,26 @@ fn main() -> ExitCode {
                         command.current_dir(dir);
                     }
                     if let Err(e) = platform::spawn_detached(&mut command) {
+                        let relaunch_err = format!("Unable to open {APP}: {e}");
+                        let message = match notice {
+                            Some(prev) => format!("{prev}\n{relaunch_err}"),
+                            None => relaunch_err,
+                        };
                         return window(
                             &args,
                             layout,
                             false,
-                            Some(Error::Other(format!("Unable to open {APP}: {e}"))),
+                            InitialWindow::InstalledWithNotice(message),
                         );
                     }
                 }
                 ExitCode::SUCCESS
             }
-            Err(e) if args.relaunch => window(&args, layout, false, Some(e)),
+            Err(e) if args.relaunch => window(&args, layout, false, InitialWindow::Failed(e)),
             Err(e) => fail(&e.to_string()),
         }
     } else {
-        window(&args, layout, false, None)
+        window(&args, layout, false, InitialWindow::Ready)
     }
 }
 
@@ -245,7 +255,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
             Err(e) => fail(&e.to_string()),
         }
     } else {
-        window(args, layout.clone(), true, None)
+        window(args, layout.clone(), true, InitialWindow::Ready)
     };
     if let Ok(me) = env::current_exe() {
         platform::delete_self_later(&me);
@@ -258,7 +268,7 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn window(args: &Args, layout: Layout, uninstall: bool, initial_error: Option<Error>) -> ExitCode {
+fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) -> ExitCode {
     let ui = match Setup::new() {
         Ok(ui) => ui,
         Err(e) => return fail(&e.to_string()),
@@ -272,16 +282,19 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial_error: Option<Er
     ui.set_app_ar(APP_AR.into());
     ui.set_version(VERSION.into());
     ui.set_location(layout.dir().display().to_string().into());
-    if let Some(err) = initial_error {
-        match err {
-            Error::AppOpen => {
-                ui.set_app_open(true);
-                ui.set_phase(Phase::Failed);
-            }
-            Error::Other(message) => {
-                ui.set_detail(message.into());
-                ui.set_phase(Phase::Failed);
-            }
+    match initial {
+        InitialWindow::Ready => {}
+        InitialWindow::InstalledWithNotice(notice) => {
+            ui.set_notice(notice.into());
+            ui.set_phase(Phase::Done);
+        }
+        InitialWindow::Failed(Error::AppOpen) => {
+            ui.set_app_open(true);
+            ui.set_phase(Phase::Failed);
+        }
+        InitialWindow::Failed(Error::Other(message)) => {
+            ui.set_detail(message.into());
+            ui.set_phase(Phase::Failed);
         }
     }
 

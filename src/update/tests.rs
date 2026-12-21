@@ -833,7 +833,11 @@ fn windows_setup_handoff_args_match_maktab_setup_cli() {
 
 #[test]
 fn download_stops_cooperatively_when_cancelled() {
-    let payload = vec![b'C'; 4096];
+    use std::io::{Read, Write};
+    use std::sync::{Arc, atomic::Ordering, mpsc};
+    use std::thread;
+
+    let payload: Vec<u8> = (0..131_072u32).map(|i| ((i * 31) & 0xff) as u8).collect();
     let asset = ReleaseAsset {
         size: payload.len() as u64,
         sha256: sha256_hex(&payload),
@@ -842,10 +846,18 @@ fn download_stops_cooperatively_when_cancelled() {
     };
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path().join("staging");
+
+    // 1. Pre-cancelled request for a different version must NOT touch or delete
+    //    existing resumable progress in `staging`.
+    fs::create_dir_all(&staging).unwrap();
+    let sentinel_partial = staging.join("NososSetup-partial.exe");
+    let sentinel_meta = staging.join("Nosos-partial.json");
+    write_private(&sentinel_partial, b"keep-me");
+    write_private(&sentinel_meta, br#"{"version":"0.8.9","sha256":"00"}"#);
     let cancel = AtomicBool::new(true);
     let err = download_verified_asset(&DownloadRequest {
         app_name: "Nosos",
-        version: "0.8.1",
+        version: "0.9.0",
         target: "windows-x64",
         url: "http://127.0.0.1:1/never-called",
         asset: &asset,
@@ -861,8 +873,127 @@ fn download_stops_cooperatively_when_cancelled() {
     .unwrap_err();
     assert_eq!(err.cause, TransferCause::Stalled);
     assert_eq!(err.error, UpdateError::Cancelled);
+    assert_eq!(fs::read(&sentinel_partial).unwrap(), b"keep-me");
+    assert_eq!(
+        fs::read(&sentinel_meta).unwrap(),
+        br#"{"version":"0.8.9","sha256":"00"}"#
+    );
     assert!(!err.error.message(Lang::En).is_empty());
     assert!(!err.error.message(Lang::Ar).is_empty());
+
+    // 2. Mid-stream cancellation in background mode preserves partial bytes,
+    //    ETag validator, and bandwidth accounting, then resumes cleanly via 206.
+    fs::remove_file(&sentinel_partial).unwrap();
+    fs::remove_file(&sentinel_meta).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let cancel_arc = Arc::new(AtomicBool::new(false));
+    let cancel_srv = Arc::clone(&cancel_arc);
+    let payload_srv = payload.clone();
+    let (range_tx, range_rx) = mpsc::channel::<String>();
+
+    let server = thread::spawn(move || {
+        // Request 1: send headers + first 65_536 bytes, then trigger cancellation
+        // and send a second small chunk so reader.read() returns and loop observes cancel.
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 2048];
+        let _ = s1.read(&mut req_buf);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"mid-cancel-v1\"\r\nConnection: close\r\n\r\n",
+            payload_srv.len()
+        );
+        let _ = s1.write_all(head.as_bytes());
+        let _ = s1.write_all(&payload_srv[..65_536]);
+        let _ = s1.flush();
+        thread::sleep(Duration::from_millis(40));
+        cancel_srv.store(true, Ordering::Release);
+        let _ = s1.write_all(&payload_srv[65_536..65_536 + 1024]);
+        let _ = s1.flush();
+        drop(s1);
+
+        // Request 2: serve HTTP 206 from the exact Range offset requested.
+        let (mut s2, _) = listener.accept().unwrap();
+        let n = s2.read(&mut req_buf).unwrap_or(0);
+        let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+        let start = req_text
+            .lines()
+            .find_map(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower
+                    .strip_prefix("range: bytes=")
+                    .and_then(|rest| rest.trim().strip_suffix('-'))
+                    .and_then(|num| num.parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let _ = range_tx.send(format!("{start}"));
+        let tail = &payload_srv[start..];
+        let head2 = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nETag: \"mid-cancel-v1\"\r\nConnection: close\r\n\r\n",
+            tail.len(),
+            start,
+            payload_srv.len() - 1,
+            payload_srv.len()
+        );
+        let _ = s2.write_all(head2.as_bytes());
+        let _ = s2.write_all(tail);
+        let _ = s2.flush();
+    });
+
+    let err_mid = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.9.0",
+        target: "windows-x64",
+        url: &format!("{base}/setup.exe"),
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(false),
+        cancelled: Some(&cancel_arc),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.8.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    assert_eq!(err_mid.cause, TransferCause::Stalled);
+    assert_eq!(err_mid.error, UpdateError::Cancelled);
+
+    let saved_len = fs::metadata(&sentinel_partial).unwrap().len();
+    assert!(
+        saved_len >= 65_536 && saved_len < payload.len() as u64,
+        "expected partial bytes kept on cancel, got {saved_len}"
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(&sentinel_meta).unwrap()).unwrap();
+    assert_eq!(meta["tag"].as_str(), Some("\"mid-cancel-v1\""));
+    assert!(
+        meta["used"].as_u64().unwrap_or(0) >= saved_len,
+        "expected background bandwidth accounting retained, got {meta}"
+    );
+
+    // Clear cancellation and resume via HTTP 206 to verified completion.
+    cancel_arc.store(false, Ordering::Release);
+    let finished = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.9.0",
+        target: "windows-x64",
+        url: &format!("{base}/setup.exe"),
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(true),
+        cancelled: Some(&cancel_arc),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.8.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap();
+    server.join().unwrap();
+    let resumed_from: u64 = range_rx.recv().unwrap().parse().unwrap();
+    assert_eq!(resumed_from, saved_len);
+    assert_eq!(fs::read(&finished).unwrap(), payload);
 }
 
 #[test]
@@ -1140,6 +1271,7 @@ fn background_bandwidth_accounting_survives_checksum_mismatch() {
             staging_dir: &staging,
             allowed_hosts: &[],
             asked: &AtomicBool::new(false),
+            cancelled: None,
             idle_timeout: Duration::from_secs(5),
             user_agent: "Nosos/0.7.0",
             allow_insecure_loopback: true,

@@ -605,6 +605,7 @@ pub struct DownloadRequest<'a> {
     pub staging_dir: &'a Path,
     pub allowed_hosts: &'a [String],
     pub asked: &'a AtomicBool,
+    pub cancelled: Option<&'a AtomicBool>,
     pub idle_timeout: Duration,
     pub user_agent: &'a str,
     pub allow_insecure_loopback: bool,
@@ -640,6 +641,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
     let mut fresh = false;
 
     loop {
+        if req.cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         let mut have = file.metadata()?.len();
         if have > req.asset.size || fresh || (have < req.asset.size && partial.tag.is_none()) {
             file.set_len(0)?;
@@ -717,6 +721,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
                 req.staging_dir,
                 req.app_name,
                 req.asked,
+                req.cancelled,
             );
             if let Err(err) = receive_res {
                 if err.cause == TransferCause::Settled {
@@ -779,6 +784,7 @@ fn receive_stream(
     staging_dir: &Path,
     app_name: &str,
     asked: &AtomicBool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), TransferError> {
     file.seek(SeekFrom::Start(have))?;
     let share = asset.size.saturating_mul(BACKGROUND_SHARE);
@@ -786,6 +792,9 @@ fn receive_stream(
     let mut counted = partial.used;
 
     let end = loop {
+        if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break Err(TransferError::stalled(UpdateError::Cancelled));
+        }
         // Stop immediately if the server sends more bytes than signed `asset.size`.
         if have > asset.size {
             break Err(TransferError::settled(UpdateError::ChecksumMismatch));

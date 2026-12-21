@@ -481,6 +481,7 @@ fn sha256_mismatch_and_oversized_download_clean_up_partial_file() {
         staging_dir: &staging,
         allowed_hosts: &[],
         asked: &AtomicBool::new(true),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,
@@ -508,6 +509,7 @@ fn sha256_mismatch_and_oversized_download_clean_up_partial_file() {
         staging_dir: &staging,
         allowed_hosts: &[],
         asked: &AtomicBool::new(true),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,
@@ -540,6 +542,7 @@ fn redirect_to_disallowed_host_is_blocked() {
         staging_dir: &temp.path().join("staging"),
         allowed_hosts: &allowed,
         asked: &AtomicBool::new(true),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,
@@ -598,6 +601,7 @@ fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
         staging_dir: &staging,
         allowed_hosts: &[],
         asked: &AtomicBool::new(false),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,
@@ -620,6 +624,7 @@ fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
         staging_dir: &staging,
         allowed_hosts: &[],
         asked: &AtomicBool::new(true),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,
@@ -812,6 +817,52 @@ fn windows_setup_handoff_args_match_maktab_setup_cli() {
         build_windows_setup_args(true, Lang::En),
         vec!["--quiet", "--lang=en"]
     );
+    let in_app =
+        WindowsHandoffOptions::for_in_app_update(Lang::Ar, AuthenticodePolicy::RequireValid);
+    assert_eq!(
+        build_windows_setup_args_for_options(in_app),
+        vec![
+            "--quiet".to_owned(),
+            "--lang=ar".to_owned(),
+            "--wait-pid".to_owned(),
+            std::process::id().to_string(),
+            "--relaunch".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn download_stops_cooperatively_when_cancelled() {
+    let payload = vec![b'C'; 4096];
+    let asset = ReleaseAsset {
+        size: payload.len() as u64,
+        sha256: sha256_hex(&payload),
+        url: None,
+        filename: None,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    let cancel = AtomicBool::new(true);
+    let err = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.1",
+        target: "windows-x64",
+        url: "http://127.0.0.1:1/never-called",
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(true),
+        cancelled: Some(&cancel),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.8.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    assert_eq!(err.cause, TransferCause::Stalled);
+    assert_eq!(err.error, UpdateError::Cancelled);
+    assert!(!err.error.message(Lang::En).is_empty());
+    assert!(!err.error.message(Lang::Ar).is_empty());
 }
 
 #[test]
@@ -1109,6 +1160,7 @@ fn background_bandwidth_accounting_survives_checksum_mismatch() {
         staging_dir: &staging,
         allowed_hosts: &[],
         asked: &AtomicBool::new(false),
+        cancelled: None,
         idle_timeout: Duration::from_secs(5),
         user_agent: "Nosos/0.7.0",
         allow_insecure_loopback: true,

@@ -398,7 +398,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (feed signer)
-        if: inputs.publish-feed || secrets.RELEASE_SIGNING_KEY != ''
+        if: inputs.publish-feed
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Hamza-Labs-Core/Maktab-Kit
@@ -419,7 +419,7 @@ jobs:
           cat SHA256SUMS.txt
           { echo '### Release files'; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Sign release.json update feed
-        if: inputs.publish-feed || secrets.RELEASE_SIGNING_KEY != ''
+        if: inputs.publish-feed
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           FEED_PUBLIC_KEY: ${{ inputs.feed-public-key }}

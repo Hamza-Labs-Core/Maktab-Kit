@@ -92,10 +92,17 @@ fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
         .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))
 }
 
+/// Marker written inside managed Unix/archive installation directories so an
+/// updater swap never replaces an arbitrary directory containing user data.
+pub const INSTALL_MARKER: &str = ".maktab-install";
+
 /// Default per-user installation folder for `app_name`:
 /// - Windows: `%LOCALAPPDATA%\Programs\<App>` (matching `maktab-setup` and `suite.rs`)
-/// - macOS: `$HOME/Applications/<App>.app`
-/// - Linux: `$XDG_DATA_HOME/<App>` or `$HOME/.local/opt/<App>`
+/// - macOS: `$HOME/Library/Application Support/HamzaLabs/<App>/app`
+///   (dedicated app directory; release `.tar.gz` ships the executable and supporting
+///   files rather than a `.app` bundle layout)
+/// - Linux: `$XDG_DATA_HOME/HamzaLabs/<App>/app` or `$HOME/.local/share/HamzaLabs/<App>/app`
+///   (dedicated managed subfolder, separate from any user data)
 pub fn default_install_dir(app_name: &str) -> Result<PathBuf, UpdateError> {
     #[cfg(windows)]
     {
@@ -104,16 +111,54 @@ pub fn default_install_dir(app_name: &str) -> Result<PathBuf, UpdateError> {
     #[cfg(target_os = "macos")]
     {
         Ok(env_abs_dir("HOME")?
-            .join("Applications")
-            .join(format!("{app_name}.app")))
+            .join("Library/Application Support/HamzaLabs")
+            .join(app_name)
+            .join("app"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Ok(xdg) = env_abs_dir("XDG_DATA_HOME") {
-            return Ok(xdg.join(app_name));
+            return Ok(xdg.join("HamzaLabs").join(app_name).join("app"));
         }
-        Ok(env_abs_dir("HOME")?.join(".local/opt").join(app_name))
+        Ok(env_abs_dir("HOME")?
+            .join(".local/share/HamzaLabs")
+            .join(app_name)
+            .join("app"))
     }
+}
+
+/// If a previous archive swap was interrupted after moving `install_dir` aside
+/// to a `.{app_name}-old-*` sibling backup, restores that backup into `install_dir`.
+/// Returns `Ok(true)` if a backup was restored.
+pub fn recover_interrupted_install(
+    install_dir: &Path,
+    app_name: &str,
+) -> Result<bool, UpdateError> {
+    if install_dir.exists() {
+        return Ok(false);
+    }
+    let Some(parent) = install_dir.parent() else {
+        return Ok(false);
+    };
+    if !parent.is_dir() {
+        return Ok(false);
+    }
+    let prefix = format!(".{app_name}-old-");
+    let mut backups: Vec<PathBuf> = fs::read_dir(parent)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    backups.sort();
+    if let Some(aside) = backups.pop() {
+        settle_fs(|| fs::rename(&aside, install_dir))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Default per-user update staging/cache folder for `app_name`:
@@ -556,6 +601,26 @@ pub fn install_tar_gz_atomically(
         )));
     }
 
+    // Restore any backup left behind by an interrupted prior swap.
+    let _ = recover_interrupted_install(install_dir, app_name)?;
+
+    // Refuse to replace a non-empty directory that does not carry our ownership
+    // marker, so an update never discards unrelated user data.
+    if install_dir.exists() {
+        let is_empty = fs::read_dir(install_dir)?.next().is_none();
+        if !is_empty && !install_dir.join(INSTALL_MARKER).is_file() {
+            return Err(UpdateError::Io(format!(
+                "refusing to replace unmanaged directory {} (missing {INSTALL_MARKER})",
+                install_dir.display()
+            )));
+        }
+    }
+
+    fs::write(
+        payload_root.join(INSTALL_MARKER),
+        format!("app={app_name}\nversion={}\n", staged.version),
+    )?;
+
     let backup_path = if install_dir.exists() {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
         settle_fs(|| fs::rename(install_dir, &aside))?;
@@ -574,14 +639,20 @@ pub fn install_tar_gz_atomically(
     };
 
     if let Err(err) = swap_res {
-        if let Some(aside) = &backup_path {
-            let _ = settle_fs(|| fs::rename(aside, install_dir));
-        }
-        let _ = settle_fs(|| fs::remove_dir_all(&stage_kept));
-        return Err(UpdateError::Io(format!(
+        let mut detail = format!(
             "could not swap update into {}: {err}",
             install_dir.display()
-        )));
+        );
+        if let Some(aside) = &backup_path
+            && let Err(rb_err) = settle_fs(|| fs::rename(aside, install_dir))
+        {
+            detail.push_str(&format!(
+                "; rollback from {} also failed: {rb_err}",
+                aside.display()
+            ));
+        }
+        let _ = settle_fs(|| fs::remove_dir_all(&stage_kept));
+        return Err(UpdateError::Io(detail));
     }
 
     if let Some(aside) = backup_path {

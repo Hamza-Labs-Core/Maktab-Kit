@@ -37,9 +37,10 @@ pub mod status;
 pub mod verify;
 
 pub use handoff::{
-    AuthenticodePolicy, DEFAULT_MAX_UNPACKED_BYTES, StagedUpdate, WindowsHandoffOptions,
-    WindowsHandoffResult, build_windows_setup_args, default_install_dir, default_staging_dir,
-    extract_tar_gz_safely, install_tar_gz_atomically, launch_windows_setup, verify_authenticode,
+    AuthenticodePolicy, DEFAULT_MAX_UNPACKED_BYTES, INSTALL_MARKER, StagedUpdate,
+    WindowsHandoffOptions, WindowsHandoffResult, build_windows_setup_args, default_install_dir,
+    default_staging_dir, extract_tar_gz_safely, install_tar_gz_atomically, launch_windows_setup,
+    recover_interrupted_install, verify_authenticode,
 };
 pub use net::{
     BACKGROUND_SHARE, DEFAULT_ALLOWED_DOWNLOAD_HOSTS, DOWNLOAD_IDLE, DownloadRequest, FEED_TIMEOUT,

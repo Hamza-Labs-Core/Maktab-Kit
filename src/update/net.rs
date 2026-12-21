@@ -719,7 +719,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
             if let Err(err) = receive_res {
                 if err.cause == TransferCause::Settled {
                     drop(file);
-                    forget_partial(req.staging_dir, req.app_name, req.target);
+                    let _ = fs::remove_file(&partial_path);
+                    partial.tag = None;
+                    let _ = partial.save(req.staging_dir, req.app_name);
                 }
                 return Err(err);
             }
@@ -731,12 +733,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = if req.target.starts_with("windows-") {
-                        0o600
-                    } else {
-                        0o600
-                    };
-                    file.set_permissions(fs::Permissions::from_mode(mode))?;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
                 log_event(
                     req.log_file,
@@ -753,7 +750,9 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
                 file.set_len(0)?;
                 if fresh {
                     drop(file);
-                    forget_partial(req.staging_dir, req.app_name, req.target);
+                    let _ = fs::remove_file(&partial_path);
+                    partial.tag = None;
+                    let _ = partial.save(req.staging_dir, req.app_name);
                     log_event(
                         req.log_file,
                         "ERROR",

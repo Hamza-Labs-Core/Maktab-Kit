@@ -60,6 +60,26 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
       - run: cargo test -p maktab-kit --no-default-features --features update --locked
       - run: cargo test -p maktab-kit --features update --locked
+      - name: Verify live sign_feed.py output with Rust updater
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tmp=$(mktemp -d)
+          mkdir -p "$tmp/dist"
+          printf 'win' > "$tmp/dist/NososSetup-0.8.0-windows-x64.exe"
+          printf 'mac' > "$tmp/dist/Nosos-0.8.0-macos-arm64.tar.gz"
+          printf 'lin' > "$tmp/dist/Nosos-0.8.0-linux-x64.tar.gz"
+          openssl genpkey -algorithm ED25519 -out "$tmp/priv.pem"
+          pub_hex=$(openssl pkey -in "$tmp/priv.pem" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          RELEASE_SIGNING_KEY=$(cat "$tmp/priv.pem") python3 .github/release-feed/sign_feed.py \
+            --dist "$tmp/dist" \
+            --app Nosos \
+            --version 0.8.0 \
+            --output "$tmp/release.json" \
+            --public-key "$pub_hex"
+          MAKTAB_LIVE_FEED_JSON="$tmp/release.json" MAKTAB_LIVE_FEED_PUB="$pub_hex" \
+            cargo test -p maktab-kit --no-default-features --features update --locked workflow_sign_feed_py_output_verifies_with_rust_updater
+          rm -rf "$tmp"
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The setup window in its states, Arabic and English.

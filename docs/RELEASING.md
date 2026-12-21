@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.7.0
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.8.0
     permissions:
       contents: write
     with:
-      kit-ref: v0.7.0                 # the same ref as in `uses:`
+      kit-ref: v0.8.0                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary

@@ -490,7 +490,11 @@ fn sha256_mismatch_and_oversized_download_clean_up_partial_file() {
     server.join().unwrap();
     assert_eq!(err.error, UpdateError::ChecksumMismatch);
     assert!(!staging.join("NososSetup-partial.exe").exists());
-    assert!(!staging.join("Nosos-partial.json").exists());
+    // Accounting record stays (with resume tag cleared) so background bandwidth
+    // limits cannot be bypassed by repeated checksum failures.
+    let kept: serde_json::Value =
+        serde_json::from_slice(&fs::read(staging.join("Nosos-partial.json")).unwrap()).unwrap();
+    assert!(kept["tag"].is_null());
 
     // 2. Oversized server response -> ChecksumMismatch and partial file deleted.
     let oversized = vec![b'X'; expected_payload.len() + 1024];
@@ -549,6 +553,15 @@ fn redirect_to_disallowed_host_is_blocked() {
     );
 }
 
+fn write_private(path: &Path, bytes: &[u8]) {
+    fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 #[test]
 fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
     let payload: Vec<u8> = (0..1024u32).map(|i| (i & 0xff) as u8).collect();
@@ -569,12 +582,11 @@ fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
         "tag": "\"t1\"",
         "used": asset.size * BACKGROUND_SHARE,
     });
-    fs::write(
-        staging.join("Nosos-partial.json"),
-        serde_json::to_vec(&seeded).unwrap(),
-    )
-    .unwrap();
-    fs::write(staging.join("NososSetup-partial.exe"), &payload[..512]).unwrap();
+    write_private(
+        &staging.join("Nosos-partial.json"),
+        &serde_json::to_vec(&seeded).unwrap(),
+    );
+    write_private(&staging.join("NososSetup-partial.exe"), &payload[..512]);
 
     // Unasked background call pauses without even making an HTTP request.
     let err = download_verified_asset(&DownloadRequest {
@@ -628,13 +640,12 @@ fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
         "tag": null,
         "used": 0,
     });
-    fs::write(
-        staging.join("Nosos-partial.json"),
-        serde_json::to_vec(&old_record).unwrap(),
-    )
-    .unwrap();
-    fs::write(staging.join("NososSetup-partial.exe"), b"old").unwrap();
-    fs::write(staging.join("NososSetup-0.6.0-windows-x64.exe"), b"stale").unwrap();
+    write_private(
+        &staging.join("Nosos-partial.json"),
+        &serde_json::to_vec(&old_record).unwrap(),
+    );
+    write_private(&staging.join("NososSetup-partial.exe"), b"old");
+    write_private(&staging.join("NososSetup-0.6.0-windows-x64.exe"), b"stale");
 
     cleanup_stale_downloads(staging, "Nosos", "windows-x64", "0.7.0");
     assert!(!staging.join("NososSetup-partial.exe").exists());
@@ -909,6 +920,11 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
     fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.7.0\n",
+    )
+    .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
     fs::write(install_dir.join("old-file.txt"), b"remove-me").unwrap();
 
@@ -953,7 +969,134 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
 
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.8.0");
     assert_eq!(fs::read(install_dir.join("LICENSE")).unwrap(), b"MPL-2.0");
+    assert!(install_dir.join(INSTALL_MARKER).is_file());
     assert!(!install_dir.join("old-file.txt").exists());
+}
+
+#[test]
+fn atomic_tar_gz_install_refuses_unmanaged_directory_and_recovers_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("user-data").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(install_dir.join("important-document.docx"), b"keep-me").unwrap();
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.8.0-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.8.0",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-partial.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.8.0".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    // Unmanaged non-empty directory must be refused without touching user files.
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::Io(_)),
+        "expected Io refusal, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(install_dir.join("important-document.docx")).unwrap(),
+        b"keep-me"
+    );
+
+    // Interrupted backup recovery restores `.Nosos-old-*` when install_dir is missing.
+    let recovery_parent = temp.path().join("recovery");
+    fs::create_dir_all(&recovery_parent).unwrap();
+    let missing_install = recovery_parent.join("app");
+    let backup = recovery_parent.join(".Nosos-old-abcdef123456");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("nosos"), b"v0.7.0").unwrap();
+    fs::write(backup.join(INSTALL_MARKER), b"app=Nosos\nversion=0.7.0\n").unwrap();
+
+    assert!(recover_interrupted_install(&missing_install, "Nosos").unwrap());
+    assert_eq!(fs::read(missing_install.join("nosos")).unwrap(), b"v0.7.0");
+    assert!(!backup.exists());
+}
+
+#[test]
+fn background_bandwidth_accounting_survives_checksum_mismatch() {
+    let expected = vec![0x5Au8; 256];
+    let bad = vec![0xA5u8; 256];
+    let asset = ReleaseAsset {
+        size: expected.len() as u64,
+        sha256: sha256_hex(&expected),
+        url: None,
+        filename: None,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    let make_bad_resp = || {
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bad.len()
+        )
+        .into_bytes();
+        r.extend_from_slice(&bad);
+        r
+    };
+    let (base, server) =
+        spawn_one_shot_server(vec![make_bad_resp(), make_bad_resp(), make_bad_resp()]);
+
+    for _ in 0..BACKGROUND_SHARE {
+        let err = download_verified_asset(&DownloadRequest {
+            app_name: "Nosos",
+            version: "0.8.0",
+            target: "windows-x64",
+            url: &format!("{base}/setup.exe"),
+            asset: &asset,
+            staging_dir: &staging,
+            allowed_hosts: &[],
+            asked: &AtomicBool::new(false),
+            idle_timeout: Duration::from_secs(5),
+            user_agent: "Nosos/0.7.0",
+            allow_insecure_loopback: true,
+            log_file: None,
+        })
+        .unwrap_err();
+        assert_eq!(err.error, UpdateError::ChecksumMismatch);
+    }
+    server.join().unwrap();
+
+    // Next unasked attempt must pause because cumulative usage reached 3x asset size.
+    let paused = download_verified_asset(&DownloadRequest {
+        app_name: "Nosos",
+        version: "0.8.0",
+        target: "windows-x64",
+        url: "http://127.0.0.1:1/never-called",
+        asset: &asset,
+        staging_dir: &staging,
+        allowed_hosts: &[],
+        asked: &AtomicBool::new(false),
+        idle_timeout: Duration::from_secs(5),
+        user_agent: "Nosos/0.7.0",
+        allow_insecure_loopback: true,
+        log_file: None,
+    })
+    .unwrap_err();
+    assert_eq!(paused.cause, TransferCause::Paused);
+    assert_eq!(paused.error, UpdateError::BackgroundPaused);
 }
 
 #[test]
@@ -978,4 +1121,23 @@ fn workflow_sign_feed_py_output_verifies_with_rust_updater() {
         Some("NososSetup-0.8.0-windows-x64.exe")
     );
     assert_eq!(verified.asset.size, 3);
+
+    // When CI runs sign_feed.py live, also verify the freshly signed output directly.
+    if let (Ok(live_path), Ok(live_pub)) = (
+        std::env::var("MAKTAB_LIVE_FEED_JSON"),
+        std::env::var("MAKTAB_LIVE_FEED_PUB"),
+    ) {
+        let live_key = verifying_key_from_hex(live_pub.trim()).unwrap();
+        let live_bytes = fs::read(&live_path).unwrap();
+        let live_verified = verify_feed_bytes(
+            &live_bytes,
+            &live_key,
+            "0.7.0",
+            "windows-x64",
+            &VerifyOptions::default(),
+        )
+        .unwrap()
+        .expect("live sign_feed.py output must verify with Rust updater");
+        assert_eq!(live_verified.version, semver::Version::new(0, 8, 0));
+    }
 }

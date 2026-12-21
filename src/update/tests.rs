@@ -1116,7 +1116,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     )
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
-    fs::write(install_dir.join("old-file.txt"), b"remove-me").unwrap();
+    fs::write(install_dir.join("old-file.dat"), b"remove-me").unwrap();
 
     let archive_bytes = build_tar_gz(&[
         (
@@ -1160,7 +1160,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.8.0");
     assert_eq!(fs::read(install_dir.join("LICENSE")).unwrap(), b"MPL-2.0");
     assert!(install_dir.join(INSTALL_MARKER).is_file());
-    assert!(!install_dir.join("old-file.txt").exists());
+    assert!(!install_dir.join("old-file.dat").exists());
 }
 
 #[test]
@@ -1352,4 +1352,1278 @@ fn workflow_sign_feed_py_output_verifies_with_rust_updater() {
         .expect("live sign_feed.py output must verify with Rust updater");
         assert_eq!(live_verified.version, semver::Version::new(0, 8, 0));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fail-closed install-dir safety scanner & path_is_inside_dir tests
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn create_windows_junction(target: &Path, link: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("invoke cmd mklink /J");
+    assert!(
+        status.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("unexpected symlink_file error: {e}"),
+    }
+}
+
+#[test]
+fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Nonexistent path -> Clean.
+    assert_eq!(
+        scan_install_dir_safety(&temp.path().join("does-not-exist")),
+        InstallDirSafety::Clean
+    );
+
+    // Non-directory path -> Incomplete.
+    let regular_file = temp.path().join("not-a-dir.bin");
+    fs::write(&regular_file, b"bytes").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&regular_file),
+        InstallDirSafety::Incomplete(_)
+    ));
+
+    // Clean managed install directory (binaries, DLLs, LICENSE, assets, marker).
+    let clean_dir = temp.path().join("clean");
+    fs::create_dir_all(clean_dir.join("assets")).unwrap();
+    fs::write(
+        clean_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(clean_dir.join("Nosos.exe"), b"exe").unwrap();
+    fs::write(clean_dir.join("helper.dll"), b"dll").unwrap();
+    fs::write(clean_dir.join("LICENSE"), b"MPL-2.0").unwrap();
+    fs::write(clean_dir.join("assets").join("Nosos.ico"), b"ico").unwrap();
+    assert_eq!(scan_install_dir_safety(&clean_dir), InstallDirSafety::Clean);
+
+    // User document files (case-insensitive, top-level & nested).
+    let user_dir = temp.path().join("with-user-docs");
+    fs::create_dir_all(user_dir.join("nested")).unwrap();
+    fs::write(user_dir.join("Nosos.exe"), b"exe").unwrap();
+    let pptx = user_dir.join("REPORT.PPTX");
+    let docx = user_dir.join("nested").join("thesis.docx");
+    let drawio = user_dir.join("nested").join("arch.drawio");
+    fs::write(&pptx, b"slides").unwrap();
+    fs::write(&docx, b"doc").unwrap();
+    fs::write(&drawio, b"xml").unwrap();
+    match scan_install_dir_safety(&user_dir) {
+        InstallDirSafety::ContainsUserFiles(found) => {
+            assert_eq!(found.len(), 3, "{found:?}");
+            assert!(found.contains(&pptx));
+            assert!(found.contains(&docx));
+            assert!(found.contains(&drawio));
+        }
+        other => panic!("expected ContainsUserFiles, got {other:?}"),
+    }
+
+    // Non-UTF-8 stem with an ASCII user-document extension must still be detected on Linux,
+    // while a non-UTF-8 extension itself must fail closed as Incomplete.
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_dir = temp.path().join("non-utf8-doc");
+        fs::create_dir_all(&non_utf8_dir).unwrap();
+        let bad_name = non_utf8_dir.join(OsStr::from_bytes(b"\xff\xfe-notes.docx"));
+        fs::write(&bad_name, b"doc").unwrap();
+        match scan_install_dir_safety(&non_utf8_dir) {
+            InstallDirSafety::ContainsUserFiles(found) => assert_eq!(found, vec![bad_name]),
+            other => panic!("expected ContainsUserFiles for non-UTF-8 .docx, got {other:?}"),
+        }
+
+        let non_utf8_ext_dir = temp.path().join("non-utf8-ext");
+        fs::create_dir_all(&non_utf8_ext_dir).unwrap();
+        let bad_ext = non_utf8_ext_dir.join(OsStr::from_bytes(b"export.\xff\xfe"));
+        fs::write(&bad_ext, b"data").unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&non_utf8_ext_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("non-UTF-8 extension")
+        ));
+    }
+
+    // Special file (FIFO) inside install dir must fail closed as Incomplete on Unix.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let fifo_dir = temp.path().join("with-fifo");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join("pipe");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert!(matches!(
+            scan_install_dir_safety(&fifo_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("non-regular entry")
+        ));
+    }
+
+    // Depth cap exceeded (> MAX_INSTALL_SCAN_DEPTH = 16) -> Incomplete.
+    let deep_root = temp.path().join("deep");
+    let mut cur = deep_root.clone();
+    for i in 0..=MAX_INSTALL_SCAN_DEPTH {
+        cur = cur.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&cur).unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&deep_root),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("depth")
+    ));
+
+    // Entry cap exceeded -> Incomplete.
+    let many_dir = temp.path().join("many");
+    fs::create_dir_all(&many_dir).unwrap();
+    for i in 0..8 {
+        fs::write(many_dir.join(format!("f{i}.bin")), b"x").unwrap();
+    }
+    assert_eq!(
+        handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 8),
+        InstallDirSafety::Clean
+    );
+    assert!(matches!(
+        handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 5),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("entry limit")
+    ));
+
+    // Symlink / junction inside install directory -> Incomplete (never Clean!).
+    let target_dir = temp.path().join("outside-target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let target_bin = target_dir.join("real.bin");
+    fs::write(&target_bin, b"ok").unwrap();
+
+    let sym_dir = temp.path().join("with-symlink");
+    fs::create_dir_all(&sym_dir).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target_bin, sym_dir.join("resolvable.bin")).unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&sym_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Broken symlink also fails closed.
+        let broken_dir = temp.path().join("with-broken-symlink");
+        fs::create_dir_all(&broken_dir).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("missing"), broken_dir.join("broken.bin"))
+            .unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&broken_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Symlink as root `dir` itself fails closed, including with trailing `/` and `/.`.
+        let root_link = temp.path().join("root-link");
+        std::os::unix::fs::symlink(&clean_dir, &root_link).unwrap();
+        for variant in [
+            root_link.clone(),
+            PathBuf::from(format!("{}/", root_link.display())),
+            PathBuf::from(format!("{}///", root_link.display())),
+            PathBuf::from(format!("{}/.", root_link.display())),
+            PathBuf::from(format!("{}/./.", root_link.display())),
+        ] {
+            assert!(
+                matches!(
+                    scan_install_dir_safety(&variant),
+                    InstallDirSafety::Incomplete(ref msg)
+                        if msg.contains("symlink found in install directory")
+                ),
+                "expected Incomplete for symlink root variant {}",
+                variant.display()
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Windows directory junction inside install dir always works without admin.
+        create_windows_junction(&target_dir, &sym_dir.join("sub-junction"));
+        assert!(matches!(
+            scan_install_dir_safety(&sym_dir),
+            InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+        ));
+
+        // Junction as root `dir` itself fails closed, including with trailing `\` and `\.`.
+        let root_junc = temp.path().join("root-junction");
+        create_windows_junction(&clean_dir, &root_junc);
+        for variant in [
+            root_junc.clone(),
+            PathBuf::from(format!("{}\\", root_junc.display())),
+            PathBuf::from(format!("{}\\.", root_junc.display())),
+        ] {
+            assert!(
+                matches!(
+                    scan_install_dir_safety(&variant),
+                    InstallDirSafety::Incomplete(ref msg)
+                        if msg.contains("symlink found in install directory")
+                ),
+                "expected Incomplete for junction root variant {}",
+                variant.display()
+            );
+        }
+
+        // Also test a resolvable `.bin` file symlink when privileges permit.
+        let file_sym_dir = temp.path().join("with-file-symlink");
+        fs::create_dir_all(&file_sym_dir).unwrap();
+        if try_create_file_symlink(&target_bin, &file_sym_dir.join("resolvable.bin")) {
+            assert!(matches!(
+                scan_install_dir_safety(&file_sym_dir),
+                InstallDirSafety::Incomplete(ref msg) if msg.contains("symlink found in install directory")
+            ));
+        }
+    }
+}
+
+#[test]
+fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(install_dir.join("nested")).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+    fs::write(install_dir.join("report.pptx"), b"user-slides").unwrap();
+    fs::write(install_dir.join("nested").join("doc.docx"), b"user-doc").unwrap();
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.9.1-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("refusing to replace install directory")),
+        "expected UnsafePath refusal, got {err:?}"
+    );
+
+    // Original installation and user documents are rolled back and completely untouched.
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    assert_eq!(
+        fs::read(install_dir.join("report.pptx")).unwrap(),
+        b"user-slides"
+    );
+    assert_eq!(
+        fs::read(install_dir.join("nested").join("doc.docx")).unwrap(),
+        b"user-doc"
+    );
+    // No leftover staging or backup folders beside `install_dir`.
+    let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(siblings, vec!["Nosos"]);
+}
+
+#[test]
+fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_bin = outside.join("shared.bin");
+    fs::write(&outside_bin, b"keep-outside").unwrap();
+
+    #[cfg(unix)]
+    let link_path = {
+        let p = install_dir.join("resolvable.bin");
+        std::os::unix::fs::symlink(&outside_bin, &p).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let link_path = {
+        let p = install_dir.join("resolvable.bin");
+        if try_create_file_symlink(&outside_bin, &p) {
+            p
+        } else {
+            let j = install_dir.join("linked-dir");
+            create_windows_junction(&outside, &j);
+            j
+        }
+    };
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.9.1-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("symlink found in install directory")),
+        "expected UnsafePath symlink refusal, got {err:?}"
+    );
+
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    assert!(fs::symlink_metadata(&link_path).is_ok());
+    assert_eq!(fs::read(&outside_bin).unwrap(), b"keep-outside");
+    let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(siblings, vec!["Nosos"]);
+}
+
+#[test]
+fn path_is_inside_dir_checks_ancestors_symlinks_and_platform_normalization() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("Programs").join("Nosos");
+    let outside_dir = temp.path().join("Documents");
+    let outside_sub = outside_dir.join("Sub");
+    let sibling_dir = temp.path().join("Programs").join("Nosos2");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&outside_sub).unwrap();
+    fs::create_dir_all(&sibling_dir).unwrap();
+
+    let inside_existing = install_dir.join("existing.bin");
+    fs::write(&inside_existing, b"a").unwrap();
+    let outside_existing = outside_dir.join("real.docx");
+    fs::write(&outside_existing, b"b").unwrap();
+
+    // Basic containment & non-containment.
+    assert!(path_is_inside_dir(&install_dir, &install_dir));
+    assert!(path_is_inside_dir(&inside_existing, &install_dir));
+    assert!(path_is_inside_dir(
+        &install_dir.join("nonexistent/deep/report.docx"),
+        &install_dir
+    ));
+    assert!(!path_is_inside_dir(&outside_existing, &install_dir));
+    assert!(!path_is_inside_dir(
+        &sibling_dir.join("report.docx"),
+        &install_dir
+    ));
+
+    // Parent traversal (`..`) out of `install_dir` vs back inside.
+    assert!(!path_is_inside_dir(&install_dir.join(".."), &install_dir));
+    assert!(!path_is_inside_dir(
+        &install_dir.join("nonexistent/../../Documents/report.docx"),
+        &install_dir
+    ));
+    assert!(path_is_inside_dir(
+        &install_dir.join("nonexistent/../report.docx"),
+        &install_dir
+    ));
+
+    // Symlink / junction tests in both directions and with `..`.
+    #[cfg(unix)]
+    {
+        // Symlink inside `install_dir` pointing outside -> true (parent is inside).
+        let link_out = install_dir.join("link-out.docx");
+        std::os::unix::fs::symlink(&outside_existing, &link_out).unwrap();
+        assert!(path_is_inside_dir(&link_out, &install_dir));
+
+        // Symlink outside `install_dir` pointing inside -> true (target is inside).
+        let link_in = outside_dir.join("link-in.bin");
+        std::os::unix::fs::symlink(&inside_existing, &link_in).unwrap();
+        assert!(path_is_inside_dir(&link_in, &install_dir));
+
+        // Directory symlink outside pointing to `install_dir` -> true even for nonexistent child.
+        let dir_link_in = outside_dir.join("dir-link-in");
+        std::os::unix::fs::symlink(&install_dir, &dir_link_in).unwrap();
+        assert!(path_is_inside_dir(
+            &dir_link_in.join("new_sub/report.docx"),
+            &install_dir
+        ));
+
+        // Directory symlink inside `install_dir` pointing to `outside_sub`,
+        // followed by `../escaped.docx`: resolves symlink FIRST, then `..` -> outside!
+        let dir_link_out = install_dir.join("dir-link-out");
+        std::os::unix::fs::symlink(&outside_sub, &dir_link_out).unwrap();
+        assert!(!path_is_inside_dir(
+            &dir_link_out.join("../escaped.docx"),
+            &install_dir
+        ));
+
+        // Directory symlink outside pointing to `install_dir/sub`, followed by
+        // `../into-install.docx`: resolves symlink FIRST, then `..` -> inside `install_dir`!
+        let install_sub = install_dir.join("sub");
+        fs::create_dir_all(&install_sub).unwrap();
+        let alias_into_sub = outside_dir.join("alias-into-sub");
+        std::os::unix::fs::symlink(&install_sub, &alias_into_sub).unwrap();
+        assert!(path_is_inside_dir(
+            &alias_into_sub.join("../into-install.docx"),
+            &install_dir
+        ));
+
+        // Chained dangling symlinks: outside/a -> outside/b -> install/new.docx (nonexistent).
+        let chain_b = outside_dir.join("chain-b");
+        let chain_a = outside_dir.join("chain-a");
+        std::os::unix::fs::symlink(install_dir.join("new.docx"), &chain_b).unwrap();
+        std::os::unix::fs::symlink(&chain_b, &chain_a).unwrap();
+        assert!(path_is_inside_dir(&chain_a, &install_dir));
+
+        // Chained directory symlinks with `..`:
+        // outside/dir_a -> outside/dir_b -> install/sub, path outside/dir_a/../new.docx -> true!
+        let dir_b = outside_dir.join("dir-chain-b");
+        let dir_a = outside_dir.join("dir-chain-a");
+        std::os::unix::fs::symlink(&install_sub, &dir_b).unwrap();
+        std::os::unix::fs::symlink(&dir_b, &dir_a).unwrap();
+        assert!(path_is_inside_dir(&dir_a.join("../new.docx"), &install_dir));
+
+        // Symlink cycles must return cleanly without hanging or panicking.
+        let cyc_a = outside_dir.join("cyc-a");
+        let cyc_b = outside_dir.join("cyc-b");
+        std::os::unix::fs::symlink(&cyc_b, &cyc_a).unwrap();
+        std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
+        assert!(!path_is_inside_dir(&cyc_a, &install_dir));
+
+        let in_cyc_a = install_dir.join("in-cyc-a");
+        let in_cyc_b = install_dir.join("in-cyc-b");
+        std::os::unix::fs::symlink(&in_cyc_b, &in_cyc_a).unwrap();
+        std::os::unix::fs::symlink(&in_cyc_a, &in_cyc_b).unwrap();
+        assert!(path_is_inside_dir(&in_cyc_a, &install_dir));
+    }
+    #[cfg(windows)]
+    {
+        // Windows case-insensitive + verbatim `\\?\` prefix normalization.
+        let canon = fs::canonicalize(&install_dir).unwrap();
+        let upper = PathBuf::from(install_dir.to_string_lossy().to_uppercase()).join("REPORT.DOCX");
+        assert!(path_is_inside_dir(&upper, &canon));
+        assert!(path_is_inside_dir(
+            &canon.join("nested\\doc.docx"),
+            &install_dir
+        ));
+
+        // Directory junction outside pointing into `install_dir`.
+        let junc_in = outside_dir.join("junc-in");
+        create_windows_junction(&install_dir, &junc_in);
+        assert!(path_is_inside_dir(
+            &junc_in.join("new_sub\\report.docx"),
+            &install_dir
+        ));
+
+        // Chained directory junctions with `..`:
+        // outside/junc_a -> outside/junc_b -> install/sub, path outside/junc_a/../new.docx -> true!
+        let install_sub = install_dir.join("sub");
+        fs::create_dir_all(&install_sub).unwrap();
+        let junc_b = outside_dir.join("junc-chain-b");
+        let junc_a = outside_dir.join("junc-chain-a");
+        create_windows_junction(&install_sub, &junc_b);
+        create_windows_junction(&junc_b, &junc_a);
+        assert!(path_is_inside_dir(
+            &junc_a.join("..\\new.docx"),
+            &install_dir
+        ));
+
+        // Junction inside `install_dir` pointing outside -> junction itself is inside,
+        // AND Win32 collapses `junc-out\..` lexically before traversing the junction so
+        // `Install\junc-out\..\sibling.xlsx` resolves to `Install\sibling.xlsx` (inside!).
+        let junc_out = install_dir.join("junc-out");
+        create_windows_junction(&outside_sub, &junc_out);
+        assert!(path_is_inside_dir(&junc_out, &install_dir));
+        assert!(path_is_inside_dir(
+            &junc_out.join("..\\sibling.xlsx"),
+            &install_dir
+        ));
+
+        // File symlinks (including chained dangling symlinks and cycles) when privileges permit.
+        let link_in = outside_dir.join("link-in.bin");
+        if try_create_file_symlink(&inside_existing, &link_in) {
+            assert!(path_is_inside_dir(&link_in, &install_dir));
+
+            let chain_b = outside_dir.join("chain-b");
+            let chain_a = outside_dir.join("chain-a");
+            assert!(try_create_file_symlink(
+                &install_dir.join("new.docx"),
+                &chain_b
+            ));
+            assert!(try_create_file_symlink(&chain_b, &chain_a));
+            assert!(path_is_inside_dir(&chain_a, &install_dir));
+
+            let cyc_a = outside_dir.join("cyc-a");
+            let cyc_b = outside_dir.join("cyc-b");
+            assert!(try_create_file_symlink(&cyc_b, &cyc_a));
+            assert!(try_create_file_symlink(&cyc_a, &cyc_b));
+            assert!(!path_is_inside_dir(&cyc_a, &install_dir));
+        }
+        let link_out = install_dir.join("link-out.docx");
+        if try_create_file_symlink(&outside_existing, &link_out) {
+            assert!(path_is_inside_dir(&link_out, &install_dir));
+        }
+    }
+}
+
+#[test]
+fn image_exports_are_detected_and_trigger_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let img_dir = temp.path().join("images");
+    fs::create_dir_all(&img_dir).unwrap();
+    let files = [
+        img_dir.join("diagram.png"),
+        img_dir.join("scan.JPG"),
+        img_dir.join("photo.jpeg"),
+        img_dir.join("page.webp"),
+    ];
+    for p in &files {
+        fs::write(p, b"image-bytes").unwrap();
+    }
+    match scan_install_dir_safety(&img_dir) {
+        InstallDirSafety::ContainsUserFiles(found) => {
+            assert_eq!(found.len(), 4, "{found:?}");
+            for p in &files {
+                assert!(found.contains(p), "missing {} in {found:?}", p.display());
+            }
+        }
+        other => panic!("expected ContainsUserFiles for image exports, got {other:?}"),
+    }
+
+    // End-to-end rollback during `install_tar_gz_atomically`.
+    let install_dir = temp.path().join("opt").join("Rosoom");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Rosoom\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("rosoom"), b"v0.9.0").unwrap();
+    let exported = install_dir.join("architecture.png");
+    fs::write(&exported, b"png-export").unwrap();
+
+    let archive_bytes = build_tar_gz(&[(
+        "Rosoom-0.9.1-linux-x64/rosoom",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Rosoom-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+    let err = install_tar_gz_atomically(
+        &staged,
+        "Rosoom",
+        &install_dir,
+        Some(Path::new("rosoom")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
+    assert_eq!(fs::read(install_dir.join("rosoom")).unwrap(), b"v0.9.0");
+    assert_eq!(fs::read(&exported).unwrap(), b"png-export");
+}
+
+#[test]
+fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+
+    let make_staged = |ver: &str, bin: &[u8], notice: &[u8]| {
+        let bytes = build_tar_gz(&[
+            (
+                &format!("Nosos-{ver}-linux-x64/nosos"),
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                &format!("Nosos-{ver}-linux-x64/NOTICE.txt"),
+                tar::EntryType::Regular,
+                notice,
+                None,
+            ),
+            (
+                &format!("Nosos-{ver}-linux-x64/README.md"),
+                tar::EntryType::Regular,
+                b"# Nosos\n",
+                None,
+            ),
+        ]);
+        let path = temp.path().join(format!("Nosos-{ver}.tar.gz"));
+        fs::write(&path, &bytes).unwrap();
+        StagedUpdate {
+            version: ver.to_owned(),
+            target: "linux-x64".to_owned(),
+            path,
+            asset: ReleaseAsset {
+                size: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+                url: None,
+                filename: None,
+            },
+        }
+    };
+
+    // 1. Fresh install writes `.maktab-manifest` covering NOTICE.txt and README.md.
+    let v1 = make_staged("0.9.0", b"v0.9.0", b"Third-party notices v1");
+    install_tar_gz_atomically(
+        &v1,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert!(install_dir.join(INSTALL_MANIFEST).is_file());
+    assert_eq!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Clean
+    );
+
+    // 2. Updating while NOTICE.txt and README.md are untouched succeeds cleanly.
+    let v2 = make_staged("0.9.1", b"v0.9.1", b"Third-party notices v2");
+    install_tar_gz_atomically(
+        &v2,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("NOTICE.txt")).unwrap(),
+        b"Third-party notices v2"
+    );
+
+    // 3. If the user edits NOTICE.txt, the hash no longer matches `.maktab-manifest` ->
+    //    scan reports ContainsUserFiles and update refuses + rolls back!
+    fs::write(install_dir.join("NOTICE.txt"), b"User notes added here").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("NOTICE.txt")]
+    ));
+    let v3 = make_staged("0.9.2", b"v0.9.2", b"Third-party notices v3");
+    let err = install_tar_gz_atomically(
+        &v3,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("NOTICE.txt")).unwrap(),
+        b"User notes added here"
+    );
+
+    // 4. Malformed manifest fails closed with Incomplete.
+    fs::write(install_dir.join(INSTALL_MANIFEST), b"corrupt-manifest\n").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Incomplete(_)
+    ));
+}
+
+#[test]
+fn remove_verified_install_dir_preserves_concurrently_created_user_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let aside = temp.path().join(".Nosos-old-abc123");
+    fs::create_dir_all(aside.join("sub")).unwrap();
+    fs::write(aside.join("nosos"), b"old-bin").unwrap();
+    fs::write(aside.join("sub").join("data.bin"), b"old-data").unwrap();
+
+    let concurrent_doc = aside.join("sub").join("concurrent.docx");
+    let concurrent_png = aside.join("export.png");
+    let res = handoff::remove_verified_install_dir_with_hook(&aside, || {
+        fs::write(&concurrent_doc, b"created after scan").unwrap();
+        fs::write(&concurrent_png, b"png created after scan").unwrap();
+    });
+    assert!(res.is_err(), "expected non-empty dir error, got {res:?}");
+    // Concurrently created user files MUST remain 100% intact on disk!
+    assert_eq!(fs::read(&concurrent_doc).unwrap(), b"created after scan");
+    assert_eq!(
+        fs::read(&concurrent_png).unwrap(),
+        b"png created after scan"
+    );
+}
+
+#[test]
+fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+
+    let archive_bytes = build_tar_gz(&[(
+        "Nosos-0.9.1-linux-x64/nosos",
+        tar::EntryType::Regular,
+        b"v0.9.1",
+        None,
+    )]);
+    let archive_path = temp.path().join("Nosos-0.9.1.tar.gz");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: archive_path,
+        asset: ReleaseAsset {
+            size: archive_bytes.len() as u64,
+            sha256: sha256_hex(&archive_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    // 1. Concurrent file created inside `aside` right between scan and deletion
+    //    is preserved intact while the new install succeeds.
+    let log_file = temp.path().join("update.log");
+    let created_path = std::cell::RefCell::new(None);
+    let cb = |aside: &Path| {
+        let p = aside.join("raced-export.png");
+        fs::write(&p, b"concurrent-png").unwrap();
+        *created_path.borrow_mut() = Some(p);
+    };
+    handoff::install_tar_gz_atomically_with_hooks(
+        &staged,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        Some(&log_file),
+        false,
+        Some(&cb),
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    let raced = created_path.into_inner().expect("hook should run");
+    assert_eq!(fs::read(&raced).unwrap(), b"concurrent-png");
+    let log_text = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_text.contains("old_install_cleanup_preserved"),
+        "{log_text}"
+    );
+
+    // 2. Unsafe-scan rollback failure reports the recovery path (`aside`) clearly
+    //    and preserves `aside` and its user file on disk.
+    let install_dir2 = temp.path().join("opt2").join("Nosos");
+    fs::create_dir_all(&install_dir2).unwrap();
+    fs::write(
+        install_dir2.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir2.join("nosos"), b"v0.9.0").unwrap();
+    fs::write(install_dir2.join("contract.docx"), b"keep-me").unwrap();
+
+    let err = handoff::install_tar_gz_atomically_with_hooks(
+        &staged,
+        "Nosos",
+        &install_dir2,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+        true,
+        None,
+    )
+    .unwrap_err();
+    let msg = match err {
+        UpdateError::UnsafePath(msg) => msg,
+        other => panic!("expected UnsafePath, got {other:?}"),
+    };
+    assert!(msg.contains("rollback from"), "{msg}");
+    assert!(msg.contains(".Nosos-old-"), "{msg}");
+    assert!(!install_dir2.exists());
+    let preserved: Vec<PathBuf> = fs::read_dir(install_dir2.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".Nosos-old-"))
+        })
+        .collect();
+    assert_eq!(preserved.len(), 1, "{preserved:?}");
+    assert!(
+        msg.contains(&preserved[0].display().to_string()),
+        "{msg} missing {}",
+        preserved[0].display()
+    );
+    assert_eq!(
+        fs::read(preserved[0].join("contract.docx")).unwrap(),
+        b"keep-me"
+    );
+}
+
+#[test]
+fn manifest_verifies_non_document_files_like_settings_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+
+    let make_staged = |ver: &str, bin: &[u8], settings: &[u8]| {
+        let bytes = build_tar_gz(&[
+            (
+                &format!("Nosos-{ver}-linux-x64/nosos"),
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                &format!("Nosos-{ver}-linux-x64/settings.json"),
+                tar::EntryType::Regular,
+                settings,
+                None,
+            ),
+        ]);
+        let path = temp.path().join(format!("Nosos-{ver}-settings.tar.gz"));
+        fs::write(&path, &bytes).unwrap();
+        StagedUpdate {
+            version: ver.to_owned(),
+            target: "linux-x64".to_owned(),
+            path,
+            asset: ReleaseAsset {
+                size: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+                url: None,
+                filename: None,
+            },
+        }
+    };
+
+    // 1. Fresh install with shipped `settings.json` scans Clean (manifest covers
+    //    `nosos`, `settings.json`, and `.maktab-install`).
+    let v1 = make_staged("0.9.0", b"v0.9.0", br#"{"theme":"light"}"#);
+    install_tar_gz_atomically(
+        &v1,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Clean
+    );
+
+    // 2. Updating while `settings.json` is unmodified succeeds cleanly.
+    let v2 = make_staged("0.9.1", b"v0.9.1", br#"{"theme":"dark"}"#);
+    install_tar_gz_atomically(
+        &v2,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
+
+    // 3. If the user edits `settings.json`, the SHA-256 mismatch is caught even
+    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS -> refuses & rolls back!
+    fs::write(
+        install_dir.join("settings.json"),
+        br#"{"theme":"custom-user"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("settings.json")]
+    ));
+    let v3 = make_staged("0.9.2", b"v0.9.2", br#"{"theme":"system"}"#);
+    let err = install_tar_gz_atomically(
+        &v3,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"custom-user"}"#
+    );
+
+    // 4. Restoring `settings.json` to its manifest contents allows updating again.
+    fs::write(install_dir.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+    install_tar_gz_atomically(
+        &v3,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
+}
+
+#[test]
+fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
+    use std::cell::Cell;
+
+    let temp = tempfile::tempdir().unwrap();
+    let aside = temp.path().join(".Nosos-old-retry");
+    fs::create_dir_all(&aside).unwrap();
+    let settings = aside.join("settings.json");
+    fs::write(aside.join("nosos"), b"bin").unwrap();
+    fs::write(&settings, br#"{"v":1}"#).unwrap();
+    handoff::write_install_manifest(&aside).unwrap();
+
+    // First unlink of `settings.json` fails with a transient error; before retry
+    // runs, `settings.json` is modified by the user. The retry MUST re-hash and
+    // refuse to unlink it without ever calling `remove_file` a second time.
+    let settings_attempts = Cell::new(0u32);
+    let err = handoff::remove_verified_install_dir_for_retry_test(
+        &aside,
+        |path| {
+            if path == settings {
+                settings_attempts.set(settings_attempts.get() + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient lock",
+                ));
+            }
+            fs::remove_file(path)
+        },
+        |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        |path, _attempt| {
+            if path == settings {
+                fs::write(&settings, br#"{"v":"user-edited-between-retries"}"#).unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("refusing to unlink modified file"), "{err}");
+    assert_eq!(
+        settings_attempts.get(),
+        1,
+        "must not attempt a second unlink after modification"
+    );
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        br#"{"v":"user-edited-between-retries"}"#
+    );
+
+    // Second case: file is replaced with a symlink/junction between retries ->
+    // retry detects non-regular entry and refuses to unlink it.
+    let aside2 = temp.path().join(".Nosos-old-retry-link");
+    fs::create_dir_all(&aside2).unwrap();
+    let target_dir = temp.path().join("retry-outside");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
+    let swapped = aside2.join("swapped.bin");
+    fs::write(&swapped, b"orig").unwrap();
+
+    let swapped_attempts = Cell::new(0u32);
+    let err2 = handoff::remove_verified_install_dir_for_retry_test(
+        &aside2,
+        |path| {
+            if path == swapped {
+                swapped_attempts.set(swapped_attempts.get() + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient lock",
+                ));
+            }
+            fs::remove_file(path)
+        },
+        |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        |path, _attempt| {
+            if path == swapped {
+                fs::remove_file(&swapped).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target_dir.join("secret.bin"), &swapped).unwrap();
+                #[cfg(windows)]
+                create_windows_junction(&target_dir, &swapped);
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err2.contains("refusing to unlink non-regular entry"),
+        "{err2}"
+    );
+    assert_eq!(
+        swapped_attempts.get(),
+        1,
+        "must not attempt a second unlink after symlink/junction replacement"
+    );
+    assert!(fs::symlink_metadata(&swapped).is_ok());
+    assert_eq!(fs::read(target_dir.join("secret.bin")).unwrap(), b"keep");
+}
+
+#[test]
+fn staged_payload_exceeding_limits_fails_before_touching_install_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+    handoff::write_install_manifest(&install_dir).unwrap();
+
+    // 1. Exceeding real default scan depth (> MAX_INSTALL_SCAN_DEPTH = 16).
+    let mut deep_rel = String::from("Nosos-0.9.1/");
+    for i in 0..=MAX_INSTALL_SCAN_DEPTH {
+        deep_rel.push_str(&format!("d{i}/"));
+    }
+    deep_rel.push_str("deep.bin");
+    let deep_bytes = build_tar_gz(&[
+        (
+            "Nosos-0.9.1/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.1",
+            None,
+        ),
+        (&deep_rel, tar::EntryType::Regular, b"x", None),
+    ]);
+    let deep_archive = temp.path().join("deep.tar.gz");
+    fs::write(&deep_archive, &deep_bytes).unwrap();
+    let staged_deep = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: deep_archive,
+        asset: ReleaseAsset {
+            size: deep_bytes.len() as u64,
+            sha256: sha256_hex(&deep_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+    let err = install_tar_gz_atomically(
+        &staged_deep,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("depth")),
+        "expected depth limit UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+
+    // 2. Exceeding entry limit fails before touching `install_dir`.
+    let many_bytes = build_tar_gz(&[
+        (
+            "Nosos-0.9.1/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.1",
+            None,
+        ),
+        ("Nosos-0.9.1/a.bin", tar::EntryType::Regular, b"a", None),
+        ("Nosos-0.9.1/b.bin", tar::EntryType::Regular, b"b", None),
+        ("Nosos-0.9.1/c.bin", tar::EntryType::Regular, b"c", None),
+    ]);
+    let many_archive = temp.path().join("many.tar.gz");
+    fs::write(&many_archive, &many_bytes).unwrap();
+    let staged_many = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: many_archive,
+        asset: ReleaseAsset {
+            size: many_bytes.len() as u64,
+            sha256: sha256_hex(&many_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+    let err = handoff::install_tar_gz_atomically_with_limits(
+        &staged_many,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        handoff::ScanLimits {
+            max_depth: MAX_INSTALL_SCAN_DEPTH,
+            max_entries: 4, // 4 payload files + .maktab-install + .maktab-manifest = 6 > 4
+            max_manifest_bytes: 1024 * 1024,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("entry limit")),
+        "expected entry limit UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+
+    // 3. Exceeding manifest byte limit fails before touching `install_dir`.
+    let err = handoff::install_tar_gz_atomically_with_limits(
+        &staged_many,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        handoff::ScanLimits {
+            max_depth: MAX_INSTALL_SCAN_DEPTH,
+            max_entries: MAX_INSTALL_SCAN_ENTRIES,
+            max_manifest_bytes: 64,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("maximum size")),
+        "expected manifest size UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+}
+
+#[test]
+fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_files() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Manifest-listed file replaced by a directory must return Incomplete and block replacement.
+    let install_dir = temp.path().join("opt").join("Nosos");
+    let archive_v1 = build_tar_gz(&[
+        (
+            "Nosos-0.9.0-linux-x64/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.0",
+            None,
+        ),
+        (
+            "Nosos-0.9.0-linux-x64/settings.json",
+            tar::EntryType::Regular,
+            b"{\"v\":1}",
+            None,
+        ),
+    ]);
+    let p1 = temp.path().join("v1.tar.gz");
+    fs::write(&p1, &archive_v1).unwrap();
+    let staged_v1 = StagedUpdate {
+        version: "0.9.0".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: p1,
+        asset: ReleaseAsset {
+            size: archive_v1.len() as u64,
+            sha256: sha256_hex(&archive_v1),
+            url: None,
+            filename: None,
+        },
+    };
+    install_tar_gz_atomically(
+        &staged_v1,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    let settings = install_dir.join("settings.json");
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(settings.join("custom.bin"), b"keep-me").unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Incomplete(ref msg) if msg.contains("replaced by directory")
+    ));
+
+    // 2. Dropping a wrapped VerifiedTempDir whose payload subdir has a modified
+    //    manifest-tracked settings.json must stop rather than rescanning parent!
+    let mut stage = handoff::VerifiedTempDir::new_in(temp.path(), ".Nosos-new-").unwrap();
+    let stage_root = stage.path().to_path_buf();
+    let sub = stage_root.join("Nosos-0.9.1-linux-x64");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("nosos"), b"v0.9.1").unwrap();
+    fs::write(sub.join("settings.json"), b"{\"v\":1}").unwrap();
+    handoff::write_install_manifest(&sub).unwrap();
+    stage.set_manifest_subdir(sub.clone());
+    // User/external modification of settings.json inside wrapped subdir.
+    fs::write(sub.join("settings.json"), b"{\"v\":2,\"user\":true}").unwrap();
+    drop(stage);
+    assert_eq!(
+        fs::read(sub.join("settings.json")).unwrap(),
+        b"{\"v\":2,\"user\":true}",
+        "wrapped staging drop must NOT fall back to parent scan and delete modified settings.json"
+    );
 }

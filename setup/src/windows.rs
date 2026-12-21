@@ -4,8 +4,11 @@
 //! language and theme, and the uninstaller's hand-off to a temporary copy.
 use std::{
     env,
-    ffi::OsStr,
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    ffi::{OsStr, OsString},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
     ptr,
@@ -14,6 +17,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
     Globalization::GetUserDefaultUILanguage,
     System::{
+        Com::CoTaskMemFree,
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
             RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
@@ -21,6 +25,7 @@ use windows_sys::Win32::{
         },
         Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
+    UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath},
 };
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -52,6 +57,139 @@ fn known(name: &str) -> Result<PathBuf, String> {
 /// `%LOCALAPPDATA%\Programs`, where per-user apps live.
 pub fn programs() -> Result<PathBuf, String> {
     Ok(known("LOCALAPPDATA")?.join("Programs"))
+}
+
+/// Selects the first existing absolute directory from `candidates` that does
+/// not lie inside any directory in `managed_dirs` (checking symlinks,
+/// junctions, case-insensitivity, and `\\?\` normalization).
+fn working_dir_from(candidates: &[PathBuf], managed_dirs: &[&Path]) -> Option<PathBuf> {
+    for candidate in candidates {
+        if !candidate.is_absolute() || !candidate.is_dir() {
+            continue;
+        }
+        if managed_dirs
+            .iter()
+            .any(|managed| crate::install::path_is_inside_dir(candidate, managed))
+        {
+            continue;
+        }
+        return Some(candidate.clone());
+    }
+    None
+}
+
+fn known_documents_dir() -> Option<PathBuf> {
+    let mut raw: *mut u16 = ptr::null_mut();
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 buffer
+    // via COM task allocator when it returns S_OK (0); we free it with `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0, ptr::null_mut(), &mut raw) };
+    if hr == 0 && !raw.is_null() {
+        let path = unsafe {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw, len);
+            let p = PathBuf::from(OsString::from_wide(slice));
+            CoTaskMemFree(raw.cast());
+            p
+        };
+        Some(path)
+    } else {
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw.cast()) };
+        }
+        None
+    }
+}
+
+fn system_drive_root() -> Option<PathBuf> {
+    let mut raw = env::var_os("SystemDrive")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let s = raw.to_string_lossy();
+    if !s.ends_with('\\') && !s.ends_with('/') {
+        raw.push("\\");
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn working_dir_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(5);
+    if let Some(docs) = known_documents_dir() {
+        candidates.push(docs);
+    }
+    if let Ok(profile) = known("USERPROFILE") {
+        candidates.push(profile.join("Documents"));
+        candidates.push(profile);
+    }
+    candidates.push(env::temp_dir());
+    if let Some(root) = system_drive_root() {
+        candidates.push(root);
+    }
+    candidates
+}
+
+/// Selects a safe working directory for launching a child process:
+/// 1. Returns `Ok(Some(dir))` for the first explicit candidate outside
+///    `managed_dirs`.
+/// 2. If no explicit candidate is safe, checks `inherited_cwd`: returns
+///    `Ok(None)` (permitting inherited CWD) ONLY if `inherited_cwd` is
+///    `Some(cwd)` and `cwd` is an existing absolute directory verified outside
+///    every directory in `managed_dirs`.
+/// 3. Otherwise returns `Err(...)` so callers refuse launching with an unsafe
+///    or unknown working directory.
+fn safe_launch_working_dir_from(
+    candidates: &[PathBuf],
+    managed_dirs: &[&Path],
+    inherited_cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = working_dir_from(candidates, managed_dirs) {
+        return Ok(Some(dir));
+    }
+    if let Some(cwd) = inherited_cwd
+        && cwd.is_absolute()
+        && cwd.is_dir()
+        && !managed_dirs
+            .iter()
+            .any(|managed| crate::install::path_is_inside_dir(cwd, managed))
+    {
+        return Ok(None);
+    }
+    Err("no safe working directory outside the managed installation folder is available".into())
+}
+
+/// Safe working directory for Start menu shortcuts and directory step-out:
+/// validates `FOLDERID_Documents`, `%USERPROFILE%\Documents`, `%USERPROFILE%`,
+/// `%TEMP%`, and `%SystemDrive%\` against `install_dir` and
+/// `%LOCALAPPDATA%\Programs`. Returns `None` if no candidate lies outside the
+/// managed installation directories.
+pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
+    let candidates = working_dir_candidates();
+    let progs = programs().ok();
+    let mut excluded: Vec<&Path> = vec![install_dir];
+    if let Some(ref p) = progs {
+        excluded.push(p.as_path());
+    }
+    working_dir_from(&candidates, &excluded)
+}
+
+/// Safe working directory for launching child processes (`Command::current_dir`).
+///
+/// Returns `Ok(Some(dir))` when an explicit safe candidate exists, `Ok(None)`
+/// only when `std::env::current_dir()` succeeds and is verified outside
+/// `install_dir` and `%LOCALAPPDATA%\Programs`, and `Err` otherwise.
+pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let candidates = working_dir_candidates();
+    let progs = programs().ok();
+    let mut excluded: Vec<&Path> = vec![install_dir];
+    if let Some(ref p) = progs {
+        excluded.push(p.as_path());
+    }
+    let inherited = env::current_dir().ok();
+    safe_launch_working_dir_from(&candidates, &excluded, inherited.as_deref())
 }
 
 fn shortcut_path(app: &str) -> Result<PathBuf, String> {
@@ -115,9 +253,14 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     let description = format!("{} · {}", entry.app, entry.arabic);
     if let Err(e) = shortcut_path(entry.app).and_then(|link| {
         std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
-        let (exe, icon, link) = (entry.exe.to_path_buf(), icon.to_path_buf(), link);
+        let (exe, icon, link, dir) = (
+            entry.exe.to_path_buf(),
+            icon.to_path_buf(),
+            link,
+            entry.dir.to_path_buf(),
+        );
         // COM wants a thread whose apartment it can own for the call.
-        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link))
+        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link, &dir))
             .join()
             .map_err(|_| "The shortcut writer stopped.".to_string())?
     }) {
@@ -317,6 +460,7 @@ mod shortcut {
         icon: &Path,
         description: &str,
         link: &Path,
+        install_dir: &Path,
     ) -> Result<(), String> {
         unsafe {
             check(
@@ -342,7 +486,7 @@ mod shortcut {
                 let release = |o: NonNull<c_void>| {
                     method::<Call>(o, 2)(o.as_ptr());
                 };
-                let folder = target.parent().unwrap_or(target);
+                let folder = super::working_dir(install_dir);
                 let steps = (|| {
                     // IShellLinkW: SetDescription = 7, SetWorkingDirectory = 9,
                     // SetIconLocation = 17, SetPath = 20.
@@ -350,10 +494,12 @@ mod shortcut {
                         method::<SetText>(shell, 20)(shell.as_ptr(), wide_path(target).as_ptr()),
                         "Setting the shortcut target",
                     )?;
-                    check(
-                        method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
-                        "Setting the shortcut folder",
-                    )?;
+                    if let Some(ref folder) = folder {
+                        check(
+                            method::<SetText>(shell, 9)(shell.as_ptr(), wide_path(folder).as_ptr()),
+                            "Setting the shortcut folder",
+                        )?;
+                    }
                     check(
                         method::<SetText>(shell, 7)(shell.as_ptr(), wide(description).as_ptr()),
                         "Setting the shortcut description",
@@ -421,5 +567,142 @@ mod tests {
             text(&wide_path(Path::new(r"C:\a").join("b/c"))),
             r"C:\a\b\c"
         );
+    }
+
+    #[test]
+    fn working_dir_is_outside_managed_programs_dir() {
+        let progs = programs().unwrap_or_else(|_| PathBuf::from(r"C:\Managed\Programs"));
+        let install_dir = progs.join("Demo");
+        let dir = working_dir(&install_dir).expect("live system should provide a safe cwd");
+        assert!(dir.is_absolute(), "expected absolute working dir: {dir:?}");
+        assert!(
+            !crate::install::path_is_inside_dir(&dir, &progs),
+            "working_dir {dir:?} must never be inside {progs:?}"
+        );
+        assert!(
+            !crate::install::path_is_inside_dir(&dir, &install_dir),
+            "working_dir {dir:?} must never be inside {install_dir:?}"
+        );
+    }
+
+    #[test]
+    fn working_dir_from_rejects_all_candidates_inside_managed_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("Programs");
+        let docs = managed.join("Demo").join("Documents");
+        let profile = managed.join("Demo").join("Profile");
+        let redirected_temp = managed.join("Temp");
+        let safe_outside = temp.path().join("OutsideDocs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&redirected_temp).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+
+        // Also test a junction outside `managed` that redirects INTO `managed`.
+        let junc_into_managed = temp.path().join("DocsJunction");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junc_into_managed)
+            .arg(&docs)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+
+        // Every candidate (Documents, junction -> managed, USERPROFILE, TEMP) inside
+        // managed dir -> returns None (never falls back into managed dir!).
+        let all_bad = vec![
+            docs.clone(),
+            junc_into_managed.clone(),
+            profile.clone(),
+            redirected_temp.clone(),
+            managed.clone(),
+        ];
+        assert_eq!(working_dir_from(&all_bad, &[managed.as_path()]), None);
+
+        // With uppercase / verbatim prefix variant of managed dir -> still rejected!
+        let canon_managed = std::fs::canonicalize(&managed).unwrap();
+        let upper_docs = PathBuf::from(docs.to_string_lossy().to_uppercase());
+        assert_eq!(
+            working_dir_from(&[upper_docs, redirected_temp.clone()], &[&canon_managed]),
+            None
+        );
+
+        // Once a safe candidate outside managed dir is available, it is selected.
+        let mut with_safe = all_bad;
+        with_safe.push(safe_outside.clone());
+        assert_eq!(
+            working_dir_from(&with_safe, &[managed.as_path()]),
+            Some(safe_outside)
+        );
+    }
+
+    #[test]
+    fn safe_launch_working_dir_checks_inherited_cwd_when_candidates_unsafe() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("Programs");
+        let app_dir = managed.join("Demo");
+        let safe_outside = temp.path().join("OutsideCwd");
+        let explicit_safe = temp.path().join("ExplicitDocs");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+        std::fs::create_dir_all(&explicit_safe).unwrap();
+
+        let junc_into_managed = temp.path().join("InheritedJunction");
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junc_into_managed)
+            .arg(&app_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+
+        let bad_candidates = vec![app_dir.clone(), managed.clone()];
+
+        // All explicit candidates unsafe AND inherited CWD inside managed dir -> Err.
+        assert!(
+            safe_launch_working_dir_from(
+                &bad_candidates,
+                &[managed.as_path()],
+                Some(app_dir.as_path())
+            )
+            .is_err()
+        );
+        // Inherited CWD via junction into managed dir -> Err.
+        assert!(
+            safe_launch_working_dir_from(
+                &bad_candidates,
+                &[managed.as_path()],
+                Some(junc_into_managed.as_path())
+            )
+            .is_err()
+        );
+        // Inherited CWD unavailable (None) -> Err.
+        assert!(safe_launch_working_dir_from(&bad_candidates, &[managed.as_path()], None).is_err());
+
+        // Explicit candidates unsafe BUT inherited CWD safely outside -> Ok(None) (inherit).
+        assert_eq!(
+            safe_launch_working_dir_from(
+                &bad_candidates,
+                &[managed.as_path()],
+                Some(safe_outside.as_path())
+            ),
+            Ok(None)
+        );
+
+        // Explicit safe candidate present -> Ok(Some(explicit_safe)).
+        let mut with_safe = bad_candidates;
+        with_safe.push(explicit_safe.clone());
+        assert_eq!(
+            safe_launch_working_dir_from(&with_safe, &[managed.as_path()], Some(app_dir.as_path())),
+            Ok(Some(explicit_safe))
+        );
+
+        // Live wrapper returns a safe result outside `install_dir`.
+        let live = safe_launch_working_dir(&app_dir).expect("live system has a safe launch cwd");
+        if let Some(dir) = live {
+            assert!(!crate::install::path_is_inside_dir(&dir, &app_dir));
+        }
     }
 }

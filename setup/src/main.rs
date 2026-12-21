@@ -142,11 +142,15 @@ fn main() -> ExitCode {
                 }
                 if args.relaunch {
                     let exe = layout.exe();
-                    let mut command = Command::new(&exe);
-                    if let Some(dir) = exe.parent() {
-                        command.current_dir(dir);
-                    }
-                    if let Err(e) = platform::spawn_detached(&mut command) {
+                    let launch_res =
+                        platform::safe_launch_working_dir(&layout.dir()).and_then(|cwd| {
+                            let mut command = Command::new(&exe);
+                            if let Some(cwd) = cwd {
+                                command.current_dir(cwd);
+                            }
+                            platform::spawn_detached(&mut command).map_err(|e| e.to_string())
+                        });
+                    if let Err(e) = launch_res {
                         let relaunch_err = format!("Unable to open {APP}: {e}");
                         let message = match notice {
                             Some(prev) => format!("{prev}\n{relaunch_err}"),
@@ -177,7 +181,9 @@ fn main() -> ExitCode {
 /// then hands over as the window does.
 fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     let me = env::current_exe().ok()?;
-    let _ = env::set_current_dir(env::temp_dir());
+    if let Some(cwd) = platform::working_dir(&layout.dir()) {
+        let _ = env::set_current_dir(cwd);
+    }
     let inside = match (me.canonicalize(), layout.dir().canonicalize()) {
         (Ok(me), Ok(dir)) => me.starts_with(dir),
         _ => false,
@@ -227,8 +233,10 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         // temporary folder, which waits for this process to exit.
         let copy = platform::worker_copy(APP);
         let started = env::current_exe()
-            .and_then(|me| std::fs::copy(me, &copy))
+            .map_err(|e| e.to_string())
+            .and_then(|me| std::fs::copy(me, &copy).map_err(|e| e.to_string()))
             .and_then(|_| {
+                let cwd = platform::safe_launch_working_dir(&layout.dir())?;
                 let mut command = Command::new(&copy);
                 command
                     .arg("--uninstall-worker")
@@ -241,7 +249,10 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
                     Some(false) => command.arg("--lang=en"),
                     None => &mut command,
                 };
-                platform::spawn_detached(command.current_dir(env::temp_dir()))
+                if let Some(cwd) = cwd {
+                    command.current_dir(cwd);
+                }
+                platform::spawn_detached(&mut command).map_err(|e| e.to_string())
             });
         return match started {
             Ok(()) => ExitCode::SUCCESS,
@@ -335,13 +346,17 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
     });
     let weak = ui.as_weak();
     let exe = layout.exe();
+    let dir = layout.dir();
     ui.on_open_app(move || {
-        let mut command = Command::new(&exe);
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
-        }
-        match command.spawn() {
-            Ok(_) => {
+        let launch_res = platform::safe_launch_working_dir(&dir).and_then(|cwd| {
+            let mut command = Command::new(&exe);
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            command.spawn().map(|_| ()).map_err(|e| e.to_string())
+        });
+        match launch_res {
+            Ok(()) => {
                 let _ = slint::quit_event_loop();
             }
             Err(e) => {

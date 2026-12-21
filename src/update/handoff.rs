@@ -9,8 +9,12 @@ use super::{
     verify::{ReleaseAsset, ensure_private_dir, is_plain_object},
 };
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    collections::{BTreeMap, VecDeque},
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     io::Read,
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus},
@@ -119,6 +123,1206 @@ fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
 /// Marker written inside managed Unix/archive installation directories so an
 /// updater swap never replaces an arbitrary directory containing user data.
 pub const INSTALL_MARKER: &str = ".maktab-install";
+
+/// Manifest written inside managed installation directories listing the
+/// SHA-256 hash and normalized relative path of every regular file unpacked
+/// from the release archive. Allows unchanged installer-shipped files (such as
+/// `NOTICE.txt` or `README.md`) to update cleanly while protecting user-created
+/// or user-modified files.
+pub const INSTALL_MANIFEST: &str = ".maktab-manifest";
+
+const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
+const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_SYMLINK_HOPS: usize = 32;
+
+/// Maximum directory recursion depth permitted by [`scan_install_dir_safety`].
+pub const MAX_INSTALL_SCAN_DEPTH: usize = 16;
+
+/// Maximum total directory entries permitted by [`scan_install_dir_safety`].
+pub const MAX_INSTALL_SCAN_ENTRIES: usize = 8192;
+
+/// User-document and application-export file extensions (lowercase, without
+/// leading dot) that must never be silently deleted when replacing a managed
+/// installation directory (unless an unmodified entry in `.maktab-manifest`
+/// proves the file was shipped by the installer).
+const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
+    "docx", "doc", "docm", "dotx", "rtf", "odt", "txt", "md", "html", "htm", "xlsx", "xls", "xlsm",
+    "xlsb", "csv", "tsv", "ods", "pptx", "ppt", "pptm", "odp", "vsdx", "vsd", "svg", "drawio",
+    "pdf", "eml", "msg", "png", "jpg", "jpeg", "webp",
+];
+
+/// Result of fail-closed scanning of an installation directory before
+/// destructive replacement.
+///
+/// Only [`InstallDirSafety::Clean`] permits removing an old installation
+/// directory after an atomic rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallDirSafety {
+    /// The directory does not exist, or every entry inside it was scanned
+    /// cleanly with no symlinks/reparse points and no user-document files.
+    Clean,
+    /// One or more regular files with user-document extensions were found.
+    ContainsUserFiles(Vec<PathBuf>),
+    /// The directory could not be verified clean (symlink/junction/reparse
+    /// point present, I/O error, non-directory, special file, non-UTF-8
+    /// extension, invalid manifest, or depth/entry limit exceeded).
+    Incomplete(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtensionClass {
+    NonDocument,
+    UserDocument,
+    NonUtf8,
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn classify_extension(path: &Path) -> ExtensionClass {
+    let Some(ext) = path.extension() else {
+        return ExtensionClass::NonDocument;
+    };
+    let Some(ext_str) = ext.to_str() else {
+        return ExtensionClass::NonUtf8;
+    };
+    if USER_DOCUMENT_EXTENSIONS
+        .iter()
+        .any(|candidate| ext_str.eq_ignore_ascii_case(candidate))
+    {
+        ExtensionClass::UserDocument
+    } else {
+        ExtensionClass::NonDocument
+    }
+}
+
+/// Normalizes a root directory path before calling `fs::symlink_metadata` so
+/// trailing separators (`/`, `\`) or trailing `.` segments cannot cause the OS
+/// to dereference a symlink at `dir` itself, while preserving filesystem roots
+/// (`/` or `C:\`). Never calls `fs::canonicalize`.
+fn normalize_root_path(dir: &Path) -> PathBuf {
+    let mut comps: Vec<Component<'_>> = dir.components().collect();
+    while comps.len() > 1 && matches!(comps.last(), Some(Component::CurDir)) {
+        comps.pop();
+    }
+    let normalized: PathBuf = comps.into_iter().collect();
+    if normalized.as_os_str().is_empty() {
+        dir.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
+fn manifest_rel_display(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part.to_str()?;
+                if s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains('\n')
+                    || s.contains('\r')
+                    || s.contains('\0')
+                {
+                    return None;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn manifest_lookup_key(rel_display: &str) -> String {
+    #[cfg(windows)]
+    {
+        rel_display.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        rel_display.to_owned()
+    }
+}
+
+fn validate_manifest_rel_str(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains('\r')
+        || raw.contains('\n')
+    {
+        return None;
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+    }
+    Some(manifest_lookup_key(raw))
+}
+
+fn sha256_regular_file(path: &Path) -> Result<[u8; 32], String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "symlink found in install directory: {}",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("not a regular file: {}", path.display()));
+    }
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|e| format!("cannot hash {}: {e}", path.display()))?;
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScanLimits {
+    pub(crate) max_depth: usize,
+    pub(crate) max_entries: usize,
+    pub(crate) max_manifest_bytes: u64,
+}
+
+impl ScanLimits {
+    pub(crate) const DEFAULT: Self = Self {
+        max_depth: MAX_INSTALL_SCAN_DEPTH,
+        max_entries: MAX_INSTALL_SCAN_ENTRIES,
+        max_manifest_bytes: MAX_INSTALL_MANIFEST_BYTES,
+    };
+}
+
+fn load_install_manifest(
+    dir: &Path,
+    limits: ScanLimits,
+) -> Result<Option<BTreeMap<String, [u8; 32]>>, InstallDirSafety> {
+    let manifest_path = dir.join(INSTALL_MANIFEST);
+    let meta = match fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(InstallDirSafety::Incomplete(format!(
+                "cannot inspect install manifest {}: {e}",
+                manifest_path.display()
+            )));
+        }
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "symlink found in install directory: {}",
+            manifest_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "install manifest is not a regular file: {}",
+            manifest_path.display()
+        )));
+    }
+    if meta.len() > limits.max_manifest_bytes {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "install manifest exceeds maximum size: {}",
+            manifest_path.display()
+        )));
+    }
+    let file = fs::File::open(&manifest_path).map_err(|e| {
+        InstallDirSafety::Incomplete(format!(
+            "cannot read install manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let mut raw = Vec::new();
+    file.take(limits.max_manifest_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            InstallDirSafety::Incomplete(format!(
+                "cannot read install manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+    if raw.len() as u64 > limits.max_manifest_bytes {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "install manifest exceeds maximum size: {}",
+            manifest_path.display()
+        )));
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        InstallDirSafety::Incomplete(format!(
+            "malformed non-UTF-8 install manifest: {}",
+            manifest_path.display()
+        ))
+    })?;
+    let mut lines = text.lines();
+    if lines.next() != Some(INSTALL_MANIFEST_HEADER) {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "malformed install manifest header: {}",
+            manifest_path.display()
+        )));
+    }
+    let mut entries = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if entries.len() >= limits.max_entries {
+            return Err(InstallDirSafety::Incomplete(format!(
+                "install manifest exceeds maximum entry limit: {}",
+                manifest_path.display()
+            )));
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 66 || bytes[64] != b' ' {
+            return Err(InstallDirSafety::Incomplete(format!(
+                "malformed install manifest entry in {}",
+                manifest_path.display()
+            )));
+        }
+        let hex_part = &line[..64];
+        let rel_part = &line[65..];
+        let digest: [u8; 32] = super::verify::decode_hex(hex_part).map_err(|_| {
+            InstallDirSafety::Incomplete(format!(
+                "malformed SHA-256 in install manifest {}",
+                manifest_path.display()
+            ))
+        })?;
+        let key = validate_manifest_rel_str(rel_part).ok_or_else(|| {
+            InstallDirSafety::Incomplete(format!(
+                "invalid relative path in install manifest {}",
+                manifest_path.display()
+            ))
+        })?;
+        if entries.insert(key, digest).is_some() {
+            return Err(InstallDirSafety::Incomplete(format!(
+                "duplicate entry in install manifest {}",
+                manifest_path.display()
+            )));
+        }
+    }
+    Ok(Some(entries))
+}
+
+fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result<(), UpdateError> {
+    let norm_root = normalize_root_path(root);
+    let manifest_path = norm_root.join(INSTALL_MANIFEST);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(UpdateError::UnsafePath(format!(
+                    "refusing to overwrite non-regular manifest path {}",
+                    manifest_path.display()
+                )));
+            }
+            fs::remove_file(&manifest_path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    // Reserve one entry slot for `.maktab-manifest` itself so the staged
+    // directory stays within `limits.max_entries` after writing the manifest.
+    let mut visited_entries: usize = 1;
+    if visited_entries > limits.max_entries {
+        return Err(UpdateError::UnsafeArchive(format!(
+            "staged update exceeds maximum entry limit ({}): {}",
+            limits.max_entries,
+            norm_root.display()
+        )));
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(norm_root.clone(), 0)];
+    let mut records: Vec<(String, String)> = Vec::new();
+    while let Some((current, depth)) = stack.pop() {
+        for entry_res in fs::read_dir(&current)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(&norm_root)
+                .map_err(|e| UpdateError::Io(e.to_string()))?;
+            if rel == Path::new(INSTALL_MANIFEST) {
+                continue;
+            }
+            visited_entries += 1;
+            if visited_entries > limits.max_entries {
+                return Err(UpdateError::UnsafeArchive(format!(
+                    "staged update exceeds maximum entry limit ({}): {}",
+                    limits.max_entries,
+                    norm_root.display()
+                )));
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(UpdateError::UnsafeArchive(format!(
+                    "symlink found in staged update: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > limits.max_depth {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "staged update exceeds maximum scan depth ({}): {}",
+                        limits.max_depth,
+                        path.display()
+                    )));
+                }
+                stack.push((path, next_depth));
+            } else if meta.is_file() {
+                if classify_extension(&path) == ExtensionClass::NonUtf8 {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "file with non-UTF-8 extension in staged update: {}",
+                        path.display()
+                    )));
+                }
+                let rel_display = manifest_rel_display(rel).ok_or_else(|| {
+                    UpdateError::UnsafeArchive(format!(
+                        "invalid relative path in staged update: {}",
+                        path.display()
+                    ))
+                })?;
+                let digest = sha256_regular_file(&path).map_err(UpdateError::Io)?;
+                records.push((rel_display, super::verify::encode_hex(&digest)));
+            } else {
+                return Err(UpdateError::UnsafeArchive(format!(
+                    "unexpected non-regular entry in staged update: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut content = String::from(INSTALL_MANIFEST_HEADER);
+    content.push('\n');
+    if content.len() as u64 > limits.max_manifest_bytes {
+        return Err(UpdateError::UnsafeArchive(format!(
+            "staged install manifest exceeds maximum size ({} bytes): {}",
+            limits.max_manifest_bytes,
+            manifest_path.display()
+        )));
+    }
+    for (rel, hex) in records {
+        let line_bytes = (hex.len() + 1 + rel.len() + 1) as u64;
+        if (content.len() as u64).saturating_add(line_bytes) > limits.max_manifest_bytes {
+            return Err(UpdateError::UnsafeArchive(format!(
+                "staged install manifest exceeds maximum size ({} bytes): {}",
+                limits.max_manifest_bytes,
+                manifest_path.display()
+            )));
+        }
+        content.push_str(&hex);
+        content.push(' ');
+        content.push_str(&rel);
+        content.push('\n');
+    }
+    fs::write(&manifest_path, content)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn write_install_manifest(root: &Path) -> Result<(), UpdateError> {
+    write_install_manifest_with_limits(root, ScanLimits::DEFAULT)
+}
+
+#[derive(Debug)]
+struct VerifiedFile {
+    path: PathBuf,
+    manifest_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Default)]
+struct VerifiedInstallSnapshot {
+    files: Vec<VerifiedFile>,
+    dirs_bottom_up: Vec<PathBuf>,
+}
+
+fn describe_install_dir_unsafety(safety: &InstallDirSafety) -> String {
+    match safety {
+        InstallDirSafety::Clean => "clean".to_owned(),
+        InstallDirSafety::ContainsUserFiles(files) => {
+            if let Some(first) = files.first() {
+                if files.len() == 1 {
+                    format!("contains user or modified file {}", first.display())
+                } else {
+                    format!(
+                        "contains {} user or modified files (including {})",
+                        files.len(),
+                        first.display()
+                    )
+                }
+            } else {
+                "contains user or modified files".to_owned()
+            }
+        }
+        InstallDirSafety::Incomplete(reason) => reason.clone(),
+    }
+}
+
+/// Fail-closed scanner verifying that `dir` contains no symlinks, Windows
+/// junctions/reparse points, unreadable entries, excessive nesting/size,
+/// non-UTF-8 extensions, modified manifest-listed files, or unowned
+/// user-document files before an updater replaces or removes it.
+pub fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
+    scan_install_dir_safety_with_limits(dir, MAX_INSTALL_SCAN_DEPTH, MAX_INSTALL_SCAN_ENTRIES)
+}
+
+pub(crate) fn scan_install_dir_safety_with_limits(
+    dir: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> InstallDirSafety {
+    let limits = ScanLimits {
+        max_depth,
+        max_entries,
+        max_manifest_bytes: MAX_INSTALL_MANIFEST_BYTES,
+    };
+    scan_install_dir_safety_for_limits(dir, limits)
+}
+
+fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
+    match scan_install_dir_snapshot(dir, limits) {
+        Ok(_) => InstallDirSafety::Clean,
+        Err(unsafe_state) => unsafe_state,
+    }
+}
+
+fn scan_install_dir_snapshot(
+    dir: &Path,
+    limits: ScanLimits,
+) -> Result<VerifiedInstallSnapshot, InstallDirSafety> {
+    let max_depth = limits.max_depth;
+    let max_entries = limits.max_entries;
+    let _span = tracing::debug_span!(
+        "scan_install_dir_safety",
+        dir = %dir.display(),
+        max_depth,
+        max_entries
+    )
+    .entered();
+
+    let norm_dir = normalize_root_path(dir);
+    let root_meta = match fs::symlink_metadata(&norm_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VerifiedInstallSnapshot::default());
+        }
+        Err(e) => {
+            return Err(InstallDirSafety::Incomplete(format!(
+                "cannot inspect install directory {}: {e}",
+                norm_dir.display()
+            )));
+        }
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "symlink found in install directory: {}",
+            norm_dir.display()
+        )));
+    }
+    if !root_meta.is_dir() {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "install path is not a directory: {}",
+            norm_dir.display()
+        )));
+    }
+
+    let manifest = load_install_manifest(&norm_dir, limits)?;
+    let manifest_path = norm_dir.join(INSTALL_MANIFEST);
+    let marker_path = norm_dir.join(INSTALL_MARKER);
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(norm_dir.clone(), 0)];
+    let mut dirs_by_depth: Vec<(usize, PathBuf)> = vec![(0, norm_dir.clone())];
+    let mut files: Vec<VerifiedFile> = Vec::new();
+    let mut marker_file: Option<VerifiedFile> = None;
+    let mut manifest_file: Option<VerifiedFile> = None;
+    let mut visited_entries: usize = 0;
+    let mut user_files: Vec<PathBuf> = Vec::new();
+
+    while let Some((current, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(e) => {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "cannot read directory {}: {e}",
+                    current.display()
+                )));
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(e) => {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "error reading entry in {}: {e}",
+                        current.display()
+                    )));
+                }
+            };
+            visited_entries += 1;
+            if visited_entries > max_entries {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "install directory exceeds maximum entry limit ({max_entries}): {}",
+                    norm_dir.display()
+                )));
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "cannot inspect {}: {e}",
+                        path.display()
+                    )));
+                }
+            };
+            if is_symlink_or_reparse(&meta) {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "symlink found in install directory: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                let is_manifest_file = manifest.as_ref().is_some_and(|map| {
+                    let Some(rel) = path.strip_prefix(&norm_dir).ok() else {
+                        return false;
+                    };
+                    let Some(display) = manifest_rel_display(rel) else {
+                        return false;
+                    };
+                    map.contains_key(&manifest_lookup_key(&display))
+                });
+                if is_manifest_file {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "manifest-listed file replaced by directory: {}",
+                        path.display()
+                    )));
+                }
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "install directory exceeds maximum scan depth ({max_depth}): {}",
+                        path.display()
+                    )));
+                }
+                dirs_by_depth.push((next_depth, path.clone()));
+                stack.push((path, next_depth));
+            } else if meta.is_file() {
+                if path == manifest_path {
+                    manifest_file = Some(VerifiedFile {
+                        path,
+                        manifest_sha256: None,
+                    });
+                    continue;
+                }
+                let ext_class = classify_extension(&path);
+                if ext_class == ExtensionClass::NonUtf8 {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "file with non-UTF-8 extension in install directory: {}",
+                        path.display()
+                    )));
+                }
+                let expected_digest = manifest.as_ref().and_then(|map| {
+                    let rel = path.strip_prefix(&norm_dir).ok()?;
+                    let display = manifest_rel_display(rel)?;
+                    let key = manifest_lookup_key(&display);
+                    map.get(&key).copied()
+                });
+                let is_marker = path == marker_path;
+                if let Some(expected) = expected_digest {
+                    let actual =
+                        sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?;
+                    if actual == expected {
+                        let vf = VerifiedFile {
+                            path,
+                            manifest_sha256: Some(expected),
+                        };
+                        if is_marker {
+                            marker_file = Some(vf);
+                        } else {
+                            files.push(vf);
+                        }
+                    } else {
+                        user_files.push(path);
+                    }
+                } else if ext_class == ExtensionClass::UserDocument {
+                    user_files.push(path);
+                } else {
+                    let vf = VerifiedFile {
+                        path,
+                        manifest_sha256: None,
+                    };
+                    if is_marker {
+                        marker_file = Some(vf);
+                    } else {
+                        files.push(vf);
+                    }
+                }
+            } else {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "unexpected non-regular entry in install directory: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    if !user_files.is_empty() {
+        user_files.sort();
+        return Err(InstallDirSafety::ContainsUserFiles(user_files));
+    }
+
+    if let Some(vf) = marker_file {
+        files.push(vf);
+    }
+    if let Some(vf) = manifest_file {
+        files.push(vf);
+    }
+    dirs_by_depth.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let dirs_bottom_up = dirs_by_depth.into_iter().map(|(_, p)| p).collect();
+    Ok(VerifiedInstallSnapshot {
+        files,
+        dirs_bottom_up,
+    })
+}
+
+fn verify_file_for_unlink(vf: &VerifiedFile) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(&vf.path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "cannot re-verify {} before removal: {e}",
+                vf.path.display()
+            ));
+        }
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "refusing to unlink non-regular entry {}",
+            vf.path.display()
+        ));
+    }
+    match classify_extension(&vf.path) {
+        ExtensionClass::NonUtf8 => {
+            return Err(format!(
+                "refusing to unlink file with non-UTF-8 extension {}",
+                vf.path.display()
+            ));
+        }
+        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => {
+            return Err(format!(
+                "refusing to unlink unmanifested user document {}",
+                vf.path.display()
+            ));
+        }
+        ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
+    }
+    if let Some(expected) = vf.manifest_sha256 {
+        let actual = sha256_regular_file(&vf.path)?;
+        if actual != expected {
+            return Err(format!(
+                "refusing to unlink modified file {}",
+                vf.path.display()
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn is_transient_fs_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Removes a verified installation directory without ever calling recursive
+/// `fs::remove_dir_all`.
+///
+/// 1. Scans `dir` fail-closed and captures the exact snapshot of verified
+///    regular files and subdirectories.
+/// 2. Unlinks ONLY the files in that snapshot, re-verifying non-symlink regular
+///    file status, extension safety, and manifest SHA-256 immediately before
+///    EVERY `fs::remove_file` attempt (including retries).
+/// 3. Removes subdirectories strictly bottom-up with `fs::remove_dir`,
+///    re-verifying directory status before each attempt, so any concurrently
+///    created file causes `DirectoryNotEmpty` and stays intact.
+pub(crate) fn remove_verified_install_dir(dir: &Path) -> Result<(), String> {
+    remove_verified_install_dir_with_hook(dir, || {})
+}
+
+pub(crate) fn remove_verified_install_dir_with_hook(
+    dir: &Path,
+    before_delete: impl FnOnce(),
+) -> Result<(), String> {
+    remove_verified_install_dir_inner(
+        dir,
+        before_delete,
+        |p| fs::remove_file(p),
+        |p| fs::remove_dir(p),
+        is_transient_fs_error,
+        |_, _| std::thread::sleep(std::time::Duration::from_millis(100)),
+    )
+}
+
+fn remove_verified_install_dir_inner(
+    dir: &Path,
+    before_delete: impl FnOnce(),
+    mut remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    mut remove_dir_op: impl FnMut(&Path) -> std::io::Result<()>,
+    should_retry: impl Fn(&std::io::Error) -> bool,
+    mut on_retry: impl FnMut(&Path, u32),
+) -> Result<(), String> {
+    let snapshot = scan_install_dir_snapshot(dir, ScanLimits::DEFAULT)
+        .map_err(|unsafe_state| describe_install_dir_unsafety(&unsafe_state))?;
+    before_delete();
+
+    for vf in &snapshot.files {
+        let mut tries = 0u32;
+        loop {
+            if !verify_file_for_unlink(vf)? {
+                break;
+            }
+            match remove_file_op(&vf.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) if should_retry(&e) && tries < 20 => {
+                    tries += 1;
+                    on_retry(&vf.path, tries);
+                }
+                Err(e) => {
+                    return Err(format!("cannot remove file {}: {e}", vf.path.display()));
+                }
+            }
+        }
+    }
+
+    for sub_dir in &snapshot.dirs_bottom_up {
+        let mut tries = 0u32;
+        loop {
+            let meta = match fs::symlink_metadata(sub_dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    return Err(format!(
+                        "cannot re-verify directory {} before removal: {e}",
+                        sub_dir.display()
+                    ));
+                }
+                Ok(meta) => meta,
+            };
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "refusing to remove non-directory {}",
+                    sub_dir.display()
+                ));
+            }
+            match remove_dir_op(sub_dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) if should_retry(&e) && tries < 20 => {
+                    tries += 1;
+                    on_retry(sub_dir, tries);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot remove directory {}: {e}",
+                        sub_dir.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn remove_verified_install_dir_for_retry_test(
+    dir: &Path,
+    remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    should_retry: impl Fn(&std::io::Error) -> bool,
+    on_retry: impl FnMut(&Path, u32),
+) -> Result<(), String> {
+    remove_verified_install_dir_inner(
+        dir,
+        || {},
+        remove_file_op,
+        |p| fs::remove_dir(p),
+        should_retry,
+        on_retry,
+    )
+}
+
+/// Ownership guard for staging directories that immediately disarms
+/// `tempfile::TempDir`'s implicit `fs::remove_dir_all` via `TempDir::keep()`
+/// and cleans up via [`remove_verified_install_dir`] on drop unless disarmed
+/// by [`Self::into_path`].
+pub(crate) struct VerifiedTempDir {
+    path: Option<PathBuf>,
+    manifest_subdir: Option<PathBuf>,
+}
+
+impl VerifiedTempDir {
+    pub(crate) fn new_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)?
+            .keep();
+        Ok(Self {
+            path: Some(path),
+            manifest_subdir: None,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("VerifiedTempDir path accessed after into_path")
+    }
+
+    pub(crate) fn set_manifest_subdir(&mut self, subdir: PathBuf) {
+        self.manifest_subdir = Some(subdir);
+    }
+
+    fn into_path(mut self) -> PathBuf {
+        self.manifest_subdir = None;
+        self.path
+            .take()
+            .expect("VerifiedTempDir::into_path called twice")
+    }
+}
+
+impl Drop for VerifiedTempDir {
+    fn drop(&mut self) {
+        let Some(root) = self.path.take() else {
+            return;
+        };
+        if let Some(sub) = self.manifest_subdir.take()
+            && remove_verified_install_dir(&sub).is_err()
+        {
+            return;
+        }
+        let _ = remove_verified_install_dir(&root);
+    }
+}
+
+fn absolutize(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        Some(env::current_dir().ok()?.join(path))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum OwnedComp {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn to_owned_components(path: &Path) -> Vec<OwnedComp> {
+    path.components()
+        .map(|comp| match comp {
+            Component::Prefix(p) => OwnedComp::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComp::RootDir,
+            Component::CurDir => OwnedComp::CurDir,
+            Component::ParentDir => OwnedComp::ParentDir,
+            Component::Normal(part) => OwnedComp::Normal(part.to_os_string()),
+        })
+        .collect()
+}
+
+fn build_path(prefix: Option<&OsStr>, has_root: bool, segments: &[OsString]) -> PathBuf {
+    let mut out = PathBuf::new();
+    if let Some(pre) = prefix {
+        let mut root = pre.to_os_string();
+        if has_root {
+            root.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        out.push(root);
+    } else if has_root {
+        out.push(std::path::MAIN_SEPARATOR_STR);
+    }
+    for seg in segments {
+        out.push(seg);
+    }
+    out
+}
+
+/// Canonicalizes the deepest existing prefix of an already-symlink-resolved,
+/// `..`-free path (normalizing platform representations like Windows 8.3 short
+/// names and verbatim prefixes).
+fn canonicalize_resolved_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut comps: Vec<Component<'_>> = path.components().collect();
+    let mut tail: Vec<OsString> = Vec::new();
+    while let Some(last) = comps.pop() {
+        match last {
+            Component::Normal(part) => tail.push(part.to_os_string()),
+            _ => break,
+        }
+        if comps.is_empty() {
+            break;
+        }
+        let prefix: PathBuf = comps.iter().collect();
+        if let Ok(mut resolved) = fs::canonicalize(&prefix) {
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Walks `path` component-by-component from root, following symlink/reparse
+/// chains up to [`MAX_SYMLINK_HOPS`] even when the final target does not exist
+/// yet, preserving `..` order relative to resolved symlink targets.
+fn resolve_path_following_symlinks(path: &Path) -> Option<PathBuf> {
+    let abs = absolutize(path)?;
+    let mut queue: VecDeque<OwnedComp> = to_owned_components(&abs).into();
+    let mut prefix: Option<OsString> = None;
+    let mut has_root = false;
+    let mut segments: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            OwnedComp::Prefix(pre) => {
+                prefix = Some(pre);
+                has_root = false;
+                segments.clear();
+            }
+            OwnedComp::RootDir => {
+                has_root = true;
+                segments.clear();
+            }
+            OwnedComp::CurDir => {}
+            OwnedComp::ParentDir => {
+                segments.pop();
+            }
+            OwnedComp::Normal(part) => {
+                let mut candidate = build_path(prefix.as_deref(), has_root, &segments);
+                candidate.push(&part);
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| is_symlink_or_reparse(&m))
+                    && let Ok(target) = fs::read_link(&candidate)
+                {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let target_comps = to_owned_components(&target);
+                    for tc in target_comps.into_iter().rev() {
+                        queue.push_front(tc);
+                    }
+                    continue;
+                }
+                segments.push(part);
+            }
+        }
+    }
+
+    let resolved = build_path(prefix.as_deref(), has_root, &segments);
+    if resolved.as_os_str().is_empty() {
+        return None;
+    }
+    Some(canonicalize_resolved_prefix(&resolved))
+}
+
+#[cfg(windows)]
+fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum NormComp {
+        Disk(u8),
+        Unc(String, String),
+        Verbatim(String),
+        Device(String),
+        Root,
+        Normal(String),
+        Parent,
+    }
+    fn normalize(path: &Path) -> Vec<NormComp> {
+        use std::path::Prefix;
+        let mut out = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(p) => match p.kind() {
+                    Prefix::VerbatimDisk(d) | Prefix::Disk(d) => {
+                        out.push(NormComp::Disk(d.to_ascii_lowercase()));
+                    }
+                    Prefix::VerbatimUNC(srv, shr) | Prefix::UNC(srv, shr) => {
+                        out.push(NormComp::Unc(
+                            srv.to_string_lossy().to_lowercase(),
+                            shr.to_string_lossy().to_lowercase(),
+                        ));
+                    }
+                    Prefix::Verbatim(v) => {
+                        out.push(NormComp::Verbatim(v.to_string_lossy().to_lowercase()));
+                    }
+                    Prefix::DeviceNS(v) => {
+                        out.push(NormComp::Device(v.to_string_lossy().to_lowercase()));
+                    }
+                },
+                Component::RootDir => out.push(NormComp::Root),
+                Component::CurDir => {}
+                Component::ParentDir => out.push(NormComp::Parent),
+                Component::Normal(part) => {
+                    out.push(NormComp::Normal(part.to_string_lossy().to_lowercase()));
+                }
+            }
+        }
+        out
+    }
+    let cand = normalize(candidate);
+    let base = normalize(base);
+    !base.is_empty() && cand.len() >= base.len() && cand[..base.len()] == base[..]
+}
+
+#[cfg(not(windows))]
+fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+    candidate.starts_with(base)
+}
+
+/// Returns `true` when `path` lies inside (or equals) `dir`.
+///
+/// Checks:
+/// - the canonicalized target `path` itself when it exists,
+/// - the full component-by-component symlink chain (bounded by
+///   [`MAX_SYMLINK_HOPS`], catching chained dangling symlinks and chained
+///   directory symlinks with `..` without hanging on cycles),
+/// - the independently resolved parent directory without following a leaf
+///   symlink (catching symlinks inside `dir` pointing outside `dir`), and
+/// - on Windows, Win32 lexical `..`-collapsed resolution plus case-insensitive
+///   and verbatim-prefix (`\\?\`) normalization.
+pub fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let Some(canon_dir) = resolve_path_following_symlinks(dir) else {
+        return false;
+    };
+    let Some(abs_path) = absolutize(path) else {
+        return false;
+    };
+
+    // 1. Canonicalized target path itself when it exists (catches symlinks
+    //    outside `dir` resolving to a target inside `dir`).
+    if let Ok(canon_target) = fs::canonicalize(&abs_path)
+        && normalized_starts_with(&canon_target, &canon_dir)
+    {
+        return true;
+    }
+
+    // 2. Bounded component-by-component symlink resolution (catches chained
+    //    dangling symlinks and chained directory symlinks with `..`).
+    if let Some(resolved) = resolve_path_following_symlinks(&abs_path)
+        && normalized_starts_with(&resolved, &canon_dir)
+    {
+        return true;
+    }
+
+    // 3. Independently resolved parent directory without following a leaf
+    //    symlink (catches symlinks inside `dir` pointing outside `dir`).
+    let mut comps: Vec<Component<'_>> = abs_path.components().collect();
+    while comps.len() > 1 && matches!(comps.last(), Some(Component::CurDir)) {
+        comps.pop();
+    }
+    if matches!(comps.last(), Some(Component::Normal(_))) {
+        comps.pop();
+        if !comps.is_empty() {
+            let parent: PathBuf = comps.iter().collect();
+            if let Some(canon_parent) = resolve_path_following_symlinks(&parent)
+                && normalized_starts_with(&canon_parent, &canon_dir)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 4. On Windows, non-verbatim Win32 APIs (CreateFileW, etc.) collapse `..`
+    //    lexically BEFORE traversing junctions/symlinks (so
+    //    `Install\junc_out\..\sibling.xlsx` resolves to `Install\sibling.xlsx`).
+    #[cfg(windows)]
+    {
+        if let Some(collapsed) = lexical_collapse_win32(&abs_path) {
+            if let Some(resolved) = resolve_path_following_symlinks(&collapsed)
+                && normalized_starts_with(&resolved, &canon_dir)
+            {
+                return true;
+            }
+            if let Some(parent) = collapsed.parent()
+                && let Some(canon_parent) = resolve_path_following_symlinks(parent)
+                && normalized_starts_with(&canon_parent, &canon_dir)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(windows)]
+fn lexical_collapse_win32(path: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+    let mut has_parent = false;
+    let mut out: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if matches!(
+                    p.kind(),
+                    Prefix::Verbatim(_) | Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _)
+                ) {
+                    return None;
+                }
+                out.push(comp);
+            }
+            Component::RootDir => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                has_parent = true;
+                if matches!(out.last(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(_) => out.push(comp),
+        }
+    }
+    if !has_parent || out.is_empty() {
+        return None;
+    }
+    Some(out.into_iter().collect())
+}
 
 /// Default per-user installation folder for `app_name`:
 /// - Windows: `%LOCALAPPDATA%\Programs\<App>` (matching `maktab-setup` and `suite.rs`)
@@ -593,7 +1797,9 @@ pub fn extract_tar_gz_safely(
 }
 
 /// Re-verifies a staged `.tar.gz` update against its signed SHA-256 and swaps
-/// it atomically into `install_dir`, rolling back if the swap fails.
+/// it into `install_dir`, scanning the previous directory fail-closed before
+/// replacement, rolling back on failure, and cleaning up the previous copy via
+/// non-recursive verified file unlinking plus bottom-up `fs::remove_dir`.
 ///
 /// If the archive contains a single top-level directory (such as
 /// `Nosos-0.8.0-linux-x64/` produced by `.github/workflows/release.yml`), its
@@ -606,6 +1812,31 @@ pub fn install_tar_gz_atomically(
     max_unpacked_bytes: u64,
     log_file: Option<&Path>,
 ) -> Result<PathBuf, UpdateError> {
+    install_tar_gz_atomically_inner(
+        staged,
+        app_name,
+        install_dir,
+        expected_relative_exe,
+        max_unpacked_bytes,
+        log_file,
+        ScanLimits::DEFAULT,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_tar_gz_atomically_inner(
+    staged: &StagedUpdate,
+    app_name: &str,
+    install_dir: &Path,
+    expected_relative_exe: Option<&Path>,
+    max_unpacked_bytes: u64,
+    log_file: Option<&Path>,
+    limits: ScanLimits,
+    fail_rollback: bool,
+    before_cleanup_delete: Option<&dyn Fn(&Path)>,
+) -> Result<PathBuf, UpdateError> {
     if !is_plain_object(&staged.path, false)? {
         return Err(UpdateError::UnsafePath(staged.path.display().to_string()));
     }
@@ -613,14 +1844,13 @@ pub fn install_tar_gz_atomically(
     verify_file_sha256(&mut file, staged.asset.size, &staged.asset.sha256)?;
     drop(file);
 
-    let parent = install_dir
+    let norm_install_dir = normalize_root_path(install_dir);
+    let parent = norm_install_dir
         .parent()
-        .ok_or_else(|| UpdateError::UnsafePath(install_dir.display().to_string()))?;
+        .ok_or_else(|| UpdateError::UnsafePath(norm_install_dir.display().to_string()))?;
     fs::create_dir_all(parent)?;
 
-    let stage_temp = tempfile::Builder::new()
-        .prefix(&format!(".{app_name}-new-"))
-        .tempdir_in(parent)?;
+    let mut stage_temp = VerifiedTempDir::new_in(parent, &format!(".{app_name}-new-"))?;
 
     extract_tar_gz_safely(
         &staged.path,
@@ -634,6 +1864,7 @@ pub fn install_tar_gz_atomically(
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
     let payload_root = if entries.len() == 1 && entries[0].is_dir() {
+        stage_temp.set_manifest_subdir(entries[0].clone());
         entries[0].clone()
     } else {
         stage_temp.path().to_path_buf()
@@ -649,16 +1880,44 @@ pub fn install_tar_gz_atomically(
     }
 
     // Restore any backup left behind by an interrupted prior swap.
-    let _ = recover_interrupted_install(install_dir, app_name)?;
+    let _ = recover_interrupted_install(&norm_install_dir, app_name)?;
+
+    // Inspect normalized `install_dir` without following symlinks so a
+    // symlink/junction (including one passed with trailing `/` or `/.`) is
+    // rejected before any rename or swap.
+    let existing_install_dir = match fs::symlink_metadata(&norm_install_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            return Err(UpdateError::UnsafePath(format!(
+                "cannot inspect install directory {}: {e}",
+                norm_install_dir.display()
+            )));
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(UpdateError::UnsafePath(format!(
+                    "refusing to replace install directory {}: symlink found",
+                    norm_install_dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(UpdateError::UnsafePath(format!(
+                    "refusing to replace install directory {}: not a directory",
+                    norm_install_dir.display()
+                )));
+            }
+            true
+        }
+    };
 
     // Refuse to replace a non-empty directory that does not carry our ownership
     // marker, so an update never discards unrelated user data.
-    if install_dir.exists() {
-        let is_empty = fs::read_dir(install_dir)?.next().is_none();
-        if !is_empty && !install_dir.join(INSTALL_MARKER).is_file() {
+    if existing_install_dir {
+        let is_empty = fs::read_dir(&norm_install_dir)?.next().is_none();
+        if !is_empty && !norm_install_dir.join(INSTALL_MARKER).is_file() {
             return Err(UpdateError::Io(format!(
                 "refusing to replace unmanaged directory {} (missing {INSTALL_MARKER})",
-                install_dir.display()
+                norm_install_dir.display()
             )));
         }
     }
@@ -667,52 +1926,174 @@ pub fn install_tar_gz_atomically(
         payload_root.join(INSTALL_MARKER),
         format!("app={app_name}\nversion={}\n", staged.version),
     )?;
+    write_install_manifest_with_limits(&payload_root, limits)?;
 
-    let backup_path = if install_dir.exists() {
+    // Validate the staged payload fail-closed BEFORE moving `install_dir`
+    // aside, so an oversized or un-scannable payload fails during staging
+    // without touching the existing installation.
+    match scan_install_dir_safety_for_limits(&payload_root, limits) {
+        InstallDirSafety::Clean => {}
+        unsafe_state => {
+            let reason = describe_install_dir_unsafety(&unsafe_state);
+            return Err(UpdateError::UnsafeArchive(format!(
+                "staged update failed safety verification: {reason}"
+            )));
+        }
+    }
+
+    let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
-        settle_fs(|| fs::rename(install_dir, &aside))?;
+        settle_fs(|| fs::rename(&norm_install_dir, &aside))?;
         Some(aside)
     } else {
         None
     };
 
-    let stage_kept = stage_temp.keep();
-    let swap_res = if payload_root == stage_kept {
-        settle_fs(|| fs::rename(&stage_kept, install_dir))
+    // Move `install_dir` aside first, then scan fail-closed before swapping in
+    // the update. If anything unsafe is found, roll `aside` back into place
+    // without touching its contents.
+    let aside_verified_clean = if let Some(ref aside) = backup_path {
+        match scan_install_dir_safety_for_limits(aside, limits) {
+            InstallDirSafety::Clean => true,
+            unsafe_state => {
+                let reason = describe_install_dir_unsafety(&unsafe_state);
+                let mut detail = format!(
+                    "refusing to replace install directory {}: {reason}",
+                    norm_install_dir.display()
+                );
+                let rb_res: std::io::Result<()> = if fail_rollback {
+                    Err(std::io::Error::other("injected rollback failure"))
+                } else {
+                    settle_fs(|| fs::rename(aside, &norm_install_dir))
+                };
+                if let Err(rb_err) = rb_res {
+                    detail.push_str(&format!(
+                        "; rollback from {} also failed: {rb_err}",
+                        aside.display()
+                    ));
+                }
+                drop(stage_temp);
+                log_event(log_file, "WARN", "install_dir_refused", &detail);
+                return Err(UpdateError::UnsafePath(detail));
+            }
+        }
     } else {
-        let res = settle_fs(|| fs::rename(&payload_root, install_dir));
-        let _ = settle_fs(|| fs::remove_dir_all(&stage_kept));
+        false
+    };
+
+    let stage_path = stage_temp.path().to_path_buf();
+    let swap_res = if payload_root == stage_path {
+        settle_fs(|| fs::rename(&stage_path, &norm_install_dir))
+    } else {
+        let res = settle_fs(|| fs::rename(&payload_root, &norm_install_dir));
+        if res.is_ok() {
+            let _ = settle_fs(|| fs::remove_dir(&stage_path));
+        }
         res
     };
 
     if let Err(err) = swap_res {
         let mut detail = format!(
             "could not swap update into {}: {err}",
-            install_dir.display()
+            norm_install_dir.display()
         );
         if let Some(aside) = &backup_path
-            && let Err(rb_err) = settle_fs(|| fs::rename(aside, install_dir))
+            && let Err(rb_err) = settle_fs(|| fs::rename(aside, &norm_install_dir))
         {
             detail.push_str(&format!(
                 "; rollback from {} also failed: {rb_err}",
                 aside.display()
             ));
         }
-        let _ = settle_fs(|| fs::remove_dir_all(&stage_kept));
+        drop(stage_temp);
         return Err(UpdateError::Io(detail));
     }
+    let _ = stage_temp.into_path();
 
-    if let Some(aside) = backup_path {
-        let _ = settle_fs(|| fs::remove_dir_all(&aside));
+    // Non-recursive verified cleanup of `aside`: unlinks only the verified
+    // regular files and removes subdirectories strictly bottom-up via
+    // `fs::remove_dir`. If a concurrent writer adds or modifies files inside
+    // `aside`, cleanup stops rather than falling back to `remove_dir_all`, so
+    // any concurrently added files, user documents, or modified manifest-tracked
+    // files are preserved in the leftover backup directory (while previously
+    // verified installer files may have already been removed).
+    if aside_verified_clean && let Some(aside) = backup_path {
+        let cleanup_res = if let Some(cb) = before_cleanup_delete {
+            remove_verified_install_dir_with_hook(&aside, || cb(&aside))
+        } else {
+            remove_verified_install_dir(&aside)
+        };
+        if let Err(reason) = cleanup_res {
+            log_event(
+                log_file,
+                "WARN",
+                "old_install_cleanup_preserved",
+                &format!(
+                    "preserved leftover backup {} (concurrently added files, user documents, or modified manifest-tracked files remain there): {reason}",
+                    aside.display()
+                ),
+            );
+        }
     }
 
     log_event(
         log_file,
         "INFO",
         "archive_installed",
-        &format!("dir={} version={}", install_dir.display(), staged.version),
+        &format!(
+            "dir={} version={}",
+            norm_install_dir.display(),
+            staged.version
+        ),
     );
-    Ok(install_dir.to_path_buf())
+    Ok(norm_install_dir)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_tar_gz_atomically_with_hooks(
+    staged: &StagedUpdate,
+    app_name: &str,
+    install_dir: &Path,
+    expected_relative_exe: Option<&Path>,
+    max_unpacked_bytes: u64,
+    log_file: Option<&Path>,
+    fail_rollback: bool,
+    before_cleanup_delete: Option<&dyn Fn(&Path)>,
+) -> Result<PathBuf, UpdateError> {
+    install_tar_gz_atomically_inner(
+        staged,
+        app_name,
+        install_dir,
+        expected_relative_exe,
+        max_unpacked_bytes,
+        log_file,
+        ScanLimits::DEFAULT,
+        fail_rollback,
+        before_cleanup_delete,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn install_tar_gz_atomically_with_limits(
+    staged: &StagedUpdate,
+    app_name: &str,
+    install_dir: &Path,
+    expected_relative_exe: Option<&Path>,
+    max_unpacked_bytes: u64,
+    limits: ScanLimits,
+) -> Result<PathBuf, UpdateError> {
+    install_tar_gz_atomically_inner(
+        staged,
+        app_name,
+        install_dir,
+        expected_relative_exe,
+        max_unpacked_bytes,
+        None,
+        limits,
+        false,
+        None,
+    )
 }
 
 fn unique_sibling_path(parent: &Path, prefix: &str) -> PathBuf {
@@ -726,13 +2107,54 @@ fn settle_fs(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()>
     let mut tries = 0u32;
     loop {
         match op() {
-            Err(e)
-                if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) && tries < 20 =>
-            {
+            Err(e) if is_transient_fs_error(&e) && tries < 20 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             other => return other,
         }
+    }
+}
+
+#[cfg(test)]
+mod verified_temp_dir_tests {
+    use super::*;
+
+    #[test]
+    fn verified_temp_dir_cleans_safe_files_and_preserves_unmanifested_user_docs_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+
+        // Clean staging dir with only non-document files is removed on drop.
+        let clean_path = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
+            let p = guard.path().to_path_buf();
+            fs::write(p.join("app.bin"), b"bin").unwrap();
+            p
+        };
+        assert!(!clean_path.exists());
+
+        // Staging dir containing an unmanifested user document is preserved on drop
+        // (never deleted via `TempDir::drop`'s `fs::remove_dir_all`).
+        let user_doc;
+        let guarded_path = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
+            let p = guard.path().to_path_buf();
+            user_doc = p.join("precious.docx");
+            fs::write(&user_doc, b"keep-me").unwrap();
+            p
+        };
+        assert!(guarded_path.exists());
+        assert_eq!(fs::read(&user_doc).unwrap(), b"keep-me");
+        // Clean up test fixture explicitly.
+        fs::remove_file(&user_doc).unwrap();
+        fs::remove_dir(&guarded_path).unwrap();
+
+        // `into_path` disarms drop so promoted directories are never removed.
+        let promoted = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
+            fs::write(guard.path().join("app.bin"), b"promoted").unwrap();
+            guard.into_path()
+        };
+        assert_eq!(fs::read(promoted.join("app.bin")).unwrap(), b"promoted");
     }
 }

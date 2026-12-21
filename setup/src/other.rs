@@ -27,7 +27,7 @@ fn working_dir_from(candidates: &[PathBuf], managed_dirs: &[&Path]) -> Option<Pa
     None
 }
 
-pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
+fn working_dir_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::with_capacity(4);
     if let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -38,7 +38,38 @@ pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
     }
     candidates.push(std::env::temp_dir());
     candidates.push(PathBuf::from("/"));
+    candidates
+}
+
+fn safe_launch_working_dir_from(
+    candidates: &[PathBuf],
+    managed_dirs: &[&Path],
+    inherited_cwd: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = working_dir_from(candidates, managed_dirs) {
+        return Ok(Some(dir));
+    }
+    if let Some(cwd) = inherited_cwd
+        && cwd.is_absolute()
+        && cwd.is_dir()
+        && !managed_dirs
+            .iter()
+            .any(|managed| crate::install::path_is_inside_dir(cwd, managed))
+    {
+        return Ok(None);
+    }
+    Err("no safe working directory outside the managed installation folder is available".into())
+}
+
+pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
+    let candidates = working_dir_candidates();
     working_dir_from(&candidates, &[install_dir])
+}
+
+pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let candidates = working_dir_candidates();
+    let inherited = std::env::current_dir().ok();
+    safe_launch_working_dir_from(&candidates, &[install_dir], inherited.as_deref())
 }
 
 pub fn arabic() -> bool {
@@ -110,5 +141,54 @@ mod tests {
             working_dir_from(&with_safe, &[managed.as_path()]),
             Some(safe_outside)
         );
+    }
+
+    #[test]
+    fn safe_launch_working_dir_checks_inherited_cwd_when_candidates_unsafe() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("Programs");
+        let app_dir = managed.join("Demo");
+        let safe_outside = temp.path().join("OutsideCwd");
+        let explicit_safe = temp.path().join("ExplicitDocs");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&safe_outside).unwrap();
+        std::fs::create_dir_all(&explicit_safe).unwrap();
+
+        let bad_candidates = vec![app_dir.clone(), managed.clone()];
+
+        // All explicit candidates unsafe AND inherited CWD inside managed dir -> Err.
+        assert!(
+            safe_launch_working_dir_from(
+                &bad_candidates,
+                &[managed.as_path()],
+                Some(app_dir.as_path())
+            )
+            .is_err()
+        );
+        // Inherited CWD unavailable (None) -> Err.
+        assert!(safe_launch_working_dir_from(&bad_candidates, &[managed.as_path()], None).is_err());
+
+        // Explicit candidates unsafe BUT inherited CWD safely outside -> Ok(None) (inherit).
+        assert_eq!(
+            safe_launch_working_dir_from(
+                &bad_candidates,
+                &[managed.as_path()],
+                Some(safe_outside.as_path())
+            ),
+            Ok(None)
+        );
+
+        // Explicit safe candidate present -> Ok(Some(explicit_safe)).
+        let mut with_safe = bad_candidates;
+        with_safe.push(explicit_safe.clone());
+        assert_eq!(
+            safe_launch_working_dir_from(&with_safe, &[managed.as_path()], Some(app_dir.as_path())),
+            Ok(Some(explicit_safe))
+        );
+
+        let live = safe_launch_working_dir(&app_dir).expect("live system has a safe launch cwd");
+        if let Some(dir) = live {
+            assert!(!crate::install::path_is_inside_dir(&dir, &app_dir));
+        }
     }
 }

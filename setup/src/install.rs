@@ -399,8 +399,24 @@ fn sha256_regular_file(path: &Path) -> Result<[u8; 32], String> {
     Ok(hasher.finalize())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScanLimits {
+    max_depth: usize,
+    max_entries: usize,
+    max_manifest_bytes: u64,
+}
+
+impl ScanLimits {
+    const DEFAULT: Self = Self {
+        max_depth: MAX_SCAN_DEPTH,
+        max_entries: MAX_SCAN_ENTRIES,
+        max_manifest_bytes: MAX_INSTALL_MANIFEST_BYTES,
+    };
+}
+
 fn load_install_manifest(
     dir: &Path,
+    limits: ScanLimits,
 ) -> Result<Option<BTreeMap<String, [u8; 32]>>, InstallDirSafety> {
     let manifest_path = dir.join(INSTALL_MANIFEST);
     let meta = match fs::symlink_metadata(&manifest_path) {
@@ -425,7 +441,7 @@ fn load_install_manifest(
             manifest_path.display()
         )));
     }
-    if meta.len() > MAX_INSTALL_MANIFEST_BYTES {
+    if meta.len() > limits.max_manifest_bytes {
         return Err(InstallDirSafety::Incomplete(format!(
             "install manifest exceeds maximum size: {}",
             manifest_path.display()
@@ -438,7 +454,7 @@ fn load_install_manifest(
         ))
     })?;
     let mut raw = Vec::new();
-    file.take(MAX_INSTALL_MANIFEST_BYTES.saturating_add(1))
+    file.take(limits.max_manifest_bytes.saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|e| {
             InstallDirSafety::Incomplete(format!(
@@ -446,7 +462,7 @@ fn load_install_manifest(
                 manifest_path.display()
             ))
         })?;
-    if raw.len() as u64 > MAX_INSTALL_MANIFEST_BYTES {
+    if raw.len() as u64 > limits.max_manifest_bytes {
         return Err(InstallDirSafety::Incomplete(format!(
             "install manifest exceeds maximum size: {}",
             manifest_path.display()
@@ -470,7 +486,7 @@ fn load_install_manifest(
         if line.is_empty() {
             continue;
         }
-        if entries.len() >= MAX_SCAN_ENTRIES {
+        if entries.len() >= limits.max_entries {
             return Err(InstallDirSafety::Incomplete(format!(
                 "install manifest exceeds maximum entry limit: {}",
                 manifest_path.display()
@@ -505,7 +521,12 @@ fn load_install_manifest(
     Ok(Some(entries))
 }
 
+#[cfg(test)]
 fn write_install_manifest(root: &Path) -> Result<(), Error> {
+    write_install_manifest_with_limits(root, ScanLimits::DEFAULT)
+}
+
+fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result<(), Error> {
     let norm_root = normalize_root_path(root);
     let manifest_path = norm_root.join(INSTALL_MANIFEST);
     match fs::symlink_metadata(&manifest_path) {
@@ -523,29 +544,76 @@ fn write_install_manifest(root: &Path) -> Result<(), Error> {
         Err(e) => return Err(e.into()),
     }
 
-    let mut stack: Vec<PathBuf> = vec![norm_root.clone()];
+    // Reserve one entry slot for `.maktab-manifest` itself so the staged
+    // directory stays within `limits.max_entries` after writing the manifest.
+    let mut visited_entries: usize = 1;
+    if visited_entries > limits.max_entries {
+        return Err(format!(
+            "staged update exceeds maximum entry limit ({}): {}",
+            limits.max_entries,
+            norm_root.display()
+        )
+        .into());
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(norm_root.clone(), 0)];
     let mut records: Vec<(String, String)> = Vec::new();
-    while let Some(current) = stack.pop() {
+    while let Some((current, depth)) = stack.pop() {
         for entry_res in fs::read_dir(&current)? {
             let entry = entry_res?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if is_symlink_or_reparse(&meta) {
+            let rel = path
+                .strip_prefix(&norm_root)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            if rel == Path::new(INSTALL_MANIFEST) {
                 continue;
             }
+            visited_entries += 1;
+            if visited_entries > limits.max_entries {
+                return Err(format!(
+                    "staged update exceeds maximum entry limit ({}): {}",
+                    limits.max_entries,
+                    norm_root.display()
+                )
+                .into());
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!("symlink found in staged update: {}", path.display()).into());
+            }
             if meta.is_dir() {
-                stack.push(path);
+                let next_depth = depth + 1;
+                if next_depth > limits.max_depth {
+                    return Err(format!(
+                        "staged update exceeds maximum scan depth ({}): {}",
+                        limits.max_depth,
+                        path.display()
+                    )
+                    .into());
+                }
+                stack.push((path, next_depth));
             } else if meta.is_file() {
-                let rel = path
-                    .strip_prefix(&norm_root)
-                    .map_err(|e| Error::Other(e.to_string()))?;
-                if rel == Path::new(INSTALL_MANIFEST) {
-                    continue;
+                if classify_extension(&path) == ExtensionClass::NonUtf8 {
+                    return Err(format!(
+                        "file with non-UTF-8 extension in staged update: {}",
+                        path.display()
+                    )
+                    .into());
                 }
-                if let Some(rel_display) = manifest_rel_display(rel) {
-                    let digest = sha256_regular_file(&path).map_err(Error::Other)?;
-                    records.push((rel_display, encode_hex(&digest)));
-                }
+                let rel_display = manifest_rel_display(rel).ok_or_else(|| {
+                    Error::Other(format!(
+                        "invalid relative path in staged update: {}",
+                        path.display()
+                    ))
+                })?;
+                let digest = sha256_regular_file(&path).map_err(Error::Other)?;
+                records.push((rel_display, encode_hex(&digest)));
+            } else {
+                return Err(format!(
+                    "unexpected non-regular entry in staged update: {}",
+                    path.display()
+                )
+                .into());
             }
         }
     }
@@ -553,7 +621,24 @@ fn write_install_manifest(root: &Path) -> Result<(), Error> {
 
     let mut content = String::from(INSTALL_MANIFEST_HEADER);
     content.push('\n');
+    if content.len() as u64 > limits.max_manifest_bytes {
+        return Err(format!(
+            "staged install manifest exceeds maximum size ({} bytes): {}",
+            limits.max_manifest_bytes,
+            manifest_path.display()
+        )
+        .into());
+    }
     for (rel, hex) in records {
+        let line_bytes = (hex.len() + 1 + rel.len() + 1) as u64;
+        if (content.len() as u64).saturating_add(line_bytes) > limits.max_manifest_bytes {
+            return Err(format!(
+                "staged install manifest exceeds maximum size ({} bytes): {}",
+                limits.max_manifest_bytes,
+                manifest_path.display()
+            )
+            .into());
+        }
         content.push_str(&hex);
         content.push(' ');
         content.push_str(&rel);
@@ -576,15 +661,11 @@ struct VerifiedInstallSnapshot {
 }
 
 fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
-    scan_install_dir_safety_with_limits(dir, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES)
+    scan_install_dir_safety_for_limits(dir, ScanLimits::DEFAULT)
 }
 
-fn scan_install_dir_safety_with_limits(
-    dir: &Path,
-    max_depth: usize,
-    max_entries: usize,
-) -> InstallDirSafety {
-    match scan_install_dir_snapshot(dir, max_depth, max_entries) {
+fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
+    match scan_install_dir_snapshot(dir, limits) {
         Ok(_) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
     }
@@ -592,9 +673,10 @@ fn scan_install_dir_safety_with_limits(
 
 fn scan_install_dir_snapshot(
     dir: &Path,
-    max_depth: usize,
-    max_entries: usize,
+    limits: ScanLimits,
 ) -> Result<VerifiedInstallSnapshot, InstallDirSafety> {
+    let max_depth = limits.max_depth;
+    let max_entries = limits.max_entries;
     let norm_dir = normalize_root_path(dir);
     let root_meta = match fs::symlink_metadata(&norm_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -621,7 +703,7 @@ fn scan_install_dir_snapshot(
         )));
     }
 
-    let manifest = load_install_manifest(&norm_dir)?;
+    let manifest = load_install_manifest(&norm_dir, limits)?;
     let manifest_path = norm_dir.join(INSTALL_MANIFEST);
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(norm_dir.clone(), 0)];
@@ -692,41 +774,37 @@ fn scan_install_dir_snapshot(
                     });
                     continue;
                 }
-                match classify_extension(&path) {
-                    ExtensionClass::NonUtf8 => {
-                        return Err(InstallDirSafety::Incomplete(format!(
-                            "file with non-UTF-8 extension in install directory: {}",
-                            path.display()
-                        )));
-                    }
-                    ExtensionClass::UserDocument => {
-                        let expected_digest = manifest.as_ref().and_then(|map| {
-                            let rel = path.strip_prefix(&norm_dir).ok()?;
-                            let display = manifest_rel_display(rel)?;
-                            let key = manifest_lookup_key(&display);
-                            map.get(&key).copied()
-                        });
-                        if let Some(expected) = expected_digest {
-                            let actual =
-                                sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?;
-                            if actual == expected {
-                                files.push(VerifiedFile {
-                                    path,
-                                    manifest_sha256: Some(expected),
-                                });
-                            } else {
-                                user_files.push(path);
-                            }
-                        } else {
-                            user_files.push(path);
-                        }
-                    }
-                    ExtensionClass::NonDocument => {
+                let ext_class = classify_extension(&path);
+                if ext_class == ExtensionClass::NonUtf8 {
+                    return Err(InstallDirSafety::Incomplete(format!(
+                        "file with non-UTF-8 extension in install directory: {}",
+                        path.display()
+                    )));
+                }
+                let expected_digest = manifest.as_ref().and_then(|map| {
+                    let rel = path.strip_prefix(&norm_dir).ok()?;
+                    let display = manifest_rel_display(rel)?;
+                    let key = manifest_lookup_key(&display);
+                    map.get(&key).copied()
+                });
+                if let Some(expected) = expected_digest {
+                    let actual =
+                        sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?;
+                    if actual == expected {
                         files.push(VerifiedFile {
                             path,
-                            manifest_sha256: None,
+                            manifest_sha256: Some(expected),
                         });
+                    } else {
+                        user_files.push(path);
                     }
+                } else if ext_class == ExtensionClass::UserDocument {
+                    user_files.push(path);
+                } else {
+                    files.push(VerifiedFile {
+                        path,
+                        manifest_sha256: None,
+                    });
                 }
             } else {
                 return Err(InstallDirSafety::Incomplete(format!(
@@ -758,6 +836,46 @@ enum RemoveDirError {
     Io(io::Error),
 }
 
+fn verify_file_for_unlink(vf: &VerifiedFile) -> Result<bool, RemoveDirError> {
+    let meta = match fs::symlink_metadata(&vf.path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(RemoveDirError::Io(e)),
+        Ok(meta) => meta,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(RemoveDirError::ConcurrentModification(format!(
+            "refusing to unlink non-regular entry {}",
+            vf.path.display()
+        )));
+    }
+    match classify_extension(&vf.path) {
+        ExtensionClass::NonUtf8 => {
+            return Err(RemoveDirError::ConcurrentModification(format!(
+                "refusing to unlink file with non-UTF-8 extension {}",
+                vf.path.display()
+            )));
+        }
+        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => {
+            return Err(RemoveDirError::ConcurrentModification(format!(
+                "refusing to unlink unmanifested user document {}",
+                vf.path.display()
+            )));
+        }
+        ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
+    }
+    if let Some(expected) = vf.manifest_sha256 {
+        let actual =
+            sha256_regular_file(&vf.path).map_err(RemoveDirError::ConcurrentModification)?;
+        if actual != expected {
+            return Err(RemoveDirError::ConcurrentModification(format!(
+                "refusing to unlink modified file {}",
+                vf.path.display()
+            )));
+        }
+    }
+    Ok(true)
+}
+
 fn remove_verified_install_dir(dir: &Path, ops: &impl Ops) -> Result<(), RemoveDirError> {
     remove_verified_install_dir_with_hook(dir, ops, || {})
 }
@@ -767,76 +885,75 @@ fn remove_verified_install_dir_with_hook(
     ops: &impl Ops,
     before_delete: impl FnOnce(),
 ) -> Result<(), RemoveDirError> {
-    let snapshot = scan_install_dir_snapshot(dir, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES)
-        .map_err(RemoveDirError::Unsafe)?;
+    remove_verified_install_dir_inner(
+        dir,
+        before_delete,
+        |p| ops.remove_file(p),
+        |p| ops.remove_dir(p),
+        busy,
+        |_, _| ops.pause(),
+    )
+}
+
+fn remove_verified_install_dir_inner(
+    dir: &Path,
+    before_delete: impl FnOnce(),
+    mut remove_file_op: impl FnMut(&Path) -> io::Result<()>,
+    mut remove_dir_op: impl FnMut(&Path) -> io::Result<()>,
+    should_retry: impl Fn(&io::Error) -> bool,
+    mut on_retry: impl FnMut(&Path, u32),
+) -> Result<(), RemoveDirError> {
+    let snapshot =
+        scan_install_dir_snapshot(dir, ScanLimits::DEFAULT).map_err(RemoveDirError::Unsafe)?;
     before_delete();
 
     for vf in &snapshot.files {
-        let meta = match fs::symlink_metadata(&vf.path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(RemoveDirError::Io(e)),
-            Ok(meta) => meta,
-        };
-        if is_symlink_or_reparse(&meta) || !meta.is_file() {
-            return Err(RemoveDirError::ConcurrentModification(format!(
-                "refusing to unlink non-regular entry {}",
-                vf.path.display()
-            )));
-        }
-        match classify_extension(&vf.path) {
-            ExtensionClass::NonUtf8 => {
-                return Err(RemoveDirError::ConcurrentModification(format!(
-                    "refusing to unlink file with non-UTF-8 extension {}",
-                    vf.path.display()
-                )));
+        let mut tries = 0u32;
+        loop {
+            if !verify_file_for_unlink(vf)? {
+                break;
             }
-            ExtensionClass::UserDocument => {
-                let Some(expected) = vf.manifest_sha256 else {
-                    return Err(RemoveDirError::ConcurrentModification(format!(
-                        "refusing to unlink unmanifested user document {}",
-                        vf.path.display()
-                    )));
-                };
-                let actual = sha256_regular_file(&vf.path)
-                    .map_err(RemoveDirError::ConcurrentModification)?;
-                if actual != expected {
-                    return Err(RemoveDirError::ConcurrentModification(format!(
-                        "refusing to unlink modified file {}",
-                        vf.path.display()
-                    )));
+            match remove_file_op(&vf.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if should_retry(&e) && tries < 20 => {
+                    tries += 1;
+                    on_retry(&vf.path, tries);
                 }
+                Err(e) => return Err(RemoveDirError::Io(e)),
             }
-            ExtensionClass::NonDocument => {}
-        }
-        if let Err(e) = settle(ops, || ops.remove_file(&vf.path))
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(RemoveDirError::Io(e));
         }
     }
 
     for sub_dir in &snapshot.dirs_bottom_up {
-        let meta = match fs::symlink_metadata(sub_dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(RemoveDirError::Io(e)),
-            Ok(meta) => meta,
-        };
-        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            return Err(RemoveDirError::ConcurrentModification(format!(
-                "refusing to remove non-directory {}",
-                sub_dir.display()
-            )));
-        }
-        if let Err(e) = settle(ops, || ops.remove_dir(sub_dir))
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+        let mut tries = 0u32;
+        loop {
+            let meta = match fs::symlink_metadata(sub_dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(RemoveDirError::Io(e)),
+                Ok(meta) => meta,
+            };
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
                 return Err(RemoveDirError::ConcurrentModification(format!(
-                    "directory {} is not empty (concurrently created files preserved)",
+                    "refusing to remove non-directory {}",
                     sub_dir.display()
                 )));
             }
-            return Err(RemoveDirError::Io(e));
+            match remove_dir_op(sub_dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                    return Err(RemoveDirError::ConcurrentModification(format!(
+                        "directory {} is not empty (concurrently created files preserved)",
+                        sub_dir.display()
+                    )));
+                }
+                Err(e) if should_retry(&e) && tries < 20 => {
+                    tries += 1;
+                    on_retry(sub_dir, tries);
+                }
+                Err(e) => return Err(RemoveDirError::Io(e)),
+            }
         }
     }
     Ok(())
@@ -1119,16 +1236,16 @@ fn describe_unsafety(safety: &InstallDirSafety) -> String {
         InstallDirSafety::ContainsUserFiles(files) => {
             if let Some(first) = files.first() {
                 if files.len() == 1 {
-                    format!("contains user document file {}", first.display())
+                    format!("contains user or modified file {}", first.display())
                 } else {
                     format!(
-                        "contains {} user document files (including {})",
+                        "contains {} user or modified files (including {})",
                         files.len(),
                         first.display()
                     )
                 }
             } else {
-                "contains user document files".to_owned()
+                "contains user or modified files".to_owned()
             }
         }
         InstallDirSafety::Incomplete(reason) => reason.clone(),
@@ -1364,6 +1481,48 @@ pub fn check(layout: &Layout) -> Result<Checked, Error> {
     check_holds_app(layout, "removed").map(|()| Checked(()))
 }
 
+/// Ownership guard for staging directories that immediately disarms
+/// `tempfile::TempDir`'s implicit `fs::remove_dir_all` via `TempDir::keep()`
+/// and cleans up via `ops.remove_verified_dir` on drop unless disarmed by
+/// `into_path`.
+struct VerifiedTempDir<'a, O: Ops> {
+    path: Option<PathBuf>,
+    ops: &'a O,
+}
+
+impl<'a, O: Ops> VerifiedTempDir<'a, O> {
+    fn new_in(parent: &Path, prefix: &str, ops: &'a O) -> io::Result<Self> {
+        let path = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)?
+            .keep();
+        Ok(Self {
+            path: Some(path),
+            ops,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("VerifiedTempDir path accessed after into_path")
+    }
+
+    fn into_path(mut self) -> PathBuf {
+        self.path
+            .take()
+            .expect("VerifiedTempDir::into_path called twice")
+    }
+}
+
+impl<O: Ops> Drop for VerifiedTempDir<'_, O> {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = settle_remove(self.ops, || self.ops.remove_verified_dir(&path));
+        }
+    }
+}
+
 /// Install or update: unpack `payload` (a .tgz of the app folder, with
 /// `<App>.exe` at its root) and swap it in.
 pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
@@ -1371,14 +1530,21 @@ pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
 }
 
 fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), Error> {
+    install_with_limits(layout, payload, ops, ScanLimits::DEFAULT)
+}
+
+fn install_with_limits(
+    layout: &Layout,
+    payload: &[u8],
+    ops: &impl Ops,
+    limits: ScanLimits,
+) -> Result<(), Error> {
     fs::create_dir_all(&layout.base)?;
     if dir_entry_exists(&layout.dir())? {
         check_holds_app(layout, "installed")?;
     }
     layout.tidy();
-    let stage = tempfile::Builder::new()
-        .prefix(&layout.scratch("new"))
-        .tempdir_in(&layout.base)?;
+    let stage = VerifiedTempDir::new_in(&layout.base, &layout.scratch("new"), ops)?;
     tar::Archive::new(GzDecoder::new(payload))
         .unpack(stage.path())
         .map_err(|e| format!("Unable to unpack the app: {e}"))?;
@@ -1386,7 +1552,19 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
     if !stage.path().join(&exe).is_file() {
         return Err(format!("This setup has no {exe}.").into());
     }
-    write_install_manifest(stage.path())?;
+    write_install_manifest_with_limits(stage.path(), limits)?;
+    // Validate the staged payload fail-closed BEFORE moving `dir` aside so an
+    // oversized or un-scannable payload fails cleanly without touching the
+    // existing installation.
+    match scan_install_dir_safety_for_limits(stage.path(), limits) {
+        InstallDirSafety::Clean => {}
+        unsafe_state => {
+            let reason = describe_unsafety(&unsafe_state);
+            return Err(Error::Other(format!(
+                "Staged update failed safety verification: {reason}."
+            )));
+        }
+    }
     let dir = layout.dir();
     let aside = if dir_entry_exists(&dir)? {
         wait_closed(&layout.exe())?;
@@ -1397,7 +1575,7 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
     // Move `dir` aside first, then scan fail-closed before swapping in the new
     // version. If anything unsafe is found, roll `aside` back into place.
     let aside_clean = if let Some(ref aside) = aside {
-        match scan_install_dir_safety(aside) {
+        match scan_install_dir_safety_for_limits(aside, limits) {
             InstallDirSafety::Clean => true,
             unsafe_state => {
                 let reason = describe_unsafety(&unsafe_state);
@@ -1418,7 +1596,7 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
     } else {
         false
     };
-    let stage_path = stage.keep();
+    let stage_path = stage.path().to_path_buf();
     // The new folder is setup's own: if it stays held, the app is not why.
     if let Err(e) = settle(ops, || ops.rename(&stage_path, &dir)) {
         let mut message = format!("Unable to put the new version in {}: {e}", dir.display());
@@ -1431,17 +1609,21 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
                 aside.display()
             );
         }
-        let _ = settle_remove(ops, || ops.remove_verified_dir(&stage_path));
+        drop(stage);
         return Err(Error::Other(message));
     }
-    // Non-recursive verified cleanup of `aside`: preserve `aside` untouched if
-    // a concurrent writer creates a new file or modifies a file during cleanup.
+    let _ = stage.into_path();
+    // Non-recursive verified cleanup of `aside`: if a concurrent writer adds or
+    // modifies files during cleanup, stop rather than falling back to
+    // `remove_dir_all`, preserving any concurrently added or modified files in
+    // the leftover backup directory (while previously verified installer files
+    // may have already been removed).
     if aside_clean
         && let Some(aside) = aside
         && let Err(err) = settle_remove(ops, || ops.remove_verified_dir(&aside))
     {
         eprintln!(
-            "Preserving previous install folder {} after update: {err:?}",
+            "Preserving leftover backup folder {} after update (any concurrently added or modified files remain there): {err:?}",
             aside.display()
         );
     }
@@ -1497,11 +1679,11 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
         }
         Err(RemoveDirError::ConcurrentModification(detail)) => {
             eprintln!(
-                "Preserving {} because files changed during removal: {detail}",
+                "Preserving leftover backup {} because files changed during removal: {detail}",
                 aside.display()
             );
             Err(Error::Other(format!(
-                "Stopped removing {} because files changed during removal ({detail}). Preserved in {}.",
+                "Stopped removing {} because files changed during removal ({detail}). Any concurrently added or modified files remain in {}.",
                 dir.display(),
                 aside.display()
             )))
@@ -2343,5 +2525,297 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn manifest_verifies_non_document_files_like_settings_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+
+        // 1. Fresh install with shipped `settings.json` scans Clean.
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("uninstall.exe", b"u"),
+                ("settings.json", br#"{"theme":"light"}"#),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            scan_install_dir_safety(&layout.dir()),
+            InstallDirSafety::Clean
+        );
+
+        // 2. Updating while `settings.json` is unmodified succeeds cleanly.
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v2"),
+                ("uninstall.exe", b"u"),
+                ("settings.json", br#"{"theme":"dark"}"#),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+        assert_eq!(
+            fs::read(layout.dir().join("settings.json")).unwrap(),
+            br#"{"theme":"dark"}"#
+        );
+
+        // 3. Editing `settings.json` blocks BOTH update and uninstall and rolls back!
+        fs::write(
+            layout.dir().join("settings.json"),
+            br#"{"theme":"user-edited"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            scan_install_dir_safety(&layout.dir()),
+            InstallDirSafety::ContainsUserFiles(ref files)
+                if files == &[layout.dir().join("settings.json")]
+        ));
+        let err = install(&layout, &payload(&[("Demo.exe", b"v3")])).unwrap_err();
+        assert!(err.to_string().contains("Refusing to replace"), "{err}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+        assert_eq!(
+            fs::read(layout.dir().join("settings.json")).unwrap(),
+            br#"{"theme":"user-edited"}"#
+        );
+
+        let err = remove(&layout, None).unwrap_err();
+        assert!(err.to_string().contains("Refusing to remove"), "{err}");
+        assert_eq!(
+            fs::read(layout.dir().join("settings.json")).unwrap(),
+            br#"{"theme":"user-edited"}"#
+        );
+
+        // 4. Restoring `settings.json` allows uninstall cleanly.
+        fs::write(layout.dir().join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+        remove(&layout, None).unwrap();
+        assert!(!layout.dir().exists());
+    }
+
+    #[test]
+    fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let aside = temp.path().join(".Demo-old-retry");
+        fs::create_dir_all(&aside).unwrap();
+        let settings = aside.join("settings.json");
+        fs::write(aside.join("Demo.exe"), b"bin").unwrap();
+        fs::write(&settings, br#"{"v":1}"#).unwrap();
+        write_install_manifest(&aside).unwrap();
+
+        let settings_attempts = Cell::new(0u32);
+        let err = remove_verified_install_dir_inner(
+            &aside,
+            || {},
+            |path| {
+                if path == settings {
+                    settings_attempts.set(settings_attempts.get() + 1);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "transient lock",
+                    ));
+                }
+                fs::remove_file(path)
+            },
+            |dir| fs::remove_dir(dir),
+            |e| e.kind() == io::ErrorKind::PermissionDenied,
+            |path, _attempt| {
+                if path == settings {
+                    fs::write(&settings, br#"{"v":"user-edited-between-retries"}"#).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, RemoveDirError::ConcurrentModification(ref msg) if msg.contains("modified file")),
+            "{err:?}"
+        );
+        assert_eq!(
+            settings_attempts.get(),
+            1,
+            "must not attempt a second unlink after modification"
+        );
+        assert_eq!(
+            fs::read(&settings).unwrap(),
+            br#"{"v":"user-edited-between-retries"}"#
+        );
+
+        // Second case: file is replaced with a symlink/junction between retries ->
+        // retry detects non-regular entry and refuses to unlink it.
+        let aside2 = temp.path().join(".Demo-old-retry-link");
+        fs::create_dir_all(&aside2).unwrap();
+        let target_dir = temp.path().join("retry-outside");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
+        let swapped = aside2.join("swapped.bin");
+        fs::write(&swapped, b"orig").unwrap();
+
+        let swapped_attempts = Cell::new(0u32);
+        let err2 = remove_verified_install_dir_inner(
+            &aside2,
+            || {},
+            |path| {
+                if path == swapped {
+                    swapped_attempts.set(swapped_attempts.get() + 1);
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "transient lock",
+                    ));
+                }
+                fs::remove_file(path)
+            },
+            |dir| fs::remove_dir(dir),
+            |e| e.kind() == io::ErrorKind::PermissionDenied,
+            |path, _attempt| {
+                if path == swapped {
+                    fs::remove_file(&swapped).unwrap();
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink(target_dir.join("secret.bin"), &swapped).unwrap();
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let out = std::process::Command::new("cmd.exe")
+                            .args(["/d", "/c", "mklink", "/J"])
+                            .arg(&swapped)
+                            .arg(&target_dir)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output()
+                            .unwrap();
+                        assert!(out.status.success(), "{out:?}");
+                    }
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err2, RemoveDirError::ConcurrentModification(ref msg) if msg.contains("non-regular entry")),
+            "{err2:?}"
+        );
+        assert_eq!(
+            swapped_attempts.get(),
+            1,
+            "must not attempt a second unlink after symlink/junction replacement"
+        );
+        assert!(fs::symlink_metadata(&swapped).is_ok());
+        assert_eq!(fs::read(target_dir.join("secret.bin")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn verified_temp_dir_cleans_safe_files_and_preserves_user_docs_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+
+        let clean_path = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".Demo-new-", &Real).unwrap();
+            let p = guard.path().to_path_buf();
+            fs::write(p.join("Demo.exe"), b"bin").unwrap();
+            p
+        };
+        assert!(!clean_path.exists());
+
+        let user_doc;
+        let guarded_path = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".Demo-new-", &Real).unwrap();
+            let p = guard.path().to_path_buf();
+            user_doc = p.join("precious.docx");
+            fs::write(&user_doc, b"keep-me").unwrap();
+            p
+        };
+        assert!(guarded_path.exists());
+        assert_eq!(fs::read(&user_doc).unwrap(), b"keep-me");
+        fs::remove_file(&user_doc).unwrap();
+        fs::remove_dir(&guarded_path).unwrap();
+
+        let promoted = {
+            let guard = VerifiedTempDir::new_in(parent.path(), ".Demo-new-", &Real).unwrap();
+            fs::write(guard.path().join("Demo.exe"), b"promoted").unwrap();
+            guard.into_path()
+        };
+        assert_eq!(fs::read(promoted.join("Demo.exe")).unwrap(), b"promoted");
+    }
+
+    #[test]
+    fn staged_payload_exceeding_limits_fails_before_touching_install_dir() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"one"), ("uninstall.exe", b"u")]),
+        )
+        .unwrap();
+
+        // Track whether `install_dir` is ever touched by a rename.
+        let install_dir_renamed = Cell::new(false);
+        let ops = Faulty(|step: &str, dir: &Path| {
+            if step == "rename" && dir == layout.dir() {
+                install_dir_renamed.set(true);
+            }
+            None
+        });
+
+        // 1. Exceeding default scan depth (> MAX_SCAN_DEPTH = 16).
+        let mut deep_rel = String::new();
+        for i in 0..=MAX_SCAN_DEPTH {
+            deep_rel.push_str(&format!("d{i}/"));
+        }
+        deep_rel.push_str("deep.bin");
+        let deep_payload = payload(&[("Demo.exe", b"two"), (&deep_rel, b"x")]);
+        let err = install_with(&layout, &deep_payload, &ops).unwrap_err();
+        assert!(err.to_string().contains("depth"), "{err}");
+        assert!(
+            !install_dir_renamed.get(),
+            "install_dir must never be renamed when staging fails"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+
+        // 2. Exceeding entry limit fails before touching `install_dir`.
+        let many_payload = payload(&[
+            ("Demo.exe", b"two"),
+            ("a.bin", b"a"),
+            ("b.bin", b"b"),
+            ("c.bin", b"c"),
+        ]);
+        let err = install_with_limits(
+            &layout,
+            &many_payload,
+            &ops,
+            ScanLimits {
+                max_depth: MAX_SCAN_DEPTH,
+                max_entries: 4, // 4 files + .maktab-manifest = 5 > 4
+                max_manifest_bytes: MAX_INSTALL_MANIFEST_BYTES,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("entry limit"), "{err}");
+        assert!(
+            !install_dir_renamed.get(),
+            "install_dir must never be renamed when staging fails"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+
+        // 3. Exceeding manifest byte limit fails before touching `install_dir`.
+        let err = install_with_limits(
+            &layout,
+            &many_payload,
+            &ops,
+            ScanLimits {
+                max_depth: MAX_SCAN_DEPTH,
+                max_entries: MAX_SCAN_ENTRIES,
+                max_manifest_bytes: 64,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("maximum size"), "{err}");
+        assert!(
+            !install_dir_renamed.get(),
+            "install_dir must never be renamed when staging fails"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
     }
 }

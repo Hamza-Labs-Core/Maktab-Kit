@@ -2229,3 +2229,330 @@ fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failur
         b"keep-me"
     );
 }
+
+#[test]
+fn manifest_verifies_non_document_files_like_settings_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+
+    let make_staged = |ver: &str, bin: &[u8], settings: &[u8]| {
+        let bytes = build_tar_gz(&[
+            (
+                &format!("Nosos-{ver}-linux-x64/nosos"),
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                &format!("Nosos-{ver}-linux-x64/settings.json"),
+                tar::EntryType::Regular,
+                settings,
+                None,
+            ),
+        ]);
+        let path = temp.path().join(format!("Nosos-{ver}-settings.tar.gz"));
+        fs::write(&path, &bytes).unwrap();
+        StagedUpdate {
+            version: ver.to_owned(),
+            target: "linux-x64".to_owned(),
+            path,
+            asset: ReleaseAsset {
+                size: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+                url: None,
+                filename: None,
+            },
+        }
+    };
+
+    // 1. Fresh install with shipped `settings.json` scans Clean (manifest covers
+    //    `nosos`, `settings.json`, and `.maktab-install`).
+    let v1 = make_staged("0.9.0", b"v0.9.0", br#"{"theme":"light"}"#);
+    install_tar_gz_atomically(
+        &v1,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::Clean
+    );
+
+    // 2. Updating while `settings.json` is unmodified succeeds cleanly.
+    let v2 = make_staged("0.9.1", b"v0.9.1", br#"{"theme":"dark"}"#);
+    install_tar_gz_atomically(
+        &v2,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
+
+    // 3. If the user edits `settings.json`, the SHA-256 mismatch is caught even
+    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS -> refuses & rolls back!
+    fs::write(
+        install_dir.join("settings.json"),
+        br#"{"theme":"custom-user"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        scan_install_dir_safety(&install_dir),
+        InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("settings.json")]
+    ));
+    let v3 = make_staged("0.9.2", b"v0.9.2", br#"{"theme":"system"}"#);
+    let err = install_tar_gz_atomically(
+        &v3,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"custom-user"}"#
+    );
+
+    // 4. Restoring `settings.json` to its manifest contents allows updating again.
+    fs::write(install_dir.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+    install_tar_gz_atomically(
+        &v3,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
+}
+
+#[test]
+fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
+    use std::cell::Cell;
+
+    let temp = tempfile::tempdir().unwrap();
+    let aside = temp.path().join(".Nosos-old-retry");
+    fs::create_dir_all(&aside).unwrap();
+    let settings = aside.join("settings.json");
+    fs::write(aside.join("nosos"), b"bin").unwrap();
+    fs::write(&settings, br#"{"v":1}"#).unwrap();
+    handoff::write_install_manifest(&aside).unwrap();
+
+    // First unlink of `settings.json` fails with a transient error; before retry
+    // runs, `settings.json` is modified by the user. The retry MUST re-hash and
+    // refuse to unlink it without ever calling `remove_file` a second time.
+    let settings_attempts = Cell::new(0u32);
+    let err = handoff::remove_verified_install_dir_for_retry_test(
+        &aside,
+        |path| {
+            if path == settings {
+                settings_attempts.set(settings_attempts.get() + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient lock",
+                ));
+            }
+            fs::remove_file(path)
+        },
+        |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        |path, _attempt| {
+            if path == settings {
+                fs::write(&settings, br#"{"v":"user-edited-between-retries"}"#).unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("refusing to unlink modified file"), "{err}");
+    assert_eq!(
+        settings_attempts.get(),
+        1,
+        "must not attempt a second unlink after modification"
+    );
+    assert_eq!(
+        fs::read(&settings).unwrap(),
+        br#"{"v":"user-edited-between-retries"}"#
+    );
+
+    // Second case: file is replaced with a symlink/junction between retries ->
+    // retry detects non-regular entry and refuses to unlink it.
+    let aside2 = temp.path().join(".Nosos-old-retry-link");
+    fs::create_dir_all(&aside2).unwrap();
+    let target_dir = temp.path().join("retry-outside");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
+    let swapped = aside2.join("swapped.bin");
+    fs::write(&swapped, b"orig").unwrap();
+
+    let swapped_attempts = Cell::new(0u32);
+    let err2 = handoff::remove_verified_install_dir_for_retry_test(
+        &aside2,
+        |path| {
+            if path == swapped {
+                swapped_attempts.set(swapped_attempts.get() + 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient lock",
+                ));
+            }
+            fs::remove_file(path)
+        },
+        |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        |path, _attempt| {
+            if path == swapped {
+                fs::remove_file(&swapped).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target_dir.join("secret.bin"), &swapped).unwrap();
+                #[cfg(windows)]
+                create_windows_junction(&target_dir, &swapped);
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err2.contains("refusing to unlink non-regular entry"),
+        "{err2}"
+    );
+    assert_eq!(
+        swapped_attempts.get(),
+        1,
+        "must not attempt a second unlink after symlink/junction replacement"
+    );
+    assert!(fs::symlink_metadata(&swapped).is_ok());
+    assert_eq!(fs::read(target_dir.join("secret.bin")).unwrap(), b"keep");
+}
+
+#[test]
+fn staged_payload_exceeding_limits_fails_before_touching_install_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join("opt").join("Nosos");
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::write(
+        install_dir.join(INSTALL_MARKER),
+        b"app=Nosos\nversion=0.9.0\n",
+    )
+    .unwrap();
+    fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
+    handoff::write_install_manifest(&install_dir).unwrap();
+
+    // 1. Exceeding real default scan depth (> MAX_INSTALL_SCAN_DEPTH = 16).
+    let mut deep_rel = String::from("Nosos-0.9.1/");
+    for i in 0..=MAX_INSTALL_SCAN_DEPTH {
+        deep_rel.push_str(&format!("d{i}/"));
+    }
+    deep_rel.push_str("deep.bin");
+    let deep_bytes = build_tar_gz(&[
+        (
+            "Nosos-0.9.1/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.1",
+            None,
+        ),
+        (&deep_rel, tar::EntryType::Regular, b"x", None),
+    ]);
+    let deep_archive = temp.path().join("deep.tar.gz");
+    fs::write(&deep_archive, &deep_bytes).unwrap();
+    let staged_deep = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: deep_archive,
+        asset: ReleaseAsset {
+            size: deep_bytes.len() as u64,
+            sha256: sha256_hex(&deep_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+    let err = install_tar_gz_atomically(
+        &staged_deep,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("depth")),
+        "expected depth limit UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+
+    // 2. Exceeding entry limit fails before touching `install_dir`.
+    let many_bytes = build_tar_gz(&[
+        (
+            "Nosos-0.9.1/nosos",
+            tar::EntryType::Regular,
+            b"v0.9.1",
+            None,
+        ),
+        ("Nosos-0.9.1/a.bin", tar::EntryType::Regular, b"a", None),
+        ("Nosos-0.9.1/b.bin", tar::EntryType::Regular, b"b", None),
+        ("Nosos-0.9.1/c.bin", tar::EntryType::Regular, b"c", None),
+    ]);
+    let many_archive = temp.path().join("many.tar.gz");
+    fs::write(&many_archive, &many_bytes).unwrap();
+    let staged_many = StagedUpdate {
+        version: "0.9.1".to_owned(),
+        target: "linux-x64".to_owned(),
+        path: many_archive,
+        asset: ReleaseAsset {
+            size: many_bytes.len() as u64,
+            sha256: sha256_hex(&many_bytes),
+            url: None,
+            filename: None,
+        },
+    };
+    let err = handoff::install_tar_gz_atomically_with_limits(
+        &staged_many,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        handoff::ScanLimits {
+            max_depth: MAX_INSTALL_SCAN_DEPTH,
+            max_entries: 4, // 4 payload files + .maktab-install + .maktab-manifest = 6 > 4
+            max_manifest_bytes: 1024 * 1024,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("entry limit")),
+        "expected entry limit UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+
+    // 3. Exceeding manifest byte limit fails before touching `install_dir`.
+    let err = handoff::install_tar_gz_atomically_with_limits(
+        &staged_many,
+        "Nosos",
+        &install_dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        handoff::ScanLimits {
+            max_depth: MAX_INSTALL_SCAN_DEPTH,
+            max_entries: MAX_INSTALL_SCAN_ENTRIES,
+            max_manifest_bytes: 64,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(ref msg) if msg.contains("maximum size")),
+        "expected manifest size UnsafeArchive error, got {err:?}"
+    );
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+}

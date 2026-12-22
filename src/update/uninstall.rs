@@ -148,7 +148,10 @@ impl AppUninstallConfig {
             ("Publisher", Text(self.publisher.clone())),
             (
                 "DisplayIcon",
-                Text(format!("{},0", windows_path(&self.paths.executable(dir)))),
+                Text(format!(
+                    "{},0",
+                    windows_path(&dir.join(format!("{}.exe", self.paths.app_name)))
+                )),
             ),
             ("InstallLocation", Text(windows_path(install_location))),
             ("EstimatedSize", Number(size_kib)),
@@ -1103,9 +1106,11 @@ mod tests {
 
     fn fixture(cfg: &AppUninstallConfig, dir: &Path) {
         let exe = cfg.paths.executable(dir);
+        let marker = cfg.paths.marker(dir);
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(&exe, vec![7u8; 3000]).unwrap();
-        fs::write(cfg.paths.marker(dir), &cfg.version).unwrap();
+        fs::write(&marker, &cfg.version).unwrap();
         fs::write(dir.join(&cfg.uninstaller_name), vec![1u8; 5000]).unwrap();
     }
 

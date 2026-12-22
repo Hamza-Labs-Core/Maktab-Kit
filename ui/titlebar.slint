@@ -58,7 +58,7 @@ export global PageView {
     out property <bool> available: Tokens.dark && samples.length > 0;
     out property <int> active: available && choice > 0 ? choice : 0;
     out property <PageSample> current: samples.length > 0 ? samples[max(0, active - 1)] : {name:"", arabic:"", page:white, ink:black, selection:transparent, highlight:transparent, edge:transparent};
-    out property <string> shortcut: "Ctrl+Alt+Shift+P";
+    in-out property <string> shortcut: "Ctrl+Shift+9";
     out property <string> action: Tokens.rtl ? (active > 0 ? "صفحة بيضاء" : "صفحة داكنة") : (active > 0 ? "White page" : "Dark page");
     callback remember(int);
     pure callback commands([PaletteItem], string, bool) -> [PaletteItem];
@@ -782,8 +782,8 @@ export component ChromeKeys inherits FocusScope {
     callback open-palette();
     // K, and the letter on the same key in the Arabic layout.
     function handle(e: KeyEvent) -> EventResult {
-        if PageView.available && e.modifiers.control && e.modifiers.alt && e.modifiers.shift
-            && (e.text == "p" || e.text == "P" || e.text == "ح" || e.text == "\u{10}") {
+        if PageView.available && e.modifiers.control && !e.modifiers.alt && e.modifiers.shift
+            && (e.text == "9" || e.text == "٩" || e.text == "(") {
             PageView.choose(0); return accept;
         }
         if e.modifiers.control && !e.modifiers.alt

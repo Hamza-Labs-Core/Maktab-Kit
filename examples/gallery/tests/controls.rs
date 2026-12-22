@@ -605,7 +605,13 @@ fn paper_is_opt_in_and_light_always_uses_the_source() {
         for id in 1..=3 {
             page.invoke_choose(id);
             assert_eq!(page.get_active(), id);
-            page.invoke_choose(0);
+            for key in [Key::Control, Key::Shift] {
+                bed.send(WindowEvent::KeyPressed { text: key.into() });
+            }
+            bed.key(if rtl { "٩" } else { "(" });
+            for key in [Key::Shift, Key::Control] {
+                bed.send(WindowEvent::KeyReleased { text: key.into() });
+            }
             assert_eq!(page.get_active(), 0);
             page.invoke_choose(0);
             assert_eq!(page.get_active(), id);

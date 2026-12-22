@@ -193,7 +193,7 @@ macro_rules! install_page_view {
         use $types as types;
         let reader = Reader::$reader;
         let view = $window.global::<PageView>();
-        let color = |[r, g, b]| slint::Color::from_rgb_u8(r, g, b);
+        let color = |[r, g, b]: [u8; 3]| slint::Color::from_rgb_u8(r, g, b);
         view.set_samples(
             std::rc::Rc::new(slint::VecModel::from(
                 THEMES
@@ -210,6 +210,12 @@ macro_rules! install_page_view {
             ))
             .into(),
         );
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧9"
+        } else {
+            "Ctrl+Shift+9"
+        };
+        view.set_shortcut(shortcut.into());
         view.set_choice(reader.load());
         let pdf = matches!(reader, Reader::Wathaeq);
         view.set_pdf(pdf);
@@ -227,9 +233,9 @@ macro_rules! install_page_view {
                 }
             };
             if active {
-                add(9100, "صفحة بيضاء", "White page", "Ctrl+Alt+Shift+P");
+                add(9100, "صفحة بيضاء", "White page", shortcut);
             } else {
-                add(9100, "صفحة داكنة", "Dark page", "Ctrl+Alt+Shift+P");
+                add(9100, "صفحة داكنة", "Dark page", shortcut);
             }
             for (i, p) in THEMES.iter().enumerate() {
                 add(9101 + i as i32, p.arabic, p.name, "");

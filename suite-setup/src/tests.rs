@@ -2732,14 +2732,8 @@ fn z7_startup_cleans_stale_staging_dirs_skips_active_and_symlinks_and_reports_io
     )
     .unwrap();
     fs::write(stale_clean.join(platform::STAGE_LOCK_FILE), b"").unwrap();
-    fs::write(
-        stale_clean.join("nosos/NososSetup-partial.exe"),
-        b"half-downloaded",
-    )
-    .unwrap();
-
-    // M1: Valid stale staging dir containing an UNKNOWN user file alongside a
-    // known staged download: known file removed, unknown file + folder preserved (no recursive delete)!
+    // A stale stage containing unsigned bytes must survive even when the
+    // filename matches the updater convention.
     let stale_with_unknown = temp.path().join("maktab-suite-stage-cccc2222dddd3333");
     fs::create_dir_all(stale_with_unknown.join("nosos")).unwrap();
     fs::write(
@@ -2803,10 +2797,10 @@ fn z7_startup_cleans_stale_staging_dirs_skips_active_and_symlinks_and_reports_io
         "M1: active locked staging dir must survive"
     );
     assert!(
-        !stale_with_unknown
+        stale_with_unknown
             .join("nosos/NososSetup-partial.exe")
             .exists(),
-        "M1: known staged partial file should be cleaned"
+        "M1: preserve partial files without proof"
     );
     assert_eq!(
         fs::read(stale_with_unknown.join("nosos/user-notes.txt")).unwrap(),

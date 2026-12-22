@@ -2193,13 +2193,9 @@ impl Drop for PrivateStagingDir {
             })
         });
         if only_control {
-            let _ = fs::remove_file(self.path.join(STAGE_MARKER_FILE));
             if let Some(lock) = self.lock.take() {
-                let _ = lock.unlock();
-                drop(lock);
+                crate::platform::remove_stage_controls(&self.path, lock);
             }
-            let _ = fs::remove_file(self.path.join(STAGE_LOCK_FILE));
-            let _ = fs::remove_dir(&self.path);
         } else if let Some(lock) = self.lock.take() {
             let _ = lock.unlock();
             drop(lock);

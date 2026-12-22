@@ -219,44 +219,45 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || reparse
 }
 
-/// Returns `true` iff `file_name` is a known staged download filename produced
-/// by `maktab_kit::update::net` inside a per-app stage subfolder.
-fn is_known_staged_download_file(file_name: &str) -> bool {
-    file_name.ends_with("Setup-partial.exe")
-        || file_name.ends_with("-partial.tar.gz")
-        || file_name.ends_with("-partial.json")
-        || (file_name.contains("Setup-") && file_name.ends_with(".exe"))
-        || file_name.starts_with(".tmp")
+/// A filename alone never identifies a download. The updater checks the
+/// record, digest and publisher before deleting completed Windows transfers.
+/// Partial downloads and unrecognized files survive stale stage cleanup.
+pub fn cleanup_app_stage_dir(app_stage: &Path) {
+    use maktab_kit::update::{fs_ops, install_paths::plain};
+    let Ok(_pins) = fs_ops::pin_parents(app_stage) else {
+        return;
+    };
+    if !plain(app_stage, true) {
+        return;
+    }
+    let Some(slug) = app_stage.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(name) = [
+        "Bareed", "Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7",
+    ]
+    .into_iter()
+    .find(|n| n.eq_ignore_ascii_case(slug)) else {
+        return;
+    };
+    maktab_kit::update::forget_partial(app_stage, name, "windows-x64");
+    let _ = fs_ops::remove_dir(app_stage);
 }
 
-/// M1: Non-recursively deletes ONLY known staged download files inside a
-/// single per-app stage directory (`<stage_root>/<slug>`) and removes the
-/// directory ONLY if empty (never follows symlinks/junctions, never deletes
-/// unknown files, never recurses).
-pub fn cleanup_app_stage_dir(app_stage: &Path) {
-    let Ok(meta) = fs::symlink_metadata(app_stage) else {
-        return;
-    };
-    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-        return;
+pub(crate) fn remove_stage_controls(path: &Path, lock: fs::File) -> bool {
+    use maktab_kit::update::{fs_ops, owned_tree::sha256_bytes};
+    if fs_ops::remove_verified(
+        &path.join(STAGE_MARKER_FILE),
+        sha256_bytes(STAGE_MARKER_CONTENT.as_bytes()),
+    )
+    .is_err()
+    {
+        return false;
     }
-    let Ok(entries) = fs::read_dir(app_stage) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(m) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if is_symlink_or_reparse(&m) || !m.is_file() {
-            continue;
-        }
-        let fname = entry.file_name();
-        if is_known_staged_download_file(&fname.to_string_lossy()) {
-            let _ = fs::remove_file(&path);
-        }
-    }
-    let _ = fs::remove_dir(app_stage);
+    let _ = lock.unlock();
+    drop(lock);
+    fs_ops::remove_verified(&path.join(STAGE_LOCK_FILE), sha256_bytes(b"")).is_ok()
+        && fs_ops::remove_dir(path).is_ok()
 }
 
 fn has_valid_stage_marker(dir: &Path) -> bool {
@@ -339,13 +340,7 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
         });
 
         if only_control_files_left {
-            // Remove marker while still holding the exclusive lock so no
-            // concurrent sweeper can misidentify the folder.
-            let _ = fs::remove_file(path.join(STAGE_MARKER_FILE));
-            let _ = lock_file.unlock();
-            drop(lock_file);
-            let _ = fs::remove_file(&lock_path);
-            if fs::remove_dir(&path).is_ok() {
+            if remove_stage_controls(&path, lock_file) {
                 removed += 1;
             }
         } else {

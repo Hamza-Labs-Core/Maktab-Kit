@@ -573,10 +573,13 @@ impl AppPaths {
         );
         let mut reason = String::new();
         let result = opts.open(&path).ok()?.take(513).read_to_string(&mut reason);
-        let _ = fs_ops::remove_file(&path);
         result.ok()?;
-        (!reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control))
-            .then_some(reason)
+        let valid = !reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control);
+        if !valid {
+            return None;
+        }
+        let _ = fs_ops::remove_file(&path);
+        Some(reason)
     }
 
     /// N5: Checks whether `dir` is a plain, managed installation folder for
@@ -846,6 +849,55 @@ pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
         return Err(io::Error::other("Unsafe installer path"));
     }
     Ok((dir, file, exe))
+}
+
+fn is_valid_artifact_version(raw: &str) -> bool {
+    !raw.is_empty() && !raw.contains('+') && semver::Version::parse(raw).is_ok()
+}
+
+/// Returns `true` ONLY for exact filenames written by the updater for `app_name`:
+/// - `<App>Setup-partial.exe`, `<App>Setup-partial`, `<App>Setup-partial.json`,
+///   `<App>-partial.tar.gz`, `<App>-partial.json`
+/// - `<App>Setup-<semver>-<windows-target>.exe`
+/// - `<App>Setup-<semver>-<unix-target>` or `<App>Setup-<semver>-<unix-target>.tar.gz`
+/// - `<App>-<semver>-<unix-target>.tar.gz`
+///
+/// Never matches user files such as `BareedSetup-notes.txt` or `NososSetup-backup.exe`.
+pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
+    if file_name == format!("{app_name}Setup-partial.exe")
+        || file_name == format!("{app_name}Setup-partial")
+        || file_name == format!("{app_name}Setup-partial.json")
+        || file_name == format!("{app_name}-partial.tar.gz")
+        || file_name == format!("{app_name}-partial.json")
+    {
+        return true;
+    }
+    if let Some(rest) = file_name.strip_prefix(&format!("{app_name}Setup-")) {
+        if let Some(stem) = rest.strip_suffix(".exe") {
+            return ["windows-x64", "windows-arm64"].iter().any(|target| {
+                stem.strip_suffix(&format!("-{target}"))
+                    .is_some_and(is_valid_artifact_version)
+            });
+        }
+        let stem = rest.strip_suffix(".tar.gz").unwrap_or(rest);
+        return ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]
+            .iter()
+            .any(|target| {
+                stem.strip_suffix(&format!("-{target}"))
+                    .is_some_and(is_valid_artifact_version)
+            });
+    }
+    if let Some(rest) = file_name.strip_prefix(&format!("{app_name}-"))
+        && let Some(stem) = rest.strip_suffix(".tar.gz")
+    {
+        return ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]
+            .iter()
+            .any(|target| {
+                stem.strip_suffix(&format!("-{target}"))
+                    .is_some_and(is_valid_artifact_version)
+            });
+    }
+    false
 }
 
 #[cfg(test)]

@@ -1827,9 +1827,10 @@ pub fn handoff_supervised_update(
     })
 }
 
-/// Re-verifies `staged` (plain regular file, exact size, exact SHA-256, and
-/// Authenticode policy) and launches the `maktab-setup` executable cleanly from
-/// `std::env::temp_dir()`.
+/// Re-verifies `staged` while holding the image pinned open against swap or
+/// modification (`StagedUpdate::with_verified_image`), checks Authenticode and
+/// spawns the `maktab-setup` executable inside the pin, and waits (when
+/// requested) after releasing the pin so setup can clean up the staged file.
 pub fn launch_windows_setup(
     staged: &StagedUpdate,
     options: WindowsHandoffOptions,
@@ -1842,27 +1843,20 @@ pub fn launch_windows_setup(
         lang = options.lang.code()
     )
     .entered();
-    if !is_plain_object(&staged.path, false)? {
-        return Err(UpdateError::UnsafePath(staged.path.display().to_string()));
-    }
-    let mut file = fs::File::open(&staged.path)?;
-    verify_file_sha256(&mut file, staged.asset.size, &staged.asset.sha256)?;
-    drop(file);
-
-    verify_authenticode(&staged.path, options.authenticode)?;
-
     let args = build_windows_setup_args_for_options(options);
-    log_event(
-        log_file,
-        "INFO",
-        "launch_windows_setup",
-        &format!("exe={} args={args:?}", staged.path.display()),
-    );
-    let mut cmd = Command::new(&staged.path);
-    cmd.args(&args).current_dir(env::temp_dir());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| UpdateError::LaunchFailed(e.to_string()))?;
+    let mut child = staged.with_verified_image(|exe| {
+        verify_authenticode(exe, options.authenticode)?;
+        log_event(
+            log_file,
+            "INFO",
+            "launch_windows_setup",
+            &format!("exe={} args={args:?}", exe.display()),
+        );
+        let mut cmd = Command::new(exe);
+        cmd.args(&args).current_dir(env::temp_dir());
+        cmd.spawn()
+            .map_err(|e| UpdateError::LaunchFailed(e.to_string()))
+    })?;
     if options.wait_for_exit {
         let status = child
             .wait()
@@ -1958,9 +1952,82 @@ pub fn validate_tar_link_target(
     Ok(())
 }
 
+fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Verifies every existing ancestor component of `rel` inside `dest_dir` via
+/// `symlink_metadata`, refusing ANY symlink or reparse point along the parent
+/// chain OR at the final path (stopping symlink chains like `x -> .`,
+/// `x/y -> ..`, `y/file` and files overwriting earlier symlinks).
+/// Creates missing plain intermediate directories (and final dir when
+/// `final_is_dir` is true) component-by-component.
+pub(crate) fn ensure_plain_extraction_path(
+    dest_dir: &Path,
+    rel: &Path,
+    final_is_dir: bool,
+) -> Result<PathBuf, UpdateError> {
+    if !is_plain_object(dest_dir, true)? {
+        return Err(UpdateError::UnsafePath(dest_dir.display().to_string()));
+    }
+    let components: Vec<_> = rel.components().collect();
+    let mut cur = dest_dir.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        let Component::Normal(part) = comp else {
+            return Err(UpdateError::UnsafeArchive(format!(
+                "invalid path component in {}",
+                rel.display()
+            )));
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "symlink traversal or overwrite rejected at {}",
+                        cur.display()
+                    )));
+                }
+                if !is_last || final_is_dir {
+                    if !meta.is_dir() {
+                        return Err(UpdateError::UnsafeArchive(format!(
+                            "non-directory ancestor rejected at {}",
+                            cur.display()
+                        )));
+                    }
+                } else {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "duplicate or conflicting archive entry at {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !is_last || final_is_dir {
+                    fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(UpdateError::Io(e.to_string())),
+        }
+    }
+    Ok(cur)
+}
+
 /// Safely unpacks a `.tar.gz` archive into `dest_dir`, rejecting `..`,
-/// absolute paths, symlinks/hardlinks escaping `dest_dir`, device/fifo
-/// entries, and archives exceeding `max_unpacked_bytes`.
+/// absolute paths, symlinks/hardlinks escaping `dest_dir`, symlink parent
+/// chains (`x -> .`, `x/y -> ..`), writes through existing symlinks,
+/// device/fifo entries, and archives exceeding `max_unpacked_bytes`.
 pub fn extract_tar_gz_safely(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1996,11 +2063,10 @@ pub fn extract_tar_gz_safely(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let target_path = dest_dir.join(&rel);
         let entry_type = entry.header().entry_type();
 
         if entry_type.is_dir() {
-            fs::create_dir_all(&target_path)?;
+            let _ = ensure_plain_extraction_path(dest_dir, &rel, true)?;
             continue;
         }
         if entry_type.is_symlink() || entry_type.is_hard_link() {
@@ -2014,25 +2080,21 @@ pub fn extract_tar_gz_safely(
                     ))
                 })?;
             validate_tar_link_target(&rel, &link_name)?;
-            // Even when relative, refuse symlinks/hardlinks into another entry
-            // on platforms where unpacking links could create TOCTOU issues;
-            // only recreate relative symlinks on Unix after validation.
             if entry_type.is_hard_link() {
                 return Err(UpdateError::UnsafeArchive(format!(
                     "hard link entry rejected: {}",
                     rel.display()
                 )));
             }
+            let target_path = ensure_plain_extraction_path(dest_dir, &rel, false)?;
             #[cfg(unix)]
             {
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
                 std::os::unix::fs::symlink(&*link_name, &target_path)?;
                 continue;
             }
             #[cfg(not(unix))]
             {
+                let _ = target_path;
                 return Err(UpdateError::UnsafeArchive(format!(
                     "symlink entry unsupported on this platform: {}",
                     rel.display()
@@ -2056,10 +2118,24 @@ pub fn extract_tar_gz_safely(
             ));
         }
 
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        let target_path = ensure_plain_extraction_path(dest_dir, &rel, false)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut out = fs::File::create(&target_path)?;
+        let mut out = opts.open(&target_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                UpdateError::UnsafeArchive(format!(
+                    "refusing to overwrite existing entry at {}",
+                    target_path.display()
+                ))
+            } else {
+                UpdateError::Io(e.to_string())
+            }
+        })?;
         let remaining = max_unpacked_bytes.saturating_sub(total_written);
         let copied = std::io::copy(
             &mut (&mut entry).take(remaining.saturating_add(1)),

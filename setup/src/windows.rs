@@ -521,19 +521,44 @@ pub fn switch_uninstaller(registry_key: &str, uninstaller: &Path) -> Result<(), 
     result
 }
 
-/// Remove the Start menu shortcut and the Installed apps entry.
-pub fn unregister(app: &str, registry_key: &str) -> Result<(), String> {
-    let mut failed = Vec::new();
-    if let Ok(link) = shortcut_path(app)
-        && let Err(e) = maktab_kit::update::fs_ops::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        failed.push(format!("Start menu shortcut: {e}"));
+/// Removes a Start menu `.lnk` file ONLY when it is a plain shortcut file
+/// pointing to `target_exe` (never deleting another app's shortcut or a
+/// symlinked `.lnk`).
+pub(crate) fn remove_owned_shortcut(link: &Path, target_exe: &Path) -> Result<bool, String> {
+    if !maktab_kit::update::uninstall::shortcut_opens(link, target_exe) {
+        return Ok(false);
     }
-    if let Some(reg_path) = key_name(registry_key) {
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
-        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-            failed.push(format!("Installed apps entry: error {status}"));
+    match maktab_kit::update::fs_ops::remove_file(link) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Start menu shortcut: {e}")),
+    }
+}
+
+/// Remove the Start menu shortcut (only if it points to this installation) and
+/// the Installed apps entry (only if it belongs to this installation).
+pub fn unregister(app: &str, registry_key: &str, dir: &Path) -> Result<(), String> {
+    let mut failed = Vec::new();
+    let target_exe = dir.join(format!("{app}.exe"));
+    if let Ok(link) = shortcut_path(app)
+        && let Err(e) = remove_owned_shortcut(&link, &target_exe)
+    {
+        failed.push(e);
+    }
+    if let Some(parent) = uninstall_parent() {
+        let reg_path = format!(r"{parent}\{registry_key}");
+        let owned = maktab_kit::update::uninstall::registry_entry_owned(
+            &parent,
+            registry_key,
+            "Hamza Labs",
+            maktab_kit::update::install_paths::InstallLayout::Flat,
+            dir,
+        );
+        if owned {
+            let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
+            if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+                failed.push(format!("Installed apps entry: error {status}"));
+            }
         }
     }
     if failed.is_empty() {
@@ -626,6 +651,11 @@ mod shortcut {
         link: &Path,
         install_dir: &Path,
     ) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(link)
+            && (meta.file_type().is_symlink() || meta.is_dir())
+        {
+            return Err("Refusing to write shortcut through a symlink or directory.".into());
+        }
         unsafe {
             check(
                 CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),
@@ -899,5 +929,52 @@ mod tests {
             text.windows(wanted.len()).any(|w| w == wanted.as_slice())
                 || bytes.windows(10).any(|w| w == b"Bareed.exe")
         );
+    }
+
+    #[test]
+    fn unregister_only_deletes_owned_start_menu_shortcut_including_arabic_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let arabic_dir = tmp.path().join("مستخدم/Programs/Bareed/current");
+        let target = arabic_dir.join("Bareed.exe");
+        std::fs::create_dir_all(&arabic_dir).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+
+        // 1. Foreign shortcut text/target must NOT be deleted!
+        let foreign_link = tmp.path().join("Foreign.lnk");
+        std::fs::write(&foreign_link, b"other application").unwrap();
+        assert!(!remove_owned_shortcut(&foreign_link, &target).unwrap());
+        assert!(foreign_link.is_file());
+
+        // 2. Real COM shortcut pointing to another app must NOT be deleted!
+        let other_exe = tmp.path().join("OtherApp/Bareed.exe");
+        std::fs::create_dir_all(other_exe.parent().unwrap()).unwrap();
+        std::fs::write(&other_exe, b"y").unwrap();
+        let other_link = tmp.path().join("Other.lnk");
+        std::thread::spawn({
+            let (other_exe, other_link, work) = (
+                other_exe.clone(),
+                other_link.clone(),
+                tmp.path().to_path_buf(),
+            );
+            move || shortcut::create(&other_exe, &other_exe, "Other", &other_link, &work)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(!remove_owned_shortcut(&other_link, &target).unwrap());
+        assert!(other_link.is_file());
+
+        // 3. Real COM shortcut pointing to our Arabic-path exe IS deleted!
+        let owned_link = tmp.path().join("Bareed.lnk");
+        std::thread::spawn({
+            let (target, owned_link, work) =
+                (target.clone(), owned_link.clone(), tmp.path().to_path_buf());
+            move || shortcut::create(&target, &target, "Bareed · بريد", &owned_link, &work)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(remove_owned_shortcut(&owned_link, &target).unwrap());
+        assert!(!owned_link.exists());
     }
 }

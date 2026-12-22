@@ -469,20 +469,33 @@ fn partial_record_path(staging_dir: &Path, app_name: &str) -> PathBuf {
     staging_dir.join(format!("{app_name}-partial.json"))
 }
 
-/// Removes any partial download and its tracking record from `staging_dir`.
+pub use super::install_paths::is_staged_update_artifact;
+
+/// Removes any partial download and its tracking record from `staging_dir`
+/// (refusing symlinks/reparse points).
 pub fn forget_partial(staging_dir: &Path, app_name: &str, target: &str) {
-    let _ = fs::remove_file(partial_file_path(staging_dir, app_name, target));
-    let _ = fs::remove_file(partial_record_path(staging_dir, app_name));
+    let partial = partial_file_path(staging_dir, app_name, target);
+    if matches!(is_plain_object(&partial, false), Ok(true)) {
+        let _ = fs::remove_file(&partial);
+    }
+    let record = partial_record_path(staging_dir, app_name);
+    if matches!(is_plain_object(&record, false), Ok(true)) {
+        let _ = fs::remove_file(&record);
+    }
 }
 
 /// Deletes stale partial or temporary installer files for `running_version` or
-/// older versions from `staging_dir`.
+/// older versions from `staging_dir`, touching ONLY plain regular files whose
+/// names match [`is_staged_update_artifact`].
 pub fn cleanup_stale_downloads(
     staging_dir: &Path,
     app_name: &str,
     target: &str,
     running_version: &str,
 ) {
+    if !matches!(is_plain_object(staging_dir, true), Ok(true)) {
+        return;
+    }
     let record_path = partial_record_path(staging_dir, app_name);
     if matches!(is_plain_object(&record_path, false), Ok(true))
         && let Ok(file) = open_private_file(&record_path)
@@ -498,10 +511,8 @@ pub fn cleanup_stale_downloads(
             forget_partial(staging_dir, app_name, target);
         }
     }
-    // Remove leftover temporary staging files that aren't the active partial.
+    // Remove leftover staged artifacts for this app that aren't the active partial.
     let active_partial = partial_file_path(staging_dir, app_name, target);
-    let setup_prefix = format!("{app_name}Setup-");
-    let archive_prefix = format!("{app_name}-");
     if let Ok(entries) = fs::read_dir(staging_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -510,10 +521,9 @@ pub fn cleanup_stale_downloads(
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let is_stale_artifact = (name.starts_with(&setup_prefix) && name.ends_with(".exe"))
-                || (name.starts_with(&archive_prefix) && name.ends_with(".tar.gz"))
-                || name.starts_with(".tmp");
-            if is_stale_artifact && entry.file_type().is_ok_and(|t| t.is_file()) {
+            if is_staged_update_artifact(app_name, &name)
+                && matches!(is_plain_object(&path, false), Ok(true))
+            {
                 let _ = fs::remove_file(path);
             }
         }

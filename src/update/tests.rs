@@ -2814,3 +2814,274 @@ fn staged_update_with_verified_image_rejects_tampered_file() {
         Err(UpdateError::ChecksumMismatch)
     ));
 }
+
+#[test]
+fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("updates");
+    fs::create_dir_all(&staging).unwrap();
+
+    // Real stale artifacts for Nosos (must be removed)
+    fs::write(staging.join("NososSetup-0.1.6-windows-x64.exe"), b"old").unwrap();
+    fs::write(staging.join("Nosos-0.1.6-linux-x64.tar.gz"), b"old").unwrap();
+
+    // User files with overlapping prefixes (must be kept!)
+    fs::write(staging.join("NososSetup-notes.txt"), b"notes").unwrap();
+    fs::write(staging.join("NososSetup-backup.exe"), b"backup").unwrap();
+    fs::write(staging.join("Nosos-notes.tar.gz"), b"notes-tar").unwrap();
+    fs::write(staging.join(".tmp-user-draft"), b"draft").unwrap();
+
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("external.exe");
+        fs::write(&target, b"ext").unwrap();
+        std::os::unix::fs::symlink(&target, staging.join("NososSetup-0.1.5-windows-x64.exe"))
+            .unwrap();
+    }
+
+    cleanup_stale_downloads(&staging, "Nosos", "windows-x64", "0.2.0");
+
+    assert!(!staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
+    assert!(!staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
+    assert_eq!(
+        fs::read(staging.join("NososSetup-notes.txt")).unwrap(),
+        b"notes"
+    );
+    assert_eq!(
+        fs::read(staging.join("NososSetup-backup.exe")).unwrap(),
+        b"backup"
+    );
+    assert_eq!(
+        fs::read(staging.join("Nosos-notes.tar.gz")).unwrap(),
+        b"notes-tar"
+    );
+    assert_eq!(fs::read(staging.join(".tmp-user-draft")).unwrap(), b"draft");
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(staging.join("NososSetup-0.1.5-windows-x64.exe")).is_ok());
+}
+
+#[test]
+fn review_take_failure_keeps_invalid_or_oversized_user_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Programs/Bareed/current");
+    fs::create_dir_all(&dir).unwrap();
+    let paths = crate::update::install_paths::AppPaths::bareed();
+    let failure_file = paths.failure_path(&dir);
+
+    // Oversized file (> 512 bytes) -> treated as not ours, NOT deleted!
+    fs::write(&failure_file, vec![b'a'; 600]).unwrap();
+    assert_eq!(paths.take_failure(&dir), None);
+    assert!(failure_file.is_file(), "oversized file must not be deleted");
+
+    // Control characters / binary -> NOT deleted!
+    fs::write(&failure_file, b"binary\x00data").unwrap();
+    assert_eq!(paths.take_failure(&dir), None);
+    assert!(failure_file.is_file(), "binary file must not be deleted");
+
+    // Valid failure notice written by setup -> read and consumed!
+    paths.write_failure(&dir, "Checksum mismatch").unwrap();
+    assert_eq!(
+        paths.take_failure(&dir).as_deref(),
+        Some("Checksum mismatch")
+    );
+    assert!(!failure_file.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn launch_windows_setup_pins_image_against_write_and_replace_and_refuses_tampered() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe_path = temp.path().join("NososSetup-0.2.0-windows-x64.exe");
+    // Copy a tiny signed-free/benign Windows system binary (`where.exe` / `cmd.exe`? Better:
+    // use `cmd.exe` which accepts `/c exit 0` or test pin directly via `with_verified_image`
+    // plus `launch_windows_setup` on a modified file and a non-executable payload!).
+    let sys_cmd =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\cmd.exe");
+    let bytes = fs::read(&sys_cmd).unwrap();
+    fs::write(&exe_path, &bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.2.0".into(),
+        target: "windows-x64".into(),
+        path: exe_path.clone(),
+        asset: ReleaseAsset {
+            size: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    // 1. Prove that while `with_verified_image` runs (the exact pin `launch_windows_setup`
+    //    uses around Authenticode + spawn), the staged file CANNOT be opened for write,
+    //    deleted, or renamed!
+    staged
+        .with_verified_image(|pinned| {
+            assert!(
+                fs::OpenOptions::new().write(true).open(&exe_path).is_err(),
+                "staged file must not be writable while pinned"
+            );
+            assert!(
+                fs::remove_file(&exe_path).is_err(),
+                "staged file must not be deletable while pinned"
+            );
+            assert!(
+                fs::rename(&exe_path, temp.path().join("swapped.exe")).is_err(),
+                "staged file must not be replaceable while pinned"
+            );
+            assert!(pinned.is_file());
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Once `with_verified_image` returns (as `launch_windows_setup` does before waiting),
+    //    the pin is released so the staged file can be cleaned up cleanly!
+    let mut modified = bytes.clone();
+    modified[0] ^= 0xff;
+    fs::write(&exe_path, &modified).unwrap();
+
+    // 3. `launch_windows_setup` MUST refuse a file modified after staging with ChecksumMismatch
+    //    (and NEVER spawn it)!
+    let err = launch_windows_setup(
+        &staged,
+        WindowsHandoffOptions {
+            quiet: true,
+            lang: Lang::En,
+            wait_pid: None,
+            relaunch: false,
+            wait_for_exit: true,
+            authenticode: AuthenticodePolicy::Skip,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::ChecksumMismatch),
+        "launch_windows_setup must refuse file modified after staging, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_tar_gz_refuses_symlink_chain_and_symlink_overwrite_while_allowing_macos_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Exact symlink chain attack: `x -> .`, `x/y -> ..`, `y/escape.txt`
+    let chain_archive = temp.path().join("chain.tar.gz");
+    let chain_bytes = build_tar_gz(&[
+        ("x", tar::EntryType::Symlink, b"", Some(".")),
+        ("x/y", tar::EntryType::Symlink, b"", Some("..")),
+        ("y/escape.txt", tar::EntryType::Regular, b"pwned", None),
+    ]);
+    fs::write(&chain_archive, chain_bytes).unwrap();
+    let dest1 = temp.path().join("dest-chain");
+    let err1 = extract_tar_gz_safely(&chain_archive, &dest1, DEFAULT_MAX_UNPACKED_BYTES, None)
+        .unwrap_err();
+    assert!(
+        matches!(err1, UpdateError::UnsafeArchive(_)),
+        "symlink chain must be refused: {err1:?}"
+    );
+    assert!(
+        !temp.path().join("escape.txt").exists(),
+        "symlink chain must NEVER write outside dest"
+    );
+
+    // 2. File entry whose own path is an earlier symlink: `link -> target.txt`, then regular `link`
+    let overwrite_archive = temp.path().join("overwrite.tar.gz");
+    let overwrite_bytes = build_tar_gz(&[
+        ("target.txt", tar::EntryType::Regular, b"original", None),
+        ("link", tar::EntryType::Symlink, b"", Some("target.txt")),
+        ("link", tar::EntryType::Regular, b"overwritten", None),
+    ]);
+    fs::write(&overwrite_archive, overwrite_bytes).unwrap();
+    let dest2 = temp.path().join("dest-overwrite");
+    let err2 = extract_tar_gz_safely(&overwrite_archive, &dest2, DEFAULT_MAX_UNPACKED_BYTES, None)
+        .unwrap_err();
+    assert!(
+        matches!(err2, UpdateError::UnsafeArchive(_)),
+        "file entry overwriting earlier symlink must be refused: {err2:?}"
+    );
+    assert_eq!(
+        fs::read(dest2.join("target.txt")).unwrap(),
+        b"original",
+        "target of earlier symlink must remain untouched"
+    );
+
+    // 3. Genuine macOS `.app` bundle with internal relative framework symlinks -> unpacks cleanly!
+    let bundle_archive = temp.path().join("macos-bundle.tar.gz");
+    let bundle_bytes = build_tar_gz(&[
+        (
+            "Bareed.app/Contents/Info.plist",
+            tar::EntryType::Regular,
+            b"<plist/>",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/MacOS/Bareed",
+            tar::EntryType::Regular,
+            b"mach-o",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Versions/A/Foo",
+            tar::EntryType::Regular,
+            b"dylib",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Versions/Current",
+            tar::EntryType::Symlink,
+            b"",
+            Some("A"),
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Foo",
+            tar::EntryType::Symlink,
+            b"",
+            Some("Versions/Current/Foo"),
+        ),
+    ]);
+    fs::write(&bundle_archive, bundle_bytes).unwrap();
+    let dest3 = temp.path().join("dest-bundle");
+    extract_tar_gz_safely(&bundle_archive, &dest3, DEFAULT_MAX_UNPACKED_BYTES, None).unwrap();
+    assert_eq!(
+        fs::read_link(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Versions/Current"))
+            .unwrap(),
+        PathBuf::from("A")
+    );
+    assert_eq!(
+        fs::read_link(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Foo")).unwrap(),
+        PathBuf::from("Versions/Current/Foo")
+    );
+    assert_eq!(
+        fs::read(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Foo")).unwrap(),
+        b"dylib"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn extract_tar_gz_refuses_ancestor_junction_on_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    let dest = temp.path().join("dest");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(dest.join("x"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let archive = temp.path().join("via-junction.tar.gz");
+    let bytes = build_tar_gz(&[("x/escape.txt", tar::EntryType::Regular, b"pwned", None)]);
+    fs::write(&archive, bytes).unwrap();
+    let err = extract_tar_gz_safely(&archive, &dest, DEFAULT_MAX_UNPACKED_BYTES, None).unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(_)),
+        "extract_tar_gz_safely must refuse traversing a junction ancestor: {err:?}"
+    );
+    assert!(!outside.join("escape.txt").exists());
+}

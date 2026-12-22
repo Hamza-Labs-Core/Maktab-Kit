@@ -315,7 +315,9 @@ fn register_installed(dir: &Path) -> Option<String> {
 /// Q3: Production [`install::RegistrationStore`] bridging Windows registry /
 /// Start-menu registration cleanly into flat install, update, and recovery
 /// uninstall.
-struct LiveRegistration;
+struct LiveRegistration {
+    dir: PathBuf,
+}
 
 impl install::RegistrationStore for LiveRegistration {
     fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String> {
@@ -363,10 +365,11 @@ impl install::RegistrationStore for LiveRegistration {
         let _ = maktab_kit::update::fs_ops::record_hook("unregister_app", Path::new(REGISTRY_KEY));
         #[cfg(windows)]
         {
-            platform::unregister(APP, REGISTRY_KEY)
+            platform::unregister(APP, REGISTRY_KEY, &self.dir)
         }
         #[cfg(not(windows))]
         {
+            let _ = &self.dir;
             Ok(())
         }
     }
@@ -384,7 +387,7 @@ fn install_flat(
 ) -> Result<Option<String>, Error> {
     let lock = layout.acquire_setup_lock()?;
     notify("Preparing application files...", true);
-    let reg = LiveRegistration;
+    let reg = LiveRegistration { dir: layout.dir() };
     install::install_with_registration(
         layout,
         &lock,
@@ -410,7 +413,7 @@ fn remove_flat_locked(
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
     notify(&format!("Removing {APP}..."), true);
-    let reg = LiveRegistration;
+    let reg = LiveRegistration { dir: layout.dir() };
     let (kept_notice, deferred) = install::remove_with_recovery_uninstaller(
         layout,
         lock,
@@ -1439,7 +1442,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     let code = if args.quiet {
         let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
-            let reg = LiveRegistration;
+            let reg = LiveRegistration { dir: layout.dir() };
             let (notice, deferred) = install::remove_with_recovery_uninstaller(
                 layout,
                 &lock,

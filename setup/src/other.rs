@@ -211,7 +211,17 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 }
 
 pub fn delete_self_later(exe: &Path) {
-    let _ = std::fs::remove_file(exe);
+    if !maktab_kit::update::install_paths::plain(exe, false) {
+        return;
+    }
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), std::env::temp_dir().canonicalize())
+        && parent == temp
+    {
+        let _ = std::fs::remove_file(exe);
+    }
 }
 
 #[cfg(test)]

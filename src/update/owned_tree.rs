@@ -68,6 +68,11 @@ pub struct OwnedTreePolicy {
     /// If `true`, a directory without a valid `.maktab-manifest` is treated as
     /// unowned and every entry inside it is kept untouched.
     pub require_manifest: bool,
+    /// When `require_manifest` is `true` and no manifest is present, controls
+    /// whether a completely empty directory tree (zero files/links) may be
+    /// pruned. Default `true` (for empty stage dirs); set `false` for extra
+    /// sibling dirs like `providers` so an empty user-created folder stays.
+    pub prune_empty_without_manifest: bool,
     /// Whether to remove the root directory itself via `fs::remove_dir` when
     /// it is completely empty after removing owned files.
     pub remove_root_if_empty: bool,
@@ -169,6 +174,7 @@ impl Default for OwnedTreePolicy {
             legacy_known_paths: Vec::new(),
             legacy_known_hashes: Vec::new(),
             require_manifest: false,
+            prune_empty_without_manifest: true,
             remove_root_if_empty: true,
             max_depth: DEFAULT_MAX_DEPTH,
             max_entries: DEFAULT_MAX_ENTRIES,
@@ -1256,8 +1262,11 @@ pub fn remove_owned_tree(
     if policy.require_manifest && manifest.is_none() {
         // An empty directory tree (only empty plain subdirectories, zero files
         // or links — e.g. a crashed stage dir before files were written) can
-        // be pruned cleanly; anything with files/links is kept untouched!
-        if prune_if_only_empty_dirs(&norm, policy.remove_root_if_empty, 0, policy.max_depth)? {
+        // be pruned cleanly when `prune_empty_without_manifest` is enabled;
+        // anything else is kept untouched!
+        if policy.prune_empty_without_manifest
+            && prune_if_only_empty_dirs(&norm, policy.remove_root_if_empty, 0, policy.max_depth)?
+        {
             return Ok(OwnedTreeOutcome::default());
         }
         return Ok(OwnedTreeOutcome {
@@ -1869,6 +1878,7 @@ mod tests {
         let policy = OwnedTreePolicy {
             legacy_known_files: vec!["Demo.exe".into(), "README.md".into()],
             require_manifest: false,
+            prune_empty_without_manifest: true,
             remove_root_if_empty: true,
             ..OwnedTreePolicy::default()
         };
@@ -2536,7 +2546,7 @@ mod tests {
                 ["deferred_delete"].into(),
             ),
             (
-                ("setup/src/windows.rs", "unregister"),
+                ("setup/src/windows.rs", "remove_owned_shortcut"),
                 ["remove_file"].into(),
             ),
         ]);

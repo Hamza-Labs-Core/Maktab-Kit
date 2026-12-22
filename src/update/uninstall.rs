@@ -245,6 +245,10 @@ pub const BAREED_RELEASED_DOC_HASHES: &[(&str, &str)] = &[
     ),
     (
         "third-party-notices.txt",
+        "37de9a099f0467a1824a494444d4db0ba05aaceb67abed056227caff4753a499",
+    ),
+    (
+        "third-party-notices.txt",
         "4118e83e94fb359a5f29d9e19596c5863c1477f2ecbac9e954ee502f767f248b",
     ),
     (
@@ -302,6 +306,10 @@ pub const BAREED_RELEASED_DOC_HASHES: &[(&str, &str)] = &[
     (
         "third-party-notices.txt",
         "ba18c76f76f5a93d2c347d8fa779647de81ef486a7a6677ea67ae088f9c055fc",
+    ),
+    (
+        "third-party-notices.txt",
+        "eebe200615267d74aae58e6f4f82687417383127ff5fd218b2b655a460eb73d3",
     ),
     (
         "third-party-notices.txt",
@@ -510,7 +518,7 @@ fn known_folder(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 /// Lists the app in Windows Settings > Apps under `scope.registry`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub fn register(cfg: &AppUninstallConfig, dir: &Path, scope: &Scope) -> io::Result<()> {
     if let Some(parent) = &scope.registry {
         registry::write(parent, &cfg.registry_key, &cfg.entry(dir, size_kib(dir)))?;
@@ -518,20 +526,133 @@ pub fn register(cfg: &AppUninstallConfig, dir: &Path, scope: &Scope) -> io::Resu
     Ok(())
 }
 
-/// Program entries in the install parent `base` that setup created (excluding
-/// permanent lock files `.{stem}-install.lock` / `.<App>-setup.lock`), also
-/// returning any directory-listing errors so callers report them instead of
-/// silently ignoring them.
-pub fn program_files_checked(
+/// Returns `true` iff `HKCU\<parent>\<key>` exists AND appears to belong to
+/// this installation (matching `expected_publisher` OR matching the exact
+/// `InstallLocation` / `UninstallString` for `(layout, dir)`). Never matches
+/// a shared parent like `Programs` for flat apps, and refuses unrelated
+/// foreign entries.
+#[cfg(any(windows, test))]
+pub fn registry_entry_owned(
+    parent: &str,
+    key: &str,
+    expected_publisher: &str,
+    layout: InstallLayout,
+    dir: &Path,
+) -> bool {
+    let publisher = registry::read(parent, key, "Publisher");
+    let location = registry::read(parent, key, "InstallLocation");
+    let uninstall_str = registry::read(parent, key, "UninstallString");
+    if publisher.is_none() && location.is_none() && uninstall_str.is_none() {
+        return false;
+    }
+    if let Some(Value::Text(pub_text)) = &publisher
+        && pub_text.eq_ignore_ascii_case(expected_publisher)
+    {
+        return true;
+    }
+    let install_loc = match layout {
+        InstallLayout::Versioned => dir.parent().unwrap_or(dir),
+        InstallLayout::Flat => dir,
+    };
+    let loc_norm = shown(install_loc).trim_end_matches('\\').to_lowercase();
+    let loc_prefix = format!("{loc_norm}\\");
+    if let Some(Value::Text(loc)) = &location {
+        let low = loc.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        if !loc_norm.is_empty() && low == loc_norm {
+            return true;
+        }
+    }
+    if let Some(Value::Text(cmd)) = &uninstall_str {
+        let low = cmd.replace('/', "\\").to_lowercase();
+        if !loc_norm.is_empty() && low.contains(&loc_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expected filesystem kind of a managed sibling entry in `base`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramEntryKind {
+    StateFile,
+    ManagedDir,
+    StageDir,
+    ExtraDir,
+}
+
+fn classify_program_entry(
     cfg: &AppUninstallConfig,
     base: &Path,
-) -> (Vec<PathBuf>, Vec<(PathBuf, io::Error)>) {
+    name: &str,
+) -> Option<ProgramEntryKind> {
     let stem = &cfg.paths.stem;
     let state_files = [
         format!(".{stem}-quit"),
         format!(".{stem}-update-failed"),
         format!(".{stem}-recover"),
     ];
+    if state_files.iter().any(|f| f == name) {
+        return Some(ProgramEntryKind::StateFile);
+    }
+    match cfg.paths.layout {
+        InstallLayout::Versioned => {
+            let versioned_dirs = [
+                "current".to_owned(),
+                format!(".{stem}-previous"),
+                format!(".{stem}-unfinished-uninstall"),
+            ];
+            let stage_prefix = format!(".{stem}-stage-");
+            if name.strip_prefix(&stage_prefix).is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            }) {
+                Some(ProgramEntryKind::StageDir)
+            } else if versioned_dirs.iter().any(|f| f == name) {
+                Some(ProgramEntryKind::ManagedDir)
+            } else if cfg.extra_program_entries.iter().any(|e| e == name) {
+                Some(ProgramEntryKind::ExtraDir)
+            } else {
+                None
+            }
+        }
+        InstallLayout::Flat => {
+            let old_prefix = cfg.paths.scratch_prefix("old");
+            let new_prefix = cfg.paths.scratch_prefix("new");
+            let stage_prefix = cfg.paths.scratch_prefix("stage");
+            let removing_name = cfg
+                .paths
+                .removing_dir(&base.join(&cfg.paths.app_name))
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let is_flat_scratch = |prefix: &str| {
+                name.strip_prefix(prefix).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            };
+            if is_flat_scratch(&stage_prefix) {
+                Some(ProgramEntryKind::StageDir)
+            } else if name.eq_ignore_ascii_case(&cfg.paths.app_name)
+                || name == removing_name
+                || is_flat_scratch(&old_prefix)
+                || is_flat_scratch(&new_prefix)
+            {
+                Some(ProgramEntryKind::ManagedDir)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Program entries in the install parent `base` that setup created (excluding
+/// permanent lock files `.{stem}-install.lock` / `.<App>-setup.lock`), matched
+/// by BOTH exact name AND expected kind (plain file for state files; real plain
+/// directory for managed/stage/extra directories — never selecting a plain file
+/// named `providers` or a symlink/junction), also returning any listing errors.
+pub fn program_files_checked(
+    cfg: &AppUninstallConfig,
+    base: &Path,
+) -> (Vec<PathBuf>, Vec<(PathBuf, io::Error)>) {
     let entries = match fs::read_dir(base) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
@@ -549,49 +670,18 @@ pub fn program_files_checked(
         };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let selected = if state_files.iter().any(|f| f == name.as_ref()) {
-            true
-        } else {
-            match cfg.paths.layout {
-                InstallLayout::Versioned => {
-                    let versioned_dirs = [
-                        "current".to_owned(),
-                        format!(".{stem}-previous"),
-                        format!(".{stem}-unfinished-uninstall"),
-                    ];
-                    let stage_prefix = format!(".{stem}-stage-");
-                    let is_stage = name.strip_prefix(&stage_prefix).is_some_and(|suffix| {
-                        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-                    });
-                    versioned_dirs.iter().any(|f| f == name.as_ref())
-                        || cfg.extra_program_entries.iter().any(|e| e == name.as_ref())
-                        || is_stage
-                }
-                InstallLayout::Flat => {
-                    let old_prefix = cfg.paths.scratch_prefix("old");
-                    let new_prefix = cfg.paths.scratch_prefix("new");
-                    let stage_prefix = cfg.paths.scratch_prefix("stage");
-                    let removing_name = cfg
-                        .paths
-                        .removing_dir(&base.join(&cfg.paths.app_name))
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let is_flat_scratch = |prefix: &str| {
-                        name.strip_prefix(prefix).is_some_and(|suffix| {
-                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-                        })
-                    };
-                    name.eq_ignore_ascii_case(&cfg.paths.app_name)
-                        || name.as_ref() == removing_name
-                        || is_flat_scratch(&old_prefix)
-                        || is_flat_scratch(&new_prefix)
-                        || is_flat_scratch(&stage_prefix)
-                }
-            }
+        let Some(kind) = classify_program_entry(cfg, base, &name) else {
+            continue;
         };
-        if selected {
-            found.push(entry.path());
+        let path = entry.path();
+        let kind_matches = match kind {
+            ProgramEntryKind::StateFile => plain(&path, false),
+            ProgramEntryKind::ManagedDir
+            | ProgramEntryKind::StageDir
+            | ProgramEntryKind::ExtraDir => plain(&path, true),
+        };
+        if kind_matches {
+            found.push(path);
         }
     }
     found.sort();
@@ -604,19 +694,25 @@ pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
     program_files_checked(cfg, base).0
 }
 
-/// Staged `<App>Setup-*` installer files inside `updates` (preserving the
-/// release watermark).
+/// Staged updater files inside `updates` for `app_name` matching ONLY exact
+/// updater-written filenames ([`super::install_paths::is_staged_update_artifact`]) that
+/// are plain regular files (preserving `release-watermark`, user files like
+/// `BareedSetup-notes.txt`, directories, and symlinks).
 pub fn staged_updates(app_name: &str, updates: &Path) -> Vec<PathBuf> {
     if !plain(updates, true) {
         return Vec::new();
     }
-    let prefix = format!("{app_name}Setup-");
     let Ok(entries) = fs::read_dir(updates) else {
         return Vec::new();
     };
     let mut found: Vec<_> = entries
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let path = entry.path();
+            super::install_paths::is_staged_update_artifact(app_name, &name.to_string_lossy())
+                && plain(&path, false)
+        })
         .map(|entry| entry.path())
         .collect();
     found.sort();
@@ -674,18 +770,16 @@ impl Plan {
         })
     }
 
-    /// Shortcuts pointing to this installation.
+    /// Shortcuts (Start menu and Desktop) verified to point to this installation's
+    /// executable via [`shortcut_opens`] (never touching another app's `.lnk` or
+    /// any symlinked `.lnk`).
     pub fn shortcuts(&self) -> Vec<PathBuf> {
         let link_name = format!("{}.lnk", self.config.paths.app_name);
-        let mut links: Vec<_> = self
-            .start_menu
-            .iter()
-            .map(|f| f.join(&link_name))
-            .filter(|l| l.is_file())
-            .collect();
-        if let Some(desktop) = &self.scope.desktop {
-            let link = desktop.join(&link_name);
-            if shortcut_opens(&link, &self.config.paths.executable(&self.dir)) {
+        let exe = self.config.paths.executable(&self.dir);
+        let mut links = Vec::new();
+        for folder in self.start_menu.iter().chain(self.scope.desktop.iter()) {
+            let link = folder.join(&link_name);
+            if shortcut_opens(&link, &exe) {
                 links.push(link);
             }
         }
@@ -748,22 +842,53 @@ impl Plan {
     }
 }
 
-fn shortcut_opens(link: &Path, target: &Path) -> bool {
-    let Ok(bytes) = fs::read(link) else {
+/// Returns `true` iff `link` is a plain regular Windows `.lnk` file (starting
+/// with the 4-byte `ShellLinkHeader` size `0x4C, 0, 0, 0`, never a symlink)
+/// whose narrow or UTF-16LE (even or odd aligned) payload references `target`
+/// (supporting English and Arabic/Unicode paths).
+pub fn shortcut_opens(link: &Path, target: &Path) -> bool {
+    use io::Read;
+    if !plain(link, false) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(link) else {
         return false;
     };
-    let wanted = windows_path(target).to_lowercase();
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    // Real Windows `.lnk` files always start with `ShellLinkHeader.HeaderSize = 0x0000004C`.
+    if bytes.len() < 4 || bytes[..4] != [0x4c, 0x00, 0x00, 0x00] {
+        return false;
+    }
+    let mut candidates = vec![windows_path(target).to_lowercase()];
+    if let Ok(canon) = fs::canonicalize(target) {
+        let canon_str = shown(&canon).to_lowercase();
+        if !candidates.contains(&canon_str) {
+            candidates.push(canon_str);
+        }
+    }
     let narrow = String::from_utf8_lossy(&bytes).to_lowercase();
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    narrow.contains(&wanted)
-        || String::from_utf16_lossy(&units)
-            .to_lowercase()
-            .contains(&wanted)
+    let decode_utf16 = |slice: &[u8]| {
+        let units: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&units).to_lowercase()
+    };
+    let wide_even = decode_utf16(&bytes);
+    let wide_odd = if bytes.len() > 1 {
+        decode_utf16(&bytes[1..])
+    } else {
+        String::new()
+    };
+    candidates.iter().any(|wanted| {
+        !wanted.is_empty()
+            && (narrow.contains(wanted) || wide_even.contains(wanted) || wide_odd.contains(wanted))
+    })
 }
 
 const PATIENCE: u32 = if cfg!(test) { 12 } else { SETTLE_RETRIES };
@@ -947,21 +1072,6 @@ fn uninstall_tree_policy(
     policy
 }
 
-fn is_stage_dir_name(cfg: &AppUninstallConfig, name: &str) -> bool {
-    match cfg.paths.layout {
-        InstallLayout::Versioned => {
-            let prefix = format!(".{}-stage-", cfg.paths.stem);
-            name.strip_prefix(&prefix)
-                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        }
-        InstallLayout::Flat => {
-            let stage_prefix = cfg.paths.scratch_prefix("stage");
-            name.strip_prefix(&stage_prefix)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        }
-    }
-}
-
 /// X3: Validates the installation root before parking or deleting anything.
 /// Refuses immediately when `dir` (`current`) itself is a symlink or directory
 /// junction (while allowing a redirected parent folder where `dir` itself is a
@@ -1090,8 +1200,15 @@ fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
         restore();
         return Err(failed(dir, &e));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     if let Some(parent) = &plan.scope.registry
+        && registry_entry_owned(
+            parent,
+            &plan.config.registry_key,
+            &plan.config.publisher,
+            plan.config.paths.layout,
+            dir,
+        )
         && let Err(e) = registry::delete(parent, &plan.config.registry_key)
     {
         restore();
@@ -1244,24 +1361,26 @@ fn run_with_gate_inner(
         left.push(plan.item(&bad_path, &err));
     }
     for path in entries.into_iter().filter(|p| p != dir) {
-        let meta = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                left.push(plan.item(&path, &e));
-                continue;
-            }
-            Ok(m) => m,
-        };
-        if meta.file_type().is_symlink() || folder_link(&meta) {
-            kept_unknown.push(path);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(kind) = classify_program_entry(&plan.config, base, &name) else {
             continue;
-        }
-        if meta.is_dir() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if is_stage_dir_name(&plan.config, &name) {
+        };
+        match kind {
+            ProgramEntryKind::StateFile => {
+                if !plain(&path, false) {
+                    continue;
+                }
+                if let Err(e) = remove_single_entry(&path) {
+                    left.push(plan.item(&path, &e));
+                }
+            }
+            ProgramEntryKind::StageDir => {
+                if !plain(&path, true) {
+                    continue;
+                }
                 // Q1: Use THE single shared stage cleanup checking the payload
                 // root (`app/`), never legacy-deleting nested files or manifests!
                 let policy = uninstall_tree_policy(&plan.config, false, false);
@@ -1274,16 +1393,12 @@ fn run_with_gate_inner(
                         ..
                     }) => left.push(plan.item(&bad, &e)),
                 }
-            } else {
-                // W3/G1: Extra managed directories (such as `providers`) require a
-                // manifest so unknown user files are never deleted; backup/
-                // unfinished-uninstall dirs use `uninstall_tree_policy` via G1.
-                let require_manifest = plan
-                    .config
-                    .extra_program_entries
-                    .iter()
-                    .any(|e| e.eq_ignore_ascii_case(&name));
-                let policy = uninstall_tree_policy(&plan.config, false, require_manifest);
+            }
+            ProgramEntryKind::ManagedDir => {
+                if !plain(&path, true) {
+                    continue;
+                }
+                let policy = uninstall_tree_policy(&plan.config, false, false);
                 match remove_owned_tree(&path, &policy) {
                     Ok(out) => kept_unknown.extend(out.kept),
                     Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
@@ -1294,8 +1409,26 @@ fn run_with_gate_inner(
                     }) => left.push(plan.item(&bad, &e)),
                 }
             }
-        } else if let Err(e) = remove_single_entry(&path) {
-            left.push(plan.item(&path, &e));
+            ProgramEntryKind::ExtraDir => {
+                // Only touch extra directories (such as `providers`) when they
+                // are a real plain directory with a valid `.maktab-manifest`;
+                // leave plain files, links, and unmanifested empty or user dirs
+                // completely intact!
+                if !plain(&path, true) {
+                    continue;
+                }
+                let mut policy = uninstall_tree_policy(&plan.config, false, true);
+                policy.prune_empty_without_manifest = false;
+                match remove_owned_tree(&path, &policy) {
+                    Ok(out) => kept_unknown.extend(out.kept),
+                    Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
+                    Err(OwnedTreeError::Io {
+                        path: bad,
+                        source: e,
+                        ..
+                    }) => left.push(plan.item(&bad, &e)),
+                }
+            }
         }
     }
     let mut kept_in_dir = false;
@@ -1580,21 +1713,96 @@ pub fn delete_container(name: &str) -> Result<(), u32> {
     Err(hr as u32)
 }
 
-/// HKCU registry helpers via Win32 APIs.
-#[cfg(windows)]
+/// HKCU registry helpers via Win32 APIs in production, backed by an injectable
+/// thread-local in-memory store in tests so NO test ever touches the real HKCU
+/// registry on any machine.
+#[cfg(any(windows, test))]
 pub mod registry {
     use super::Value;
-    use std::{io, ptr};
+    #[cfg(all(windows, not(test)))]
+    use std::ptr;
+    use std::{
+        cell::RefCell,
+        collections::BTreeMap,
+        io,
+        sync::{Arc, Mutex},
+    };
+    #[cfg(all(windows, not(test)))]
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
         REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
 
+    /// Thread-local in-memory HKCU registry store used by tests.
+    #[derive(Clone, Default)]
+    pub struct MemoryRegistry {
+        keys: Arc<Mutex<BTreeMap<String, BTreeMap<String, Value>>>>,
+    }
+
+    impl MemoryRegistry {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        fn full_key(parent: &str, key: &str) -> String {
+            format!("{}\\{}", parent.trim_end_matches('\\'), key).to_ascii_lowercase()
+        }
+
+        fn write(&self, parent: &str, key: &str, values: &[(&str, Value)]) {
+            let mut map = self.keys.lock().unwrap();
+            let entry = map.entry(Self::full_key(parent, key)).or_default();
+            for (name, val) in values {
+                entry.insert(name.to_ascii_lowercase(), val.clone());
+            }
+        }
+
+        fn read(&self, parent: &str, key: &str, name: &str) -> Option<Value> {
+            let map = self.keys.lock().unwrap();
+            map.get(&Self::full_key(parent, key))?
+                .get(&name.to_ascii_lowercase())
+                .cloned()
+        }
+
+        fn delete(&self, parent: &str, key: &str) {
+            let mut map = self.keys.lock().unwrap();
+            let prefix = Self::full_key(parent, key);
+            let child_prefix = format!("{prefix}\\");
+            map.retain(|k, _| k != &prefix && !k.starts_with(&child_prefix));
+        }
+    }
+
+    thread_local! {
+        static MEMORY_REGISTRY: RefCell<Option<MemoryRegistry>> = const { RefCell::new(None) };
+    }
+
+    /// RAII guard installing an isolated in-memory registry on the current
+    /// thread so tests never touch the real Windows HKCU registry.
+    pub struct MemoryRegistryGuard {
+        prev: Option<MemoryRegistry>,
+    }
+
+    impl Drop for MemoryRegistryGuard {
+        fn drop(&mut self) {
+            MEMORY_REGISTRY.with(|slot| {
+                *slot.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    /// Installs a fresh in-memory registry on the current thread until the
+    /// returned guard is dropped.
+    pub fn use_memory_registry() -> MemoryRegistryGuard {
+        let prev = MEMORY_REGISTRY.with(|slot| slot.borrow_mut().replace(MemoryRegistry::new()));
+        MemoryRegistryGuard { prev }
+    }
+
+    #[cfg(all(windows, not(test)))]
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
 
+    #[cfg(all(windows, not(test)))]
     fn check(code: u32) -> io::Result<()> {
         if code == 0 {
             Ok(())
@@ -1604,116 +1812,157 @@ pub mod registry {
     }
 
     pub fn write(parent: &str, key: &str, values: &[(&str, Value)]) -> io::Result<()> {
-        let path = wide(&format!(r"{parent}\{key}"));
-        let mut handle: HKEY = ptr::null_mut();
-        unsafe {
-            check(RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                path.as_ptr(),
-                0,
-                ptr::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                ptr::null(),
-                &mut handle,
-                ptr::null_mut(),
-            ))?;
-            let result = values.iter().try_for_each(|(name, value)| {
-                let name = wide(name);
-                check(match value {
-                    Value::Text(text) => {
-                        let data = wide(text);
-                        RegSetValueExW(
+        let mem = MEMORY_REGISTRY.with(|slot| slot.borrow().clone());
+        if let Some(reg) = mem {
+            reg.write(parent, key, values);
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            panic!(
+                "tests must never write to real HKCU (attempted {parent}\\{key}); install registry::use_memory_registry()"
+            );
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            let path = wide(&format!(r"{parent}\{key}"));
+            let mut handle: HKEY = ptr::null_mut();
+            unsafe {
+                check(RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    ptr::null(),
+                    &mut handle,
+                    ptr::null_mut(),
+                ))?;
+                let result = values.iter().try_for_each(|(name, value)| {
+                    let name = wide(name);
+                    check(match value {
+                        Value::Text(text) => {
+                            let data = wide(text);
+                            RegSetValueExW(
+                                handle,
+                                name.as_ptr(),
+                                0,
+                                REG_SZ,
+                                data.as_ptr().cast(),
+                                (data.len() * 2) as u32,
+                            )
+                        }
+                        Value::Number(n) => RegSetValueExW(
                             handle,
                             name.as_ptr(),
                             0,
-                            REG_SZ,
-                            data.as_ptr().cast(),
-                            (data.len() * 2) as u32,
-                        )
-                    }
-                    Value::Number(n) => RegSetValueExW(
-                        handle,
-                        name.as_ptr(),
-                        0,
-                        REG_DWORD,
-                        (&raw const *n).cast(),
-                        4,
-                    ),
-                })
-            });
-            RegCloseKey(handle);
-            result
+                            REG_DWORD,
+                            (&raw const *n).cast(),
+                            4,
+                        ),
+                    })
+                });
+                RegCloseKey(handle);
+                result
+            }
         }
     }
 
     pub fn read(parent: &str, key: &str, name: &str) -> Option<Value> {
-        let path = wide(&format!(r"{parent}\{key}"));
-        let name = wide(name);
-        let mut handle: HKEY = ptr::null_mut();
-        unsafe {
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                path.as_ptr(),
-                0,
-                KEY_QUERY_VALUE,
-                &mut handle,
-            ) != 0
-            {
-                return None;
-            }
-            let (mut kind, mut size) = (0u32, 0u32);
-            let mut value = None;
-            if RegQueryValueExW(
-                handle,
-                name.as_ptr(),
-                ptr::null(),
-                &mut kind,
-                ptr::null_mut(),
-                &mut size,
-            ) == 0
-            {
-                let mut data = vec![0u8; size as usize];
+        let mem = MEMORY_REGISTRY.with(|slot| slot.borrow().clone());
+        if let Some(reg) = mem {
+            return reg.read(parent, key, name);
+        }
+        #[cfg(test)]
+        {
+            panic!(
+                "tests must never read from real HKCU (attempted {parent}\\{key}\\{name}); install registry::use_memory_registry()"
+            );
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            let path = wide(&format!(r"{parent}\{key}"));
+            let name = wide(name);
+            let mut handle: HKEY = ptr::null_mut();
+            unsafe {
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut handle,
+                ) != 0
+                {
+                    return None;
+                }
+                let (mut kind, mut size) = (0u32, 0u32);
+                let mut value = None;
                 if RegQueryValueExW(
                     handle,
                     name.as_ptr(),
                     ptr::null(),
                     &mut kind,
-                    data.as_mut_ptr(),
+                    ptr::null_mut(),
                     &mut size,
                 ) == 0
                 {
-                    value = match kind {
-                        REG_DWORD if size == 4 => Some(Value::Number(u32::from_le_bytes(
-                            data[..4].try_into().unwrap(),
-                        ))),
-                        REG_SZ => {
-                            let units: Vec<u16> = data[..size as usize]
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|&c| u16::from_le_bytes(c))
-                                .collect();
-                            Some(Value::Text(
-                                String::from_utf16_lossy(&units)
-                                    .trim_end_matches('\0')
-                                    .to_owned(),
-                            ))
-                        }
-                        _ => None,
-                    };
+                    let mut data = vec![0u8; size as usize];
+                    if RegQueryValueExW(
+                        handle,
+                        name.as_ptr(),
+                        ptr::null(),
+                        &mut kind,
+                        data.as_mut_ptr(),
+                        &mut size,
+                    ) == 0
+                    {
+                        value = match kind {
+                            REG_DWORD if size == 4 => Some(Value::Number(u32::from_le_bytes(
+                                data[..4].try_into().unwrap(),
+                            ))),
+                            REG_SZ => {
+                                let units: Vec<u16> = data[..size as usize]
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|&c| u16::from_le_bytes(c))
+                                    .collect();
+                                Some(Value::Text(
+                                    String::from_utf16_lossy(&units)
+                                        .trim_end_matches('\0')
+                                        .to_owned(),
+                                ))
+                            }
+                            _ => None,
+                        };
+                    }
                 }
+                RegCloseKey(handle);
+                value
             }
-            RegCloseKey(handle);
-            value
         }
     }
 
     pub fn delete(parent: &str, key: &str) -> io::Result<()> {
-        let path = wide(&format!(r"{parent}\{key}"));
-        match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) } {
-            0 | 2 => Ok(()),
-            code => check(code),
+        let mem = MEMORY_REGISTRY.with(|slot| slot.borrow().clone());
+        if let Some(reg) = mem {
+            reg.delete(parent, key);
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            panic!(
+                "tests must never delete from real HKCU (attempted {parent}\\{key}); install registry::use_memory_registry()"
+            );
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            let path = wide(&format!(r"{parent}\{key}"));
+            match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) } {
+                0 | 2 => Ok(()),
+                code => check(code),
+            }
         }
     }
 }
@@ -1830,6 +2079,50 @@ mod tests {
     }
 
     #[test]
+    fn review_keep_unowned_files() {
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        let profile = temp.path().join("Profile/Desktop");
+        fixture(&cfg, &dir);
+        fs::create_dir_all(profile.join("updates")).unwrap();
+        fs::write(profile.join("vault"), b"secret").unwrap();
+        fs::write(profile.join("updates/BareedSetup-partial.exe"), b"old").unwrap();
+        fs::write(profile.join("updates/release-watermark"), b"wm").unwrap();
+        let menu = temp.path().join("menu");
+        fs::create_dir(&menu).unwrap();
+        fs::write(menu.join("Bareed.lnk"), b"other application").unwrap();
+        fs::write(base.join("providers"), b"user list").unwrap();
+        fs::write(profile.join("updates/BareedSetup-notes.txt"), b"user notes").unwrap();
+        let plan = Plan {
+            config: cfg,
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: Some(menu.clone()),
+            profile: profile.clone(),
+            packages: None,
+            worker: temp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.problems.is_empty());
+        assert!(!dir.exists());
+        assert_eq!(
+            (
+                base.join("providers").exists(),
+                profile.join("updates/BareedSetup-notes.txt").exists(),
+                menu.join("Bareed.lnk").exists()
+            ),
+            (true, true, true)
+        );
+        assert!(profile.join("vault").is_file());
+        assert!(!profile.join("updates/BareedSetup-partial.exe").exists());
+        assert!(profile.join("updates/release-watermark").is_file());
+    }
+
+    #[test]
     fn run_removes_app_and_leaves_data_unless_requested() {
         let cfg = AppUninstallConfig::bareed("0.6.57");
         let temp = tempfile::tempdir().unwrap();
@@ -1890,22 +2183,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    struct TestKey(String);
-    #[cfg(windows)]
-    impl Drop for TestKey {
-        fn drop(&mut self) {
-            if let Some((parent, name)) = self.0.rsplit_once('\\') {
-                let _ = registry::delete(parent, name);
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn test_key() -> TestKey {
-        TestKey(format!(r"Software\MaktabTest-{}", random_token()))
-    }
-
-    #[cfg(windows)]
     struct Running(std::process::Child);
     #[cfg(windows)]
     impl Drop for Running {
@@ -1919,16 +2196,16 @@ mod tests {
     struct Sandbox {
         plan: Plan,
         parent: String,
-        _key: TestKey,
+        _reg: registry::MemoryRegistryGuard,
         temp: tempfile::TempDir,
     }
 
     #[cfg(windows)]
     impl Sandbox {
         fn new() -> Sandbox {
+            let reg = registry::use_memory_registry();
             let temp = tempfile::tempdir().unwrap();
-            let key = test_key();
-            let parent = test_parent(&key.0).unwrap();
+            let parent = format!(r"Software\MaktabTest-{}\Uninstall", random_token());
             let cfg = AppUninstallConfig::bareed("0.6.57");
             let dir = temp.path().join("Local/Programs/Bareed/current");
             fixture(&cfg, &dir);
@@ -1958,7 +2235,7 @@ mod tests {
             Sandbox {
                 plan,
                 parent,
-                _key: key,
+                _reg: reg,
                 temp,
             }
         }
@@ -2119,21 +2396,26 @@ mod tests {
                 windows_path(folder)
             )))
         );
+        let with_reg = cleanup_cmd(
+            &system_folder().unwrap(),
+            &[folder.to_owned()],
+            Some(&run_once),
+        )
+        .unwrap();
+        let raw_args = format!("{with_reg:?}");
+        assert!(raw_args.contains("reg.exe") && raw_args.contains(&run_once));
+        // Execute cleanup_cmd WITHOUT RunOnce so tests never spawn reg.exe against real HKCU.
         let clean = || {
-            cleanup_cmd(
-                &system_folder().unwrap(),
-                &[folder.to_owned()],
-                Some(&run_once),
-            )
-            .unwrap()
-            .status()
-            .unwrap()
+            cleanup_cmd(&system_folder().unwrap(), &[folder.to_owned()], None)
+                .unwrap()
+                .status()
+                .unwrap()
         };
         assert!(clean().success());
         assert!(folder.exists() && asked().is_some());
         drop(running);
         assert!(clean().success());
-        assert!(!folder.exists() && asked().is_none());
+        assert!(!folder.exists());
     }
 
     #[cfg(windows)]
@@ -2229,14 +2511,14 @@ mod tests {
             cleanup_cmd(
                 &system_folder().unwrap(),
                 std::slice::from_ref(&folder),
-                Some(&run_once),
+                None
             )
             .unwrap()
             .status()
             .unwrap()
             .success()
         );
-        assert!(!folder.exists() && registry::read(parent, key, &name).is_none());
+        assert!(!folder.exists());
     }
 
     #[cfg(windows)]
@@ -2292,13 +2574,8 @@ mod tests {
         if let Some(parked) = done.parked
             && let Some(folder) = parked.parent()
         {
-            let run_once = sandbox.plan.scope.run_once().unwrap();
-            let _ = cleanup_cmd(
-                &system_folder().unwrap(),
-                &[folder.to_path_buf()],
-                Some(&run_once),
-            )
-            .and_then(|mut c| c.status().ok());
+            let _ = cleanup_cmd(&system_folder().unwrap(), &[folder.to_path_buf()], None)
+                .and_then(|mut c| c.status().ok());
         }
     }
 
@@ -2541,11 +2818,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_container_that_is_not_there_counts_as_deleted_and_registry_round_trips() {
+        let _reg = registry::use_memory_registry();
         let missing = format!("hamzalabs.maktab.missing.{}", random_token());
         assert!(delete_container(&missing).is_ok());
 
-        let key = test_key();
-        let parent = test_parent(&key.0).unwrap();
+        let parent = format!(r"Software\MaktabTest-{}\Uninstall", random_token());
         let cfg = AppUninstallConfig::bareed("0.6.57");
         let dir = Path::new(r"C:\Users\someone\AppData\Local\Programs\Bareed\current");
         let scope = Scope {
@@ -3059,6 +3336,413 @@ mod tests {
         assert!(
             !errors.is_empty(),
             "listing errors from program_files_checked must be reported"
+        );
+    }
+
+    fn synthetic_lnk(target: &Path, odd_utf16_offset: bool) -> Vec<u8> {
+        let mut bytes = vec![0x4c, 0x00, 0x00, 0x00]; // ShellLinkHeader.HeaderSize = 0x4C
+        bytes.resize(0x4c, 0);
+        if odd_utf16_offset {
+            bytes.push(0x01); // force UTF-16LE string to start on an odd byte offset
+        }
+        for u in windows_path(target).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn review_providers_file_link_empty_dir_and_manifested_dir() {
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+
+        // 1. Plain file `providers` -> kept, zero problems.
+        let t1 = tempfile::tempdir().unwrap();
+        let b1 = t1.path().join("Programs/Bareed");
+        let d1 = b1.join("current");
+        fixture(&cfg, &d1);
+        fs::write(b1.join("providers"), b"my-providers-file").unwrap();
+        let p1 = Plan {
+            config: cfg.clone(),
+            dir: d1,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: t1.path().join("profile"),
+            packages: None,
+            worker: t1.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done1 = run(&p1, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done1.problems.is_empty());
+        assert_eq!(
+            fs::read(b1.join("providers")).unwrap(),
+            b"my-providers-file"
+        );
+
+        // 2. Empty unmanifested directory `providers/` -> kept untouched!
+        let t2 = tempfile::tempdir().unwrap();
+        let b2 = t2.path().join("Programs/Bareed");
+        let d2 = b2.join("current");
+        fixture(&cfg, &d2);
+        fs::create_dir(b2.join("providers")).unwrap();
+        let p2 = Plan {
+            config: cfg.clone(),
+            dir: d2,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: t2.path().join("profile"),
+            packages: None,
+            worker: t2.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let _ = run(&p2, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            b2.join("providers").is_dir(),
+            "empty user-created providers/ without manifest must stay"
+        );
+
+        // 3. Symlink / junction `providers` -> never followed or deleted!
+        let t3 = tempfile::tempdir().unwrap();
+        let b3 = t3.path().join("Programs/Bareed");
+        let d3 = b3.join("current");
+        let outside = t3.path().join("outside-providers");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"external").unwrap();
+        fixture(&cfg, &d3);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, b3.join("providers")).unwrap();
+        #[cfg(windows)]
+        junction(&b3.join("providers"), &outside);
+        let p3 = Plan {
+            config: cfg.clone(),
+            dir: d3,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: t3.path().join("profile"),
+            packages: None,
+            worker: t3.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let _ = run(&p3, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"external");
+        assert!(fs::symlink_metadata(b3.join("providers")).is_ok());
+
+        // 4. Manifested `providers/` (files we created) -> cleanly removed!
+        let t4 = tempfile::tempdir().unwrap();
+        let b4 = t4.path().join("Programs/Bareed");
+        let d4 = b4.join("current");
+        fixture(&cfg, &d4);
+        let prov4 = b4.join("providers");
+        fs::create_dir_all(&prov4).unwrap();
+        fs::write(prov4.join("imap.json"), b"{}").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &prov4,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+        let p4 = Plan {
+            config: cfg,
+            dir: d4,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: t4.path().join("profile"),
+            packages: None,
+            worker: t4.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done4 = run(&p4, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done4.problems.is_empty());
+        assert!(!prov4.exists(), "manifested providers/ should be removed");
+    }
+
+    #[test]
+    fn review_staged_updates_matches_only_exact_updater_artifacts_for_every_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        for app in [
+            "Bareed", "Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7",
+        ] {
+            let updates = tmp.path().join(app);
+            fs::create_dir_all(&updates).unwrap();
+            let owned = [
+                format!("{app}Setup-partial.exe"),
+                format!("{app}Setup-partial"),
+                format!("{app}Setup-partial.json"),
+                format!("{app}-partial.tar.gz"),
+                format!("{app}-partial.json"),
+                format!("{app}Setup-0.6.58-windows-x64.exe"),
+                format!("{app}Setup-0.2.0-rc1-windows-arm64.exe"),
+                format!("{app}Setup-0.6.58-macos-arm64"),
+                format!("{app}-0.2.0-linux-x64.tar.gz"),
+            ];
+            let unowned = [
+                format!("{app}Setup-notes.txt"),
+                format!("{app}Setup-backup.exe"),
+                format!("{app}Setup-custom-windows-x64.exe"),
+                format!("{app}-notes.tar.gz"),
+                "release-watermark".to_owned(),
+                "ملاحظات.txt".to_owned(),
+            ];
+            for name in &owned {
+                fs::write(updates.join(name), b"updater").unwrap();
+            }
+            for name in &unowned {
+                fs::write(updates.join(name), b"user").unwrap();
+            }
+            // Directory named like an installer artifact must NOT be selected!
+            fs::create_dir(updates.join(format!("{app}Setup-0.9.9-windows-x64.exe"))).unwrap();
+
+            let found: Vec<String> = staged_updates(app, &updates)
+                .into_iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            let mut expected: Vec<String> = owned.to_vec();
+            expected.sort();
+            assert_eq!(found, expected, "staged_updates mismatch for {app}");
+        }
+    }
+
+    #[test]
+    fn review_start_menu_and_desktop_shortcuts_verify_target_including_arabic_and_links() {
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let tmp = tempfile::tempdir().unwrap();
+        // Use an Arabic user/parent path to verify Unicode UTF-16LE matching at both even and odd offsets.
+        let base = tmp.path().join("مستخدم/Programs/Bareed");
+        let dir = base.join("current");
+        let exe = cfg.paths.executable(&dir);
+        let menu = tmp.path().join("StartMenu");
+        let desktop = tmp.path().join("Desktop");
+        fs::create_dir_all(&menu).unwrap();
+        fs::create_dir_all(&desktop).unwrap();
+
+        // 1. Plain non-.lnk text or another app's .lnk in Start Menu -> KEPT!
+        fixture(&cfg, &dir);
+        fs::write(menu.join("Bareed.lnk"), b"other application").unwrap();
+        let foreign_target = tmp.path().join("OtherApp/Bareed.exe");
+        fs::write(
+            desktop.join("Bareed.lnk"),
+            synthetic_lnk(&foreign_target, false),
+        )
+        .unwrap();
+        let plan1 = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope: Scope {
+                desktop: Some(desktop.clone()),
+                ..Scope::isolated()
+            },
+            start_menu: Some(menu.clone()),
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done1 = run(&plan1, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done1.problems.is_empty());
+        assert!(
+            menu.join("Bareed.lnk").is_file(),
+            "foreign Start Menu .lnk kept"
+        );
+        assert!(
+            desktop.join("Bareed.lnk").is_file(),
+            "foreign Desktop .lnk kept"
+        );
+
+        // 2. Genuine .lnk pointing to our Arabic-path exe (even offset on Start Menu, odd offset on Desktop) -> REMOVED!
+        fixture(&cfg, &dir);
+        fs::write(menu.join("Bareed.lnk"), synthetic_lnk(&exe, false)).unwrap();
+        fs::write(desktop.join("Bareed.lnk"), synthetic_lnk(&exe, true)).unwrap();
+        let done2 = run(&plan1, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done2.problems.is_empty());
+        assert!(
+            !menu.join("Bareed.lnk").exists(),
+            "owned Start Menu .lnk removed"
+        );
+        assert!(
+            !desktop.join("Bareed.lnk").exists(),
+            "owned Desktop .lnk removed"
+        );
+
+        // 3. Symlinked `.lnk` pointing to our exe -> NEVER followed or deleted!
+        #[cfg(unix)]
+        {
+            fixture(&cfg, &dir);
+            let outside_lnk = tmp.path().join("real.lnk");
+            fs::write(&outside_lnk, synthetic_lnk(&exe, false)).unwrap();
+            std::os::unix::fs::symlink(&outside_lnk, menu.join("Bareed.lnk")).unwrap();
+            let _ = run(&plan1, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+            assert!(outside_lnk.is_file());
+            assert!(fs::symlink_metadata(menu.join("Bareed.lnk")).is_ok());
+        }
+    }
+
+    #[test]
+    fn review_registry_deletion_refuses_unowned_foreign_entry_and_blocks_real_hkcu_in_tests() {
+        // 1. Without MemoryRegistryGuard, accessing registry MUST panic in tests (zero real HKCU touches!).
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = registry::read(r"Software\MaktabTest-Guard", "Bareed", "DisplayName");
+        })
+        .is_err();
+        assert!(
+            panicked,
+            "registry access without MemoryRegistryGuard must panic in tests"
+        );
+
+        // 2. Foreign entry under the same registry key must NOT be deleted!
+        let _reg = registry::use_memory_registry();
+        let parent = r"Software\MaktabTest-Mem\Uninstall";
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Programs/Bareed/current");
+        fixture(&cfg, &dir);
+        registry::write(
+            parent,
+            &cfg.registry_key,
+            &[
+                ("DisplayName", Value::Text("Some Other Bareed".into())),
+                ("Publisher", Value::Text("Another Vendor".into())),
+                ("InstallLocation", Value::Text(r"C:\OtherVendor\App".into())),
+                (
+                    "UninstallString",
+                    Value::Text(r#""C:\OtherVendor\App\uninst.exe""#.into()),
+                ),
+            ],
+        )
+        .unwrap();
+        let plan = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope: Scope {
+                registry: Some(parent.into()),
+                ..Scope::isolated()
+            },
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.problems.is_empty());
+        assert_eq!(
+            registry::read(parent, &cfg.registry_key, "Publisher"),
+            Some(Value::Text("Another Vendor".into())),
+            "foreign registry entry must NEVER be deleted"
+        );
+
+        // 3. Flat app under `Programs\Nosos` must NOT treat `Programs\OtherApp` as owned!
+        let flat_dir = tmp.path().join("Programs/Nosos");
+        let other_dir = tmp.path().join("Programs/OtherApp");
+        registry::write(
+            parent,
+            "HamzaLabs.Nosos",
+            &[
+                ("Publisher", Value::Text("Other Corp".into())),
+                ("InstallLocation", Value::Text(windows_path(&other_dir))),
+                (
+                    "UninstallString",
+                    Value::Text(format!(
+                        "\"{}\"",
+                        windows_path(&other_dir.join("uninst.exe"))
+                    )),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !registry_entry_owned(
+                parent,
+                "HamzaLabs.Nosos",
+                "Hamza Labs",
+                InstallLayout::Flat,
+                &flat_dir,
+            ),
+            "flat registry ownership check must never match sibling Programs\\OtherApp"
+        );
+
+        // 4. Owned Hamza Labs entry IS deleted!
+        fixture(&cfg, &dir);
+        register(&cfg, &dir, &plan.scope).unwrap();
+        assert_eq!(
+            registry::read(parent, &cfg.registry_key, "Publisher"),
+            Some(Value::Text("Hamza Labs".into()))
+        );
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(registry::read(parent, &cfg.registry_key, "Publisher"), None);
+    }
+
+    #[test]
+    fn review_state_files_never_delete_directories_or_links_and_old_bareed_uninstalls_fully() {
+        let _reg = registry::use_memory_registry();
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        let menu = tmp.path().join("StartMenu");
+        let profile = tmp.path().join("Profile/Desktop");
+        fs::create_dir_all(&menu).unwrap();
+        fs::create_dir_all(profile.join("updates")).unwrap();
+
+        // Pre-manifest old Bareed install + owned Start Menu shortcut + staged installer + directory named `.bareed-quit`!
+        fixture(&cfg, &dir);
+        fs::create_dir(base.join(".bareed-quit")).unwrap();
+        fs::write(base.join(".bareed-quit/user.txt"), b"keep").unwrap();
+        let exe = cfg.paths.executable(&dir);
+        fs::write(menu.join("Bareed.lnk"), synthetic_lnk(&exe, false)).unwrap();
+        fs::write(
+            profile.join("updates/BareedSetup-0.6.58-windows-x64.exe"),
+            b"bin",
+        )
+        .unwrap();
+        fs::write(profile.join("updates/BareedSetup-partial.exe"), b"part").unwrap();
+        fs::write(profile.join("updates/BareedSetup-partial"), b"oldpart").unwrap();
+        fs::write(profile.join("updates/BareedSetup-partial.json"), b"{}").unwrap();
+        let parent = r"Software\MaktabTest-OldBareed\Uninstall";
+        let scope = Scope {
+            registry: Some(parent.into()),
+            ..Scope::isolated()
+        };
+        register(&cfg, &dir, &scope).unwrap();
+
+        let plan = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope,
+            start_menu: Some(menu.clone()),
+            profile: profile.clone(),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.problems.is_empty(), "{:?}", done.problems);
+        assert!(
+            !dir.exists(),
+            "old pre-manifest Bareed current/ fully removed"
+        );
+        assert!(
+            !menu.join("Bareed.lnk").exists(),
+            "owned Start Menu .lnk removed"
+        );
+        assert!(
+            !profile
+                .join("updates/BareedSetup-0.6.58-windows-x64.exe")
+                .exists()
+        );
+        assert!(!profile.join("updates/BareedSetup-partial.exe").exists());
+        assert!(!profile.join("updates/BareedSetup-partial").exists());
+        assert!(!profile.join("updates/BareedSetup-partial.json").exists());
+        assert!(registry::read(parent, &cfg.registry_key, "DisplayName").is_none());
+        assert_eq!(
+            fs::read(base.join(".bareed-quit/user.txt")).unwrap(),
+            b"keep",
+            "directory named .bareed-quit must not be deleted"
         );
     }
 }

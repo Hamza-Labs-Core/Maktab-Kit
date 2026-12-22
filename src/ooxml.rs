@@ -80,7 +80,8 @@ impl Loss {
         let s = s.to_ascii_lowercase();
         self.comments |= s.contains("comment");
         self.conditional |= s.contains("conditionalformatting");
-        self.pivot |= s.contains("pivot");
+        // defaultPivotStyle is common even in workbooks without pivot tables.
+        self.pivot |= s.contains("pivottable") || s.contains("pivotcache");
         self.validation |= s.contains("datavalidation");
         self.animations |= s == "timing" || s == "anim";
         self.transitions |= s == "transition";
@@ -148,6 +149,15 @@ mod tests {
             let loss = Loss::inspect(&archive(xml), Some(&clean));
             assert!(!loss.warning(true).is_empty() && !loss.warning(false).is_empty());
         }
+    }
+    #[test]
+    fn default_style_is_not_a_pivot_table() {
+        let loss = Loss::inspect(
+            &archive("<tableStyles defaultPivotStyle='PivotStyleLight16'/>"),
+            None,
+        );
+        assert!(!loss.pivot);
+        assert!(loss.other);
     }
     #[test]
     fn names_known_losses() {

@@ -77,7 +77,10 @@ fn directory(dir: &Path, create: bool) -> io::Result<()> {
         }
         Ok(())
     };
-    if dir.file_name().is_some_and(|n| n == "reopen") {
+    if dir
+        .file_name()
+        .is_some_and(|n| n == "reopen" || n == "windows")
+    {
         check(dir.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     }
     check(dir)?;
@@ -86,19 +89,25 @@ fn directory(dir: &Path, create: bool) -> io::Result<()> {
 
 /// Dropping this guard cancels just this window's request.
 #[must_use]
-pub struct Pending(Option<PathBuf>);
+pub struct Pending(Option<PathBuf>, Vec<Pending>);
 impl Pending {
     /// After an in-place launch, the replacement may already be reading.
     /// Only setup that waits for this process can still be cancelled by UI guards.
     pub fn after_launch(mut self, already_started: bool) -> Self {
         if already_started {
             self.0 = None;
+            for other in self.1.drain(..) {
+                other.accepted();
+            }
         }
         self
     }
     /// Leave the record for the replacement process.
     pub fn accepted(mut self) {
         self.0 = None;
+        for other in self.1.drain(..) {
+            other.accepted();
+        }
     }
 }
 impl Drop for Pending {
@@ -148,7 +157,7 @@ pub fn prepare(
     let id = u128::from_le_bytes(bytes);
     let p = dir.join(format!("{PREFIX}{id:032x}.json"));
     file.persist_noclobber(&p)?;
-    Ok(Pending(Some(p)))
+    Ok(Pending(Some(p), Vec::new()))
 }
 
 fn read(path: &Path) -> Option<Record> {
@@ -267,10 +276,7 @@ fn protect(data: &[u8], seal: bool) -> io::Result<Vec<u8>> {
     }
 }
 
-fn document(r: &Record) -> bool {
-    if !r.path.is_absolute() {
-        return false;
-    }
+fn allowed(r: &Record) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -310,15 +316,178 @@ fn document(r: &Record) -> bool {
             }
         }
     }
-    // Missing files still reach the app's normal one-line error handling.
-    match r.path.symlink_metadata() {
-        Ok(m) => m.is_file() && !linked(&m),
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    r.path.is_absolute()
+}
+
+// No document filesystem calls under the claim lock. Mapped drives and
+// Unix mounts can also be offline, so bound the probe for every path.
+fn document(r: &Record) -> bool {
+    if !allowed(r) {
+        return false;
+    }
+    let path = r.path.clone();
+    probe(
+        move || path.symlink_metadata(),
+        std::time::Duration::from_millis(350),
+    )
+}
+fn probe(
+    check: impl FnOnce() -> io::Result<fs::Metadata> + Send + 'static,
+    timeout: std::time::Duration,
+) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(check());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(m)) => m.is_file() && !linked(&m),
+        Ok(Err(e)) => e.kind() == io::ErrorKind::NotFound,
+        Err(_) => false,
     }
 }
 
 fn record_dir(config: &super::UpdateConfig) -> PathBuf {
     config.staging_dir.join("reopen")
+}
+
+// A window advertises only an empty random file. Document state is sampled
+// on the UI thread only when another process requests an update.
+#[cfg(any(test, feature = "slint"))]
+struct Peer {
+    live: tempfile::NamedTempFile,
+    app: String,
+}
+#[cfg(any(test, feature = "slint"))]
+impl Peer {
+    fn new(config: &super::UpdateConfig) -> io::Result<Self> {
+        let dir = config.staging_dir.join("windows");
+        directory(&dir, true)?;
+        let live = tempfile::Builder::new()
+            .prefix("live-")
+            .rand_bytes(24)
+            .tempfile_in(dir)?;
+        live.as_file().try_lock().map_err(io::Error::from)?;
+        Ok(Self {
+            live,
+            app: config.app_name.clone(),
+        })
+    }
+
+    fn poll(&self, snapshot: impl FnOnce() -> Option<Window>) {
+        let request = self.live.path().with_extension("ask");
+        let Some(dir) = request.parent() else { return };
+        if directory(dir, false).is_err()
+            || !request
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
+        {
+            return;
+        }
+        let reply = || -> io::Result<()> {
+            if let Some((path, view)) = snapshot() {
+                let guard = prepare(dir, &self.app, "peer", &std::path::absolute(path)?, &view)?;
+                fs::rename(guard.0.as_ref().unwrap(), &request)?;
+            } else {
+                fs::remove_file(&request)?;
+            }
+            Ok(())
+        };
+        if reply().is_err() {
+            tracing::warn!("Could not save another update window");
+        }
+    }
+}
+
+#[cfg(any(test, feature = "slint"))]
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let p = self.live.path().with_extension("ask");
+        if p.parent().is_some_and(|d| directory(d, false).is_ok())
+            && p.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
+        {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Keep the timer alive for the lifetime of this window.
+#[cfg(feature = "slint")]
+pub fn watch(
+    config: &super::UpdateConfig,
+    snapshot: impl Fn() -> Option<Window> + 'static,
+) -> Option<slint::Timer> {
+    let peer = Peer::new(config)
+        .map_err(|_| tracing::warn!("Could not register update window"))
+        .ok()?;
+    let timer = slint::Timer::default();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(150),
+        move || peer.poll(&snapshot),
+    );
+    Some(timer)
+}
+
+fn peers(config: &super::UpdateConfig) -> Vec<Window> {
+    let dir = config.staging_dir.join("windows");
+    if directory(&dir, false).is_err() {
+        return vec![];
+    }
+    let Ok(entries) = dir.read_dir() else {
+        return vec![];
+    };
+    let mut waiting = Vec::new();
+    for e in entries.take(MAX_SCAN * 2).flatten() {
+        let path = e.path();
+        if !e.file_name().to_str().is_some_and(|s| {
+            s.starts_with("live-")
+                && s.len() == 29
+                && s[5..].bytes().all(|c| c.is_ascii_alphanumeric())
+        }) || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
+        {
+            continue;
+        }
+        let ask = path.with_extension("ask");
+        if fs::File::create_new(&ask).is_ok() {
+            waiting.push(ask)
+        }
+    }
+    let mut replies = vec![];
+    // Runs on the handoff worker. A hung or closing peer cannot hold setup.
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(900);
+    while !waiting.is_empty() {
+        waiting.retain(|ask| {
+            if !ask.symlink_metadata().is_ok_and(|m| m.len() > 0) {
+                return ask.symlink_metadata().is_ok();
+            }
+            if let Some(r) = read(ask)
+                && r.app == config.app_name
+                && r.version == "peer"
+            {
+                replies.push((r.path, r.view))
+            }
+            let _ = fs::remove_file(ask);
+            false
+        });
+        if std::time::Instant::now() >= until {
+            break;
+        }
+        if !waiting.is_empty() {
+            std::thread::park_timeout(std::time::Duration::from_millis(15));
+        }
+    }
+    for ask in waiting {
+        let _ = fs::remove_file(ask);
+    }
+    replies
 }
 
 /// Run the installer only after publishing the current saved window.
@@ -329,18 +498,23 @@ pub fn handoff(
     window: Option<(PathBuf, String)>,
     install: impl FnOnce() -> Result<(), super::UpdateError>,
 ) -> Result<Pending, super::UpdateError> {
-    let pending = window
-        .map(|(path, view)| {
-            let path = std::path::absolute(path)?;
-            prepare(&record_dir(config), &config.app_name, version, &path, &view)
-        })
-        .transpose()
-        .unwrap_or_else(|_| {
-            tracing::warn!("Could not save window state for the update");
-            None
-        });
+    let dir = record_dir(config);
+    // An earlier setup may have been cancelled after the process exited.
+    // Start a fresh set for this release, leaving other releases untouched.
+    scan(&dir, &config.app_name, version, |p, _, _| {
+        claim(p);
+    });
+    let mut pending = Pending(None, Vec::new());
+    for (path, view) in window.into_iter().chain(peers(config)) {
+        match std::path::absolute(path)
+            .and_then(|p| prepare(&dir, &config.app_name, version, &p, &view))
+        {
+            Ok(record) => pending.1.push(record),
+            Err(_) => tracing::warn!("Could not save window state for the update"),
+        }
+    }
     install()?;
-    Ok(pending.unwrap_or(Pending(None)))
+    Ok(pending)
 }
 
 const CHILD: &str = "MAKTAB_UPDATE_WINDOW";
@@ -349,35 +523,47 @@ type Window = (PathBuf, String);
 
 /// Only an argument-free launch is eligible. Leave explicit requests entirely
 /// to the app parser, including commands, options with values and dash names.
+/// The second result asks the app to display its one-line recovery notice.
 pub fn plain_start<T>(
     args: &[T],
     config: impl FnOnce() -> Result<super::UpdateConfig, super::UpdateError>,
-) -> Option<Window> {
+) -> (Option<Window>, bool) {
     if !args.is_empty() {
-        return None;
+        return (None, false);
     }
-    startup(&config().ok()?, false)
+    let Ok(config) = config() else {
+        return (None, false);
+    };
+    restore(&config)
 }
 
 pub fn startup(config: &super::UpdateConfig, explicit: bool) -> Option<Window> {
     if explicit {
         return None;
     }
+    restore(config).0
+}
+
+fn restore(config: &super::UpdateConfig) -> (Option<Window>, bool) {
     let dir = record_dir(config);
     if let Ok(id) = std::env::var(CHILD)
         && valid_id(&id)
         && directory(&dir, false).is_ok()
-        && dir
-            .join(format!("child-{id}.json"))
-            .symlink_metadata()
-            .is_ok()
     {
         let path = dir.join(format!("child-{id}.json"));
-        let r = read(&path)?;
-        if !matches_config(&r, &config.app_name, &config.current_version) || !claim(&path) {
-            return None;
+        if path.symlink_metadata().is_ok() {
+            let Some(r) = read(&path) else {
+                claim(&path);
+                return (None, true);
+            };
+            if !matches_config(&r, &config.app_name, &config.current_version)
+                || !claim(&path)
+                || !document(&r)
+            {
+                return (None, true);
+            }
+            return (Some((r.path, r.view)), false);
         }
-        return document(&r).then_some((r.path, r.view));
     }
     dispatch(config, |id| {
         std::process::Command::new(std::env::current_exe()?)
@@ -390,30 +576,44 @@ pub fn startup(config: &super::UpdateConfig, explicit: bool) -> Option<Window> {
 fn dispatch(
     config: &super::UpdateConfig,
     mut launch: impl FnMut(&str) -> io::Result<()>,
-) -> Option<Window> {
+) -> (Option<Window>, bool) {
     let dir = record_dir(config);
-    let mut first = None;
-    scan(
+    let mut records = Vec::new();
+    let mut failed = scan(
         &dir,
         &config.app_name,
         &config.current_version,
         |path, id, r| {
-            if first.is_none() {
-                if claim(path) {
-                    first = Some((r.path, r.view))
-                }
-            } else {
-                // A child can see only its assigned record. No document path
-                // appears on the command line or in the environment.
-                let child = dir.join(format!("child-{id}.json"));
-                if fs::rename(path, &child).is_ok() && launch(id).is_err() {
-                    let _ = fs::remove_file(child);
-                    tracing::warn!("Could not restart an additional window");
-                }
+            let child = dir.join(format!("child-{id}.json"));
+            if fs::rename(path, &child).is_ok() {
+                records.push((child, id.to_owned(), r))
             }
         },
     );
-    first
+    let mut first = None;
+    let mut tried = false;
+    for (child, id, r) in records {
+        if !allowed(&r) {
+            claim(&child);
+            failed = true;
+            continue;
+        }
+        if !tried {
+            tried = true;
+            if claim(&child) && document(&r) {
+                first = Some((r.path, r.view))
+            } else {
+                failed = true
+            }
+        } else if launch(&id).is_err() {
+            let _ = fs::remove_file(child);
+            failed = true;
+        }
+    }
+    if failed {
+        tracing::warn!("Could not reopen one or more update windows");
+    }
+    (first, failed)
 }
 
 fn claim(path: &Path) -> bool {
@@ -439,8 +639,10 @@ fn matches_config(r: &Record, app: &str, version: &str) -> bool {
 // Windows can report success to more than one delete/rename caller when
 // handles to the same record overlap. Serialize discovery as well as claiming.
 // A process exit releases this lock, even if setup interrupted a previous scan.
-fn scan_lock(dir: &Path) -> io::Result<fs::File> {
-    let path = dir.join(".claim");
+fn scan_lock(dir: &Path, app: &str, version: &str) -> io::Result<fs::File> {
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(format!("{app}\0{version}").as_bytes());
+    let path = dir.join(format!(".claim-{key:x}"));
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -460,22 +662,33 @@ fn scan_lock(dir: &Path) -> io::Result<fs::File> {
     if !m.is_file() || linked(&m) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    file.try_lock().map_err(io::Error::from)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::park_timeout(std::time::Duration::from_millis(10))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(file)
 }
 
-fn scan(dir: &Path, app: &str, version: &str, mut visit: impl FnMut(&Path, &str, Record)) {
+fn scan(dir: &Path, app: &str, version: &str, mut visit: impl FnMut(&Path, &str, Record)) -> bool {
     if directory(dir, false).is_err() {
-        return;
+        return false;
     }
-    let Ok(_lock) = scan_lock(dir) else { return };
-    let Ok(entries) = dir.read_dir() else { return };
-    for entry in entries
-        .take(MAX_SCAN + 1)
-        .flatten()
-        .filter(|e| e.file_name() != ".claim")
-        .take(MAX_SCAN)
-    {
+    let lock = scan_lock(dir, app, version);
+    let retire = lock.is_err();
+
+    let Ok(entries) = dir.read_dir() else {
+        return false;
+    };
+    let mut failed = false;
+    let mut valid = 0;
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
             continue;
@@ -490,7 +703,16 @@ fn scan(dir: &Path, app: &str, version: &str, mut visit: impl FnMut(&Path, &str,
             continue;
         }
         let path = entry.path();
-        let Some(r) = read(&path) else { continue };
+        let Some(r) = read(&path) else {
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !linked(&m))
+            {
+                let _ = fs::remove_file(path);
+                failed = true;
+            }
+            continue;
+        };
         if now().saturating_sub(r.created) > 900 {
             let _ = fs::remove_file(path);
             continue;
@@ -498,12 +720,20 @@ fn scan(dir: &Path, app: &str, version: &str, mut visit: impl FnMut(&Path, &str,
         if !stem.starts_with(PREFIX) || !matches_config(&r, app, version) {
             continue;
         }
-        if document(&r) {
-            visit(&path, id, r)
-        } else {
+        if retire {
+            // Another startup had the full lock timeout to claim its records.
+            // Retire any leftovers rather than replay them on a later launch.
             claim(&path);
+            failed = true;
+            continue;
+        }
+        visit(&path, id, r);
+        valid += 1;
+        if valid == MAX_SCAN {
+            break;
         }
     }
+    failed
 }
 
 /// Retrieve records for apps that manage their own additional windows.
@@ -512,11 +742,15 @@ pub fn take(dir: &Path, app: &str, version: &str, explicit: bool) -> Vec<Window>
     if !explicit {
         scan(dir, app, version, |p, _, r| {
             if claim(p) {
-                windows.push((r.path, r.view))
+                windows.push(r)
             }
-        })
+        });
     }
     windows
+        .into_iter()
+        .filter(document)
+        .map(|r| (r.path, r.view))
+        .collect()
 }
 
 #[cfg(test)]
@@ -563,7 +797,11 @@ mod tests {
             vec!["--help"],
             vec!["info"],
         ] {
-            assert!(plain_start(&args, || panic!("must not inspect records")).is_none());
+            assert!(
+                plain_start(&args, || panic!("must not inspect records"))
+                    .0
+                    .is_none()
+            );
         }
     }
 
@@ -630,6 +868,10 @@ mod tests {
         for path in [dir.as_path(), dir.parent().unwrap()] {
             assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700)
         }
+        assert_eq!(
+            pending.0.as_ref().unwrap().metadata().unwrap().mode() & 0o777,
+            0o600
+        );
         fs::set_permissions(
             pending.0.as_ref().unwrap(),
             fs::Permissions::from_mode(0o644),
@@ -639,6 +881,143 @@ mod tests {
         assert!(take(&dir, "app", "2", false).is_empty());
     }
 
+    #[test]
+    fn old_release_lock_cannot_delay_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let dir = record_dir(&cfg);
+        prepare(&dir, "app", "2", &d.path().join("doc"), "")
+            .unwrap()
+            .accepted();
+        let held = scan_lock(&dir, "app", "1").unwrap();
+        assert!(startup(&cfg, false).is_some());
+        drop(held);
+        assert!(startup(&cfg, false).is_none());
+    }
+
+    #[test]
+    fn unavailable_mount() {
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        assert!(!probe(
+            move || {
+                let _ = rx.recv();
+                Err(io::ErrorKind::TimedOut.into())
+            },
+            std::time::Duration::from_millis(10)
+        ));
+    }
+
+    #[test]
+    fn damaged_notice_once() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let p = prepare(&record_dir(&cfg), "app", "2", &d.path().join("file"), "").unwrap();
+        fs::write(p.0.as_ref().unwrap(), b"{").unwrap();
+        p.accepted();
+        assert_eq!(restore(&cfg), (None, true));
+        assert_eq!(restore(&cfg), (None, false));
+    }
+
+    #[test]
+    fn held_release_does_not_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let dir = record_dir(&cfg);
+        prepare(&dir, "app", "2", &d.path().join("doc"), "")
+            .unwrap()
+            .accepted();
+        let held = scan_lock(&dir, "app", "2").unwrap();
+        assert_eq!(restore(&cfg), (None, true));
+        drop(held);
+        assert!(startup(&cfg, false).is_none());
+    }
+    fn review_config(dir: &Path) -> super::super::UpdateConfig {
+        super::super::UpdateConfig::with_dirs(
+            "app",
+            "app",
+            "2",
+            "https://example.org",
+            [0; 32],
+            dir.join("bin"),
+            dir.into(),
+        )
+    }
+    #[test]
+    fn cancelled_then_retried() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        for label in ["cancelled", "current"] {
+            handoff(
+                &cfg,
+                "2",
+                Some((d.path().join(label), label.into())),
+                || Ok(()),
+            )
+            .unwrap()
+            .accepted();
+        }
+        assert_eq!(
+            take(&record_dir(&cfg), "app", "2", false),
+            vec![(d.path().join("current"), "current".into())]
+        );
+    }
+    #[test]
+    fn damaged_before_valid() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        for i in 0..MAX_SCAN {
+            fs::write(dir.join(format!("{PREFIX}{i:032x}.json")), b"{").unwrap();
+        }
+        prepare(dir, "app", "2", &dir.join("good"), "")
+            .unwrap()
+            .accepted();
+        assert_eq!(take(dir, "app", "2", false).len(), 1);
+        assert!(!dir.join(format!("{PREFIX}{:032x}.json", 0)).exists());
+    }
+    #[test]
+    fn one_initiator() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let doc = d.path().join("document");
+        let peer = Peer::new(&cfg).unwrap();
+        let other = doc.clone();
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !peer.live.path().with_extension("ask").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            peer.poll(|| Some((other, "B".into())));
+        });
+        handoff(&cfg, "2", Some((doc.clone(), "A".into())), || Ok(()))
+            .unwrap()
+            .accepted();
+        worker.join().unwrap();
+        let mut views = Vec::new();
+        let (first, failed) = dispatch(&cfg, |id| {
+            let p = record_dir(&cfg).join(format!("child-{id}.json"));
+            let r = read(&p).unwrap();
+            assert_eq!(r.path, doc);
+            views.push(r.view);
+            assert!(claim(&p));
+            Ok(())
+        });
+        assert!(!failed);
+        views.push(first.unwrap().1);
+        views.sort();
+        assert_eq!(views, ["A", "B"]);
+        assert!(startup(&cfg, false).is_none());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn per_user_staging() {
+        let dir = super::super::default_staging_dir("Example").unwrap();
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(
+            record_dir(&review_config(&dir)),
+            base.join("Example/updates/reopen")
+        );
+    }
     #[test]
     fn fake_setup() {
         let d = tempfile::tempdir().unwrap();
@@ -656,7 +1035,15 @@ mod tests {
         let window = || Some((path.clone(), "view".to_string()));
         let launch = || handoff(&cfg, "2", window(), || Ok(())).unwrap();
         let failed = handoff(&cfg, "2", window(), || {
-            assert_eq!(root.join("reopen").read_dir().unwrap().count(), 1);
+            assert_eq!(
+                root.join("reopen")
+                    .read_dir()
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                    .count(),
+                1
+            );
             Err(super::super::UpdateError::Io("failed".into()))
         });
         assert!(failed.is_err());
@@ -664,15 +1051,9 @@ mod tests {
         assert!(startup(&cfg, false).is_none());
         drop(launch().after_launch(true));
         launch().accepted();
-        let mut children = 0;
-        let restored = dispatch(&cfg, |id| {
-            let p = record_dir(&cfg).join(format!("child-{id}.json"));
-            assert_eq!(read(&p).unwrap().path, path);
-            assert!(claim(&p));
-            children += 1;
-            Ok(())
-        });
-        assert_eq!(children, 1);
+
+        let (restored, failed) = dispatch(&cfg, |_| panic!("cancelled attempt survived"));
+        assert!(!failed);
         assert_eq!(restored, window());
         assert!(fs::File::open(restored.unwrap().0).is_err());
         assert!(startup(&cfg, false).is_none());

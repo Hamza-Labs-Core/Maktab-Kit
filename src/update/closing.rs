@@ -12,13 +12,91 @@ use super::install_paths::{AppPaths, SETTLE_DELAY, SETTLE_RETRIES};
 use std::{
     fs, io,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 /// Standard cancellation message returned when the user cancels while waiting.
 pub const CANCELLED: &str = "Installation cancelled";
+
+/// Distinct setup exit code returned when `--quiet --close` (or quiet update)
+/// encounters a running app version that does not participate in cooperative
+/// closing and must be closed manually by the user.
+pub const EXIT_CLOSE_MANUALLY: u8 = 7;
+
+/// One atomic cancellation state machine shared across flat setup, versioned
+/// setup, and uninstallation:
+///
+/// `Preparing (0)` -> `Cancelled (1)` (via [`CancelGate::request_cancel`])
+///                 -> `Committing (2)` (via [`CancelGate::begin_commit`])
+///
+/// Once `begin_commit()` succeeds right before the first irreversible step,
+/// subsequent `request_cancel()` calls return `false`; conversely, if
+/// `request_cancel()` wins first, `begin_commit()` fails with `Err(())`.
+pub struct CancelGate(AtomicU8);
+
+impl CancelGate {
+    const PREPARING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    /// Creates a new gate in the `Preparing` state.
+    pub const fn new() -> Self {
+        Self(AtomicU8::new(Self::PREPARING))
+    }
+
+    /// Resets the gate back to `Preparing` before a fresh operation starts.
+    pub fn reset(&self) {
+        self.0.store(Self::PREPARING, Ordering::Release);
+    }
+
+    /// Attempts to transition `Preparing -> Cancelled`.
+    /// Returns `true` if cancellation won before commit began (or was already
+    /// cancelled); returns `false` once `Committing` has begun.
+    pub fn request_cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            Self::PREPARING,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(Self::CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Attempts to transition `Preparing -> Committing` right before the first
+    /// irreversible step. Returns `true` when `Committing` begins, or `false`
+    /// if cancellation already won.
+    pub fn begin_commit(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::PREPARING,
+                Self::COMMITTING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Returns `true` when the gate is in the `Cancelled` state.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::CANCELLED
+    }
+
+    /// Returns `true` when the gate is in the `Committing` state.
+    pub fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::COMMITTING
+    }
+}
+
+impl Default for CancelGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Callback invoked on each settle retry with `(path, stoppable, tries)`.
 /// Returning `true` aborts the retry loop with [`CANCELLED`].
@@ -75,9 +153,38 @@ pub fn close(
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
 ) -> Result<fs::File, String> {
+    close_inner(
+        paths,
+        dir,
+        || cancel.load(Ordering::Acquire),
+        wait,
+        limit,
+        notify,
+    )
+}
+
+/// Same as [`close`], using a [`CancelGate`] as the cancellation signal.
+pub fn close_with_gate(
+    paths: &AppPaths,
+    dir: &Path,
+    gate: &CancelGate,
+    wait: bool,
+    limit: Option<Duration>,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<fs::File, String> {
+    close_inner(paths, dir, || gate.is_cancelled(), wait, limit, notify)
+}
+
+fn close_inner(
+    paths: &AppPaths,
+    dir: &Path,
+    cancelled: impl Fn() -> bool,
+    wait: bool,
+    limit: Option<Duration>,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<fs::File, String> {
     let started = Instant::now();
     let lock = paths.lock(dir).map_err(|e| e.to_string())?;
-    let cancelled = || cancel.load(Ordering::Acquire);
     let mut asking: Option<fs::File> = None;
     let closing_msg = format!(
         "Closing {}. If an editor is open in {}, save or cancel it.",
@@ -198,6 +305,23 @@ mod tests {
         probe
             .try_lock_shared()
             .expect("quit lock should be released");
+    }
+
+    #[test]
+    fn cancel_gate_enforces_exclusive_preparing_transitions() {
+        let gate = CancelGate::new();
+        assert!(!gate.is_cancelled());
+        assert!(!gate.is_committing());
+        assert!(gate.request_cancel());
+        assert!(gate.is_cancelled());
+        assert!(!gate.begin_commit());
+        assert!(!gate.is_committing());
+
+        gate.reset();
+        assert!(gate.begin_commit());
+        assert!(gate.is_committing());
+        assert!(!gate.request_cancel());
+        assert!(!gate.is_cancelled());
     }
 
     #[test]

@@ -331,10 +331,12 @@ export global Brand {{\n\
     }
 
     let kit = manifest.join("../ui");
-    let config = slint_build::CompilerConfiguration::new().with_library_paths(HashMap::from([
-        ("maktab-kit".to_string(), kit),
-        ("setup-brand".to_string(), brand),
-    ]));
+    let config = slint_build::CompilerConfiguration::new()
+        .with_library_paths(HashMap::from([
+            ("maktab-kit".to_string(), kit),
+            ("setup-brand".to_string(), brand),
+        ]))
+        .with_debug_info(env::var("PROFILE").as_deref() == Ok("debug"));
     slint_build::compile_with_config(&window_slint, config).expect("compile the setup UI");
 
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {

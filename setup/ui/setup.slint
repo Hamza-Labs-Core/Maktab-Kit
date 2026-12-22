@@ -134,6 +134,10 @@ export component Setup inherits Window {
     callback open-app();
     callback quit();
     callback drag();
+    callback relocalize();
+
+    // Test-only flag to hide header text glyphs when sampling full-area header background contrast (X10).
+    in property <bool> hide-header-text: false;
 
     changed dark => { Tokens.dark = root.dark; }
     changed rtl => { Tokens.rtl = root.rtl; }
@@ -192,9 +196,12 @@ export component Setup inherits Window {
     out property <length> layout-logo-x: header-logo.x;
     out property <length> layout-logo-width: header-logo.width;
     out property <length> layout-text-x: header-text.x;
+    out property <length> layout-text-y: header-text.y;
     out property <length> layout-text-width: header-text.width;
     out property <length> layout-text-height: header-text.height;
     out property <length> layout-text-content-height: header-text-col.preferred-height;
+    out property <length> layout-tagline-height: header-tagline.preferred-height;
+    out property <length> layout-tagline-line-height: tagline-line-probe.preferred-height;
     out property <length> layout-controls-x: header-controls.x;
     out property <length> layout-controls-y: header-controls.y;
     out property <length> layout-controls-width: header-controls.width;
@@ -380,6 +387,7 @@ export component Setup inherits Window {
                 y: 10px;
 
                 header-text-col := VerticalLayout {
+                    visible: !root.hide-header-text;
                     width: 100%;
                     height: 100%;
                     alignment: center;
@@ -391,12 +399,22 @@ export component Setup inherits Window {
                         font-size: 18px;
                         font-weight: 700;
                     }
-                    if root.tagline != "": Para {
+                    header-tagline := Para {
+                        visible: root.tagline != "";
+                        height: self.visible ? self.preferred-height : 0px;
                         rtl: root.rtl;
                         text: root.tagline;
                         color: root.muted-col;
                         font-size: 11.5px;
                     }
+                }
+
+                // Single-line height probe for automated no-wrap tagline assertions (W2).
+                tagline-line-probe := Text {
+                    visible: false;
+                    text: root.rtl ? "ع" : "Ag";
+                    font-size: 11.5px;
+                    accessible-role: none;
                 }
             }
 
@@ -433,7 +451,10 @@ export component Setup inherits Window {
                     icon: AppIcons.language;
                     text: KitText.language-hint;
                     enabled: !root.busy;
-                    clicked => { root.rtl = !root.rtl; }
+                    clicked => {
+                        root.rtl = !root.rtl;
+                        root.relocalize();
+                    }
                 }
             }
 

@@ -815,4 +815,35 @@ mod tests {
             assert!(!crate::install::path_is_inside_dir(&dir, &app_dir));
         }
     }
+
+    #[test]
+    fn writes_a_start_menu_shortcut_without_powershell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("app/Bareed.exe");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        let link = tmp.path().join("Bareed.lnk");
+        let work_dir = tmp.path().to_path_buf();
+        std::thread::spawn({
+            let (target, link, work_dir) = (target.clone(), link.clone(), work_dir.clone());
+            move || shortcut::create(&target, &target, "Bareed", &link, &work_dir)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let bytes = std::fs::read(&link).unwrap();
+        // A Windows shell link starts with its 0x4C header size and carries the target path.
+        assert_eq!(&bytes[..4], &[0x4c, 0, 0, 0]);
+        let text: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let wanted: Vec<u16> = "Bareed.exe".encode_utf16().collect();
+        assert!(
+            text.windows(wanted.len()).any(|w| w == wanted.as_slice())
+                || bytes.windows(10).any(|w| w == b"Bareed.exe")
+        );
+    }
 }

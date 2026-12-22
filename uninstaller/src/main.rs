@@ -96,6 +96,12 @@ mod windows {
             allowed_profile_names: Vec::new(),
             allowed_profile_tmp_prefix: None,
             extra_program_entries: Vec::new(),
+            known_app_files: vec![
+                format!("{APP}.exe"),
+                UNINSTALLER_NAME.into(),
+                ".maktab-manifest".into(),
+                ".maktab-version".into(),
+            ],
         }
     }
 

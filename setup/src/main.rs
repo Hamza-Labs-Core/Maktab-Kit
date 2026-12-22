@@ -31,7 +31,7 @@ mod versioned;
 
 use install::{Error, Layout};
 use maktab_kit::update::{
-    closing::CANCELLED,
+    closing::{CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
     install_paths::{AppPaths, InstallLayout, LAUNCH_WAIT, UPDATE_FAILED},
 };
 use slint::ComponentHandle;
@@ -41,10 +41,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -313,16 +310,234 @@ fn register_installed(dir: &Path) -> Option<String> {
     }
 }
 
-/// Install for flat layout, writing shortcut and Installed apps entry.
-fn install_flat(layout: &Layout) -> Result<Option<String>, Error> {
-    install::install(layout, PAYLOAD)?;
-    Ok(register_installed(&layout.dir()))
+/// X6: Unified close routine for flat installs across `--quiet`,
+/// `--quiet --relaunch` (compact), and interactive windows.
+///
+/// If the installed app participates in the cooperative lock/quit protocol,
+/// delegates to `maktab_kit::update::closing::close_with_gate`. If the app is
+/// running WITHOUT holding a cooperative lock (e.g. a released v0.9.2 flat app)
+/// and `allow_close` was requested, returns `Error::MustCloseManually` so setup
+/// exits with `EXIT_CLOSE_MANUALLY` (7) instead of a generic failure.
+fn close_running_flat(
+    paths: &AppPaths,
+    layout: &Layout,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<Option<std::fs::File>, Error> {
+    if !layout.dir().is_dir() {
+        return Ok(None);
+    }
+    let cooperative_lock = if paths.is_running(&layout.dir()) {
+        match maktab_kit::update::closing::close_with_gate(
+            paths,
+            &layout.dir(),
+            gate,
+            allow_close,
+            Some(Duration::from_secs(60)),
+            notify,
+        ) {
+            Ok(lock) => Some(lock),
+            Err(ref msg) if msg == CANCELLED => return Err(Error::Cancelled),
+            Err(msg) => return Err(Error::Other(msg)),
+        }
+    } else {
+        None
+    };
+    if install::running(&layout.exe()) {
+        return Err(if allow_close {
+            Error::MustCloseManually
+        } else {
+            Error::AppOpen
+        });
+    }
+    Ok(cooperative_lock)
 }
 
-/// Remove flat layout app folder, shortcut, and Installed apps entry.
-fn remove_flat(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
-    install::remove(layout, checked)?;
-    platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)
+/// X4/X5/X6/X8: Install for flat layout while holding the persistent setup lock
+/// across close, install, and Windows registration.
+fn install_flat(
+    layout: &Layout,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    let lock = layout.acquire_setup_lock()?;
+    let paths = app_paths();
+    let _coop = close_running_flat(&paths, layout, allow_close, gate, notify)?;
+    notify("Preparing application files...", true);
+    let kept_notice =
+        install::install_with_notice(layout, &lock, PAYLOAD, Some(VERSION), gate, || {
+            notify("Finishing installation...", false);
+            on_committing();
+        })?;
+    let reg_notice = register_installed(&layout.dir());
+    let combined = match (kept_notice, reg_notice) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    Ok(combined)
+}
+
+/// X4/X5: Remove flat layout app folder, shortcut, and Installed apps entry
+/// while holding `lock` until after unregistration finishes.
+fn remove_flat_locked(
+    layout: &Layout,
+    lock: &install::SetupLock,
+    checked: Option<install::Checked>,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    notify(&format!("Removing {APP}..."), true);
+    let kept_notice = install::remove_with_notice(layout, lock, checked, gate, || {
+        notify(&format!("Removing {APP}..."), false);
+        on_committing();
+    })?;
+    platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)?;
+    Ok(kept_notice)
+}
+
+/// X9: Translates real runtime status/progress/error messages from `closing.rs`,
+/// `versioned.rs`, and `install.rs` into Arabic when `rtl` is true.
+fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> String {
+    if !rtl || raw.is_empty() {
+        return raw.to_owned();
+    }
+    if raw == "Preparing application files..." || raw == "Preparing application files…" {
+        return "جارٍ تجهيز ملفات التطبيق…".into();
+    }
+    if raw == "Finishing installation..." || raw == "Finishing installation…" {
+        return "جارٍ إنهاء التثبيت…".into();
+    }
+    if raw == format!("Removing {app}...") || raw == format!("Removing {app}…") {
+        return format!("جارٍ إزالة {app_ar}…");
+    }
+    if raw == format!("Closing {app}. If an editor is open in {app}, save or cancel it.") {
+        return format!(
+            "جارٍ إغلاق {app_ar}. إذا كانت هناك نافذة تحرير مفتوحة في {app_ar}، فاحفظ عملك أو ألغه."
+        );
+    }
+    if raw == format!("Timed out waiting for {app} to close.") {
+        return format!("انتهت مهلة انتظار إغلاق {app_ar}.");
+    }
+    if raw == format!("Close {app} before installing.") {
+        return format!("أغلق {app_ar} قبل التثبيت.");
+    }
+    if let Some(rest) = raw.strip_prefix("Waiting for Windows to release ")
+        && let Some(path) = rest.strip_suffix(". Close any window or program using it.")
+    {
+        return format!("بانتظار تحرير Windows للملف {path}. أغلق أي نافذة أو برنامج يستخدمه.");
+    }
+    if raw == "A newer version is already installed." {
+        return "يوجد إصدار أحدث مثبّت بالفعل.".into();
+    }
+    if let Some(rest) = raw.strip_prefix("Kept unverified backup folder untouched: ") {
+        return format!("تم الإبقاء على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Unable to open ")
+        && let Some(err) = rest.strip_prefix(&format!("{app}: "))
+    {
+        return format!("تعذّر فتح {app_ar}: {err}");
+    }
+    raw.to_owned()
+}
+
+fn localize_error(err: &Error, app: &str, app_ar: &str, rtl: bool) -> String {
+    match err {
+        Error::AppOpen => {
+            if rtl {
+                format!("{app_ar} مفتوح حالياً. أغلقه ثم حاول مرة أخرى.")
+            } else {
+                format!("{app} is open. Close it, then try again.")
+            }
+        }
+        Error::MustCloseManually => {
+            if rtl {
+                format!("لا يمكن إغلاق {app_ar} تلقائياً. يرجى إغلاقه يدوياً ثم المحاولة مرة أخرى.")
+            } else {
+                format!("{app} cannot be closed automatically. Close it manually, then try again.")
+            }
+        }
+        Error::Cancelled => {
+            if rtl {
+                "تم إلغاء التثبيت.".into()
+            } else {
+                CANCELLED.into()
+            }
+        }
+        Error::Downgrade {
+            installed,
+            incoming,
+        } => {
+            if rtl {
+                format!(
+                    "الإصدار {installed} من {app_ar} مثبّت بالفعل؛ لا يمكن الرجوع إلى الإصدار {incoming}."
+                )
+            } else {
+                format!("{app} {installed} is already installed; cannot downgrade to {incoming}.")
+            }
+        }
+        Error::Other(message) => {
+            let base = localize_runtime_message(message, app, app_ar, rtl);
+            format!("{base}{}", advice(message, rtl))
+        }
+    }
+}
+
+fn localize_done_detail(versioned: bool, rtl: bool) -> String {
+    if !versioned {
+        return String::new();
+    }
+    if rtl {
+        "تم التثبيت لهذا المستخدم. لم تتأثر رسائلك وإعداداتك الحالية.".into()
+    } else {
+        "Installed for this user. Your existing mail and settings were left untouched.".into()
+    }
+}
+
+fn localize_done_notice(
+    versioned: bool,
+    notice: &str,
+    app: &str,
+    app_ar: &str,
+    exe_display: &str,
+    rtl: bool,
+) -> String {
+    let translated = localize_runtime_message(notice, app, app_ar, rtl);
+    if !versioned {
+        return translated;
+    }
+    if rtl {
+        format!(
+            "تم التثبيت لهذا المستخدم. لم تتأثر بياناتك وإعداداتك الحالية. {translated} افتح {app_ar} من مجلده: {exe_display}"
+        )
+    } else {
+        format!(
+            "Installed for this user. Your existing data and settings were left untouched. {translated} Open {app} from its folder: {exe_display}"
+        )
+    }
+}
+
+/// X7: Whether a supervised update failure must open the setup failure window
+/// instead of relying on the relaunched app's `--update-failed` banner.
+///
+/// Bareed 0.6.10–0.6.34 cannot accept `--update-failed`, so relaunching them
+/// without showing the setup failure window would fail silently.
+fn should_show_failure_window(
+    update_failed: bool,
+    relaunched_version: Option<&semver::Version>,
+) -> bool {
+    if !update_failed {
+        return false;
+    }
+    match relaunched_version {
+        Some(ver) => !accepts_failure_flag(ver),
+        None => true,
+    }
 }
 
 /// Plain next-steps advice for common Windows file-access errors.
@@ -344,6 +559,13 @@ fn advice(error: &str, rtl: bool) -> &'static str {
     }
 }
 
+/// Result of relaunching the installed app after a supervised update.
+struct RelaunchOutcome {
+    #[allow(dead_code)]
+    child: std::process::Child,
+    installed_version: semver::Version,
+}
+
 /// Drop guard that ensures the installed app is relaunched after a supervised
 /// update even if a thread panics or setup stops unexpectedly.
 struct Relaunch {
@@ -353,7 +575,7 @@ struct Relaunch {
 }
 
 impl Relaunch {
-    fn launch(&mut self, failure: Option<&str>) -> Result<std::process::Child, String> {
+    fn launch(&mut self, failure: Option<&str>) -> Result<RelaunchOutcome, String> {
         self.armed = false;
         let _guard = self
             .paths
@@ -367,7 +589,11 @@ impl Relaunch {
             let _ = self.paths.write_failure(&self.dir, reason);
             command.arg(UPDATE_FAILED);
         }
-        command.spawn().map_err(|e| e.to_string())
+        let child = command.spawn().map_err(|e| e.to_string())?;
+        Ok(RelaunchOutcome {
+            child,
+            installed_version: installed,
+        })
     }
 }
 
@@ -626,14 +852,14 @@ fn worker_result(child: std::process::Child) -> Result<(), String> {
 
 fn apply_supervised_update(dir: &Path) -> Result<(), String> {
     if is_versioned() {
-        versioned::run_bounded(
+        versioned::run_bounded_with_gate(
             &app_paths(),
             dir,
             PAYLOAD,
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
-            &AtomicBool::new(false),
+            &CancelGate::new(),
             true,
             Some(Duration::from_secs(90)),
             register_installed,
@@ -642,7 +868,10 @@ fn apply_supervised_update(dir: &Path) -> Result<(), String> {
         Ok(())
     } else {
         let layout = flat_layout()?;
-        install_flat(&layout).map(|_| ()).map_err(|e| e.to_string())
+        let gate = CancelGate::new();
+        install_flat(&layout, true, &gate, &mut |_, _| {}, || {})
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -831,7 +1060,7 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
             .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
         let launch = guard
             .launch(result.as_ref().err().map(String::as_str))
-            .map(|_| ());
+            .map(|out| out.installed_version);
         let _ = tx.send((result, launch));
         let _ = slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
@@ -845,8 +1074,13 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
         return fail("Setup stopped unexpectedly.");
     };
     match launch {
-        Ok(()) => match result {
+        Ok(relaunched_ver) => match result {
             Ok(()) => ExitCode::SUCCESS,
+            // X7: Bareed 0.6.10–0.6.34 cannot accept `--update-failed`, so
+            // show the setup failure window rather than failing silently.
+            Err(e) if should_show_failure_window(true, Some(&relaunched_ver)) => {
+                window(args, dir, false, InitialWindow::Failed(Error::Other(e)))
+            }
             Err(e) => fail(&e),
         },
         Err(launch_err) => {
@@ -873,15 +1107,16 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
         return run_quiet_relaunch_with_compact(args, dir);
     }
 
+    let gate = CancelGate::new();
     let result: Result<Option<String>, Error> = if is_versioned() {
-        versioned::run_bounded(
+        versioned::run_bounded_with_gate(
             &app_paths(),
             &dir,
             PAYLOAD,
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
-            &AtomicBool::new(false),
+            &gate,
             args.close,
             None,
             register_installed,
@@ -890,24 +1125,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
         .map_err(Error::Other)
     } else {
         match flat_layout() {
-            Ok(layout) => {
-                if args.close && layout.dir().exists() {
-                    let paths = app_paths();
-                    match maktab_kit::update::closing::close(
-                        &paths,
-                        &layout.dir(),
-                        &AtomicBool::new(false),
-                        true,
-                        Some(Duration::from_secs(60)),
-                        &mut |_, _| {},
-                    ) {
-                        Ok(_lock) => install_flat(&layout),
-                        Err(e) => Err(Error::Other(e)),
-                    }
-                } else {
-                    install_flat(&layout)
-                }
-            }
+            Ok(layout) => install_flat(&layout, args.close, &gate, &mut |_, _| {}, || {}),
             Err(e) => Err(Error::Other(e)),
         }
     };
@@ -942,6 +1160,10 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Err(Error::MustCloseManually) if !args.relaunch => {
+            eprintln!("{APP} Setup failed. {}", Error::MustCloseManually);
+            ExitCode::from(EXIT_CLOSE_MANUALLY)
+        }
         Err(e) if args.relaunch => window(args, dir, false, InitialWindow::Failed(e)),
         Err(e) => fail(&e.to_string()),
     }
@@ -952,8 +1174,11 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
         Ok(layout) => layout,
         Err(e) => return fail(&e),
     };
+    let allow_close = args.close;
     let do_install = move || -> (Result<Option<String>, Error>, Option<String>) {
-        let res = install_flat(&layout);
+        let gate = CancelGate::new();
+        // X6: Uses the exact same unified close + install routine as `--quiet`.
+        let res = install_flat(&layout, allow_close, &gate, &mut |_, _| {}, || {});
         if let Ok(ref notice) = res {
             if let Some(notice) = notice {
                 eprintln!("{APP} installed. {notice}");
@@ -1031,11 +1256,18 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
 
 /// A quiet uninstall reports how the removal went, so it removes in this
 /// process instead of handing over to a detached copy.
+///
+/// X4: Acquires the persistent setup lock BEFORE checking/parking the running
+/// uninstaller and holds it until after Windows unregistration finishes.
 fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     let me = env::current_exe().ok()?;
     if let Some(cwd) = platform::working_dir(&layout.dir()) {
         let _ = env::set_current_dir(cwd);
     }
+    let lock = match layout.acquire_setup_lock() {
+        Ok(lock) => lock,
+        Err(e) => return Some(fail(&e.to_string())),
+    };
     let inside = match (me.canonicalize(), layout.dir().canonicalize()) {
         (Ok(me), Ok(dir)) => me.starts_with(dir),
         _ => false,
@@ -1055,7 +1287,8 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     } else {
         None
     };
-    let result = remove_flat(layout, checked);
+    let gate = CancelGate::new();
+    let result = remove_flat_locked(layout, &lock, checked, &gate, &mut |_, _| {}, || {});
     if let Some((me, parked)) = parked {
         if result.is_err() && layout.dir().is_dir() {
             let _ = std::fs::rename(&parked, &me);
@@ -1065,7 +1298,12 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
         }
     }
     Some(match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(notice) => {
+            if let Some(notice) = notice {
+                eprintln!("{APP} removed. {notice}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(&e.to_string()),
     })
 }
@@ -1108,8 +1346,16 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     };
     platform::wait_for(parent, 15);
     let code = if args.quiet {
-        match remove_flat(layout, None) {
-            Ok(()) => ExitCode::SUCCESS,
+        match layout.acquire_setup_lock().and_then(|lock| {
+            let gate = CancelGate::new();
+            remove_flat_locked(layout, &lock, None, &gate, &mut |_, _| {}, || {})
+        }) {
+            Ok(notice) => {
+                if let Some(notice) = notice {
+                    eprintln!("{APP} removed. {notice}");
+                }
+                ExitCode::SUCCESS
+            }
             Err(e) => fail(&e.to_string()),
         }
     } else {
@@ -1126,12 +1372,43 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Whether Cancel stays enabled immediately after clicking the primary action.
-/// Only versioned installs have a cancellable pre-commit wait/stage phase;
-/// flat installs and removals start irreversible work immediately and must
-/// disable Cancel synchronously in the click event.
-fn initial_can_cancel_on_go(uninstall: bool, versioned: bool) -> bool {
-    !uninstall && versioned
+/// X5: All three flows (flat install, versioned install, and removal) now use
+/// the atomic `CancelGate` (`Preparing -> Cancelled | Committing`) so Cancel
+/// starts enabled while preparing/unpacking/scanning and turns off atomically
+/// right before `begin_commit()`.
+fn initial_can_cancel_on_go(_uninstall: bool, _versioned: bool) -> bool {
+    true
+}
+
+#[derive(Default)]
+struct RawUiMessages {
+    progress_raw: String,
+    done_notice_raw: Option<String>,
+    error_raw: Option<Error>,
+    open_error_raw: Option<String>,
+}
+
+fn apply_localized_messages(ui: &Setup, raw: &RawUiMessages, target_dir: &Path) {
+    let rtl = ui.get_rtl();
+    if !raw.progress_raw.is_empty() {
+        ui.set_progress_text(localize_runtime_message(&raw.progress_raw, APP, APP_AR, rtl).into());
+    }
+    if let Some(ref open_err) = raw.open_error_raw {
+        ui.set_notice(localize_runtime_message(open_err, APP, APP_AR, rtl).into());
+    } else if let Some(ref notice) = raw.done_notice_raw {
+        let exe_display = target_exe(target_dir).display().to_string();
+        ui.set_notice(
+            localize_done_notice(is_versioned(), notice, APP, APP_AR, &exe_display, rtl).into(),
+        );
+    } else if ui.get_phase() == Phase::Done && is_versioned() {
+        ui.set_detail(localize_done_detail(true, rtl).into());
+    }
+    if let Some(ref err) = raw.error_raw {
+        match err {
+            Error::AppOpen => ui.set_app_open(true),
+            other => ui.set_detail(localize_error(other, APP, APP_AR, rtl).into()),
+        }
+    }
 }
 
 fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) -> ExitCode {
@@ -1157,24 +1434,50 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     ui.set_location(dir.display().to_string().into());
     ui.set_can_cancel(true);
 
+    let raw_msgs = Arc::new(Mutex::new(RawUiMessages::default()));
+
     match initial {
         InitialWindow::Ready => {}
         InitialWindow::InstalledWithNotice(notice) => {
-            ui.set_notice(notice.into());
+            if let Ok(mut guard) = raw_msgs.lock() {
+                guard.done_notice_raw = Some(notice.clone());
+            }
+            let exe_display = target_exe(&dir).display().to_string();
+            ui.set_notice(
+                localize_done_notice(is_versioned(), &notice, APP, APP_AR, &exe_display, rtl)
+                    .into(),
+            );
             ui.set_phase(Phase::Done);
         }
         InitialWindow::Failed(Error::AppOpen) => {
+            if let Ok(mut guard) = raw_msgs.lock() {
+                guard.error_raw = Some(Error::AppOpen);
+            }
             ui.set_app_open(true);
             ui.set_phase(Phase::Failed);
         }
-        InitialWindow::Failed(Error::Other(message)) => {
-            ui.set_detail(message.into());
+        InitialWindow::Failed(err) => {
+            ui.set_detail(localize_error(&err, APP, APP_AR, rtl).into());
+            if let Ok(mut guard) = raw_msgs.lock() {
+                guard.error_raw = Some(err);
+            }
             ui.set_phase(Phase::Failed);
         }
     }
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(CancelGate::new());
     let paths = app_paths();
+
+    let weak = ui.as_weak();
+    let reloc_msgs = raw_msgs.clone();
+    let reloc_dir = dir.clone();
+    ui.on_relocalize(move || {
+        if let Some(ui) = weak.upgrade()
+            && let Ok(guard) = reloc_msgs.lock()
+        {
+            apply_localized_messages(&ui, &guard, &reloc_dir);
+        }
+    });
 
     let weak = ui.as_weak();
     ui.on_drag(move || {
@@ -1185,8 +1488,9 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
 
     let weak = ui.as_weak();
     let target_dir = dir.clone();
-    let cancel_go = cancel.clone();
+    let gate_go = gate.clone();
     let paths_go = paths.clone();
+    let msgs_go = raw_msgs.clone();
     ui.on_go(move || {
         let Some(ui) = weak.upgrade() else { return };
         if ui.get_phase() == Phase::Busy {
@@ -1208,11 +1512,11 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
             ui.set_detail(msg.into());
             return;
         }
-        cancel_go.store(false, Ordering::Release);
+        gate_go.reset();
+        if let Ok(mut guard) = msgs_go.lock() {
+            *guard = RawUiMessages::default();
+        }
         ui.set_phase(Phase::Busy);
-        // Disable Cancel synchronously in the click event before any
-        // irreversible operation (flat install or removal); only versioned
-        // install has a genuinely cancellable pre-commit phase.
         ui.set_can_cancel(initial_can_cancel_on_go(uninstall, is_versioned()));
         ui.set_app_open(false);
         ui.set_detail("".into());
@@ -1220,84 +1524,117 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
         ui.set_progress(-1.0);
         let weak = weak.clone();
         let target = target_dir.clone();
-        let cancel_worker = cancel_go.clone();
+        let gate_worker = gate_go.clone();
         let paths_worker = paths_go.clone();
+        let msgs_worker = msgs_go.clone();
         std::thread::spawn(move || {
+            let mut prev = (String::new(), true);
+            let weak_prog = weak.clone();
+            let msgs_prog = msgs_worker.clone();
+            let mut push_progress = move |msg: &str, can_cancel: bool| {
+                if prev.0 == msg && prev.1 == can_cancel {
+                    return;
+                }
+                prev = (msg.to_owned(), can_cancel);
+                if let Ok(mut guard) = msgs_prog.lock() {
+                    guard.progress_raw = prev.0.clone();
+                }
+                let raw_text = prev.0.clone();
+                let _ = weak_prog.upgrade_in_event_loop(move |ui| {
+                    let rtl = ui.get_rtl();
+                    ui.set_progress_text(
+                        localize_runtime_message(&raw_text, APP, APP_AR, rtl).into(),
+                    );
+                    ui.set_can_cancel(can_cancel);
+                });
+            };
             let result: Result<Option<String>, Error> = if uninstall {
                 match flat_layout() {
-                    Ok(layout) => remove_flat(&layout, None).map(|()| None),
+                    Ok(layout) => match layout.acquire_setup_lock() {
+                        Ok(lock) => remove_flat_locked(
+                            &layout,
+                            &lock,
+                            None,
+                            &gate_worker,
+                            &mut push_progress,
+                            || {},
+                        ),
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(Error::Other(e)),
                 }
             } else if is_versioned() {
-                let mut prev = (String::new(), true);
-                let weak_prog = weak.clone();
-                versioned::run_bounded(
+                versioned::run_bounded_with_gate(
                     &paths_worker,
                     &target,
                     PAYLOAD,
                     PAYLOAD_SUBDIR,
                     VERSION,
                     UNINSTALLER_NAME,
-                    &cancel_worker,
+                    &gate_worker,
                     true,
                     None,
                     register_installed,
-                    move |msg, can_cancel| {
-                        if prev.0 == msg && prev.1 == can_cancel {
-                            return;
-                        }
-                        prev = (msg.to_owned(), can_cancel);
-                        let text = prev.0.clone();
-                        let _ = weak_prog.upgrade_in_event_loop(move |ui| {
-                            ui.set_progress_text(text.into());
-                            ui.set_can_cancel(can_cancel);
-                        });
-                    },
+                    &mut push_progress,
                 )
-                .map_err(Error::Other)
+                .map_err(|msg| {
+                    if msg == CANCELLED {
+                        Error::Cancelled
+                    } else {
+                        Error::Other(msg)
+                    }
+                })
             } else {
                 match flat_layout() {
-                    Ok(layout) => install_flat(&layout),
+                    Ok(layout) => install_flat(&layout, false, &gate_worker, &mut push_progress, || {}),
                     Err(e) => Err(Error::Other(e)),
                 }
             };
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_can_cancel(true);
                 ui.set_progress(1.0);
+                let rtl = ui.get_rtl();
                 match result {
                     Ok(notice) => {
                         ui.set_confirm(false);
                         if let Some(notice) = notice {
-                            let text = if is_versioned() {
-                                format!(
-                                    "Installed for this user. Your existing data and settings were left untouched. {notice} Open {APP} from its folder: {}",
-                                    target_exe(&target).display()
+                            if let Ok(mut guard) = msgs_worker.lock() {
+                                guard.done_notice_raw = Some(notice.clone());
+                            }
+                            let exe_display = target_exe(&target).display().to_string();
+                            ui.set_notice(
+                                localize_done_notice(
+                                    is_versioned(),
+                                    &notice,
+                                    APP,
+                                    APP_AR,
+                                    &exe_display,
+                                    rtl,
                                 )
-                            } else {
-                                notice
-                            };
-                            ui.set_notice(text.into());
-                        } else if is_versioned() {
-                            ui.set_detail(
-                                "Installed for this user. Your existing mail and settings were left untouched."
-                                    .into(),
+                                .into(),
                             );
+                        } else if is_versioned() {
+                            ui.set_detail(localize_done_detail(true, rtl).into());
                         }
                         ui.set_phase(Phase::Done);
                     }
-                    Err(Error::Other(ref msg)) if msg == CANCELLED => {
+                    Err(Error::Cancelled) => {
                         let _ = slint::quit_event_loop();
                     }
                     Err(Error::AppOpen) => {
                         ui.set_confirm(false);
+                        if let Ok(mut guard) = msgs_worker.lock() {
+                            guard.error_raw = Some(Error::AppOpen);
+                        }
                         ui.set_app_open(true);
                         ui.set_phase(Phase::Failed);
                     }
-                    Err(Error::Other(message)) => {
+                    Err(err) => {
                         ui.set_confirm(false);
-                        let rtl = ui.get_rtl();
-                        let full = format!("{message}{}", advice(&message, rtl));
-                        ui.set_detail(full.into());
+                        ui.set_detail(localize_error(&err, APP, APP_AR, rtl).into());
+                        if let Ok(mut guard) = msgs_worker.lock() {
+                            guard.error_raw = Some(err);
+                        }
                         ui.set_phase(Phase::Failed);
                     }
                 }
@@ -1308,6 +1645,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     let weak = ui.as_weak();
     let exe = target_exe(&dir);
     let open_dir = dir.clone();
+    let msgs_open = raw_msgs.clone();
     ui.on_open_app(move || {
         let launch_res = platform::safe_launch_working_dir(&open_dir).and_then(|cwd| {
             let mut command = Command::new(&exe);
@@ -1322,7 +1660,11 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
             }
             Err(e) => {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_notice(format!("Unable to open {APP}: {e}").into());
+                    let raw = format!("Unable to open {APP}: {e}");
+                    if let Ok(mut guard) = msgs_open.lock() {
+                        guard.open_error_raw = Some(raw.clone());
+                    }
+                    ui.set_notice(localize_runtime_message(&raw, APP, APP_AR, ui.get_rtl()).into());
                     ui.set_phase(Phase::Done);
                 }
             }
@@ -1330,13 +1672,12 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     });
 
     let weak = ui.as_weak();
-    let cancel_quit = cancel.clone();
+    let gate_quit = gate.clone();
     ui.on_quit(move || {
         if let Some(ui) = weak.upgrade() {
             if ui.get_phase() != Phase::Busy {
                 let _ = slint::quit_event_loop();
-            } else if ui.get_can_cancel() {
-                cancel_quit.store(true, Ordering::Release);
+            } else if ui.get_can_cancel() && gate_quit.request_cancel() {
                 ui.set_can_cancel(false);
             }
         }
@@ -1533,11 +1874,127 @@ mod tests {
     }
 
     #[test]
-    fn cancel_is_disabled_synchronously_on_flat_install_and_removal() {
-        assert!(!initial_can_cancel_on_go(false, false));
-        assert!(!initial_can_cancel_on_go(true, false));
-        assert!(!initial_can_cancel_on_go(true, true));
+    fn cancel_starts_enabled_for_preparing_phase_across_all_flows() {
+        assert!(initial_can_cancel_on_go(false, false));
+        assert!(initial_can_cancel_on_go(true, false));
+        assert!(initial_can_cancel_on_go(true, true));
         assert!(initial_can_cancel_on_go(false, true));
+    }
+
+    #[test]
+    fn x7_failed_update_shows_failure_window_below_0_6_35_and_delegates_at_or_above() {
+        if FAILURE_FLAG_MIN_VERSION == "0.6.35" {
+            // Bareed 0.6.10–0.6.34 cannot accept `--update-failed`: must show setup failure window.
+            assert!(should_show_failure_window(
+                true,
+                Some(&semver::Version::new(0, 6, 10))
+            ));
+            assert!(should_show_failure_window(
+                true,
+                Some(&semver::Version::new(0, 6, 34))
+            ));
+            // Bareed 0.6.35+ handles `--update-failed` itself: no duplicate setup window.
+            assert!(!should_show_failure_window(
+                true,
+                Some(&semver::Version::new(0, 6, 35))
+            ));
+            assert!(!should_show_failure_window(
+                true,
+                Some(&semver::Version::new(0, 6, 57))
+            ));
+            // Launch failure (no relaunched version) always shows failure window.
+            assert!(should_show_failure_window(true, None));
+            // Successful update never shows failure window.
+            assert!(!should_show_failure_window(
+                false,
+                Some(&semver::Version::new(0, 6, 10))
+            ));
+        }
+    }
+
+    #[test]
+    fn x9_arabic_translates_all_real_runtime_and_done_messages() {
+        let samples = [
+            "Preparing application files...",
+            "Finishing installation...",
+            "Removing Demo...",
+            "Closing Demo. If an editor is open in Demo, save or cancel it.",
+            "Timed out waiting for Demo to close.",
+            "Close Demo before installing.",
+            r"Waiting for Windows to release C:\Users\Amir\AppData\Local\Programs\Demo\Demo.exe. Close any window or program using it.",
+            "A newer version is already installed.",
+            r"Kept unverified backup folder untouched: C:\tmp\.Demo-old-1.",
+            "Unable to open Demo: access denied",
+        ];
+        for raw in samples {
+            let ar = localize_runtime_message(raw, "Demo", "تجربة", true);
+            assert_ne!(ar, raw, "X9: Arabic failed to translate '{raw}'");
+            assert!(
+                ar.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)),
+                "X9: translated message must contain Arabic text: '{ar}'"
+            );
+            assert_eq!(localize_runtime_message(raw, "Demo", "تجربة", false), raw);
+        }
+
+        let done_ar = localize_done_detail(true, true);
+        assert!(done_ar.contains("تم التثبيت"));
+        let notice_ar = localize_done_notice(
+            true,
+            "Kept unverified backup folder untouched: C:\\b.",
+            "Bareed",
+            "بريد",
+            r"C:\Programs\Bareed\current\Bareed.exe",
+            true,
+        );
+        assert!(notice_ar.contains("تم التثبيت"));
+        assert!(notice_ar.contains("بريد"));
+
+        let downgrade_ar = localize_error(
+            &Error::Downgrade {
+                installed: "0.2.0".into(),
+                incoming: "0.1.9".into(),
+            },
+            "Nosos",
+            "نصوص",
+            true,
+        );
+        assert!(downgrade_ar.contains("نصوص") && downgrade_ar.contains("0.2.0"));
+
+        let manual_ar = localize_error(&Error::MustCloseManually, "Nosos", "نصوص", true);
+        assert!(manual_ar.contains("نصوص") && manual_ar.contains("يدوياً"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn x6_close_running_flat_returns_must_close_manually_for_non_cooperating_running_exe() {
+        use std::os::windows::fs::OpenOptionsExt;
+        assert_eq!(EXIT_CLOSE_MANUALLY, 7);
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            base: temp.path().join("Programs"),
+            app: "Nosos".into(),
+        };
+        std::fs::create_dir_all(layout.dir()).unwrap();
+        std::fs::write(layout.exe(), b"v092-exe").unwrap();
+        // Simulate a running v0.9.2 flat app: holds exclusive lock on Nosos.exe
+        // (so write-open fails with ERROR_SHARING_VIOLATION) without holding
+        // the cooperative `.nosos-install.lock`.
+        let _running_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(layout.exe())
+            .unwrap();
+        let paths = AppPaths::new("Nosos", InstallLayout::Flat);
+        let gate = CancelGate::new();
+        let err_close =
+            close_running_flat(&paths, &layout, true, &gate, &mut |_, _| {}).unwrap_err();
+        assert!(
+            matches!(err_close, Error::MustCloseManually),
+            "X6: --close on running non-cooperating v0.9.2 app must return MustCloseManually, got: {err_close}"
+        );
+        let err_no_close =
+            close_running_flat(&paths, &layout, false, &gate, &mut |_, _| {}).unwrap_err();
+        assert!(matches!(err_no_close, Error::AppOpen), "{err_no_close}");
     }
 
     #[test]
@@ -1683,6 +2140,13 @@ mod tests {
             text_content_h <= text_h,
             "EN header text must fit inside header text box: content_h={text_content_h}, box_h={text_h}"
         );
+        // W2: English tagline must stay on a single line (no wrapping).
+        let tag_h_en = ui.get_layout_tagline_height();
+        let line_h_en = ui.get_layout_tagline_line_height();
+        assert!(
+            tag_h_en <= line_h_en * 1.4,
+            "W2: EN tagline wrapped to multiple lines: tag_h={tag_h_en} > 1.4 * single_line={line_h_en}"
+        );
 
         // V5: tight, even gap between location label and path input box.
         let gap = path_top - label_bottom;
@@ -1766,20 +2230,28 @@ mod tests {
             text_content_h_ar <= text_h_ar,
             "AR header text must fit inside header text box: content_h={text_content_h_ar}, box_h={text_h_ar}"
         );
+        // W2: Arabic tagline must stay on a single line (no wrapping).
+        let tag_h_ar = ui.get_layout_tagline_height();
+        let line_h_ar = ui.get_layout_tagline_line_height();
+        assert!(
+            tag_h_ar <= line_h_ar * 1.4,
+            "W2: AR tagline wrapped to multiple lines: tag_h={tag_h_ar} > 1.4 * single_line={line_h_ar}"
+        );
     }
 
-    /// U7: Verify actual rendered header background pixels behind the text area
-    /// achieve WCAG AA (>= 4.5:1) contrast with the app's heading and tagline
-    /// text colors in light & dark, English & Arabic — proving artwork never
-    /// bleeds behind the text and rendered contrast holds.
+    /// U7 + X10: Verify actual rendered header background pixels across the
+    /// ENTIRE area behind the text (`text_x..text_x+text_w`, `text_y..text_y+text_h`)
+    /// achieve WCAG AA (>= 4.5:1) contrast with both heading and tagline text
+    /// colors in light & dark, English & Arabic.
     #[cfg(maktab_default_setup_window)]
     #[test]
     fn rendered_header_contrast_meets_wcag_aa_in_en_and_ar() {
         let (ui, win) = new_test_ui(520, 380);
         ui.set_compact(false);
-        ui.set_app("".into());
-        ui.set_app_ar("".into());
+        ui.set_app(APP.into());
+        ui.set_app_ar(APP_AR.into());
         ui.set_version(VERSION.into());
+        ui.set_hide_header_text(true);
         let preset =
             theme::preset_for(env!("MAKTAB_SETUP_BRAND")).unwrap_or_else(theme::default_preset);
         let palette = theme::derive_palette(theme::Rgb::parse_hex(preset.accent_hex).unwrap());
@@ -1792,19 +2264,23 @@ mod tests {
                 let x0 = (ui.get_layout_text_x().round() as usize).min(519);
                 let x1 = ((ui.get_layout_text_x() + ui.get_layout_text_width()).round() as usize)
                     .min(520);
-                for sample_y in [12usize, 84usize] {
-                    for x in (x0..x1).step_by(6) {
-                        let px = pixels[sample_y * 520 + x];
+                let y0 = (ui.get_layout_text_y().round() as usize).min(379);
+                let y1 = ((ui.get_layout_text_y() + ui.get_layout_text_height()).round() as usize)
+                    .min(380);
+                assert!(x1 > x0 && y1 > y0, "header text area must be non-empty");
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = pixels[y * 520 + x];
                         let rendered_bg = theme::Rgb::new(px.r, px.g, px.b);
                         let text_ratio = mode.text.contrast_ratio(rendered_bg);
                         let muted_ratio = mode.text_muted.contrast_ratio(rendered_bg);
                         assert!(
                             text_ratio >= theme::WCAG_AA_TEXT,
-                            "dark={dark} rtl={rtl} at ({x},{sample_y}): heading contrast {text_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
+                            "X10 dark={dark} rtl={rtl} at ({x},{y}): heading contrast {text_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
                         );
                         assert!(
                             muted_ratio >= theme::WCAG_AA_TEXT,
-                            "dark={dark} rtl={rtl} at ({x},{sample_y}): tagline contrast {muted_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
+                            "X10 dark={dark} rtl={rtl} at ({x},{y}): tagline contrast {muted_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
                         );
                     }
                 }
@@ -1815,6 +2291,7 @@ mod tests {
     #[cfg(not(maktab_default_setup_window))]
     #[test]
     fn bareed_window_supports_arabic_and_keyboard_while_preserving_english() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let (ui, win) = new_test_ui(540, 380);
         ui.set_version(VERSION.into());
         ui.set_rtl(false);
@@ -1828,26 +2305,244 @@ mod tests {
         ui.set_phase(Phase::Done);
         assert_eq!(ui.get_heading(), "بريد جاهز");
 
-        // U3: Verify keyboard Tab + Space operation on Bareed's full window.
+        // U3 + X11: Verify Tab + Space, Tab + Enter, Arabic tab order,
+        // mouse click showing no focus ring, and accessible labels.
         ui.set_phase(Phase::Ready);
         ui.set_updating(false);
         ui.set_rtl(false);
-        let _ = render_frame(&win, 540, 380, 1.0);
+        let unfocused = render_frame(&win, 540, 380, 1.0);
         let quit_hits = Arc::new(AtomicBool::new(false));
+        let go_hits = Arc::new(AtomicBool::new(false));
         let quit_flag = quit_hits.clone();
+        let go_flag = go_hits.clone();
         ui.on_quit(move || quit_flag.store(true, Ordering::Release));
-        win.dispatch_event(slint::platform::WindowEvent::KeyPressed {
-            text: slint::platform::Key::Tab.into(),
+        ui.on_go(move || go_flag.store(true, Ordering::Release));
+
+        // 1. Mouse click on Close button (x=500, y=32) invokes quit without showing focus ring.
+        let pos = slint::LogicalPosition::new(500.0, 32.0);
+        win.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: pos });
+        win.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
         });
-        win.dispatch_event(slint::platform::WindowEvent::KeyReleased {
-            text: slint::platform::Key::Tab.into(),
+        win.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+            position: pos,
+            button: slint::platform::PointerEventButton::Left,
         });
-        win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: " ".into() });
-        win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: " ".into() });
-        assert!(
-            quit_hits.load(Ordering::Acquire),
-            "Tab + Space must activate Bareed's Close button via keyboard"
+        win.dispatch_event(slint::platform::WindowEvent::PointerExited);
+        assert!(quit_hits.swap(false, Ordering::AcqRel));
+        let after_mouse = render_frame(&win, 540, 380, 1.0);
+        assert_eq!(
+            after_mouse, unfocused,
+            "X11: mouse click must not leave a keyboard focus ring"
         );
+
+        // 2. Keyboard Tab traversal in English:
+        //    Tab #1 -> Close (Space activates quit)
+        //    Tab #2 -> read-only details TextInput (selectable for Ctrl+C)
+        //    Tab #3 -> Cancel (Enter activates quit)
+        //    Tab #4 -> Install (Enter activates go)
+        let press_key = |text: slint::SharedString| {
+            win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+            win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        };
+        press_key(slint::platform::Key::Tab.into());
+        press_key(" ".into());
+        assert!(
+            quit_hits.swap(false, Ordering::AcqRel),
+            "Tab #1 + Space must activate Bareed's Close button"
+        );
+        press_key(slint::platform::Key::Tab.into()); // details TextInput
+        press_key(slint::platform::Key::Tab.into()); // Cancel
+        press_key(slint::platform::Key::Return.into());
+        assert!(
+            quit_hits.swap(false, Ordering::AcqRel),
+            "X11: Tab #3 + Enter must activate focused Cancel button"
+        );
+        press_key(slint::platform::Key::Tab.into()); // Install
+        press_key(slint::platform::Key::Return.into());
+        assert!(
+            go_hits.swap(false, Ordering::AcqRel),
+            "X11: Tab #4 + Enter must activate focused Install button"
+        );
+
+        // 3. Arabic tab order + accessible labels:
+        //    Tab #1 -> Close (إغلاق)
+        //    Tab #2 -> details-ar TextInput (selectable for Ctrl+C)
+        //    Tab #3 -> Install (تثبيت)
+        //    Tab #4 -> Cancel (إلغاء)
+        let (ui_ar, win_ar) = new_test_ui(540, 380);
+        ui_ar.set_version(VERSION.into());
+        ui_ar.set_rtl(true);
+        ui_ar.set_phase(Phase::Ready);
+        let _ = render_frame(&win_ar, 540, 380, 1.0);
+        let ar_quit = Arc::new(AtomicBool::new(false));
+        let ar_go = Arc::new(AtomicBool::new(false));
+        let aq = ar_quit.clone();
+        let ag = ar_go.clone();
+        ui_ar.on_quit(move || aq.store(true, Ordering::Release));
+        ui_ar.on_go(move || ag.store(true, Ordering::Release));
+        let press_ar = |text: slint::SharedString| {
+            win_ar.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+            win_ar.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        };
+        press_ar(slint::platform::Key::Tab.into()); // Close
+        press_ar(slint::platform::Key::Return.into());
+        assert!(
+            ar_quit.swap(false, Ordering::AcqRel),
+            "X11: Arabic Tab #1 + Enter must activate Close"
+        );
+        press_ar(slint::platform::Key::Tab.into()); // details-ar TextInput
+        press_ar(slint::platform::Key::Tab.into()); // Install
+        press_ar(slint::platform::Key::Return.into());
+        assert!(
+            ar_go.swap(false, Ordering::AcqRel),
+            "X11: Arabic Tab #3 + Enter must activate Install"
+        );
+        press_ar(slint::platform::Key::Tab.into()); // Cancel
+        press_ar(slint::platform::Key::Return.into());
+        assert!(
+            ar_quit.swap(false, Ordering::AcqRel),
+            "X11: Arabic Tab #4 + Enter must activate Cancel"
+        );
+
+        // Verify accessible labels in EN and AR via ElementHandle.
+        let ar_labels: Vec<String> =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui_ar, "إغلاق")
+                .map(|e| e.accessible_label().unwrap_or_default().to_string())
+                .collect();
+        assert!(
+            !ar_labels.is_empty(),
+            "X11: Arabic Close button must expose accessible label 'إغلاق'"
+        );
+        let en_labels: Vec<String> =
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "Close")
+                .map(|e| e.accessible_label().unwrap_or_default().to_string())
+                .collect();
+        assert!(
+            !en_labels.is_empty(),
+            "X11: English Close button must expose accessible label 'Close'"
+        );
+    }
+
+    #[cfg(maktab_default_setup_window)]
+    #[test]
+    fn x11_default_setup_accessible_labels_in_en_and_ar() {
+        let (ui, win) = new_test_ui(520, 380);
+        ui.set_app(APP.into());
+        ui.set_app_ar(APP_AR.into());
+        ui.set_version(VERSION.into());
+        ui.set_rtl(false);
+        let _ = render_frame(&win, 520, 380, 1.0);
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "Install")
+                .next()
+                .is_some(),
+            "X11: English Install button must expose accessible label"
+        );
+        ui.set_rtl(true);
+        let _ = render_frame(&win, 520, 380, 1.0);
+        assert!(
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "تثبيت")
+                .next()
+                .is_some(),
+            "X11: Arabic Install button must expose accessible label"
+        );
+    }
+
+    /// W1: Every supported non-install state must render visually distinct pixels
+    /// from the plain install state (in both EN/AR and light/dark where applicable).
+    #[test]
+    fn state_renders_differ_from_plain_install() {
+        let (full_w, full_h) = if is_versioned() {
+            (540, 380)
+        } else {
+            (520, 376)
+        };
+        let (ui, win) = new_test_ui(full_w, full_h);
+        ui.set_app(APP.into());
+        ui.set_app_ar(APP_AR.into());
+        ui.set_version(VERSION.into());
+        ui.set_location(if is_versioned() {
+            r"C:\Users\Amir\AppData\Local\Programs\Bareed\current".into()
+        } else {
+            format!(r"C:\Users\Amir\AppData\Local\Programs\{APP}").into()
+        });
+        let snapshot = |ui: &Setup,
+                        rtl: bool,
+                        dark: bool,
+                        uninstall: bool,
+                        phase: Phase,
+                        detail: &str,
+                        progress_text: &str| {
+            ui.set_compact(false);
+            ui.set_rtl(rtl);
+            ui.set_dark(dark);
+            ui.set_uninstall(uninstall);
+            ui.set_updating(false);
+            ui.set_confirm(false);
+            ui.set_notice("".into());
+            ui.set_app_open(phase == Phase::Failed);
+            ui.set_detail(detail.into());
+            ui.set_progress(if phase == Phase::Busy { 0.65 } else { 0.0 });
+            ui.set_progress_text(progress_text.into());
+            ui.set_phase(phase);
+            render_frame(&win, full_w, full_h, 1.0)
+                .into_iter()
+                .flat_map(|p| [p.r, p.g, p.b])
+                .collect::<Vec<u8>>()
+        };
+
+        let base_en_light = snapshot(&ui, false, false, false, Phase::Ready, "", "");
+        let base_ar_light = snapshot(&ui, true, false, false, Phase::Ready, "", "");
+        let base_ar_dark = snapshot(&ui, true, true, false, Phase::Ready, "", "");
+
+        let busy_en_light = snapshot(
+            &ui,
+            false,
+            false,
+            false,
+            Phase::Busy,
+            "",
+            "Preparing application files…",
+        );
+        assert_ne!(
+            busy_en_light, base_en_light,
+            "W1: busy-en-light must differ from install-en-light"
+        );
+
+        let installed_en_light = snapshot(&ui, false, false, false, Phase::Done, "", "");
+        assert_ne!(
+            installed_en_light, base_en_light,
+            "W1: installed-en-light must differ from install-en-light"
+        );
+
+        let open_ar_light = snapshot(
+            &ui,
+            true,
+            false,
+            false,
+            Phase::Failed,
+            "التطبيق مفتوح حالياً. يرجى إغلاقه ثم المحاولة مرة أخرى.",
+            "",
+        );
+        assert_ne!(
+            open_ar_light, base_ar_light,
+            "W1: open-ar-light must differ from install-ar-light"
+        );
+
+        if !is_versioned() {
+            let uninstall_en_light = snapshot(&ui, false, false, true, Phase::Ready, "", "");
+            assert_ne!(
+                uninstall_en_light, base_en_light,
+                "W1: uninstall-en-light must differ from install-en-light"
+            );
+            let uninstall_ar_dark = snapshot(&ui, true, true, true, Phase::Ready, "", "");
+            assert_ne!(
+                uninstall_ar_dark, base_ar_dark,
+                "W1: uninstall-ar-dark must differ from install-ar-dark"
+            );
+        }
     }
 
     #[test]
@@ -1883,7 +2578,7 @@ mod tests {
         };
         ui.set_location(install_loc.into());
 
-        let render_scaled = |name: &str, logical_w: u32, logical_h: u32, scale: f32| {
+        let render_scaled = |name: &str, logical_w: u32, logical_h: u32, scale: f32| -> Vec<u8> {
             let pw = (logical_w as f32 * scale).round() as u32;
             let ph = (logical_h as f32 * scale).round() as u32;
             let pixels = render_frame(&window, pw, ph, scale);
@@ -1897,8 +2592,12 @@ mod tests {
                 .unwrap()
                 .write_image_data(&bytes)
                 .unwrap();
+            bytes
         };
-        let render = |name: &str, w: u32, h: u32| render_scaled(name, w, h, 1.0);
+        let render = |name: &str, w: u32, h: u32| -> Vec<u8> { render_scaled(name, w, h, 1.0) };
+
+        let mut install_baselines: std::collections::HashMap<(bool, bool), Vec<u8>> =
+            std::collections::HashMap::new();
 
         let shots: &[(&str, bool, bool, bool, bool, Phase, bool)] = &[
             (
@@ -1947,6 +2646,16 @@ mod tests {
                 false,
             ),
             (
+                "busy-ar-light",
+                true,
+                false,
+                false,
+                false,
+                Phase::Busy,
+                false,
+            ),
+            ("busy-ar-dark", true, true, false, false, Phase::Busy, false),
+            (
                 "installed-en-light",
                 false,
                 false,
@@ -1956,9 +2665,36 @@ mod tests {
                 false,
             ),
             (
+                "installed-ar-light",
+                true,
+                false,
+                false,
+                false,
+                Phase::Done,
+                false,
+            ),
+            (
+                "installed-ar-dark",
+                true,
+                true,
+                false,
+                false,
+                Phase::Done,
+                false,
+            ),
+            (
                 "open-ar-light",
                 true,
                 false,
+                false,
+                false,
+                Phase::Failed,
+                false,
+            ),
+            (
+                "error-ar-dark",
+                true,
+                true,
                 false,
                 false,
                 Phase::Failed,
@@ -2021,6 +2757,11 @@ mod tests {
         ];
 
         for &(name, rtl, dark, uninstall, updating, phase, compact) in shots {
+            // W1: Bareed uninstalls via `BareedUninstall.exe` (native Windows
+            // TaskDialog), never `bareed_setup.slint`; omit impossible states.
+            if is_versioned() && uninstall {
+                continue;
+            }
             ui.set_compact(compact);
             ui.set_rtl(rtl);
             ui.set_dark(dark);
@@ -2030,7 +2771,11 @@ mod tests {
             ui.set_notice("".into());
             ui.set_app_open(phase == Phase::Failed);
             ui.set_detail(if phase == Phase::Failed {
-                "Windows refused access (os error 5).".into()
+                if rtl {
+                    "التطبيق مفتوح حالياً. يرجى إغلاقه ثم المحاولة مرة أخرى.".into()
+                } else {
+                    "Windows refused access (os error 5).".into()
+                }
             } else {
                 "".into()
             });
@@ -2046,9 +2791,19 @@ mod tests {
             });
             ui.set_phase(phase);
             if compact {
-                render(name, 340, 112);
+                let _ = render(name, 340, 112);
             } else {
-                render(name, full_w, full_h);
+                let bytes = render(name, full_w, full_h);
+                if name.starts_with("install-") {
+                    install_baselines.insert((rtl, dark), bytes);
+                } else if let Some(base) = install_baselines.get(&(rtl, dark)) {
+                    // W1: Fail the gallery if any non-install state renders
+                    // identically to the plain install picture!
+                    assert_ne!(
+                        &bytes, base,
+                        "W1: screenshot '{name}' rendered identically to plain install (rtl={rtl}, dark={dark})"
+                    );
+                }
             }
         }
 
@@ -2063,6 +2818,8 @@ mod tests {
                 ui.set_progress(0.0);
                 ui.set_progress_text("".into());
 
+                let base = install_baselines.get(&(false, dark)).unwrap();
+
                 // Update confirmation state
                 ui.set_updating(true);
                 ui.set_confirm(true);
@@ -2072,7 +2829,11 @@ mod tests {
                         .into(),
                 );
                 ui.set_phase(Phase::Ready);
-                render(&format!("confirm-en-{suffix}"), full_w, full_h);
+                let bytes = render(&format!("confirm-en-{suffix}"), full_w, full_h);
+                assert_ne!(
+                    &bytes, base,
+                    "W1: confirm-en-{suffix} matches plain install"
+                );
 
                 // Error state with Copy button
                 ui.set_updating(false);
@@ -2080,7 +2841,8 @@ mod tests {
                 ui.set_notice("".into());
                 ui.set_detail("Windows refused access to that folder (os error 5).".into());
                 ui.set_phase(Phase::Failed);
-                render(&format!("error-en-{suffix}"), full_w, full_h);
+                let bytes = render(&format!("error-en-{suffix}"), full_w, full_h);
+                assert_ne!(&bytes, base, "W1: error-en-{suffix} matches plain install");
 
                 // Finished with notice + Copy button
                 ui.set_detail("".into());
@@ -2088,7 +2850,8 @@ mod tests {
                     "Installed for this user. Start menu shortcut could not be written.".into(),
                 );
                 ui.set_phase(Phase::Done);
-                render(&format!("notice-en-{suffix}"), full_w, full_h);
+                let bytes = render(&format!("notice-en-{suffix}"), full_w, full_h);
+                assert_ne!(&bytes, base, "W1: notice-en-{suffix} matches plain install");
 
                 // Finished cleanly
                 ui.set_notice("".into());
@@ -2097,14 +2860,19 @@ mod tests {
                         .into(),
                 );
                 ui.set_phase(Phase::Done);
-                render(&format!("finished-en-{suffix}"), full_w, full_h);
+                let bytes = render(&format!("finished-en-{suffix}"), full_w, full_h);
+                assert_ne!(
+                    &bytes, base,
+                    "W1: finished-en-{suffix} matches plain install"
+                );
 
                 // High-DPI ready install states (125%, 150%, 200%)
                 ui.set_detail("".into());
                 ui.set_notice("".into());
                 ui.set_phase(Phase::Ready);
                 for (scale, pct) in [(1.25f32, "125"), (1.5f32, "150"), (2.0f32, "200")] {
-                    render_scaled(&format!("install-en-{suffix}-{pct}"), full_w, full_h, scale);
+                    let _ =
+                        render_scaled(&format!("install-en-{suffix}-{pct}"), full_w, full_h, scale);
                 }
             }
         }
@@ -2229,7 +2997,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             assert!(
-                desktop.try_wait().unwrap().is_none(),
+                desktop.child.try_wait().unwrap().is_none(),
                 "restored desktop exited early"
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -2238,5 +3006,19 @@ mod tests {
             paths.lock(&dir).unwrap().try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_worker_cleans_private_image_through_temp_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        let dir = alias.join("BareedSetup-aBc123");
+        std::fs::create_dir(&dir).unwrap();
+        let image = dir.join("BareedSetup");
+        std::fs::write(&image, b"not executable").unwrap();
+        remove_private_image(&image, temp.path());
+        assert!(!dir.exists());
     }
 }

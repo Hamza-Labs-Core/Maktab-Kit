@@ -12,8 +12,9 @@
 //! `.<App>-new-*` and `.<App>-old-*` folders from an interrupted run are also
 //! scanned fail-closed and cleaned non-recursively on the next run.
 use flate2::read::GzDecoder;
+use maktab_kit::update::closing::CancelGate;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::{OsStr, OsString},
     fmt, fs,
@@ -29,6 +30,7 @@ const MAX_SYMLINK_HOPS: usize = 32;
 
 const INSTALL_MANIFEST: &str = ".maktab-manifest";
 const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
+const INSTALL_VERSION_FILE: &str = ".maktab-version";
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
@@ -523,6 +525,10 @@ fn load_install_manifest(
     Ok(Some(entries))
 }
 
+pub(crate) fn write_manifest_for_dir(root: &Path) -> Result<(), String> {
+    write_install_manifest_with_limits(root, ScanLimits::DEFAULT).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 fn write_install_manifest(root: &Path) -> Result<(), Error> {
     write_install_manifest_with_limits(root, ScanLimits::DEFAULT)
@@ -662,12 +668,13 @@ struct VerifiedInstallSnapshot {
     dirs_bottom_up: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
     scan_install_dir_safety_for_limits(dir, ScanLimits::DEFAULT)
 }
 
 fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
-    match scan_install_dir_snapshot(dir, limits) {
+    match scan_install_dir_snapshot(dir, limits, false) {
         Ok(_) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
     }
@@ -676,12 +683,19 @@ fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> Install
 fn scan_install_dir_snapshot(
     dir: &Path,
     limits: ScanLimits,
+    require_complete: bool,
 ) -> Result<VerifiedInstallSnapshot, InstallDirSafety> {
     let max_depth = limits.max_depth;
     let max_entries = limits.max_entries;
     let norm_dir = normalize_root_path(dir);
     let root_meta = match fs::symlink_metadata(&norm_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if require_complete {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "install directory missing: {}",
+                    norm_dir.display()
+                )));
+            }
             return Ok(VerifiedInstallSnapshot::default());
         }
         Err(e) => {
@@ -707,6 +721,12 @@ fn scan_install_dir_snapshot(
 
     let manifest = load_install_manifest(&norm_dir, limits)?;
     let manifest_path = norm_dir.join(INSTALL_MANIFEST);
+    if require_complete && manifest.is_none() {
+        return Err(InstallDirSafety::Incomplete(format!(
+            "install manifest missing: {}",
+            manifest_path.display()
+        )));
+    }
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(norm_dir.clone(), 0)];
     let mut dirs_by_depth: Vec<(usize, PathBuf)> = vec![(0, norm_dir.clone())];
@@ -714,6 +734,7 @@ fn scan_install_dir_snapshot(
     let mut trailing_files: Vec<VerifiedFile> = Vec::new();
     let mut visited_entries: usize = 0;
     let mut user_files: Vec<PathBuf> = Vec::new();
+    let mut seen_manifest_keys: BTreeSet<String> = BTreeSet::new();
 
     while let Some((current, depth)) = stack.pop() {
         let entries = match fs::read_dir(&current) {
@@ -798,16 +819,17 @@ fn scan_install_dir_snapshot(
                         path.display()
                     )));
                 }
-                let expected_digest = manifest.as_ref().and_then(|map| {
+                let matched_entry = manifest.as_ref().and_then(|map| {
                     let rel = path.strip_prefix(&norm_dir).ok()?;
                     let display = manifest_rel_display(rel)?;
                     let key = manifest_lookup_key(&display);
-                    map.get(&key).copied()
+                    map.get(&key).copied().map(|digest| (key, digest))
                 });
-                if let Some(expected) = expected_digest {
+                if let Some((key, expected)) = matched_entry {
                     let actual =
                         sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?;
                     if actual == expected {
+                        seen_manifest_keys.insert(key);
                         files.push(VerifiedFile {
                             path,
                             manifest_sha256: Some(expected),
@@ -815,13 +837,11 @@ fn scan_install_dir_snapshot(
                     } else {
                         user_files.push(path);
                     }
-                } else if ext_class == ExtensionClass::UserDocument {
-                    user_files.push(path);
                 } else {
-                    files.push(VerifiedFile {
-                        path,
-                        manifest_sha256: None,
-                    });
+                    // X2: Any file not listed in `.maktab-manifest` (including
+                    // non-document files like `archive.db` or any file in a
+                    // directory with no manifest) is never ours to delete.
+                    user_files.push(path);
                 }
             } else {
                 return Err(InstallDirSafety::Incomplete(format!(
@@ -835,6 +855,18 @@ fn scan_install_dir_snapshot(
     if !user_files.is_empty() {
         user_files.sort();
         return Err(InstallDirSafety::ContainsUserFiles(user_files));
+    }
+
+    // X1: For complete backup verification, every file listed in the manifest
+    // must still exist on disk with its recorded hash.
+    if require_complete && let Some(ref map) = manifest {
+        for key in map.keys() {
+            if !seen_manifest_keys.contains(key) {
+                return Err(InstallDirSafety::Incomplete(format!(
+                    "manifest-listed file missing: {key}"
+                )));
+            }
+        }
     }
 
     files.extend(trailing_files);
@@ -920,8 +952,8 @@ fn remove_verified_install_dir_inner(
     should_retry: impl Fn(&io::Error) -> bool,
     mut on_retry: impl FnMut(&Path, u32),
 ) -> Result<(), RemoveDirError> {
-    let snapshot =
-        scan_install_dir_snapshot(dir, ScanLimits::DEFAULT).map_err(RemoveDirError::Unsafe)?;
+    let snapshot = scan_install_dir_snapshot(dir, ScanLimits::DEFAULT, false)
+        .map_err(RemoveDirError::Unsafe)?;
     before_delete();
 
     for vf in &snapshot.files {
@@ -1282,6 +1314,13 @@ fn dir_entry_exists(path: &Path) -> Result<bool, Error> {
 pub enum Error {
     /// The app is running from the install folder.
     AppOpen,
+    /// The app is running a version that does not participate in cooperative
+    /// closing and must be closed manually by the user (X6).
+    MustCloseManually,
+    /// The user cancelled before the irreversible commit boundary (X5).
+    Cancelled,
+    /// Attempted to install an older version over a newer installed version (X8).
+    Downgrade { installed: String, incoming: String },
     /// Anything else, in the system's words.
     Other(String),
 }
@@ -1290,6 +1329,17 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::AppOpen => f.write_str("The app is open. Close it, then try again."),
+            Error::MustCloseManually => {
+                f.write_str("The running app cannot be closed automatically. Close it manually, then try again.")
+            }
+            Error::Cancelled => f.write_str(maktab_kit::update::closing::CANCELLED),
+            Error::Downgrade {
+                installed,
+                incoming,
+            } => write!(
+                f,
+                "Version {installed} is already installed; cannot downgrade to {incoming}."
+            ),
             Error::Other(message) => f.write_str(message),
         }
     }
@@ -1341,14 +1391,17 @@ impl Layout {
         format!(".{}-{kind}-", self.app)
     }
 
-    fn setup_lock_path(&self) -> PathBuf {
+    pub fn setup_lock_path(&self) -> PathBuf {
         self.base.join(format!(".{}-setup.lock", self.app))
     }
 
     /// Acquires an exclusive per-app setup lock so two setups or uninstallers
     /// for the same app cannot race on `<base>\<App>` or `.<App>-old-*`.
-    /// Removes the lock file cleanly on drop when unlocked.
-    fn acquire_setup_lock(&self) -> Result<SetupLock, Error> {
+    ///
+    /// X4: The lock file stays in place after drop (never unlinked while other
+    /// processes may open or lock it) to prevent the A-release / B-lock /
+    /// A-unlink / C-create-new-inode race.
+    pub fn acquire_setup_lock(&self) -> Result<SetupLock, Error> {
         fs::create_dir_all(&self.base)?;
         let path = self.setup_lock_path();
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -1366,10 +1419,7 @@ impl Layout {
             .truncate(false)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(SetupLock {
-                file: Some(file),
-                path,
-            }),
+            Ok(()) => Ok(SetupLock { _file: file }),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
                 "Another {} setup is already running. Finish or close it, then try again.",
                 self.app
@@ -1400,61 +1450,55 @@ impl Layout {
         found
     }
 
-    /// Checks whether a candidate backup folder holds the app, has a valid
-    /// `.maktab-manifest`, and passes the fail-closed safety scan.
+    /// X1: Checks whether a candidate backup folder holds `<App>.exe`, has a
+    /// complete `.maktab-manifest` listing `<App>.exe`, has every manifest-listed
+    /// file present on disk with its exact recorded SHA-256, and contains zero
+    /// unmanifested files or symlinks.
     fn backup_is_verified(&self, candidate: &Path, limits: ScanLimits) -> bool {
-        let exe_ok = fs::symlink_metadata(candidate.join(format!("{}.exe", self.app)))
+        let exe_name = format!("{}.exe", self.app);
+        let exe_ok = fs::symlink_metadata(candidate.join(&exe_name))
             .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
-        let uninst_ok = fs::symlink_metadata(candidate.join("uninstall.exe"))
-            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
-        if !(exe_ok || uninst_ok) {
+        if !exe_ok {
             return false;
         }
-        let manifest_ok = fs::symlink_metadata(candidate.join(INSTALL_MANIFEST))
-            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
-        if !manifest_ok {
+        let norm = normalize_root_path(candidate);
+        let Ok(Some(manifest)) = load_install_manifest(&norm, limits) else {
+            return false;
+        };
+        if !manifest.contains_key(&manifest_lookup_key(&exe_name)) {
             return false;
         }
-        matches!(
-            scan_install_dir_safety_for_limits(candidate, limits),
-            InstallDirSafety::Clean
-        )
+        scan_install_dir_snapshot(candidate, limits, true).is_ok()
     }
 
     /// When `<base>\<App>` is missing after an interrupted update, restores a
     /// single verified `.<App>-old-*` backup back into place. If there are
-    /// multiple backups or any backup is doubtful, leaves every backup untouched
-    /// and returns `true` so callers preserve them.
-    fn recover_missing_app(&self, ops: &impl Ops, limits: ScanLimits) -> Result<bool, Error> {
+    /// multiple backups or any backup is doubtful, leaves every backup untouched.
+    fn recover_missing_app(&self, ops: &impl Ops, limits: ScanLimits) -> Result<(), Error> {
         if dir_entry_exists(&self.dir())? {
-            return Ok(false);
+            return Ok(());
         }
         let backups = self.old_backups();
-        match backups.as_slice() {
-            [] => Ok(false),
-            [only] => {
-                if self.backup_is_verified(only, limits) {
-                    settle(ops, || ops.rename(only, &self.dir())).map_err(in_use)?;
-                    Ok(false)
-                } else {
-                    // Doubtful backup: keep it untouched rather than restoring or deleting it.
-                    Ok(true)
-                }
-            }
-            _ => {
-                // Multiple backups exist while the app folder is missing: keep them all.
-                Ok(true)
-            }
+        if let [only] = backups.as_slice()
+            && self.backup_is_verified(only, limits)
+        {
+            settle(ops, || ops.rename(only, &self.dir())).map_err(in_use)?;
         }
+        Ok(())
     }
 
-    /// Remove leftover scratch folders beside the app once a working install or
-    /// clean removal has succeeded, scanning fail-closed and removing
-    /// non-recursively. When `preserve_old` is true, keeps pre-existing
-    /// `.<App>-old-*` folders untouched (only cleaning `.<App>-new-*`).
-    fn tidy(&self, preserve_old: bool) {
+    /// X2: After a verified working app is in place (or clean removal finishes),
+    /// clean up scratch folders beside the app:
+    /// - `.<App>-new-*` folders are removed only if verified clean (empty or
+    ///   every file matches `.maktab-manifest`).
+    /// - `.<App>-old-*` backups are removed ONLY if they pass the full X1 check
+    ///   (`backup_is_verified`); any doubtful backup (missing manifest, missing
+    ///   files, modified files, unknown `archive.db`, symlinks, etc.) is kept
+    ///   untouched and returned so the caller can tell the user where it is.
+    fn tidy_verified(&self, ops: &impl Ops, limits: ScanLimits) -> Vec<PathBuf> {
+        let mut kept = Vec::new();
         let Ok(entries) = fs::read_dir(&self.base) else {
-            return;
+            return kept;
         };
         let new_prefix = self.scratch("new");
         let old_prefix = self.scratch("old");
@@ -1462,7 +1506,7 @@ impl Layout {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let is_new = name.starts_with(new_prefix.as_str());
-            let is_old = !preserve_old && name.starts_with(old_prefix.as_str());
+            let is_old = name.starts_with(old_prefix.as_str());
             if !(is_new || is_old) {
                 continue;
             }
@@ -1472,10 +1516,25 @@ impl Layout {
             let plain =
                 fs::symlink_metadata(&path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
             if !plain {
+                if is_old {
+                    kept.push(path);
+                }
                 continue;
             }
-            let _ = remove_verified_install_dir(&path, &Real);
+            if is_old {
+                if self.backup_is_verified(&path, limits) {
+                    if ops.remove_verified_dir(&path).is_err() {
+                        kept.push(path);
+                    }
+                } else {
+                    kept.push(path);
+                }
+            } else {
+                let _ = ops.remove_verified_dir(&path);
+            }
         }
+        kept.sort();
+        kept
     }
 
     /// Rename the install folder out of the way, waiting a little for
@@ -1491,19 +1550,105 @@ impl Layout {
     }
 }
 
-/// Held for the duration of `install` or `remove`, preventing two setups for
-/// the same app from racing on `<base>\<App>`. Removes the lock file on drop
-/// when no other process holds it.
-struct SetupLock {
-    file: Option<fs::File>,
-    path: PathBuf,
+/// Held for the duration of an install or removal (including registration /
+/// unregistration), preventing two setups for the same app from racing on
+/// `<base>\<App>`.
+///
+/// X4: Intentionally leaves the lock file on disk when dropped so releasing
+/// the OS lock can never unlink a file another process has just locked.
+pub struct SetupLock {
+    _file: fs::File,
 }
 
-impl Drop for SetupLock {
-    fn drop(&mut self) {
-        let _ = self.file.take();
-        let _ = fs::remove_file(&self.path);
+fn format_kept_backups_notice(kept: &[PathBuf]) -> Option<String> {
+    if kept.is_empty() {
+        return None;
     }
+    let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+    if list.len() == 1 {
+        Some(format!(
+            "Kept unverified backup folder untouched: {}.",
+            list[0]
+        ))
+    } else {
+        Some(format!(
+            "Kept {} unverified backup folders untouched: {}.",
+            list.len(),
+            list.join(", ")
+        ))
+    }
+}
+
+/// X8: Reads the installed version for a flat layout from `.maktab-version`,
+/// falling back to the PE `VS_FIXEDFILEINFO` file version embedded in
+/// `<App>.exe`. Returns `None` if neither is present (unknown version).
+pub fn installed_version(layout: &Layout) -> Option<semver::Version> {
+    let ver_path = layout.dir().join(INSTALL_VERSION_FILE);
+    if fs::symlink_metadata(&ver_path)
+        .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() <= 128)
+        && let Ok(raw) = fs::read_to_string(&ver_path)
+        && let Ok(ver) = semver::Version::parse(raw.trim().trim_start_matches('v'))
+    {
+        return Some(ver);
+    }
+    read_pe_file_version(&layout.exe())
+}
+
+/// Parses a Windows PE executable's `.rsrc` section for a `VS_FIXEDFILEINFO`
+/// block (`dwSignature == 0xFEEF04BD`, `dwStrucVersion == 0x00010000`) and
+/// extracts `major.minor.patch` as a `semver::Version`.
+fn read_pe_file_version(exe: &Path) -> Option<semver::Version> {
+    let meta = fs::symlink_metadata(exe).ok()?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() < 64 {
+        return None;
+    }
+    // Bound header/resource read to 32 MiB to avoid unbounded reads.
+    let mut file = fs::File::open(exe).ok()?;
+    let mut header = [0u8; 4096];
+    let n = file.read(&mut header).ok()?;
+    if n < 64 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(header[60..64].try_into().ok()?) as usize;
+    if pe_off + 24 > n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes(header[pe_off + 6..pe_off + 8].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(header[pe_off + 20..pe_off + 22].try_into().ok()?) as usize;
+    let sec_table = pe_off + 24 + opt_size;
+    for i in 0..num_sections {
+        let off = sec_table + i * 40;
+        if off + 40 > n {
+            break;
+        }
+        let name = &header[off..off + 8];
+        if name.starts_with(b".rsrc\0") || name == b".rsrc\0\0\0" {
+            let raw_size = u32::from_le_bytes(header[off + 16..off + 20].try_into().ok()?) as u64;
+            let raw_ptr = u32::from_le_bytes(header[off + 20..off + 24].try_into().ok()?) as u64;
+            if raw_size == 0 || raw_size > 16 * 1024 * 1024 || raw_ptr + raw_size > meta.len() {
+                return None;
+            }
+            use std::io::Seek;
+            file.seek(io::SeekFrom::Start(raw_ptr)).ok()?;
+            let mut rsrc = vec![0u8; raw_size as usize];
+            file.read_exact(&mut rsrc).ok()?;
+            const SIG: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00];
+            for pos in 0..rsrc.len().saturating_sub(52) {
+                if rsrc[pos..pos + 8] == SIG {
+                    let ms = u32::from_le_bytes(rsrc[pos + 8..pos + 12].try_into().ok()?);
+                    let ls = u32::from_le_bytes(rsrc[pos + 12..pos + 16].try_into().ok()?);
+                    let major = u64::from(ms >> 16);
+                    let minor = u64::from(ms & 0xFFFF);
+                    let patch = u64::from(ls >> 16);
+                    if major == 0 && minor == 0 && patch == 0 {
+                        continue;
+                    }
+                    return Some(semver::Version::new(major, minor, patch));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The file system steps that Windows (or a virus scan) can hold up for a
@@ -1571,8 +1716,11 @@ fn in_use(e: io::Error) -> Error {
     if busy(&e) { Error::AppOpen } else { e.into() }
 }
 
-fn wait_closed(exe: &Path) -> Result<(), Error> {
+fn wait_closed(exe: &Path, gate: &CancelGate) -> Result<(), Error> {
     for _ in 0..12 {
+        if gate.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         if !running(exe) {
             return Ok(());
         }
@@ -1611,10 +1759,13 @@ pub fn check(layout: &Layout) -> Result<Checked, Error> {
 
 /// Ownership guard for staging directories that immediately disarms
 /// `tempfile::TempDir`'s implicit `fs::remove_dir_all` via `TempDir::keep()`
-/// and cleans up via `ops.remove_verified_dir` on drop unless disarmed by
+/// and cleans up via `ops.remove_verified_dir` (or exact recorded extracted
+/// files if dropped before `.maktab-manifest` was written) unless disarmed by
 /// `into_path`.
 struct VerifiedTempDir<'a, O: Ops> {
     path: Option<PathBuf>,
+    extracted_files: Vec<VerifiedFile>,
+    extracted_dirs: Vec<PathBuf>,
     ops: &'a O,
 }
 
@@ -1626,6 +1777,8 @@ impl<'a, O: Ops> VerifiedTempDir<'a, O> {
             .keep();
         Ok(Self {
             path: Some(path),
+            extracted_files: Vec::new(),
+            extracted_dirs: Vec::new(),
             ops,
         })
     }
@@ -1634,6 +1787,19 @@ impl<'a, O: Ops> VerifiedTempDir<'a, O> {
         self.path
             .as_deref()
             .expect("VerifiedTempDir path accessed after into_path")
+    }
+
+    fn record_file(&mut self, path: PathBuf, sha256: [u8; 32]) {
+        self.extracted_files.push(VerifiedFile {
+            path,
+            manifest_sha256: Some(sha256),
+        });
+    }
+
+    fn record_dir(&mut self, dir: PathBuf) {
+        if !self.extracted_dirs.contains(&dir) {
+            self.extracted_dirs.push(dir);
+        }
     }
 
     fn into_path(mut self) -> PathBuf {
@@ -1646,46 +1812,285 @@ impl<'a, O: Ops> VerifiedTempDir<'a, O> {
 impl<O: Ops> Drop for VerifiedTempDir<'_, O> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = self.ops.remove_verified_dir(&path);
+            if path.join(INSTALL_MANIFEST).is_file() {
+                let _ = self.ops.remove_verified_dir(&path);
+                return;
+            }
+            // Before `.maktab-manifest` is written (e.g. broken archive or
+            // mid-unpack cancellation), remove ONLY the exact files we
+            // unpacked (re-verifying SHA-256) and empty directories bottom-up.
+            for vf in &self.extracted_files {
+                if verify_file_for_unlink(vf).is_ok_and(|ok| ok) {
+                    let _ = self.ops.remove_file(&vf.path);
+                }
+            }
+            let mut dirs = std::mem::take(&mut self.extracted_dirs);
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for dir in dirs {
+                if fs::symlink_metadata(&dir)
+                    .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
+                {
+                    let _ = self.ops.remove_dir(&dir);
+                }
+            }
+            let _ = self.ops.remove_dir(&path);
         }
     }
 }
 
+/// Unpacks a `.tgz` archive into `stage` entry-by-entry, checking `gate` for
+/// cancellation before each entry and refusing symlinks, hardlinks, or path
+/// traversal. Records every unpacked regular file + SHA-256 in `stage`.
+fn unpack_tar_with_cancel<O: Ops>(
+    stage: &mut VerifiedTempDir<'_, O>,
+    payload: &[u8],
+    gate: &CancelGate,
+    limits: ScanLimits,
+) -> Result<(), Error> {
+    let root = stage.path().to_path_buf();
+    let mut archive = tar::Archive::new(GzDecoder::new(payload));
+    let entries = archive
+        .entries()
+        .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+    let mut count = 0usize;
+    for entry_res in entries {
+        if gate.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut entry =
+            entry_res.map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?
+            .into_owned();
+        let mut rel = PathBuf::new();
+        for comp in raw_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => rel.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(Error::Other(format!(
+                        "Unable to unpack the app: unsafe archive path {}",
+                        raw_path.display()
+                    )));
+                }
+            }
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > limits.max_entries {
+            return Err(Error::Other(format!(
+                "Staged update exceeds maximum entry limit ({}).",
+                limits.max_entries
+            )));
+        }
+        let dest = root.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            create_stage_dirs(stage, &root, &rel)?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = rel.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                create_stage_dirs(stage, &root, parent)?;
+            }
+            let mut out = fs::File::create(&dest)
+                .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                if gate.is_cancelled() {
+                    drop(out);
+                    let _ = fs::remove_file(&dest);
+                    return Err(Error::Cancelled);
+                }
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                use std::io::Write;
+                out.write_all(&buf[..n])
+                    .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+                hasher.update(&buf[..n]);
+            }
+            stage.record_file(dest, hasher.finalize());
+        } else {
+            return Err(Error::Other(format!(
+                "Unable to unpack the app: unsupported archive entry {}",
+                raw_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_stage_dirs<O: Ops>(
+    stage: &mut VerifiedTempDir<'_, O>,
+    root: &Path,
+    rel: &Path,
+) -> Result<(), Error> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if !cur.exists() {
+                fs::create_dir(&cur)
+                    .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+            }
+            stage.record_dir(cur.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Install or update: unpack `payload` (a .tgz of the app folder, with
 /// `<App>.exe` at its root) and swap it in.
+#[allow(dead_code)]
 pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
-    install_with(layout, payload, &Real)
+    let lock = layout.acquire_setup_lock()?;
+    let gate = CancelGate::new();
+    install_locked(
+        layout,
+        &lock,
+        payload,
+        None,
+        &gate,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        || {},
+    )
+    .map(|_| ())
 }
 
+/// Install or update under a caller-held [`SetupLock`] (X4), supporting
+/// downgrade checks (X8), `CancelGate` cancellation before commit (X5), and
+/// reporting any kept doubtful backup folders (X2).
+pub fn install_with_notice(
+    layout: &Layout,
+    lock: &SetupLock,
+    payload: &[u8],
+    incoming_version: Option<&str>,
+    gate: &CancelGate,
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    install_locked(
+        layout,
+        lock,
+        payload,
+        incoming_version,
+        gate,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )
+}
+
+#[cfg(test)]
 fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), Error> {
-    install_with_limits(layout, payload, ops, ScanLimits::DEFAULT)
+    let lock = layout.acquire_setup_lock()?;
+    let gate = CancelGate::new();
+    install_locked(
+        layout,
+        &lock,
+        payload,
+        None,
+        &gate,
+        ops,
+        ScanLimits::DEFAULT,
+        || {},
+        || {},
+    )
+    .map(|_| ())
 }
 
+#[cfg(test)]
 fn install_with_limits(
     layout: &Layout,
     payload: &[u8],
     ops: &impl Ops,
     limits: ScanLimits,
-) -> Result<(), Error> {
+) -> Result<Option<String>, Error> {
+    let lock = layout.acquire_setup_lock()?;
+    let gate = CancelGate::new();
+    install_locked(
+        layout,
+        &lock,
+        payload,
+        None,
+        &gate,
+        ops,
+        limits,
+        || {},
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_locked(
+    layout: &Layout,
+    _lock: &SetupLock,
+    payload: &[u8],
+    incoming_version: Option<&str>,
+    gate: &CancelGate,
+    ops: &impl Ops,
+    limits: ScanLimits,
+    before_commit_hook: impl FnOnce(),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
     fs::create_dir_all(&layout.base)?;
-    let _setup_lock = layout.acquire_setup_lock()?;
+    if gate.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     // If an earlier update stopped after `set_aside` and before the final
-    // rename, restore a single verified backup BEFORE unpacking so a failed
-    // unpack or safety check still leaves the old app working and startable.
-    // Never delete `.<App>-old-*` folders before a working app is in place.
-    let preserve_preexisting_old = layout.recover_missing_app(ops, limits)?;
+    // rename, restore a single fully verified backup (X1) BEFORE unpacking so
+    // a failed unpack or safety check still leaves the old app working.
+    layout.recover_missing_app(ops, limits)?;
     if dir_entry_exists(&layout.dir())? {
         check_holds_app(layout, "installed")?;
+        // X8: Refuse downgrades when the installed version is known (from
+        // `.maktab-version` or PE file version) and newer than `incoming_version`.
+        if let Some(inc_str) = incoming_version
+            && let Ok(inc_ver) = semver::Version::parse(inc_str.trim().trim_start_matches('v'))
+            && let Some(cur_ver) = installed_version(layout)
+            && inc_ver < cur_ver
+        {
+            return Err(Error::Downgrade {
+                installed: cur_ver.to_string(),
+                incoming: inc_ver.to_string(),
+            });
+        }
     }
-    let stage = VerifiedTempDir::new_in(&layout.base, &layout.scratch("new"), ops)?;
-    tar::Archive::new(GzDecoder::new(payload))
-        .unpack(stage.path())
-        .map_err(|e| format!("Unable to unpack the app: {e}"))?;
+    let mut stage = VerifiedTempDir::new_in(&layout.base, &layout.scratch("new"), ops)?;
+    unpack_tar_with_cancel(&mut stage, payload, gate, limits)?;
+    if gate.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let exe = format!("{}.exe", layout.app);
     if !stage.path().join(&exe).is_file() {
         return Err(format!("This setup has no {exe}.").into());
     }
+    // X8: Record the installed version inside the app folder (before generating
+    // `.maktab-manifest`, so it is integrity-tracked by the manifest).
+    if let Some(ver) = incoming_version
+        && !ver.trim().is_empty()
+    {
+        let ver_path = stage.path().join(INSTALL_VERSION_FILE);
+        let content = format!("{}\n", ver.trim());
+        fs::write(&ver_path, content.as_bytes())?;
+        let mut h = Sha256::new();
+        h.update(content.as_bytes());
+        stage.record_file(ver_path, h.finalize());
+    }
     write_install_manifest_with_limits(stage.path(), limits)?;
+    if gate.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     // Validate the staged payload fail-closed BEFORE moving `dir` aside so an
     // oversized or un-scannable payload fails cleanly without touching the
     // existing installation.
@@ -1699,8 +2104,19 @@ fn install_with_limits(
         }
     }
     let dir = layout.dir();
+    if dir_entry_exists(&dir)? {
+        wait_closed(&layout.exe(), gate)?;
+    }
+
+    // X5: Atomic commit boundary (`Preparing -> Committing`). Checked right
+    // before the first step that moves `dir` or puts the new version in place.
+    before_commit_hook();
+    if !gate.begin_commit() {
+        return Err(Error::Cancelled);
+    }
+    on_committing();
+
     let aside = if dir_entry_exists(&dir)? {
-        wait_closed(&layout.exe())?;
         Some(layout.set_aside(ops)?)
     } else {
         None
@@ -1746,12 +2162,7 @@ fn install_with_limits(
         return Err(Error::Other(message));
     }
     let _ = stage.into_path();
-    // Non-recursive verified cleanup of `aside`: if a concurrent writer adds
-    // files or edits user/manifest-tracked files during cleanup, stop rather
-    // than falling back to `remove_dir_all`, preserving concurrently added
-    // files, user documents, or modified manifest-tracked files in the leftover
-    // backup directory (while previously verified installer files may have
-    // already been removed).
+    let mut kept_backups = Vec::new();
     if aside_clean
         && let Some(aside) = aside
         && let Err(err) = ops.remove_verified_dir(&aside)
@@ -1760,44 +2171,136 @@ fn install_with_limits(
             "Preserving leftover backup folder {} after update (concurrently added files, user documents, or modified manifest-tracked files remain there): {err:?}",
             aside.display()
         );
+        kept_backups.push(aside);
     }
-    // Only now that a verified working app is in place at `dir`, clean up
-    // leftover scratch folders. When recovery declined multiple/doubtful
-    // backups (`preserve_preexisting_old`), `remove_verified_install_dir` still
-    // preserves any folder with user files or symlinks while cleaning clean
-    // leftovers once the new app is safely installed.
-    layout.tidy(false);
-    let _ = preserve_preexisting_old;
-    Ok(())
+    // X2: Only now that a verified working app is in place at `dir`, clean up
+    // verified leftovers; keep any doubtful backup untouched and report where
+    // it is.
+    for path in layout.tidy_verified(ops, limits) {
+        if !kept_backups.contains(&path) {
+            kept_backups.push(path);
+        }
+    }
+    kept_backups.sort();
+    Ok(format_kept_backups_notice(&kept_backups))
 }
 
 /// Remove the app's folder. Only a folder that holds the app is removed:
 /// `checked` says it was found to hold it before the caller changed it,
 /// otherwise it is checked here.
+#[allow(dead_code)]
 pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
-    remove_with(layout, checked, &Real)
-}
-
-fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Result<(), Error> {
-    let dir = layout.dir();
     if !layout.base.exists() {
         return Ok(());
     }
-    let _setup_lock = layout.acquire_setup_lock()?;
+    let lock = layout.acquire_setup_lock()?;
+    let gate = CancelGate::new();
+    remove_locked(
+        layout,
+        &lock,
+        checked,
+        &gate,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        || {},
+    )
+    .map(|_| ())
+}
+
+/// Remove under a caller-held [`SetupLock`] (X4), supporting `CancelGate`
+/// cancellation before the first irreversible step (X5) and returning a notice
+/// if doubtful backup folders were kept untouched (X2).
+pub fn remove_with_notice(
+    layout: &Layout,
+    lock: &SetupLock,
+    checked: Option<Checked>,
+    gate: &CancelGate,
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    remove_locked(
+        layout,
+        lock,
+        checked,
+        gate,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )
+}
+
+#[cfg(test)]
+fn remove_with(
+    layout: &Layout,
+    checked: Option<Checked>,
+    ops: &impl Ops,
+) -> Result<Option<String>, Error> {
+    if !layout.base.exists() {
+        return Ok(None);
+    }
+    let lock = layout.acquire_setup_lock()?;
+    let gate = CancelGate::new();
+    remove_locked(
+        layout,
+        &lock,
+        checked,
+        &gate,
+        ops,
+        ScanLimits::DEFAULT,
+        || {},
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_locked(
+    layout: &Layout,
+    _lock: &SetupLock,
+    checked: Option<Checked>,
+    gate: &CancelGate,
+    ops: &impl Ops,
+    limits: ScanLimits,
+    before_commit_hook: impl FnOnce(),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    let dir = layout.dir();
+    if !layout.base.exists() {
+        return Ok(None);
+    }
+    if gate.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if !dir_entry_exists(&dir)? {
-        // Explicit removal when the app folder is already absent: tidy safe
-        // leftovers (skipping any folder with user files or symlinks).
-        layout.tidy(false);
-        return Ok(());
+        // X5: Atomic commit boundary before tidying verified backups when the
+        // app folder is already missing.
+        before_commit_hook();
+        if !gate.begin_commit() {
+            return Err(Error::Cancelled);
+        }
+        on_committing();
+        // X2: Explicit removal with the app folder missing: fully verified
+        // backups (X1) may go; doubtful backups stay and are reported.
+        let kept = layout.tidy_verified(ops, limits);
+        return Ok(format_kept_backups_notice(&kept));
     }
     if checked.is_none() {
         check_holds_app(layout, "removed")?;
     }
-    wait_closed(&layout.exe())?;
+    wait_closed(&layout.exe(), gate)?;
+
+    // X5: Atomic commit boundary (`Preparing -> Committing`) right before
+    // moving `dir` aside and starting unlinks.
+    before_commit_hook();
+    if !gate.begin_commit() {
+        return Err(Error::Cancelled);
+    }
+    on_committing();
+
     let aside = layout.set_aside(ops)?;
     // Move `dir` aside first, then scan fail-closed before removing anything.
-    // If any user document, symlink, or unreadable entry is present, roll back.
-    match scan_install_dir_safety(&aside) {
+    // If any user document, unknown file, symlink, or unreadable entry is present, roll back.
+    match scan_install_dir_safety_for_limits(&aside, limits) {
         InstallDirSafety::Clean => {}
         unsafe_state => {
             let reason = describe_unsafety(&unsafe_state);
@@ -1813,9 +2316,10 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
     }
     match ops.remove_verified_dir(&aside) {
         Ok(()) => {
-            // Only tidy leftover scratch folders after the app itself is gone.
-            layout.tidy(false);
-            Ok(())
+            // Only tidy verified leftover backups after the app itself is gone;
+            // doubtful backups stay and are reported.
+            let kept = layout.tidy_verified(ops, limits);
+            Ok(format_kept_backups_notice(&kept))
         }
         Err(RemoveDirError::Unsafe(unsafe_state)) => {
             let reason = describe_unsafety(&unsafe_state);
@@ -1918,12 +2422,12 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
         assert!(!layout.dir().join("old.dat").exists());
-        // Nothing left beside it.
-        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 1);
+        // Nothing left beside it (other than the persistent setup lock file).
+        assert_eq!(names(&layout.base), ["Demo"]);
 
         remove(&layout, None).unwrap();
         assert!(!layout.dir().exists());
-        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 0);
+        assert_eq!(names(&layout.base), Vec::<String>::new());
         // Removing again is fine.
         remove(&layout, None).unwrap();
     }
@@ -1936,7 +2440,7 @@ mod tests {
         let error = install(&layout, &payload(&[("Other.exe", b"x")])).unwrap_err();
         assert!(error.to_string().contains("Demo.exe"), "{error}");
         assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
-        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 1);
+        assert_eq!(names(&layout.base), ["Demo"]);
     }
 
     #[test]
@@ -1944,15 +2448,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
         fs::create_dir_all(layout.base.join(".Demo-new-abc123/sub")).unwrap();
-        fs::create_dir_all(layout.base.join(".Demo-old-def456")).unwrap();
+        let old = layout.base.join(".Demo-old-def456");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("Demo.exe"), b"old").unwrap();
+        write_install_manifest(&old).unwrap();
         fs::create_dir_all(layout.base.join("Other")).unwrap();
         install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
-        let mut names: Vec<_> = fs::read_dir(&layout.base)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["Demo", "Other"]);
+        assert_eq!(names(&layout.base), ["Demo", "Other"]);
     }
 
     #[test]
@@ -1975,7 +2477,7 @@ mod tests {
         assert!(error.to_string().contains("does not hold Demo"), "{error}");
         assert!(layout.dir().join("notes.txt").exists());
         assert!(!layout.exe().exists());
-        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 1);
+        assert_eq!(names(&layout.base), ["Demo"]);
     }
 
     #[test]
@@ -1984,7 +2486,7 @@ mod tests {
         let layout = layout(temp.path());
         assert!(install(&layout, b"not a tgz").is_err());
         assert!(!layout.dir().exists());
-        assert_eq!(fs::read_dir(&layout.base).unwrap().count(), 0);
+        assert_eq!(names(&layout.base), Vec::<String>::new());
     }
 
     #[test]
@@ -2045,6 +2547,7 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != ".Demo-setup.lock")
             .collect();
         names.sort();
         names
@@ -2131,7 +2634,10 @@ mod tests {
     fn removal_tidies_leftovers_even_without_the_app() {
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
-        fs::create_dir_all(layout.base.join(".Demo-old-abc123/sub")).unwrap();
+        let old = layout.base.join(".Demo-old-abc123");
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::write(old.join("Demo.exe"), b"old").unwrap();
+        write_install_manifest(&old).unwrap();
         fs::create_dir_all(layout.base.join(".Demo-new-def456")).unwrap();
         fs::create_dir_all(layout.base.join("Other")).unwrap();
         remove(&layout, None).unwrap();
@@ -2323,6 +2829,7 @@ mod tests {
         let old_clean = layout.base.join(".Demo-old-clean");
         fs::create_dir_all(&old_clean).unwrap();
         fs::write(old_clean.join("Demo.exe"), b"old").unwrap();
+        write_install_manifest(&old_clean).unwrap();
 
         install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
         assert!(old_with_doc.join("notes.md").is_file());
@@ -2363,6 +2870,7 @@ mod tests {
         let new_clean = layout.base.join(".Demo-new-clean");
         fs::create_dir_all(&new_clean).unwrap();
         fs::write(new_clean.join("Demo.exe"), b"tmp").unwrap();
+        write_install_manifest(&new_clean).unwrap();
 
         install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
         assert!(new_with_doc.join("export.png").is_file());
@@ -2514,6 +3022,7 @@ mod tests {
         fs::create_dir_all(aside.join("sub")).unwrap();
         fs::write(aside.join("Demo.exe"), b"bin").unwrap();
         fs::write(aside.join("sub").join("res.dat"), b"dat").unwrap();
+        write_install_manifest(&aside).unwrap();
 
         let new_doc = aside.join("sub").join("created-mid-delete.docx");
         let new_png = aside.join("created-mid-delete.png");
@@ -2812,6 +3321,7 @@ mod tests {
         fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
         let swapped = aside2.join("swapped.bin");
         fs::write(&swapped, b"orig").unwrap();
+        write_install_manifest(&aside2).unwrap();
 
         let swapped_attempts = Cell::new(0u32);
         let err2 = remove_verified_install_dir_inner(
@@ -2872,6 +3382,7 @@ mod tests {
             let guard = VerifiedTempDir::new_in(parent.path(), ".Demo-new-", &Real).unwrap();
             let p = guard.path().to_path_buf();
             fs::write(p.join("Demo.exe"), b"bin").unwrap();
+            write_install_manifest(&p).unwrap();
             p
         };
         assert!(!clean_path.exists());
@@ -3143,5 +3654,421 @@ mod tests {
         drop(held);
         install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
         assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn x1_half_removed_backup_with_only_uninstall_or_missing_manifest_file_is_not_recovered() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("uninstall.exe", b"u"),
+                ("helper.dll", b"h"),
+            ]),
+        )
+        .unwrap();
+
+        // Case A: half-removed backup that only has uninstall.exe left (Demo.exe deleted).
+        let backup_a = layout.base.join(".Demo-old-halfA");
+        fs::rename(layout.dir(), &backup_a).unwrap();
+        fs::remove_file(backup_a.join("Demo.exe")).unwrap();
+        assert!(
+            !layout.backup_is_verified(&backup_a, ScanLimits::DEFAULT),
+            "X1: backup missing <App>.exe must not pass backup_is_verified"
+        );
+        let _ = install(&layout, b"corrupt-tgz");
+        assert!(
+            !layout.dir().exists(),
+            "X1: half-removed backup without <App>.exe must not be restored"
+        );
+        assert!(backup_a.exists());
+        fs::remove_dir_all(&backup_a).unwrap();
+
+        // Case B: backup has Demo.exe, but a manifest-listed file (helper.dll) is missing.
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("uninstall.exe", b"u"),
+                ("helper.dll", b"h"),
+            ]),
+        )
+        .unwrap();
+        let backup_b = layout.base.join(".Demo-old-halfB");
+        fs::rename(layout.dir(), &backup_b).unwrap();
+        fs::remove_file(backup_b.join("helper.dll")).unwrap();
+        assert!(
+            !layout.backup_is_verified(&backup_b, ScanLimits::DEFAULT),
+            "X1: backup missing a manifest-listed file must not pass backup_is_verified"
+        );
+        let _ = install(&layout, b"corrupt-tgz");
+        assert!(
+            !layout.dir().exists(),
+            "X1: incomplete backup missing helper.dll must not be restored"
+        );
+        assert!(backup_b.exists());
+    }
+
+    #[test]
+    fn x2_unknown_archive_db_in_app_or_backup_is_never_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        // Unknown non-document file not listed in `.maktab-manifest`.
+        let db = layout.dir().join("archive.db");
+        fs::write(&db, b"sqlite-user-data").unwrap();
+
+        assert!(
+            install(&layout, &payload(&[("Demo.exe", b"v2")])).is_err(),
+            "X2: update must refuse to delete unmanifested archive.db"
+        );
+        assert_eq!(fs::read(&db).unwrap(), b"sqlite-user-data");
+        assert!(
+            remove(&layout, None).is_err(),
+            "X2: remove must refuse to delete unmanifested archive.db"
+        );
+        assert_eq!(fs::read(&db).unwrap(), b"sqlite-user-data");
+    }
+
+    #[test]
+    fn x2_truly_missing_manifest_backup_is_kept_after_good_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let no_manifest = layout.base.join(".Demo-old-nomanifest");
+        fs::create_dir_all(&no_manifest).unwrap();
+        fs::write(no_manifest.join("Demo.exe"), b"legacy").unwrap();
+
+        install(&layout, &payload(&[("Demo.exe", b"v2")])).unwrap();
+        assert!(
+            no_manifest.exists(),
+            "X2: backup with no manifest must never be deleted after a good install"
+        );
+    }
+
+    #[test]
+    fn x4_lock_file_stays_in_place_after_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let lock_a = layout.acquire_setup_lock().unwrap();
+        let lock_path = layout.setup_lock_path();
+        assert!(lock_path.is_file());
+        drop(lock_a);
+        assert!(
+            lock_path.is_file(),
+            "X4: lock file must stay in place after release to prevent A/B/C unlink race"
+        );
+        // B acquires the same lock file; C must be blocked (never creates a second unlinked inode).
+        let lock_b = layout.acquire_setup_lock().unwrap();
+        let err_c = layout
+            .acquire_setup_lock()
+            .err()
+            .expect("C must be blocked");
+        assert!(err_c.to_string().contains("already running"), "{err_c}");
+        drop(lock_b);
+        assert!(lock_path.is_file());
+    }
+
+    #[test]
+    fn x2_two_backups_then_good_install_cleans_verified_and_keeps_doubtful_with_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        let b1 = layout.base.join(".Demo-old-verified");
+        fs::rename(layout.dir(), &b1).unwrap();
+
+        // Second backup is doubtful because it contains an unmanifested archive.db.
+        install(&layout, &payload(&[("Demo.exe", b"v2")])).unwrap();
+        let b2 = layout.base.join(".Demo-old-doubtful");
+        fs::rename(layout.dir(), &b2).unwrap();
+        fs::write(b2.join("archive.db"), b"precious").unwrap();
+
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        let notice = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v3")]),
+            Some("0.3.0"),
+            &gate,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v3");
+        assert!(
+            !b1.exists(),
+            "X2: verified backup must be cleaned after good install"
+        );
+        assert!(
+            b2.join("archive.db").is_file(),
+            "X2: doubtful backup with archive.db must stay untouched"
+        );
+        let msg = notice.expect("X2: must report kept doubtful backup path to user");
+        assert!(
+            msg.contains(".Demo-old-doubtful"),
+            "notice must mention kept backup path: {msg}"
+        );
+    }
+
+    #[test]
+    fn x2_older_v092_manifest_recovers_and_tidies_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let backup = layout.base.join(".Demo-old-v092");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("Demo.exe"), b"v092-exe").unwrap();
+        fs::write(backup.join("uninstall.exe"), b"v092-uninst").unwrap();
+        // Exact v0.9.2 manifest format: header `maktab-manifest-v1`, no `.maktab-version`.
+        write_install_manifest(&backup).unwrap();
+        assert!(
+            !backup.join(INSTALL_VERSION_FILE).exists(),
+            "v0.9.2 installs had no .maktab-version"
+        );
+        assert!(layout.backup_is_verified(&backup, ScanLimits::DEFAULT));
+
+        // Broken payload recovers the v0.9.2 backup intact.
+        assert!(install(&layout, b"broken").is_err());
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v092-exe");
+        assert!(!backup.exists());
+
+        // Good upgrade replaces and cleans the v0.9.2 backup with no doubtful notice.
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        let notice = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v100")]),
+            Some("1.0.0"),
+            &gate,
+            || {},
+        )
+        .unwrap();
+        assert!(notice.is_none(), "unexpected notice: {notice:?}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v100");
+    }
+
+    #[test]
+    fn x2_remove_with_missing_app_cleans_verified_backup_and_keeps_doubtful() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        let verified = layout.base.join(".Demo-old-good");
+        fs::rename(layout.dir(), &verified).unwrap();
+        let doubtful = layout.base.join(".Demo-old-nomanifest");
+        fs::create_dir_all(&doubtful).unwrap();
+        fs::write(doubtful.join("Demo.exe"), b"x").unwrap();
+
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        let notice = remove_with_notice(&layout, &lock, None, &gate, || {}).unwrap();
+        assert!(
+            !verified.exists(),
+            "X2: verified backup may be deleted on explicit remove when app folder is missing"
+        );
+        assert!(
+            doubtful.join("Demo.exe").is_file(),
+            "X2: doubtful backup with no manifest must stay on remove"
+        );
+        let msg = notice.expect("X2: remove must report kept doubtful backup");
+        assert!(msg.contains(".Demo-old-nomanifest"), "{msg}");
+    }
+
+    #[test]
+    fn x5_flat_install_and_remove_cancel_at_exact_commit_boundary() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+
+        // 1. Cancel during unpack (already cancelled before entries).
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        assert!(gate.request_cancel());
+        let err = install_locked(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v2")]),
+            Some("0.2.0"),
+            &gate,
+            &Real,
+            ScanLimits::DEFAULT,
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
+
+        // 2. Cancel RIGHT AT the commit boundary (after unpack + manifest + scan,
+        //    immediately before `begin_commit` / `set_aside`).
+        gate.reset();
+        let mut committed = false;
+        let err = install_locked(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v2")]),
+            Some("0.2.0"),
+            &gate,
+            &Real,
+            ScanLimits::DEFAULT,
+            || {
+                assert!(gate.request_cancel());
+            },
+            || {
+                committed = true;
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(!committed, "on_committing must not run when cancel wins");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
+        assert_eq!(names(&layout.base), ["Demo"]);
+
+        // 3. Cancel AFTER commit begins loses the race and install completes.
+        gate.reset();
+        install_locked(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v2")]),
+            Some("0.2.0"),
+            &gate,
+            &Real,
+            ScanLimits::DEFAULT,
+            || {},
+            || {
+                assert!(
+                    !gate.request_cancel(),
+                    "cancel must fail once Committing began"
+                );
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+
+        // 4. Cancel RIGHT AT the remove commit boundary leaves the app untouched.
+        gate.reset();
+        let err = remove_locked(
+            &layout,
+            &lock,
+            None,
+            &gate,
+            &Real,
+            ScanLimits::DEFAULT,
+            || {
+                assert!(gate.request_cancel());
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+    }
+
+    fn synthetic_pe_with_version(major: u16, minor: u16, patch: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 512];
+        // DOS header MZ + e_lfanew = 0x80
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature at 0x80, 1 section, OptionalHeader size 0
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0u16.to_le_bytes());
+        // Section header at 0x98: `.rsrc\0\0\0`, raw_size=128 at +16, raw_ptr=0x100 at +20
+        let sec = 0x98;
+        buf[sec..sec + 8].copy_from_slice(b".rsrc\0\0\0");
+        buf[sec + 16..sec + 20].copy_from_slice(&128u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x100u32.to_le_bytes());
+        // VS_FIXEDFILEINFO inside `.rsrc` at 0x110
+        let v = 0x110;
+        buf[v..v + 4].copy_from_slice(&0xFEEF_04BDu32.to_le_bytes());
+        buf[v + 4..v + 8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        let ms = ((u32::from(major)) << 16) | u32::from(minor);
+        let ls = (u32::from(patch)) << 16;
+        buf[v + 8..v + 12].copy_from_slice(&ms.to_le_bytes());
+        buf[v + 12..v + 16].copy_from_slice(&ls.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn x8_flat_setup_records_version_refuses_downgrade_and_reads_pe_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+
+        // 1. Install 0.2.0 records `.maktab-version` inside the manifest.
+        install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v200")]),
+            Some("0.2.0"),
+            &gate,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            installed_version(&layout),
+            Some(semver::Version::new(0, 2, 0))
+        );
+
+        // 2. Trying to install older 0.1.9 is refused cleanly without touching 0.2.0.
+        gate.reset();
+        let err = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v190")]),
+            Some("0.1.9"),
+            &gate,
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Downgrade { ref installed, ref incoming } if installed == "0.2.0" && incoming == "0.1.9"),
+            "expected Downgrade error, got: {err}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v200");
+
+        // 3. No `.maktab-version`, but PE exe carries VS_FIXEDFILEINFO 0.3.1 ->
+        //    reads version from exe and refuses downgrade to 0.2.0.
+        fs::remove_dir_all(layout.dir()).unwrap();
+        fs::create_dir_all(layout.dir()).unwrap();
+        fs::write(layout.exe(), synthetic_pe_with_version(0, 3, 1)).unwrap();
+        write_install_manifest(&layout.dir()).unwrap();
+        assert_eq!(
+            installed_version(&layout),
+            Some(semver::Version::new(0, 3, 1))
+        );
+        gate.reset();
+        let pe_err = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v200")]),
+            Some("0.2.0"),
+            &gate,
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(pe_err, Error::Downgrade { .. }), "{pe_err}");
+
+        // 4. Unknown version (no `.maktab-version`, non-PE dummy exe) -> proceeds cleanly.
+        fs::remove_dir_all(layout.dir()).unwrap();
+        fs::create_dir_all(layout.dir()).unwrap();
+        fs::write(layout.exe(), b"unknown-binary").unwrap();
+        write_install_manifest(&layout.dir()).unwrap();
+        assert_eq!(installed_version(&layout), None);
+        gate.reset();
+        install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v200")]),
+            Some("0.2.0"),
+            &gate,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            installed_version(&layout),
+            Some(semver::Version::new(0, 2, 0))
+        );
     }
 }

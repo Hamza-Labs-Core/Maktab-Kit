@@ -61,6 +61,36 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
       - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - name: Run two-drive uninstall tests on a mounted second NTFS volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'maktab-second-drive.vhd'
+          $letter = 'V'
+          $createScript = @"
+          create vdisk file="$vhd" maximum=64 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=MaktabTest
+          assign letter=$letter
+          "@
+          $detachScript = @"
+          select vdisk file="$vhd"
+          detach vdisk
+          "@
+          try {
+            $createScript | diskpart | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "diskpart attach failed with exit $LASTEXITCODE" }
+            $root = "${letter}:\maktab-ci"
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $env:MAKTAB_SECOND_DRIVE_ROOT = $root
+            cargo test -p maktab-kit --no-default-features --features uninstall --locked -- --ignored --test-threads=1 finishes_when_the_install_is_a_link_to_another_drive finishes_when_temp_is_on_another_drive
+            if ($LASTEXITCODE -ne 0) { throw "two-drive uninstall tests failed with exit $LASTEXITCODE" }
+          } finally {
+            $detachScript | diskpart | Out-Host
+            Remove-Item -Force -ErrorAction SilentlyContinue $vhd
+          }
       - run: cargo test -p maktab-kit --no-default-features --features update --locked
       - run: cargo test -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater

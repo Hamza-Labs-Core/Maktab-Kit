@@ -6,6 +6,20 @@
 //! `MAKTAB_SETUP_BRAND=bareed` to prove 0 changed pixels across 20 states
 //! (software renderer: install, confirm, error, notice, finished, compact EN/AR,
 //! and 125%/150%/200% high-DPI, light and dark).
+//!
+//! Mechanical changes made when copying `packaging/setup.slint` from Bareed
+//! `05bf71979bd5bdcf8c86c45432e3c5c34d57b957` into
+//! `tests/fixtures/bareed_original.slint` (zero layout/style/text changes):
+//! 1. Added SPDX header comment and `import "../../../ui/fonts/Alexandria-UI.ttf";`
+//!    (pinned by `FONT_ALEXANDRIA_SHA256` below) so Slint renders with the exact
+//!    bundled Alexandria font without OS font-registration side effects.
+//! 2. Renamed exported component `Setup` -> `BareedOriginalSetup` to avoid
+//!    colliding with `setup/ui/bareed_setup.slint`'s `Setup`.
+//! 3. Updated the three `@image-url("../website/...")` paths to
+//!    `../../ui/bareed/logo.png` and `../../ui/bareed/logo-small.svg` (both
+//!    pinned by SHA-256 below to Bareed `05bf71979bd5bdcf8c86c45432e3c5c34d57b957`).
+//! 4. Removed five inline developer comments (`// Installed...`, `// Bareed is open...`,
+//!    `// Only the top bar...`, `// Selectable...`, `// No drag-to-pan...`).
 
 use slint::ComponentHandle;
 
@@ -17,6 +31,8 @@ const FIXTURE_SLINT_SHA256: &str =
 const LOGO_PNG_SHA256: &str = "54eb5820da0ebbd6ba5ed443fd2dbefd954fd4f1f36e7087e415a84c09b125b1";
 const LOGO_SMALL_SVG_SHA256: &str =
     "63cad2e2b89713bc9c11ead77816db2262b8bc562941a7ac189a483446863e2a";
+const FONT_ALEXANDRIA_SHA256: &str =
+    "5aae4d351fa7115958256e580ee4b2659a65ddaeddffb846f62539edd7a29dcd";
 
 slint::slint! {
     #[edition = "1.19"]
@@ -161,6 +177,7 @@ fn bareed_parity_fixture_and_assets_match_pinned_checksums() {
         ("tests/fixtures/bareed_original.slint", FIXTURE_SLINT_SHA256),
         ("ui/bareed/logo.png", LOGO_PNG_SHA256),
         ("ui/bareed/logo-small.svg", LOGO_SMALL_SVG_SHA256),
+        ("../ui/fonts/Alexandria-UI.ttf", FONT_ALEXANDRIA_SHA256),
     ] {
         let bytes = std::fs::read(manifest.join(rel)).unwrap();
         let actual = sha256_hex(&bytes);

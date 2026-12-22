@@ -14,7 +14,7 @@
 
 use flate2::read::GzDecoder;
 use maktab_kit::update::{
-    closing::{self, CANCELLED, Hold, settle},
+    closing::{self, CANCELLED, CancelGate, Hold, settle},
     install_paths::{AppPaths, plain},
 };
 use std::{
@@ -113,13 +113,55 @@ fn switch(
         return Err("Installer payload version mismatch".into());
     }
     let unfinished = unfinished_uninstall(paths, current, uninstaller_name);
+    let given = next;
+    let mut next_owned = next.to_path_buf();
     if unfinished {
+        // Wait for Windows to release the new copy while the uninstaller is
+        // still in place, so being stopped then leaves Settings > Apps
+        // something to run. Moved once, the copy moves again at once.
+        let ready = next_owned.with_file_name("ready");
+        settle(&next_owned, true, hold, || fs::rename(&next_owned, &ready))
+            .map_err(|e| e.to_string())?;
+        next_owned = ready;
         let aside = paths.unfinished_uninstall(current);
-        settle(current, false, hold, || fs::rename(current, &aside)).map_err(|e| e.to_string())?;
+        if let Err(e) = settle(current, false, hold, || fs::rename(current, &aside)) {
+            if let Err(restore_err) =
+                settle(&next_owned, true, hold, || fs::rename(&next_owned, given))
+            {
+                return Err(format!("{e}; could not restore staged copy: {restore_err}"));
+            }
+            return Err(e.to_string());
+        }
     }
-    let result = replace(paths, current, next, &previous, &desired, register, hold);
+    let result = replace(
+        paths,
+        current,
+        &next_owned,
+        &previous,
+        &desired,
+        register,
+        hold,
+    );
     if unfinished {
-        restore_aside(paths, current, uninstaller_name).map_err(|e| e.to_string())?;
+        let rollback_err = if result.is_err() && next_owned.exists() {
+            settle(&next_owned, true, hold, || fs::rename(&next_owned, given)).err()
+        } else {
+            None
+        };
+        let aside_err = restore_aside(paths, current, uninstaller_name).err();
+        if let Err(orig) = result {
+            let mut msg = orig;
+            if let Some(re) = rollback_err {
+                msg.push_str(&format!("; could not restore staged copy: {re}"));
+            }
+            if let Some(ae) = aside_err {
+                msg.push_str(&format!("; could not restore previous uninstaller: {ae}"));
+            }
+            return Err(msg);
+        }
+        if let Some(ae) = aside_err {
+            return Err(ae.to_string());
+        }
     }
     result
 }
@@ -133,17 +175,24 @@ fn replace(
     register: impl FnOnce() -> Result<(), String>,
     hold: Hold<'_>,
 ) -> Result<(), String> {
+    let mut hold_commit =
+        |path: &Path, stoppable: bool, tries: u32| -> bool { hold(path, stoppable, tries) };
     let upgrade = current.try_exists().map_err(|e| e.to_string())? || current.is_symlink();
     if upgrade {
         if paths.managed_version(current)? > *desired {
             return Err("A newer version is already installed.".into());
         }
         if previous.try_exists().map_err(|e| e.to_string())? {
-            settle(previous, false, hold, || fs::remove_dir_all(previous))
-                .map_err(|e| e.to_string())?;
+            settle(previous, false, &mut hold_commit, || {
+                fs::remove_dir_all(previous)
+            })
+            .map_err(|e| e.to_string())?;
         }
         #[cfg(target_os = "macos")]
         {
+            if hold_commit(current, false, 0) {
+                return Err(CANCELLED.into());
+            }
             use std::os::unix::ffi::OsStrExt;
             let a = std::ffi::CString::new(current.as_os_str().as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -156,7 +205,6 @@ fn replace(
                 Ok(())
             };
             exchange().map_err(|e| e.to_string())?;
-            hold(current, false, 0);
             if let Err(e) = register() {
                 exchange().map_err(|err| err.to_string())?;
                 return Err(e);
@@ -167,33 +215,52 @@ fn replace(
         #[cfg(not(target_os = "macos"))]
         {
             // Only this step may stop: the rename either happened or it did not.
-            settle(current, true, hold, || fs::rename(current, previous))
-                .map_err(|e| e.to_string())?;
-            hold(current, false, 0);
+            settle(current, true, &mut hold_commit, || {
+                fs::rename(current, previous)
+            })
+            .map_err(|e| e.to_string())?;
+            // Atomic commit boundary: if cancellation raced into the rename,
+            // put `previous` right back and abort cleanly.
+            if hold_commit(current, false, 0) {
+                let _ = settle(previous, false, &mut |_, _, _| false, || {
+                    fs::rename(previous, current)
+                });
+                return Err(CANCELLED.into());
+            }
         }
+    } else if hold_commit(current, false, 0) {
+        return Err(CANCELLED.into());
     }
-    if let Err(e) = settle(current, false, hold, || fs::rename(next, current)) {
+    if let Err(e) = settle(current, false, &mut hold_commit, || {
+        fs::rename(next, current)
+    }) {
         if upgrade {
-            settle(previous, false, hold, || fs::rename(previous, current))
-                .map_err(|err| err.to_string())?;
+            settle(previous, false, &mut hold_commit, || {
+                fs::rename(previous, current)
+            })
+            .map_err(|err| err.to_string())?;
         }
         return Err(e.to_string());
     }
     if let Err(e) = register() {
-        settle(current, false, hold, || fs::rename(current, next))
-            .map_err(|err| err.to_string())?;
+        settle(current, false, &mut hold_commit, || {
+            fs::rename(current, next)
+        })
+        .map_err(|err| err.to_string())?;
         if upgrade {
-            settle(previous, false, hold, || fs::rename(previous, current))
-                .map_err(|err| err.to_string())?;
+            settle(previous, false, &mut hold_commit, || {
+                fs::rename(previous, current)
+            })
+            .map_err(|err| err.to_string())?;
         }
         return Err(e);
     }
     Ok(())
 }
 
-/// Runs a full versioned install/update under the exclusive install lock,
-/// returning an optional post-install notice (shortcut or registry warning).
-#[allow(clippy::too_many_arguments)]
+/// Runs a full versioned install/update under the exclusive install lock using
+/// the legacy `AtomicBool` cancel flag (tests & headless paths).
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_bounded(
     paths: &AppPaths,
     dir: &Path,
@@ -205,14 +272,49 @@ pub fn run_bounded(
     wait: bool,
     limit: Option<Duration>,
     post_register: impl FnOnce(&Path) -> Option<String>,
+    notify: impl FnMut(&str, bool),
+) -> Result<Option<String>, String> {
+    let gate = CancelGate::new();
+    if cancel.load(Ordering::Acquire) {
+        let _ = gate.request_cancel();
+    }
+    run_bounded_with_gate(
+        paths,
+        dir,
+        payload,
+        payload_subdir,
+        expected_version,
+        uninstaller_name,
+        &gate,
+        wait,
+        limit,
+        post_register,
+        notify,
+    )
+}
+
+/// X5: Runs a full versioned install/update under the exclusive install lock
+/// with one atomic `CancelGate` (`Preparing -> Cancelled | Committing`),
+/// transitioning to `Committing` right before the irreversible swap.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bounded_with_gate(
+    paths: &AppPaths,
+    dir: &Path,
+    payload: &[u8],
+    payload_subdir: &str,
+    expected_version: &str,
+    uninstaller_name: &str,
+    gate: &CancelGate,
+    wait: bool,
+    limit: Option<Duration>,
+    post_register: impl FnOnce(&Path) -> Option<String>,
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Option<String>, String> {
     let base = dir
         .parent()
         .ok_or_else(|| "Missing install parent directory".to_owned())?;
     fs::create_dir_all(base).map_err(|e| e.to_string())?;
-    let _lock = closing::close(paths, dir, cancel, wait, limit, &mut notify)?;
-    let cancelled = || cancel.load(Ordering::Acquire);
+    let _lock = closing::close_with_gate(paths, dir, gate, wait, limit, &mut notify)?;
 
     // Only the lock owner can have a live stage. Ignore other names and
     // redirects, including directory junctions on Windows.
@@ -236,7 +338,7 @@ pub fn run_bounded(
     if limit.is_some() {
         recover(paths, dir, uninstaller_name)?;
     }
-    if cancelled() {
+    if gate.is_cancelled() {
         return Err(CANCELLED.into());
     }
     notify("Preparing application files...", true);
@@ -252,12 +354,22 @@ pub fn run_bounded(
     } else {
         stage.path().join(payload_subdir)
     };
-    if cancelled() {
+    if gate.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    notify("Finishing installation...", false);
+    // X3: Record `.maktab-manifest` in the staged app folder so the shared
+    // uninstaller knows every file setup created and never deletes unknown files.
+    if next.is_dir() {
+        crate::install::write_manifest_for_dir(&next)?;
+    }
+    if gate.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
     let mut hold = |path: &Path, stoppable: bool, tries: u32| {
-        if tries == 0 {
+        if !stoppable && tries == 0 {
+            if !gate.begin_commit() {
+                return true;
+            }
             notify("Finishing installation...", false);
             return false;
         }
@@ -270,7 +382,7 @@ pub fn run_bounded(
             );
             notify(&message, stoppable);
         }
-        stoppable && cancelled()
+        stoppable && gate.is_cancelled()
     };
     switch(
         paths,
@@ -498,5 +610,262 @@ mod tests {
             "0.1.0"
         );
         assert!(!paths.previous(&current).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_waits_for_a_file_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let next = tmp.path().join("new");
+        fixture(&paths, &dir, "0.2.1");
+        fixture(&paths, &next, "0.6.58");
+        // Like a helper process that has not exited yet: exclusive share mode 0.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(paths.executable(&dir))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            drop(held);
+        });
+        switch(
+            &paths,
+            "0.6.58",
+            "BareedUninstall.exe",
+            &dir,
+            &next,
+            || Ok(()),
+            &mut |_, _, _| false,
+        )
+        .unwrap();
+        release.join().unwrap();
+        assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.58");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_stops_a_wait_for_a_file_in_use_and_leaves_the_install_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let next = tmp.path().join("new");
+        fixture(&paths, &dir, "0.2.1");
+        fixture(&paths, &next, "0.6.58");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(paths.executable(&dir))
+            .unwrap();
+        let mut heard = Vec::new();
+        let result = switch(
+            &paths,
+            "0.6.58",
+            "BareedUninstall.exe",
+            &dir,
+            &next,
+            || Ok(()),
+            &mut |_, stoppable, tries| {
+                heard.push((stoppable, tries));
+                tries == 3
+            },
+        );
+        drop(held);
+        assert_eq!(result.unwrap_err(), CANCELLED);
+        assert_eq!(heard, [(true, 1), (true, 2), (true, 3)]);
+        assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.2.1");
+        assert_eq!(paths.managed_version(&next).unwrap().to_string(), "0.6.58");
+        assert!(!paths.previous(&dir).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing() {
+        const CHILD: &str = "BAREED_TEST_STOP_SWITCH";
+        let paths = AppPaths::bareed();
+        let payload = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(paths.executable(dir), "new").unwrap();
+            fs::write(paths.marker(dir), "0.6.58").unwrap();
+            fs::write(dir.join("BareedUninstall.exe"), b"new uninstaller").unwrap();
+        };
+        if let Some(dir) = std::env::var_os(CHILD) {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+            let dir = std::path::PathBuf::from(dir);
+            let next = dir.with_file_name(".bareed-stage-aB3dE9").join("app");
+            payload(&next);
+            let _held = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&next)
+                .unwrap();
+            let _ = switch(
+                &paths,
+                "0.6.58",
+                "BareedUninstall.exe",
+                &dir,
+                &next,
+                || Ok(()),
+                &mut |_, _, tries| {
+                    if tries > 0 {
+                        std::process::exit(3);
+                    }
+                    false
+                },
+            );
+            std::process::exit(4);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let stop = || {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("BareedUninstall.exe"), b"uninstaller").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "versioned::tests::a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(CHILD, &dir)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(3));
+            assert_eq!(
+                fs::read(dir.join("BareedUninstall.exe")).unwrap(),
+                b"uninstaller"
+            );
+            assert!(!paths.unfinished_uninstall(&dir).exists());
+            fs::rename(&dir, paths.unfinished_uninstall(&dir)).unwrap();
+        };
+        let uninstaller = || fs::read(dir.join("BareedUninstall.exe")).unwrap();
+        let next = tmp.path().join(".bareed-stage-xY7z42/app");
+        stop();
+        let sweep = run_bounded(
+            &paths,
+            &dir,
+            &[],
+            "app",
+            "0.6.58",
+            "BareedUninstall.exe",
+            &AtomicBool::new(false),
+            false,
+            None,
+            |_| None,
+            |_, _| {},
+        );
+        assert!(sweep.is_err() && !tmp.path().join(".bareed-stage-aB3dE9").exists());
+        payload(&next);
+        assert!(
+            switch(
+                &paths,
+                "0.6.58",
+                "BareedUninstall.exe",
+                &dir,
+                &next,
+                || Err("shortcut failed".into()),
+                &mut |_, _, _| false,
+            )
+            .is_err()
+        );
+        assert_eq!(uninstaller(), b"uninstaller");
+        fs::remove_dir_all(&dir).unwrap();
+        stop();
+        recover(&paths, &dir, "BareedUninstall.exe").unwrap_err();
+        assert_eq!(uninstaller(), b"uninstaller");
+        switch(
+            &paths,
+            "0.6.58",
+            "BareedUninstall.exe",
+            &dir,
+            &next,
+            || Ok(()),
+            &mut |_, _, _| false,
+        )
+        .unwrap();
+        assert_eq!(uninstaller(), b"new uninstaller");
+        assert!(!paths.unfinished_uninstall(&dir).exists());
+        fs::create_dir(paths.unfinished_uninstall(&dir)).unwrap();
+        fs::write(
+            paths.unfinished_uninstall(&dir).join("BareedUninstall.exe"),
+            b"old",
+        )
+        .unwrap();
+        recover(&paths, &dir, "BareedUninstall.exe").unwrap();
+        assert!(!paths.unfinished_uninstall(&dir).exists());
+        assert_eq!(uninstaller(), b"new uninstaller");
+    }
+
+    #[test]
+    fn stale_stages_removed_only_under_lock() {
+        let paths = AppPaths::bareed();
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("current");
+        let stale = root.path().join(".bareed-stage-xQ8a42");
+        fs::create_dir(&stale).unwrap();
+        let unrelated = root.path().join(".bareed-stage-personal-data");
+        fs::create_dir(&unrelated).unwrap();
+        let run = || {
+            run_bounded(
+                &paths,
+                &current,
+                &[],
+                "app",
+                "0.6.58",
+                "BareedUninstall.exe",
+                &AtomicBool::new(false),
+                false,
+                None,
+                |_| None,
+                |_, _| {},
+            )
+        };
+        let lock = paths.lock(&current).unwrap();
+        lock.try_lock().unwrap();
+        assert!(run().is_err() && stale.exists());
+        drop(lock);
+        assert!(run().is_err());
+        assert!(!stale.exists() && unrelated.exists());
+    }
+
+    #[test]
+    fn x5_versioned_cancel_at_commit_boundary_leaves_existing_install_untouched() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let next = tmp.path().join("next");
+        fixture(&paths, &dir, "0.6.56");
+        fixture(&paths, &next, "0.6.57");
+
+        // Cancel wins right at the `hold(_, false, 0)` commit boundary:
+        // `previous` is rolled back to `current` and 0.6.56 stays intact.
+        let gate = CancelGate::new();
+        let mut hold = |_path: &Path, stoppable: bool, tries: u32| {
+            if !stoppable && tries == 0 {
+                assert!(gate.request_cancel());
+                return !gate.begin_commit();
+            }
+            false
+        };
+        let err = switch(
+            &paths,
+            "0.6.57",
+            "BareedUninstall.exe",
+            &dir,
+            &next,
+            || Ok(()),
+            &mut hold,
+        )
+        .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.56");
+        assert!(!paths.previous(&dir).exists());
     }
 }

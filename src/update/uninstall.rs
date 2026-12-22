@@ -117,6 +117,10 @@ pub struct AppUninstallConfig {
     pub allowed_profile_tmp_prefix: Option<String>,
     /// Optional extra fixed sibling entries in the app's parent folder (e.g. `"providers"`).
     pub extra_program_entries: Vec<String>,
+    /// X3: Exact app payload filenames allowed to be deleted inside `current`
+    /// (and stage folders) when no `.maktab-manifest` is present (e.g. legacy
+    /// Bareed installs before manifest writing). Unknown files are kept and reported.
+    pub known_app_files: Vec<String>,
 }
 
 impl AppUninstallConfig {
@@ -142,6 +146,19 @@ impl AppUninstallConfig {
             ],
             allowed_profile_tmp_prefix: Some(".bareed-vault-tmp-".into()),
             extra_program_entries: vec!["providers".into()],
+            known_app_files: vec![
+                "Bareed.exe".into(),
+                "BareedUninstall.exe".into(),
+                ".bareed-version".into(),
+                ".maktab-manifest".into(),
+                "logo.png".into(),
+                "logo-small.svg".into(),
+                "README.md".into(),
+                "LICENSE.txt".into(),
+                "THIRD-PARTY-NOTICES.txt".into(),
+                "OFL-NotoSansArabic.txt".into(),
+                "OFL-Alexandria.txt".into(),
+            ],
         }
     }
 
@@ -333,9 +350,12 @@ pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
         .filter(|entry| {
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let is_stage = name.strip_prefix(&stage_prefix).is_some_and(|suffix| {
+                suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            });
             fixed.iter().any(|f| f == name.as_ref())
                 || cfg.extra_program_entries.iter().any(|e| e == name.as_ref())
-                || name.starts_with(&stage_prefix)
+                || is_stage
         })
         .map(|entry| entry.path())
         .collect();
@@ -619,27 +639,204 @@ fn remove_empty_parent(parent: &Path) {
     }
 }
 
-fn remove_app_files(cfg: &AppUninstallConfig, dir: &Path) -> Result<(), (PathBuf, io::Error)> {
-    if !plain(dir, true) {
-        return Ok(());
+/// Parses a `.maktab-manifest` (`maktab-manifest-v1`) if present as a plain
+/// regular file inside `dir`, returning the set of normalized lowercase relative
+/// file paths listed in the manifest.
+fn read_manifest_rel_paths(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let manifest_path = dir.join(".maktab-manifest");
+    if !plain(&manifest_path, false) {
+        return None;
     }
+    let text = fs::read_to_string(&manifest_path).ok()?;
+    let mut lines = text.lines();
+    if lines.next() != Some("maktab-manifest-v1") {
+        return None;
+    }
+    let mut entries = std::collections::BTreeSet::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        if bytes.len() < 66 || bytes[64] != b' ' {
+            return None;
+        }
+        let rel = line[65..].replace('\\', "/").to_ascii_lowercase();
+        entries.insert(rel);
+    }
+    Some(entries)
+}
+
+fn is_known_app_entry(cfg: &AppUninstallConfig, name: &str) -> bool {
+    let exe_name = format!("{}.exe", cfg.paths.app_name);
+    let marker_name = format!(".{}-version", cfg.paths.stem);
+    name.eq_ignore_ascii_case(&exe_name)
+        || name.eq_ignore_ascii_case(&marker_name)
+        || name.eq_ignore_ascii_case(".maktab-manifest")
+        || name.eq_ignore_ascii_case(&cfg.uninstaller_name)
+        || cfg
+            .known_app_files
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// X3: Removes only setup-created files inside `dir` (driven by
+/// `.maktab-manifest` if present, or `cfg.known_app_files` for legacy
+/// pre-manifest installs). Any unknown file or subdirectory is left untouched
+/// and returned in `kept` so the caller can report it to the user.
+fn remove_managed_dir(
+    cfg: &AppUninstallConfig,
+    dir: &Path,
+    skip_uninstaller: bool,
+) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    if !plain(dir, true) {
+        return Ok(Vec::new());
+    }
+    let manifest = read_manifest_rel_paths(dir);
     let entries = fs::read_dir(dir).map_err(|e| (dir.to_owned(), e))?;
     let (app, marker) = (cfg.paths.executable(dir), cfg.paths.marker(dir));
-    let mut paths = Vec::new();
+    let mut to_remove = Vec::new();
+    let mut kept = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| (dir.to_owned(), e))?.path();
-        if !path
+        let name = path
             .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(&cfg.uninstaller_name))
-        {
-            paths.push(path);
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if skip_uninstaller && name.eq_ignore_ascii_case(&cfg.uninstaller_name) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err((path, e)),
+            Ok(m) => m,
+        };
+        if meta.file_type().is_symlink() || folder_link(&meta) {
+            kept.push(path);
+            continue;
+        }
+        if meta.is_dir() {
+            // Inside a `.{stem}-stage-*` folder, setup unpacks into `app/` or
+            // directly into the stage root; inspect recursively only when safe.
+            if !skip_uninstaller && name.eq_ignore_ascii_case("app") {
+                let sub_kept = remove_managed_dir(cfg, &path, false)?;
+                if sub_kept.is_empty() {
+                    let _ = patient(|| fs::remove_dir(&path));
+                } else {
+                    kept.extend(sub_kept);
+                }
+            } else if let Some(ref m) = manifest {
+                let prefix = format!("{}/", name.to_ascii_lowercase());
+                if m.iter().any(|k| k.starts_with(&prefix)) {
+                    let sub_kept = remove_manifested_subdir(dir, &path, m)?;
+                    if sub_kept.is_empty() {
+                        let _ = patient(|| fs::remove_dir(&path));
+                    } else {
+                        kept.extend(sub_kept);
+                    }
+                } else {
+                    kept.push(path);
+                }
+            } else {
+                kept.push(path);
+            }
+            continue;
+        }
+        let known = if let Some(ref m) = manifest {
+            name.eq_ignore_ascii_case(".maktab-manifest")
+                || name.eq_ignore_ascii_case(&format!(".{}-version", cfg.paths.stem))
+                || m.contains(&name.to_ascii_lowercase())
+        } else {
+            is_known_app_entry(cfg, &name)
+        };
+        if known {
+            to_remove.push(path);
+        } else {
+            kept.push(path);
         }
     }
-    paths.sort_by_key(|p| (*p == marker, *p == app));
-    for path in paths {
+    to_remove.sort_by_key(|p| {
+        (
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(".maktab-manifest")),
+            *p == marker,
+            *p == app,
+        )
+    });
+    for path in to_remove {
         remove_entry(&path).map_err(|e| (path, e))?;
     }
-    Ok(())
+    kept.sort();
+    Ok(kept)
+}
+
+fn remove_manifested_subdir(
+    root: &Path,
+    subdir: &Path,
+    manifest: &std::collections::BTreeSet<String>,
+) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    let mut kept = Vec::new();
+    for entry in fs::read_dir(subdir).map_err(|e| (subdir.to_owned(), e))? {
+        let path = entry.map_err(|e| (subdir.to_owned(), e))?.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err((path, e)),
+            Ok(m) => m,
+        };
+        if meta.file_type().is_symlink() || folder_link(&meta) {
+            kept.push(path);
+            continue;
+        }
+        if meta.is_dir() {
+            let sub_kept = remove_manifested_subdir(root, &path, manifest)?;
+            if sub_kept.is_empty() {
+                let _ = patient(|| fs::remove_dir(&path));
+            } else {
+                kept.extend(sub_kept);
+            }
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let key = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if manifest.contains(&key) {
+                remove_entry(&path).map_err(|e| (path, e))?;
+            } else {
+                kept.push(path);
+            }
+        } else {
+            kept.push(path);
+        }
+    }
+    Ok(kept)
+}
+
+fn remove_app_files(
+    cfg: &AppUninstallConfig,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    remove_managed_dir(cfg, dir, true)
+}
+
+/// X3: Validates the installation root before parking or deleting anything.
+/// Refuses immediately when `dir` (`current`) itself is a symlink or directory
+/// junction (while allowing a redirected parent folder where `dir` itself is a
+/// plain directory).
+fn validate_install_root(plan: &Plan) -> Result<(), String> {
+    let dir = &plan.dir;
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(plan.unfinished(&[plan.item(dir, &e)])),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || folder_link(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing to uninstall {}: installation folder is a link.",
+                    shown(dir)
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn random_token() -> String {
@@ -703,11 +900,12 @@ fn unpark(parked: &Path, worker: &Path) {
     }
 }
 
-fn finish(plan: &Plan) -> Result<Option<PathBuf>, String> {
+fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
+    validate_install_root(plan)?;
     let dir = &plan.dir;
     let running = dir.join(&plan.config.uninstaller_name);
     let failed = |path: &Path, e: &io::Error| plan.unfinished(&[plan.item(path, e)]);
-    let parked = if running.is_file() {
+    let parked = if plain(&running, false) {
         Some(
             park(
                 &running,
@@ -731,7 +929,19 @@ fn finish(plan: &Plan) -> Result<Option<PathBuf>, String> {
     if let Err(e) = match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(_) => patient(|| fs::remove_dir(dir)),
+        Ok(_) => match patient(|| fs::remove_dir(dir)) {
+            Ok(()) => Ok(()),
+            // X3: When unknown user files were intentionally kept in `dir`,
+            // leave `dir` intact holding them instead of rolling back.
+            Err(e)
+                if kept_in_dir
+                    && (e.kind() == io::ErrorKind::DirectoryNotEmpty
+                        || e.raw_os_error() == Some(145)) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
     } {
         restore();
         return Err(failed(dir, &e));
@@ -777,6 +987,8 @@ pub fn run(
     limit: Option<Duration>,
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Done, String> {
+    // X3: Validate installation root before closing, deleting, or parking anything.
+    validate_install_root(plan)?;
     let dir = &plan.dir;
     let base = dir.parent().unwrap_or(dir);
     let mut done = Done::default();
@@ -791,22 +1003,51 @@ pub fn run(
     let removing_msg = format!("Removing {}...", plan.config.paths.app_name);
     notify(&removing_msg, false);
     let mut left = Vec::new();
+    let mut kept_unknown = Vec::new();
+    let stage_prefix = format!(".{}-stage-", plan.config.paths.stem);
+    let previous_name = format!(".{}-previous", plan.config.paths.stem);
     for path in program_files(&plan.config, base)
         .into_iter()
         .filter(|p| p != dir)
     {
-        if let Err(e) = remove_entry(&path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if (name.starts_with(&stage_prefix) || name == previous_name) && plain(&path, true) {
+            match remove_managed_dir(&plan.config, &path, false) {
+                Ok(sub_kept) if sub_kept.is_empty() => {
+                    if let Err(e) = patient(|| fs::remove_dir(&path)) {
+                        left.push(plan.item(&path, &e));
+                    }
+                }
+                Ok(sub_kept) => {
+                    kept_unknown.extend(sub_kept);
+                }
+                Err((bad, e)) => left.push(plan.item(&bad, &e)),
+            }
+        } else if let Err(e) = remove_entry(&path) {
             left.push(plan.item(&path, &e));
         }
     }
-    if left.is_empty()
-        && let Err((path, e)) = remove_app_files(&plan.config, dir)
-    {
-        left.push(plan.item(&path, &e));
+    let mut kept_in_dir = false;
+    if left.is_empty() {
+        match remove_app_files(&plan.config, dir) {
+            Ok(sub_kept) => {
+                kept_in_dir = !sub_kept.is_empty();
+                kept_unknown.extend(sub_kept);
+            }
+            Err((path, e)) => left.push(plan.item(&path, &e)),
+        }
     }
     if !left.is_empty() {
         return Err(plan.unfinished(&left));
     }
+    for unknown in &kept_unknown {
+        done.problems
+            .push(format!("Kept unknown file: {}", shown(unknown)));
+    }
+    done.kept.extend(kept_unknown);
     let updates = plan.profile.join("updates");
     for path in plan
         .shortcuts()
@@ -821,8 +1062,9 @@ pub fn run(
         let _ = fs::remove_dir(&updates);
     }
     if plan.delete_data {
-        done.kept = remove_profile_data(plan)
+        let profile_kept = remove_profile_data(plan)
             .map_err(|(path, e)| plan.unfinished(&[plan.item(&path, &e)]))?;
+        done.kept.extend(profile_kept);
         if let Some(parent) = plan.profile.parent() {
             remove_empty_parent(parent);
         }
@@ -853,7 +1095,7 @@ pub fn run(
             }
         }
     }
-    done.parked = finish(plan)?;
+    done.parked = finish(plan, kept_in_dir)?;
     if let Some(lock) = lock {
         drop(lock);
         let _ = fs::remove_file(plan.config.paths.lock_path(dir));
@@ -1599,9 +1841,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn finishes_when_the_install_is_a_link_to_another_drive() {
-        let build = env::current_exe().unwrap().parent().unwrap().to_owned();
+    fn second_drive_root() -> PathBuf {
         let drive = |p: &Path| {
             p.canonicalize()
                 .unwrap()
@@ -1611,12 +1851,25 @@ mod tests {
                 .as_os_str()
                 .to_ascii_lowercase()
         };
-        if drive(&build) == drive(&env::temp_dir()) {
-            eprintln!("The build folder and %TEMP% share a drive; not run.");
-            return;
-        }
+        let candidate = env::var_os("MAKTAB_SECOND_DRIVE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| env::current_exe().unwrap().parent().unwrap().to_owned());
+        fs::create_dir_all(&candidate).unwrap();
+        assert_ne!(
+            drive(&candidate),
+            drive(&env::temp_dir()),
+            "X11: two-drive test requires a distinct second volume (set MAKTAB_SECOND_DRIVE_ROOT)"
+        );
+        candidate
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a second drive (set MAKTAB_SECOND_DRIVE_ROOT and run with --ignored)"]
+    fn finishes_when_the_install_is_a_link_to_another_drive() {
+        let other_root = second_drive_root();
         for own in [true, false] {
-            link_to_another_drive(&build, own);
+            link_to_another_drive(&other_root, own);
         }
     }
 
@@ -1684,22 +1937,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires a second drive (set MAKTAB_SECOND_DRIVE_ROOT and run with --ignored)"]
     fn finishes_when_temp_is_on_another_drive() {
-        let build = env::current_exe().unwrap().parent().unwrap().to_owned();
-        let drive = |p: &Path| {
-            p.canonicalize()
-                .unwrap()
-                .components()
-                .next()
-                .unwrap()
-                .as_os_str()
-                .to_ascii_lowercase()
-        };
-        if drive(&build) == drive(&env::temp_dir()) {
-            eprintln!("The build folder and %TEMP% share a drive; not run.");
-            return;
-        }
-        let other = tempfile::tempdir_in(build).unwrap();
+        let other_root = second_drive_root();
+        let other = tempfile::tempdir_in(other_root).unwrap();
         let mut sandbox = Sandbox::new();
         sandbox.plan.worker = other.path().to_owned();
         let probe = sandbox.temp.path().join("probe");
@@ -1953,6 +2194,95 @@ mod tests {
         assert_eq!(
             registry::read(&parent, &cfg.registry_key, "DisplayName"),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn x3_refuses_when_current_itself_is_a_junction_without_parking_or_deleting() {
+        let sandbox = Sandbox::new();
+        let victim = sandbox.temp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("BareedUninstall.exe"), b"decoy-uninstaller").unwrap();
+        fs::write(victim.join("keep.txt"), b"precious").unwrap();
+        fs::remove_dir_all(&sandbox.plan.dir).unwrap();
+        junction(&sandbox.plan.dir, &victim);
+
+        let err = sandbox.run().unwrap_err();
+        assert!(
+            err.to_lowercase().contains("link") || err.to_lowercase().contains("refus"),
+            "X3: expected refusal when current is a junction, got: {err}"
+        );
+        assert!(
+            victim.join("BareedUninstall.exe").is_file(),
+            "X3: finish must never park through a junctioned current"
+        );
+        assert!(
+            victim.join("keep.txt").is_file(),
+            "X3: must never delete inside a junctioned current"
+        );
+    }
+
+    #[test]
+    fn x3_keeps_unknown_files_in_current_and_stage_and_reports_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Programs/Bareed");
+        let current = base.join("current");
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(cfg.paths.executable(&current), b"exe").unwrap();
+        fs::write(cfg.paths.marker(&current), "0.6.57").unwrap();
+        fs::write(current.join("README.md"), b"readme").unwrap();
+        fs::write(current.join("archive.db"), b"user-db").unwrap();
+
+        // Unknown non-6-char stage folder name must not be touched at all.
+        let personal_stage = base.join(".bareed-stage-personal-data");
+        fs::create_dir_all(&personal_stage).unwrap();
+        fs::write(personal_stage.join("notes.txt"), b"keep").unwrap();
+
+        // Valid 6-char stage folder containing an unknown file must keep the unknown file.
+        let real_stage = base.join(".bareed-stage-Ab12Cd");
+        fs::create_dir_all(&real_stage).unwrap();
+        fs::write(real_stage.join("user-extra.db"), b"keep-stage").unwrap();
+
+        let plan = Plan {
+            config: cfg,
+            dir: current.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: temp.path().join("profile"),
+            packages: None,
+            worker: temp.path().join("worker"),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(!current.join("Bareed.exe").exists());
+        assert!(!current.join("README.md").exists());
+        assert_eq!(
+            fs::read(current.join("archive.db")).unwrap(),
+            b"user-db",
+            "X3: unknown file archive.db in current must be preserved"
+        );
+        assert_eq!(
+            fs::read(personal_stage.join("notes.txt")).unwrap(),
+            b"keep",
+            "X3: .bareed-stage-personal-data must not be selected by program_files"
+        );
+        assert_eq!(
+            fs::read(real_stage.join("user-extra.db")).unwrap(),
+            b"keep-stage",
+            "X3: unknown file inside .bareed-stage-Ab12Cd must be preserved"
+        );
+        assert!(
+            done.kept.iter().any(|p| p.ends_with("archive.db")),
+            "X3: kept unknown files must be reported in done.kept: {:?}",
+            done.kept
+        );
+        assert!(
+            done.problems.iter().any(|p| p.contains("archive.db")),
+            "X3: kept unknown files must be reported in done.problems: {:?}",
+            done.problems
         );
     }
 }

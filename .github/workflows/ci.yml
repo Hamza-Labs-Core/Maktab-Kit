@@ -55,6 +55,7 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
+      - run: cargo test -p maktab-kit --no-default-features --features save,ooxml --locked
       - run: cargo test --workspace --locked
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked

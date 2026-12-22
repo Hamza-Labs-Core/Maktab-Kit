@@ -366,6 +366,9 @@ jobs:
           SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:MAKTAB_SETUP_TEST_UI) {
+            throw "MAKTAB_SETUP_TEST_UI must never be set when building release binaries."
+          }
           if ($env:MAKTAB_SETUP_BRAND -and $env:MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed') {
             throw "Brand 'bareed' uses a versioned layout and releases through Hamza-Labs-Core/Bareed's own release workflow, not Maktab-Kit's flat release.yml."
           }
@@ -430,6 +433,9 @@ jobs:
           SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:MAKTAB_SETUP_TEST_UI) {
+            throw "MAKTAB_SETUP_TEST_UI must never be set when building release binaries."
+          }
           if ($env:MAKTAB_SETUP_BRAND -and $env:MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed') {
             throw "Brand 'bareed' uses a versioned layout and releases through Hamza-Labs-Core/Bareed's own release workflow, not Maktab-Kit's flat release.yml."
           }

@@ -287,19 +287,12 @@ impl AppPaths {
     pub fn forget_set_aside(&self, dir: &Path) {
         let aside = self.unfinished_uninstall(dir);
         if plain(&aside, true) && self.managed_version(dir).is_ok() {
-            let policy = super::owned_tree::OwnedTreePolicy {
-                legacy_known_files: vec![
-                    format!("{}.exe", self.app_name),
-                    self.app_name.clone(),
-                    format!("{}Uninstall.exe", self.app_name),
-                    "uninstall.exe".to_owned(),
-                    format!(".{}-version", self.stem),
-                    ".maktab-version".to_owned(),
-                ],
-                legacy_known_paths: vec![self.executable(&aside), self.marker(&aside)],
-                remove_root_if_empty: true,
-                ..super::owned_tree::OwnedTreePolicy::default()
-            };
+            let policy = super::owned_tree::OwnedTreePolicy::for_app_paths(
+                self,
+                &format!("{}Uninstall.exe", self.app_name),
+                &["uninstall.exe".to_owned()],
+                false,
+            );
             let _ = super::owned_tree::remove_owned_tree(&aside, &policy);
         }
     }

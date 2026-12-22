@@ -330,13 +330,15 @@ export global Brand {{\n\
         println!("cargo::rustc-cfg=maktab_default_setup_window");
     }
 
+    println!("cargo::rerun-if-env-changed=MAKTAB_SETUP_TEST_UI");
+    let test_ui = env::var("MAKTAB_SETUP_TEST_UI").as_deref() == Ok("1");
     let kit = manifest.join("../ui");
     let config = slint_build::CompilerConfiguration::new()
         .with_library_paths(HashMap::from([
             ("maktab-kit".to_string(), kit),
             ("setup-brand".to_string(), brand),
         ]))
-        .with_debug_info(env::var("PROFILE").as_deref() == Ok("debug"));
+        .with_debug_info(env::var("PROFILE").as_deref() == Ok("debug") || test_ui);
     slint_build::compile_with_config(&window_slint, config).expect("compile the setup UI");
 
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {

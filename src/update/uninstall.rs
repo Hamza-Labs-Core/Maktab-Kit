@@ -709,36 +709,24 @@ fn remove_empty_parent(parent: &Path) {
 }
 
 /// Builds the G1 [`OwnedTreePolicy`] for removing an app or backup folder in
-/// `uninstall.rs`.
+/// `uninstall.rs` using relative paths only.
 fn uninstall_tree_policy(
     cfg: &AppUninstallConfig,
-    dir: &Path,
     skip_uninstaller: bool,
     require_manifest: bool,
 ) -> OwnedTreePolicy {
-    let mut legacy_known_files = vec![
-        format!("{}.exe", cfg.paths.app_name),
-        cfg.paths.app_name.clone(),
-        format!(".{}-version", cfg.paths.stem),
-        ".maktab-version".to_owned(),
-        cfg.uninstaller_name.clone(),
-    ];
-    legacy_known_files.extend(cfg.known_app_files.iter().cloned());
-    let app = cfg.paths.executable(dir);
-    let marker = cfg.paths.marker(dir);
-    OwnedTreePolicy {
-        skip_names: if skip_uninstaller {
-            vec![cfg.uninstaller_name.clone()]
-        } else {
-            Vec::new()
-        },
-        legacy_known_files,
-        legacy_known_paths: vec![app.clone(), marker.clone()],
-        require_manifest,
-        remove_root_if_empty: !skip_uninstaller,
-        defer_last_paths: vec![app, marker],
-        ..OwnedTreePolicy::default()
+    let mut policy = OwnedTreePolicy::for_app_paths(
+        &cfg.paths,
+        &cfg.uninstaller_name,
+        &cfg.known_app_files,
+        !skip_uninstaller,
+    );
+    if skip_uninstaller {
+        policy.skip_names = vec![cfg.uninstaller_name.clone()];
+        policy.remove_root_if_empty = false;
     }
+    policy.require_manifest = require_manifest;
+    policy
 }
 
 /// X3: Validates the installation root before parking or deleting anything.
@@ -997,7 +985,7 @@ fn run_with_gate_inner(
                 .extra_program_entries
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(&name));
-            let policy = uninstall_tree_policy(&plan.config, &path, false, require_manifest);
+            let policy = uninstall_tree_policy(&plan.config, false, require_manifest);
             match remove_owned_tree(&path, &policy) {
                 Ok(out) => kept_unknown.extend(out.kept),
                 Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
@@ -1009,7 +997,7 @@ fn run_with_gate_inner(
     }
     let mut kept_in_dir = false;
     if left.is_empty() && dir.exists() {
-        let policy = uninstall_tree_policy(&plan.config, dir, true, false);
+        let policy = uninstall_tree_policy(&plan.config, true, false);
         match remove_owned_tree(dir, &policy) {
             Ok(out) => {
                 kept_in_dir = !out.kept.is_empty();
@@ -2305,9 +2293,12 @@ mod tests {
         fs::write(&exe, b"mach-o").unwrap();
         fs::write(&marker, "0.6.57").unwrap();
 
-        // Pass the macOS bundle layout explicitly so Windows CI exercises the exact same path.
-        let mut policy = uninstall_tree_policy(&cfg, &app_dir, false, false);
-        policy.legacy_known_paths = vec![exe.clone(), marker.clone()];
+        // Pass the macOS bundle layout explicitly using relative paths so Windows CI exercises the exact same path.
+        let mut policy = uninstall_tree_policy(&cfg, false, false);
+        policy.legacy_known_paths = vec![
+            PathBuf::from("Contents/MacOS/Bareed"),
+            PathBuf::from("Contents/Resources/.bareed-version"),
+        ];
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(out.kept.is_empty());
         assert!(!app_dir.exists());

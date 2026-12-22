@@ -25,23 +25,8 @@ use std::{
     time::Duration,
 };
 
-fn versioned_tree_policy(paths: &AppPaths, dir: &Path, uninstaller_name: &str) -> OwnedTreePolicy {
-    OwnedTreePolicy {
-        legacy_known_files: vec![
-            format!("{}.exe", paths.app_name),
-            paths.app_name.clone(),
-            uninstaller_name.to_owned(),
-            format!(".{}-version", paths.stem),
-            ".maktab-version".to_owned(),
-            "README.md".to_owned(),
-            "LICENSE".to_owned(),
-            "THIRD-PARTY-NOTICES.txt".to_owned(),
-        ],
-        legacy_known_paths: vec![paths.executable(dir), paths.marker(dir)],
-        require_manifest: false,
-        remove_root_if_empty: true,
-        ..OwnedTreePolicy::default()
-    }
+fn versioned_tree_policy(paths: &AppPaths, uninstaller_name: &str) -> OwnedTreePolicy {
+    OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], true)
 }
 
 fn random_suffix_6() -> String {
@@ -77,7 +62,7 @@ fn clean_or_park_dir(
     };
     let mut sub_kept = Vec::new();
     if !owned_tree::is_symlink_or_reparse(&meta) && meta.is_dir() {
-        let policy = versioned_tree_policy(paths, target, uninstaller_name);
+        let policy = versioned_tree_policy(paths, uninstaller_name);
         match remove_owned_tree(target, &policy) {
             Ok(out) => sub_kept = out.kept,
             Err(owned_tree::OwnedTreeError::UnsafeRoot(_)) => {}
@@ -141,7 +126,7 @@ impl OwnedStageGuard {
 impl Drop for OwnedStageGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.path.take() {
-            let policy = versioned_tree_policy(&self.paths, &dir, &self.uninstaller_name);
+            let policy = versioned_tree_policy(&self.paths, &self.uninstaller_name);
             let _ = remove_owned_tree(&dir, &policy);
         }
     }
@@ -252,7 +237,7 @@ fn restore_aside(paths: &AppPaths, current: &Path, uninstaller_name: &str) -> io
             })?;
         }
     } else if paths.managed_version(current).is_ok() {
-        let policy = versioned_tree_policy(paths, &aside, uninstaller_name);
+        let policy = versioned_tree_policy(paths, uninstaller_name);
         let _ = remove_owned_tree(&aside, &policy);
     }
     Ok(())
@@ -607,9 +592,10 @@ pub fn run_bounded_with_gate(
                 })
                 && plain(&path, true)
             {
-                let policy = versioned_tree_policy(paths, &path, uninstaller_name);
-                if let Ok(out) = remove_owned_tree(&path, &policy) {
-                    kept.extend(out.kept);
+                let policy = versioned_tree_policy(paths, uninstaller_name);
+                match remove_owned_tree(&path, &policy) {
+                    Ok(out) => kept.extend(out.kept),
+                    Err(_) => kept.push(path),
                 }
             }
         }

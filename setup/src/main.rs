@@ -3049,6 +3049,10 @@ mod tests {
                 && workflow.contains("target/${{ job.workflow_sha }}"),
             "release.yml must isolate .maktab-kit build outputs per kit revision"
         );
+        assert!(
+            workflow.contains("if ($env:MAKTAB_SETUP_TEST_UI)"),
+            "release.yml must ensure MAKTAB_SETUP_TEST_UI is never set for shipped binaries"
+        );
     }
 
     #[test]

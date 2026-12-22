@@ -53,8 +53,12 @@ pub struct OwnedTreePolicy {
     /// Legacy pre-manifest known file names in the root directory (only used
     /// when `require_manifest == false` and no `.maktab-manifest` is present).
     pub legacy_known_files: Vec<String>,
-    /// Legacy pre-manifest known nested paths relative to the tree root or
-    /// absolute (e.g. macOS `Contents/MacOS/<App>`, `Contents/Resources/.<stem>-version`).
+    /// Legacy pre-manifest known nested paths **relative to the tree root**
+    /// (e.g. `Contents/MacOS/<App>`, `Contents/Resources/.<stem>-version`,
+    /// `app/Contents/MacOS/<App>`, `app/Contents/Resources/.<stem>-version`).
+    /// Resolved once against the normalized root inside [`remove_owned_tree`]
+    /// so OS path spelling differences (`/var` vs `/private/var`, `\\?\`)
+    /// can never cause mismatches.
     pub legacy_known_paths: Vec<PathBuf>,
     /// If `true`, a directory without a valid `.maktab-manifest` is treated as
     /// unowned and every entry inside it is kept untouched.
@@ -68,10 +72,50 @@ pub struct OwnedTreePolicy {
     pub max_entries: usize,
     /// Maximum `.maktab-manifest` file size in bytes.
     pub max_manifest_bytes: u64,
-    /// Paths to unlink last (in order) within a directory, e.g. `[exe, marker]`
-    /// so that if the executable is locked by another program, the version
-    /// marker stays intact and the installation remains recoverable.
+    /// Relative paths to unlink last (in order) within a directory, e.g.
+    /// `[exe_rel, marker_rel]` so that if the executable is locked by another
+    /// program, the version marker stays intact and the installation remains
+    /// recoverable.
     pub defer_last_paths: Vec<PathBuf>,
+}
+
+impl OwnedTreePolicy {
+    /// Builds the shared relative-path pre-manifest policy for an app's
+    /// install, backup, unfinished-uninstall, or stage folder across Windows,
+    /// Linux, and macOS bundle layouts.
+    pub fn for_app_paths(
+        paths: &crate::update::install_paths::AppPaths,
+        uninstaller_name: &str,
+        extra_known_files: &[String],
+        include_stage_app: bool,
+    ) -> Self {
+        let mut legacy_known_files = vec![
+            format!("{}.exe", paths.app_name),
+            paths.app_name.clone(),
+            uninstaller_name.to_owned(),
+            format!(".{}-version", paths.stem),
+            ".maktab-version".to_owned(),
+            "README.md".to_owned(),
+            "LICENSE".to_owned(),
+            "THIRD-PARTY-NOTICES.txt".to_owned(),
+        ];
+        legacy_known_files.extend(extra_known_files.iter().cloned());
+
+        let rel_exe = paths.executable(Path::new(""));
+        let rel_marker = paths.marker(Path::new(""));
+        let mut legacy_known_paths = vec![rel_exe.clone(), rel_marker.clone()];
+        if include_stage_app {
+            legacy_known_paths.push(Path::new("app").join(&rel_exe));
+            legacy_known_paths.push(Path::new("app").join(&rel_marker));
+        }
+
+        Self {
+            legacy_known_files,
+            legacy_known_paths,
+            defer_last_paths: vec![rel_exe, rel_marker],
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for OwnedTreePolicy {
@@ -560,16 +604,30 @@ pub fn remove_owned_tree(
 
     let mut outcome = OwnedTreeOutcome::default();
     let mut visited = 0usize;
+    let resolve_rel = |p: &Path| -> Option<PathBuf> {
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        Some(norm.join(p))
+    };
     let legacy_abs: Vec<PathBuf> = policy
         .legacy_known_paths
         .iter()
-        .map(|p| {
-            if p.is_absolute() {
-                p.clone()
-            } else {
-                norm.join(p)
-            }
-        })
+        .filter_map(|p| resolve_rel(p))
+        .collect();
+    let defer_abs: Vec<PathBuf> = policy
+        .defer_last_paths
+        .iter()
+        .filter_map(|p| resolve_rel(p))
         .collect();
 
     let mut ctx = CleanCtx {
@@ -577,6 +635,7 @@ pub fn remove_owned_tree(
         policy,
         manifest: manifest.as_ref(),
         legacy_abs: &legacy_abs,
+        defer_abs: &defer_abs,
         visited: &mut visited,
         outcome: &mut outcome,
     };
@@ -613,6 +672,7 @@ struct CleanCtx<'a> {
     policy: &'a OwnedTreePolicy,
     manifest: Option<&'a BTreeMap<String, [u8; 32]>>,
     legacy_abs: &'a [PathBuf],
+    defer_abs: &'a [PathBuf],
     visited: &'a mut usize,
     outcome: &'a mut OwnedTreeOutcome,
 }
@@ -761,8 +821,7 @@ fn clean_dir_recursive(
     }
 
     deferred_files.sort_by_key(|(p, _)| {
-        ctx.policy
-            .defer_last_paths
+        ctx.defer_abs
             .iter()
             .position(|d| d == p)
             .map_or((0usize, 0usize), |idx| (1usize, idx))
@@ -840,6 +899,81 @@ mod tests {
         let out_empty = remove_owned_tree(&empty, &policy).unwrap();
         assert!(!empty.exists());
         assert!(out_empty.kept.is_empty());
+    }
+
+    #[test]
+    fn g1_explicit_macos_and_linux_stage_and_bundle_layouts_work_on_every_os() {
+        // Explicitly test macOS bundle layout (`Contents/MacOS/Bareed`,
+        // `Contents/Resources/.bareed-version`) under BOTH root and `app/`
+        // (stage layout), AND Linux layout (`Bareed`, `.bareed-version`,
+        // `app/Bareed`, `app/.bareed-version`), using relative paths only so
+        // this runs identically on Windows, Linux, and macOS!
+        let macos_policy = OwnedTreePolicy {
+            legacy_known_files: vec!["Bareed".into(), ".bareed-version".into()],
+            legacy_known_paths: vec![
+                PathBuf::from("Contents/MacOS/Bareed"),
+                PathBuf::from("Contents/Resources/.bareed-version"),
+                PathBuf::from("app/Contents/MacOS/Bareed"),
+                PathBuf::from("app/Contents/Resources/.bareed-version"),
+            ],
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+
+        // 1. macOS stale stage folder (no manifest) containing only owned bundle -> cleanly removed!
+        let tmp = tempfile::tempdir().unwrap();
+        let mac_stage = tmp.path().join(".bareed-stage-Zz99Aa");
+        fs::create_dir_all(mac_stage.join("app/Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac_stage.join("app/Contents/Resources")).unwrap();
+        fs::write(mac_stage.join("app/Contents/MacOS/Bareed"), b"macho").unwrap();
+        fs::write(
+            mac_stage.join("app/Contents/Resources/.bareed-version"),
+            "0.6.58",
+        )
+        .unwrap();
+        let out = remove_owned_tree(&mac_stage, &macos_policy).unwrap();
+        assert!(out.kept.is_empty());
+        assert!(
+            !mac_stage.exists(),
+            "macOS pre-manifest stale stage must be removed completely"
+        );
+
+        // 2. macOS stale stage folder with an unknown file inside `app/Contents/Resources` -> unknown file KEPT!
+        let mac_stage_user = tmp.path().join(".bareed-stage-Uu11Bb");
+        fs::create_dir_all(mac_stage_user.join("app/Contents/MacOS")).unwrap();
+        fs::create_dir_all(mac_stage_user.join("app/Contents/Resources")).unwrap();
+        fs::write(mac_stage_user.join("app/Contents/MacOS/Bareed"), b"macho").unwrap();
+        fs::write(
+            mac_stage_user.join("app/Contents/Resources/.bareed-version"),
+            "0.6.58",
+        )
+        .unwrap();
+        let user_res = mac_stage_user.join("app/Contents/Resources/user-note.txt");
+        fs::write(&user_res, b"keep-me").unwrap();
+        let out_u = remove_owned_tree(&mac_stage_user, &macos_policy).unwrap();
+        assert!(!mac_stage_user.join("app/Contents/MacOS").exists());
+        assert_eq!(out_u.kept, vec![user_res.clone()]);
+        assert_eq!(fs::read(&user_res).unwrap(), b"keep-me");
+
+        // 3. Linux stale stage folder (`app/Bareed`, `app/.bareed-version`) -> cleanly removed!
+        let linux_policy = OwnedTreePolicy {
+            legacy_known_files: vec!["Bareed".into(), ".bareed-version".into()],
+            legacy_known_paths: vec![
+                PathBuf::from("Bareed"),
+                PathBuf::from(".bareed-version"),
+                PathBuf::from("app/Bareed"),
+                PathBuf::from("app/.bareed-version"),
+            ],
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+        let lin_stage = tmp.path().join(".bareed-stage-Ll22Cc");
+        fs::create_dir_all(lin_stage.join("app")).unwrap();
+        fs::write(lin_stage.join("app/Bareed"), b"elf").unwrap();
+        fs::write(lin_stage.join("app/.bareed-version"), "0.6.58").unwrap();
+        let out_l = remove_owned_tree(&lin_stage, &linux_policy).unwrap();
+        assert!(out_l.kept.is_empty());
+        assert!(!lin_stage.exists());
     }
 
     #[test]

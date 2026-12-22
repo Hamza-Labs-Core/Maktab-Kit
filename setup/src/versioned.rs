@@ -745,6 +745,20 @@ pub fn run_bounded_typed(
     let base = dir
         .parent()
         .ok_or_else(|| VersionedError::Other("Missing install parent directory".to_owned()))?;
+    for path in [base, dir] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if owned_tree::is_symlink_or_reparse(&meta) => {
+                return Err(VersionedError::Other(format!(
+                    "Installation folder is a link: {}",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(VersionedError::Other(e.to_string()));
+            }
+            _ => {}
+        }
+    }
     fs_ops::create_dir_all(base).map_err(|e| VersionedError::Other(e.to_string()))?;
     // G3/G4/N8: Acquire exclusive install lock and close running copy through
     // shared close_app, preserving typed `MustCloseManually` / `Cancelled`.

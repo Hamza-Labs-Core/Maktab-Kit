@@ -1487,11 +1487,9 @@ pub fn build_windows_setup_args_for_options(options: WindowsHandoffOptions) -> V
 }
 
 /// Checks whether an Authenticode signer X.500 subject string matches the
-/// required `expected_publisher` token (exact case-sensitive substring after
-/// rejecting empty inputs).
+/// required publisher common name exactly.
 pub fn publisher_subject_matches(subject: &str, expected_publisher: &str) -> bool {
-    let expected = expected_publisher.trim();
-    !expected.is_empty() && subject.contains(expected)
+    super::install_paths::publisher_common_name_matches(subject, expected_publisher)
 }
 
 /// Verifies the Windows Authenticode signature of `path` using `WinVerifyTrust`
@@ -2319,7 +2317,10 @@ fn install_tar_gz_atomically_inner(
     // marker, so an update never discards unrelated user data.
     if existing_install_dir {
         let is_empty = fs::read_dir(&norm_install_dir)?.next().is_none();
-        if !is_empty && !norm_install_dir.join(INSTALL_MARKER).is_file() {
+        if !is_empty
+            && !fs::symlink_metadata(norm_install_dir.join(INSTALL_MARKER))
+                .is_ok_and(|m| m.is_file() && !is_symlink_or_reparse(&m))
+        {
             return Err(UpdateError::Io(format!(
                 "refusing to replace unmanaged directory {} (missing {INSTALL_MARKER})",
                 norm_install_dir.display()
@@ -2354,40 +2355,16 @@ fn install_tar_gz_atomically_inner(
         None
     };
 
-    // Move `install_dir` aside first, then scan fail-closed before swapping in
-    // the update. If anything unsafe is found, roll `aside` back into place
-    // without touching its contents.
-    let aside_verified_clean = if let Some(ref aside) = backup_path {
-        match scan_install_dir_snapshot(aside, limits, expected_relative_exe) {
-            Ok(_) => true,
-            Err(unsafe_state) => {
-                let reason = describe_install_dir_unsafety(&unsafe_state);
-                let mut detail = format!(
-                    "refusing to replace install directory {}: {reason}",
-                    norm_install_dir.display()
-                );
-                let rb_res: std::io::Result<()> = if fail_rollback {
-                    Err(std::io::Error::other("injected rollback failure"))
-                } else {
-                    settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
-                };
-                if let Err(rb_err) = rb_res {
-                    detail.push_str(&format!(
-                        "; rollback from {} also failed: {rb_err}",
-                        aside.display()
-                    ));
-                }
-                drop(stage_temp);
-                log_event(log_file, "WARN", "install_dir_refused", &detail);
-                return Err(UpdateError::UnsafePath(detail));
-            }
-        }
-    } else {
-        false
-    };
+    // The scan selects the cleanup strategy. An unverified old tree is never
+    // discarded and personal files must not block installation.
+    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
+        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
+    });
 
     let stage_path = stage_temp.path().to_path_buf();
-    let swap_res = if payload_root == stage_path {
+    let swap_res = if fail_rollback {
+        Err(std::io::Error::other("injected swap failure"))
+    } else if payload_root == stage_path {
         settle_fs(|| super::fs_ops::rename(&stage_path, &norm_install_dir))
     } else {
         let res = settle_fs(|| super::fs_ops::rename(&payload_root, &norm_install_dir));
@@ -2403,7 +2380,11 @@ fn install_tar_gz_atomically_inner(
             norm_install_dir.display()
         );
         if let Some(aside) = &backup_path
-            && let Err(rb_err) = settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
+            && let Err(rb_err) = if fail_rollback {
+                Err(std::io::Error::other("injected rollback failure"))
+            } else {
+                settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
+            }
         {
             detail.push_str(&format!(
                 "; rollback from {} also failed: {rb_err}",
@@ -2414,6 +2395,39 @@ fn install_tar_gz_atomically_inner(
         return Err(UpdateError::Io(detail));
     }
     let _ = stage_temp.into_path();
+
+    if !aside_verified_clean && let Some(aside) = &backup_path {
+        use super::owned_tree::{
+            OwnedTreePolicy, carry_over_unowned_from_backup, remove_owned_tree,
+        };
+        let policy = OwnedTreePolicy::default();
+        let carry = if super::owned_tree::read_manifest(aside, policy.max_manifest_bytes)
+            .is_ok_and(|m| m.is_some())
+        {
+            carry_over_unowned_from_backup(aside, &norm_install_dir, &policy)
+        } else {
+            super::owned_tree::carry_over_unowned_entries(aside, &norm_install_dir)
+        };
+        if !carry.renamed_collisions.is_empty() {
+            log_event(
+                log_file,
+                "INFO",
+                "personal_files_renamed",
+                &format!("{:?}", carry.renamed_collisions),
+            );
+        }
+        if !carry.left_in_old.is_empty()
+            || remove_owned_tree(aside, &policy).is_err()
+            || aside.try_exists().unwrap_or(true)
+        {
+            log_event(
+                log_file,
+                "WARN",
+                "old_install_cleanup_preserved",
+                &aside.display().to_string(),
+            );
+        }
+    }
 
     // Non-recursive verified cleanup of `aside`: unlinks only the verified
     // regular files and removes subdirectories strictly bottom-up via

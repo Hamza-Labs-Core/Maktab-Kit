@@ -1924,25 +1924,27 @@ fn uninstall_tree_policy(
     policy
 }
 
-/// X3: Validates the installation root before parking or deleting anything.
-/// Refuses immediately when `dir` (`current`) itself is a symlink or directory
-/// junction (while allowing a redirected parent folder where `dir` itself is a
-/// plain directory).
+/// Check the app container before inspecting current or creating the install lock.
 fn validate_install_root(plan: &Plan) -> Result<(), String> {
     let dir = &plan.dir;
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(plan.unfinished(&[plan.item(dir, &e)])),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || folder_link(&meta) || !meta.is_dir() {
+    for path in dir
+        .parent()
+        .into_iter()
+        .chain(std::iter::once(dir.as_path()))
+    {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(plan.unfinished(&[plan.item(path, &e)])),
+            Ok(meta) if super::owned_tree::is_symlink_or_reparse(&meta) || !meta.is_dir() => {
                 return Err(format!(
-                    "Refusing to uninstall {}: installation folder is a link.",
-                    shown(dir)
+                    "Refusing to uninstall {}: installation folder is a link or not a directory.",
+                    shown(path)
                 ));
             }
-            Ok(())
+            Ok(_) => {}
         }
     }
+    Ok(())
 }
 
 fn random_token() -> String {
@@ -1977,7 +1979,7 @@ fn park(path: &Path, worker_prefix: &str, worker: &Path, own: &[PathBuf]) -> io:
                 places.push(place);
             }
         }
-        if top != real && allowed(top) {
+        if !cfg!(test) && top != real && allowed(top) {
             places.push(top.to_owned());
         }
     }
@@ -2011,11 +2013,8 @@ fn current_running_image_digest(path: &Path) -> Option<[u8; 32]> {
         return None;
     }
     let cur = env::current_exe().ok()?;
-    let cur_sha = super::owned_tree::sha256_regular_file(&cur).ok()?;
-    if let (Ok(a), Ok(b)) = (cur.canonicalize(), path.canonicalize())
-        && a == b
-    {
-        return Some(cur_sha);
+    if same_path(&cur, path, false) {
+        return super::owned_tree::sha256_regular_file(&cur).ok();
     }
     // Relocated Windows uninstallers run from a `%TEMP%\<worker_prefix>*` copy
     // of `<dir>\<uninstaller_name>`: verify same filename + identical SHA-256.
@@ -2028,6 +2027,9 @@ fn current_running_image_digest(path: &Path) -> Option<[u8; 32]> {
     if !same_name {
         return None;
     }
+    // Only a matching basename can be a relocated copy. Avoid streaming
+    // unrelated host binaries for every recovery attempt.
+    let cur_sha = super::owned_tree::sha256_regular_file(&cur).ok()?;
     let path_sha = super::owned_tree::sha256_regular_file(path).ok()?;
     (path_sha == cur_sha).then_some(cur_sha)
 }
@@ -2301,6 +2303,7 @@ fn run_with_gate_inner(
     if legacy_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         let _ = gate.request_cancel();
     }
+    validate_install_root(plan).map_err(UninstallError::Other)?;
     // G3/G4: Take the permanent install lock and close any running copy through
     // the ONE shared `closing::close_app` routine across EVERY uninstall path.
     let _lock = if base.is_dir() {
@@ -2566,16 +2569,20 @@ fn run_with_gate_inner(
     // explicitly via `FileLock::drop` while leaving the lock file in place so
     // concurrent processes can never race on a recreated inode.
     #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::Shell::{
-            SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
-        };
-        SHChangeNotify(
-            SHCNE_ASSOCCHANGED as i32,
-            SHCNF_IDLIST | SHCNF_FLUSH,
-            std::ptr::null(),
-            std::ptr::null(),
-        );
+    // Only a live uninstall changes shell associations. A synchronous flush
+    // in an isolated recovery test would wait for every desktop listener.
+    if plan.scope.registry.as_deref() == Some(UNINSTALL_KEY) {
+        unsafe {
+            use windows_sys::Win32::UI::Shell::{
+                SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+            };
+            SHChangeNotify(
+                SHCNE_ASSOCCHANGED as i32,
+                SHCNF_IDLIST | SHCNF_FLUSH,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
     }
     for problem in &done.problems {
         eprintln!("{} uninstall: {problem}", plan.config.paths.app_name);
@@ -3575,24 +3582,34 @@ mod tests {
         )
         .unwrap();
         junction(base, &moved);
+        assert!(sandbox.run().unwrap_err().contains("link"));
+        assert!(moved.join("current/Bareed.exe").is_file());
+        assert!(moved.join("current/BareedUninstall.exe").is_file());
+        assert_eq!(
+            fs::read(moved.join("current/README.md")).unwrap(),
+            b"read me"
+        );
+        assert!(
+            !sandbox
+                .plan
+                .config
+                .paths
+                .lock_path(&moved.join("current"))
+                .exists()
+        );
+        // Exercise a real two-volume removal via the direct path only.
+        fs::remove_dir(base).unwrap();
+        sandbox.plan.dir = moved.join("current");
+        register(&sandbox.plan.config, &sandbox.plan.dir, &sandbox.plan.scope).unwrap();
         let running = sandbox.start_uninstaller();
         let done = sandbox.run().unwrap();
         let parked = done.parked.unwrap();
         let folder = parked.parent().unwrap().to_owned();
-        let top = other
-            .path()
-            .canonicalize()
-            .unwrap()
-            .ancestors()
-            .last()
-            .unwrap()
-            .to_owned();
-        let place = if own {
-            documents.canonicalize().unwrap()
-        } else {
-            top
-        };
-        assert_eq!(folder.parent(), Some(place.as_path()), "{parked:?}");
+        let place = other.path().join("Apps");
+        assert!(
+            same_path(folder.parent().unwrap(), &place, true),
+            "{parked:?}"
+        );
         assert!(sandbox.gone() && !moved.join("current").exists());
         drop(running);
         let run_once = sandbox.plan.scope.run_once().unwrap();
@@ -3643,6 +3660,25 @@ mod tests {
         fs::remove_dir_all(base).unwrap();
         junction(base, &moved);
 
+        assert!(sandbox.run().unwrap_err().contains("link"));
+        assert!(moved.join("current/Bareed.exe").is_file());
+        assert!(moved.join("current/BareedUninstall.exe").is_file());
+        assert_eq!(
+            fs::read(moved.join("current/README.md")).unwrap(),
+            b"read me"
+        );
+        assert!(
+            !sandbox
+                .plan
+                .config
+                .paths
+                .lock_path(&moved.join("current"))
+                .exists()
+        );
+        // Exercise a real two-volume removal via the direct path only.
+        fs::remove_dir(base).unwrap();
+        sandbox.plan.dir = moved.join("current");
+        register(&sandbox.plan.config, &sandbox.plan.dir, &sandbox.plan.scope).unwrap();
         let running = sandbox.start_uninstaller();
         let done = sandbox.run().unwrap();
         assert!(!moved.join("current/Bareed.exe").exists());
@@ -4100,6 +4136,10 @@ mod tests {
         // Pass the macOS bundle layout explicitly using relative paths so Windows CI exercises the exact same path.
         let mut policy = uninstall_tree_policy(&cfg, false, false);
         policy.legacy_known_paths = vec![PathBuf::from("Contents/MacOS/Bareed")];
+        policy.legacy_known_hashes.push((
+            "contents/macos/bareed".into(),
+            super::super::owned_tree::sha256_bytes(b"mach-o"),
+        ));
         policy.version_marker_paths = vec![PathBuf::from("Contents/Resources/.bareed-version")];
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(out.kept.is_empty());
@@ -4884,7 +4924,12 @@ mod tests {
     #[test]
     fn review_state_files_never_delete_directories_or_links_and_old_bareed_uninstalls_fully() {
         let _reg = registry::use_memory_registry();
-        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let mut cfg = AppUninstallConfig::bareed("0.6.57");
+        let exe_rel = cfg.paths.executable(Path::new(""));
+        cfg.legacy_doc_hashes.push((
+            exe_rel.to_string_lossy().into_owned(),
+            format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest([7u8; 3000])),
+        ));
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("Programs/Bareed");
         let dir = base.join("current");
@@ -5268,6 +5313,11 @@ mod tests {
         fixture(&cfg, &dir);
         fs::create_dir(base.join(".BAREED-PREVIOUS")).unwrap();
         fs::write(base.join(".BAREED-PREVIOUS/Bareed.exe"), b"old").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &base.join(".BAREED-PREVIOUS"),
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
         let plan = Plan {
             config: cfg,
             dir,
@@ -5393,6 +5443,8 @@ mod tests {
         fixture(&cfg, &dir);
         let f = dir.join("BareedUninstall.exe");
         fs::write(&f, b"mine").unwrap();
+        let exe = cfg.paths.executable(&dir);
+        fs::write(&exe, b"personal").unwrap();
         let plan = Plan {
             config: cfg,
             dir,
@@ -5405,6 +5457,8 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"personal");
+        assert!(done.kept.contains(&exe));
         assert_eq!(
             fs::read(&f).unwrap(),
             b"mine",

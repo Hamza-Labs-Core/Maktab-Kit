@@ -639,6 +639,13 @@ fn seed_versioned(
 fn versioned_uninstall_plan(root: &Path, paths: &AppPaths, current: &Path, worker: &Path) -> Plan {
     let mut cfg = AppUninstallConfig::bareed("0.6.57");
     cfg.paths = paths.clone();
+    cfg.legacy_doc_hashes.push((
+        paths
+            .executable(Path::new(""))
+            .to_string_lossy()
+            .into_owned(),
+        sha256_hex(b"bareed-exe-0.6.57"),
+    ));
     cfg.legacy_doc_hashes
         .push(("LICENSE.txt".into(), sha256_hex(RELEASED_DOC_SAMPLE)));
     Plan {
@@ -1382,12 +1389,10 @@ fn fault_injection_versioned_install_and_update() {
 fn fault_injection_versioned_uninstall() {
     let (vun, vun_df) = exercise_versioned_action(VersionedAction::Uninstall, true);
     let (vun_nm, _) = exercise_versioned_action(VersionedAction::Uninstall, false);
-    // QuietUninstall shares the exact same `uninstall::run_with_gate_typed` path;
-    // exercise every single-fault mode on it without duplicating the full 2nd-order
-    // matrix already run on `VersionedAction::Uninstall` above.
-    let (vqu, _) = exercise_versioned_action(VersionedAction::QuietUninstall, false);
+    let (vqu, vqu_df) = exercise_versioned_action(VersionedAction::QuietUninstall, true);
+    let (vqu_nm, _) = exercise_versioned_action(VersionedAction::QuietUninstall, false);
     eprintln!(
-        "FAULT_SUMMARY_VERSIONED_UNINSTALL: uninstall={vun}+{vun_df}df uninstall_nomanifest={vun_nm} quiet_uninstall={vqu}"
+        "FAULT_SUMMARY_VERSIONED_UNINSTALL: uninstall={vun}+{vun_df}df uninstall_nomanifest={vun_nm} quiet_uninstall={vqu}+{vqu_df}df quiet_nomanifest={vqu_nm}"
     );
 }
 

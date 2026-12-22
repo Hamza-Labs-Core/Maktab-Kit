@@ -309,7 +309,53 @@ pub fn record_hook(kind: &'static str, path: &Path) -> io::Result<()> {
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
     inject::before_op("rename", from)?;
-    fs::rename(from, to)
+    // Every setup move expects a vacant destination. Enforce that in the
+    // filesystem operation, including rollback after a failed verification.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        fn wide(path: &Path) -> io::Result<Vec<u16>> {
+            let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            units.push(0);
+            Ok(units)
+        }
+        let from = wide(from)?;
+        let to = wide(to)?;
+        // No REPLACE_EXISTING or COPY_ALLOWED. Both buffers are NUL terminated.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+        let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[inline]

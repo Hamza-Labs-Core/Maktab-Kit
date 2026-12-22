@@ -925,6 +925,15 @@ pub fn is_legacy_random_download_name(app_name: &str, file_name: &str) -> bool {
     stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+#[cfg(any(windows, feature = "update"))]
+pub(crate) fn publisher_common_name_matches(subject: &str, expected: &str) -> bool {
+    let expected = expected.trim();
+    !expected.is_empty()
+        && subject
+            .split(',')
+            .any(|field| field.trim().strip_prefix("CN=") == Some(expected))
+}
+
 /// Returns `true` iff `path` is a plain regular file on Windows carrying a
 /// valid Authenticode signature (`WinVerifyTrust == 0`) whose embedded signer
 /// certificate subject contains `expected_publisher`.
@@ -1096,7 +1105,7 @@ pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool
                 String::new()
             };
             unsafe { CertFreeCertificateContext(cert_ctx) };
-            !subject.is_empty() && subject.contains(expected)
+            publisher_common_name_matches(&subject, expected)
         })();
         unsafe {
             CertCloseStore(store, 0);

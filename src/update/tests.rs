@@ -1648,7 +1648,7 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
 }
 
 #[test]
-fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
+fn install_tar_gz_atomically_updates_and_preserves_user_files() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
     fs::create_dir_all(install_dir.join("nested")).unwrap();
@@ -1681,7 +1681,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
         },
     };
 
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Nosos",
         &install_dir,
@@ -1689,14 +1689,8 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(
-        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("refusing to replace install directory")),
-        "expected UnsafePath refusal, got {err:?}"
-    );
-
-    // Original installation and user documents are rolled back and completely untouched.
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
     assert_eq!(
         fs::read(install_dir.join("report.pptx")).unwrap(),
         b"user-slides"
@@ -1714,7 +1708,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
 }
 
 #[test]
-fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
+fn install_tar_gz_atomically_updates_and_preserves_dir_with_symlink() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
     fs::create_dir_all(&install_dir).unwrap();
@@ -1768,7 +1762,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
         },
     };
 
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Nosos",
         &install_dir,
@@ -1776,13 +1770,8 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(
-        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("symlink found in install directory")),
-        "expected UnsafePath symlink refusal, got {err:?}"
-    );
-
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
     assert!(fs::symlink_metadata(&link_path).is_ok());
     assert_eq!(fs::read(&outside_bin).unwrap(), b"keep-outside");
     let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
@@ -1995,7 +1984,7 @@ fn image_exports_are_detected_and_trigger_rollback() {
         other => panic!("expected ContainsUserFiles for image exports, got {other:?}"),
     }
 
-    // End-to-end rollback during `install_tar_gz_atomically`.
+    // End-to-end preservation during `install_tar_gz_atomically`.
     let install_dir = temp.path().join("opt").join("Rosoom");
     fs::create_dir_all(&install_dir).unwrap();
     fs::write(
@@ -2026,7 +2015,7 @@ fn image_exports_are_detected_and_trigger_rollback() {
             filename: None,
         },
     };
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Rosoom",
         &install_dir,
@@ -2034,14 +2023,13 @@ fn image_exports_are_detected_and_trigger_rollback() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("rosoom")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("rosoom")).unwrap(), b"v0.9.1");
     assert_eq!(fs::read(&exported).unwrap(), b"png-export");
 }
 
 #[test]
-fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
+fn manifest_allows_unchanged_extra_files_and_preserves_user_edits() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
 
@@ -2116,14 +2104,14 @@ fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
     );
 
     // 3. If the user edits NOTICE.txt, the hash no longer matches `.maktab-manifest` ->
-    //    scan reports ContainsUserFiles and update refuses + rolls back!
+    //    scan reports ContainsUserFiles and the update keeps the edited copy.
     fs::write(install_dir.join("NOTICE.txt"), b"User notes added here").unwrap();
     assert!(matches!(
         scan_install_dir_safety(&install_dir),
         InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("NOTICE.txt")]
     ));
     let v3 = make_staged("0.9.2", b"v0.9.2", b"Third-party notices v3");
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &v3,
         "Nosos",
         &install_dir,
@@ -2131,11 +2119,10 @@ fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
     assert_eq!(
-        fs::read(install_dir.join("NOTICE.txt")).unwrap(),
+        fs::read(install_dir.join("NOTICE (kept).txt")).unwrap(),
         b"User notes added here"
     );
 
@@ -2256,8 +2243,8 @@ fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failur
     )
     .unwrap_err();
     let msg = match err {
-        UpdateError::UnsafePath(msg) => msg,
-        other => panic!("expected UnsafePath, got {other:?}"),
+        UpdateError::Io(msg) => msg,
+        other => panic!("expected swap error, got {other:?}"),
     };
     assert!(msg.contains("rollback from"), "{msg}");
     assert!(msg.contains(".Nosos-old-"), "{msg}");
@@ -2353,7 +2340,7 @@ fn manifest_verifies_non_document_files_like_settings_json() {
     );
 
     // 3. If the user edits `settings.json`, the SHA-256 mismatch is caught even
-    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS -> refuses & rolls back!
+    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS and the update preserves the edit.
     fs::write(
         install_dir.join("settings.json"),
         br#"{"theme":"custom-user"}"#,
@@ -2364,7 +2351,7 @@ fn manifest_verifies_non_document_files_like_settings_json() {
         InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("settings.json")]
     ));
     let v3 = make_staged("0.9.2", b"v0.9.2", br#"{"theme":"system"}"#);
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &v3,
         "Nosos",
         &install_dir,
@@ -2372,15 +2359,18 @@ fn manifest_verifies_non_document_files_like_settings_json() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
     assert_eq!(
-        fs::read(install_dir.join("settings.json")).unwrap(),
+        fs::read(install_dir.join("settings (kept).json")).unwrap(),
         br#"{"theme":"custom-user"}"#
     );
 
-    // 4. Restoring `settings.json` to its manifest contents allows updating again.
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"system"}"#
+    );
+    // 4. A second update also preserves both previous edits.
     fs::write(install_dir.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
     install_tar_gz_atomically(
         &v3,
@@ -2392,6 +2382,14 @@ fn manifest_verifies_non_document_files_like_settings_json() {
     )
     .unwrap();
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
+    assert_eq!(
+        fs::read(install_dir.join("settings (kept).json")).unwrap(),
+        br#"{"theme":"custom-user"}"#
+    );
+    assert_eq!(
+        fs::read(install_dir.join("settings (kept 2).json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
 }
 
 #[test]
@@ -2683,7 +2681,7 @@ fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_
 }
 
 #[test]
-fn presentation_slideshow_and_template_extensions_trigger_rollback() {
+fn presentation_slideshow_and_template_files_survive_updates() {
     for ext in [
         "ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml", "zip", "json", "db",
     ] {
@@ -2724,7 +2722,7 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
                 filename: None,
             },
         };
-        let err = install_tar_gz_atomically(
+        install_tar_gz_atomically(
             &staged,
             "Shara2e7",
             &install_dir,
@@ -2732,18 +2730,19 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
             DEFAULT_MAX_UNPACKED_BYTES,
             None,
         )
-        .unwrap_err();
-        assert!(
-            matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("user or modified file")),
-            "{ext}: expected UnsafePath refusal, got {err:?}"
-        );
+        .unwrap();
         assert_eq!(fs::read(&deck).unwrap(), b"keep-slides");
-        assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.1");
+        assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.2");
     }
 }
 
 #[test]
 fn publisher_subject_matching_is_strict() {
+    assert!(!publisher_subject_matches(
+        "CN=Different, O=Example",
+        "Example"
+    ));
+    assert!(!publisher_subject_matches("CN=Example Extra", "Example"));
     let certum_subject = "CN=Open Source Developer Mahmoud Darwish, O=Open Source Developer, L=Jersey City, S=New Jersey, C=US";
     assert!(publisher_subject_matches(
         certum_subject,

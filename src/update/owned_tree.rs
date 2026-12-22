@@ -1315,8 +1315,8 @@ pub fn clean_stage_dir(
             outcome.kept.push(path);
             continue;
         }
-        if name == "ready" && entry_meta.is_file() {
-            match unlink_verified_regular_file(&path, None, |_| true) {
+        if name == "ready" && entry_meta.is_file() && entry_meta.len() == 0 {
+            match unlink_verified_regular_file(&path, Some(sha256_bytes(b"")), |_| true) {
                 Ok(true) => outcome.removed_files += 1,
                 Ok(false) => outcome.kept.push(path),
                 Err((p, e)) => {
@@ -1784,8 +1784,8 @@ fn clean_dir_recursive(
                         .iter()
                         .any(|known| name.eq_ignore_ascii_case(known)))
                     || ctx.legacy_abs.iter().any(|k| k == &path);
-                if legacy_match {
-                    deferred_files.push((path, None, false));
+                if legacy_match && let Some(digest) = signed_legacy_digest(&path) {
+                    deferred_files.push((path, Some(digest), false));
                 } else {
                     ctx.outcome.kept.push(path);
                     kept_here = true;
@@ -1909,6 +1909,16 @@ fn ensure_plain_dest_parent(new_root: &Path, rel_parent: &Path) -> io::Result<Pa
     Ok(cur)
 }
 
+// Legacy names identify candidates only. Bind the signature check to the
+// digest that will be rechecked after parking the file.
+fn signed_legacy_digest(path: &Path) -> Option<[u8; 32]> {
+    use super::install_paths::{OFFICIAL_SIGNING_PUBLISHER, verify_signed_by_publisher};
+    let digest = sha256_regular_file(path).ok()?;
+    (verify_signed_by_publisher(path, OFFICIAL_SIGNING_PUBLISHER)
+        && sha256_regular_file(path).ok() == Some(digest))
+    .then_some(digest)
+}
+
 fn is_provably_owned_file(
     old_root: &Path,
     path: &Path,
@@ -1962,12 +1972,13 @@ fn is_provably_owned_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    (at_root
+    ((at_root
         && policy
             .legacy_known_files
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known)))
-        || legacy_abs.iter().any(|k| k == path)
+        || legacy_abs.iter().any(|k| k == path))
+        && signed_legacy_digest(path).is_some()
 }
 
 /// Moves every entry left inside `old_dir` (after owned files were already
@@ -2011,11 +2022,16 @@ fn carry_over_unowned_entries_inner(
         return outcome;
     }
 
-    let manifest = filter_policy.and_then(|p| {
-        read_manifest(&old_norm, p.max_manifest_bytes)
-            .ok()
-            .flatten()
-    });
+    let manifest = read_manifest(
+        &old_norm,
+        filter_policy.map_or(DEFAULT_MAX_MANIFEST_BYTES, |p| p.max_manifest_bytes),
+    )
+    .ok()
+    .flatten();
+    let manifest_path = old_norm.join(INSTALL_MANIFEST);
+    let manifest_digest = manifest
+        .as_ref()
+        .and_then(|_| sha256_regular_file(&manifest_path).ok());
     let resolve_rel = |p: &Path| -> Option<PathBuf> {
         if p.is_absolute()
             || p.components().any(|c| {
@@ -2114,7 +2130,7 @@ fn carry_over_unowned_entries_inner(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if cur == old_norm && name.eq_ignore_ascii_case(INSTALL_MANIFEST) {
+            if cur == old_norm && name == INSTALL_MANIFEST && manifest_digest.is_some() {
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -2275,9 +2291,8 @@ fn carry_over_unowned_entries_inner(
     }
 
     if remove_old_dir_when_empty && outcome.left_in_old.is_empty() {
-        let manifest_path = old_norm.join(INSTALL_MANIFEST);
-        if plain(&manifest_path, false) {
-            let _ = unlink_verified_regular_file(&manifest_path, None, |_| true);
+        if let Some(digest) = manifest_digest {
+            let _ = unlink_verified_regular_file(&manifest_path, Some(digest), |_| true);
         }
         if let Err(e) = patient(|| fs_ops::remove_dir(&old_norm))
             && e.kind() != io::ErrorKind::NotFound
@@ -2376,6 +2391,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn carry_over_preserves_unrecognized_manifest_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(old.join(INSTALL_MANIFEST), b"personal").unwrap();
+        write_manifest(&new, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        let carry = carry_over_unowned_entries(&old, &new);
+        assert_eq!(carry.renamed_collisions.len(), 1);
+        assert_eq!(fs::read(&carry.renamed_collisions[0]).unwrap(), b"personal");
+        assert!(
+            read_manifest(&new, DEFAULT_MAX_MANIFEST_BYTES)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rename_rejects_a_destination_created_after_collision_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("original");
+        let destination = collision_free_path(&tmp.path().join("report.txt"));
+        fs::write(&source, b"personal").unwrap();
+        fs::write(&destination, b"concurrent").unwrap();
+        assert!(fs_ops::rename(&source, &destination).is_err());
+        assert_eq!(fs::read(source).unwrap(), b"personal");
+        assert_eq!(fs::read(destination).unwrap(), b"concurrent");
+    }
+
+    #[test]
     fn g1_keeps_user_modified_manifest_file_and_unknown_files_while_removing_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("app");
@@ -2440,6 +2486,13 @@ mod tests {
         // `app/Bareed`, `app/.bareed-version`), using relative paths only so
         // this runs identically on Windows, Linux, and macOS!
         let macos_policy = OwnedTreePolicy {
+            legacy_known_hashes: vec![
+                ("contents/macos/bareed".into(), sha256_bytes(b"macho")),
+                (
+                    "contents/resources/.bareed-version".into(),
+                    sha256_bytes(b"0.6.58"),
+                ),
+            ],
             legacy_known_files: vec!["Bareed".into(), ".bareed-version".into()],
             legacy_known_paths: vec![
                 PathBuf::from("Contents/MacOS/Bareed"),
@@ -2488,6 +2541,10 @@ mod tests {
 
         // 3. Linux stale stage folder (`app/Bareed`, `app/.bareed-version`) -> cleanly removed via Q1 `clean_stage_dir`!
         let linux_policy = OwnedTreePolicy {
+            legacy_known_hashes: vec![
+                ("bareed".into(), sha256_bytes(b"elf")),
+                (".bareed-version".into(), sha256_bytes(b"0.6.58")),
+            ],
             legacy_known_files: vec!["Bareed".into(), ".bareed-version".into()],
             legacy_known_paths: vec![
                 PathBuf::from("Bareed"),
@@ -3038,6 +3095,10 @@ mod tests {
         // Pinned by function (NOT count per file) so moving or adding a call in
         // ANY other production function immediately fails CI.
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
+            (
+                ("src/update/uninstall.rs", "delete_at_restart"),
+                ["MoveFileExW"].into(),
+            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "remove_file"),
@@ -3047,7 +3108,10 @@ mod tests {
                 ("src/update/fs_ops.rs", "remove_dir"),
                 ["remove_dir"].into(),
             ),
-            (("src/update/fs_ops.rs", "rename"), ["rename"].into()),
+            (
+                ("src/update/fs_ops.rs", "rename"),
+                ["renamex_np", "renameat2", "MoveFileExW"].into(),
+            ),
             (
                 ("src/update/fs_ops.rs", "exchange_dirs"),
                 ["renamex_np"].into(),
@@ -3326,6 +3390,12 @@ mod tests {
                     }
                     if trimmed.contains("::rename(") || trimmed.contains(".rename(") {
                         ops_here.push("rename");
+                    }
+                    if trimmed.contains("MoveFileExW(") {
+                        ops_here.push("MoveFileExW");
+                    }
+                    if trimmed.contains("SYS_renameat2") {
+                        ops_here.push("renameat2");
                     }
                     if trimmed.contains("renamex_np(") && !is_fn_decl {
                         ops_here.push("renamex_np");

@@ -32,7 +32,7 @@ pub mod motion;
 pub mod snap;
 #[cfg(feature = "slint")]
 pub mod suite;
-#[cfg(feature = "update")]
+#[cfg(any(feature = "update", feature = "uninstall"))]
 pub mod update;
 #[cfg(feature = "slint")]
 pub mod window;

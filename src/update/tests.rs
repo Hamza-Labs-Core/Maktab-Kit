@@ -2684,3 +2684,88 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
         assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.1");
     }
 }
+
+#[test]
+fn publisher_subject_matching_is_strict() {
+    let certum_subject = "CN=Open Source Developer Mahmoud Darwish, O=Open Source Developer, L=Jersey City, S=New Jersey, C=US";
+    assert!(publisher_subject_matches(
+        certum_subject,
+        "Open Source Developer Mahmoud Darwish"
+    ));
+    assert!(!publisher_subject_matches(
+        "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+        "Open Source Developer Mahmoud Darwish"
+    ));
+    assert!(!publisher_subject_matches(certum_subject, ""));
+    assert!(!publisher_subject_matches(certum_subject, "   "));
+    assert!(!publisher_subject_matches(
+        "CN=open source developer mahmoud darwish",
+        "Open Source Developer Mahmoud Darwish"
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn authenticode_publisher_check_rejects_unsigned_and_wrong_publisher() {
+    let temp = tempfile::tempdir().unwrap();
+    let unsigned = temp.path().join("unsigned.exe");
+    fs::write(&unsigned, b"MZnot-signed").unwrap();
+    assert!(matches!(
+        verify_authenticode_with_publisher(
+            &unsigned,
+            AuthenticodePolicy::RequireValid,
+            Some("Open Source Developer Mahmoud Darwish"),
+        ),
+        Err(UpdateError::AuthenticodeFailed(_))
+    ));
+
+    // A genuinely signed Windows binary (Microsoft-signed) must fail when
+    // checked against our Certum publisher!
+    let system_bin = Path::new(r"C:\Windows\System32\cmd.exe");
+    if system_bin.is_file() {
+        let err = verify_authenticode_with_publisher(
+            system_bin,
+            AuthenticodePolicy::RequireValid,
+            Some("Open Source Developer Mahmoud Darwish"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::AuthenticodeFailed(ref msg) if msg.contains("unexpected signer subject") || msg.contains("WinVerifyTrust") || msg.contains("embedded Authenticode")),
+            "expected publisher rejection on Microsoft-signed binary, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn staged_update_with_verified_image_rejects_tampered_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("AppSetup.exe");
+    fs::write(&file, b"original-installer").unwrap();
+    let staged = StagedUpdate {
+        version: "0.2.0".into(),
+        target: CURRENT_TARGET.into(),
+        path: file.clone(),
+        asset: ReleaseAsset {
+            size: b"original-installer".len() as u64,
+            sha256: sha256_hex(b"original-installer"),
+            url: None,
+            filename: None,
+        },
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let seen = staged
+        .with_verified_image(|p| Ok(p.to_path_buf()))
+        .expect("verified image should pass");
+    assert!(seen.exists());
+
+    // Tamper with the file after staging: re-verification must reject it.
+    fs::write(&file, b"tampered-installer").unwrap();
+    assert!(matches!(
+        staged.with_verified_image(|_| Ok(())),
+        Err(UpdateError::ChecksumMismatch)
+    ));
+}

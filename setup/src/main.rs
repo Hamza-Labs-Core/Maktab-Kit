@@ -1,31 +1,51 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The suite's per-user Windows setup program, and its uninstaller.
+//! The suite's per-user setup program and uninstaller, shared by all six
+//! Maktab apps (Bareed, Nosos, Jadawel, Wathaeq, Rosoom, Shara2e7).
 //!
-//! Setup (built with a payload):
-//!   `<App>Setup.exe`               the window: Install or Update, then Open
-//!   `<App>Setup.exe --quiet`       install without a window; exit code 1 on failure
+//! Supported command-line options:
+//!   `<App>Setup.exe`                            interactive window (Install / Update / Open)
+//!   `<App>Setup.exe --quiet`                    headless install; exit code 1 on failure
+//!   `<App>Setup.exe --quiet --close`            headless install, closing a running copy safely
+//!   `<App>Setup.exe --quiet --wait-pid <PID> --relaunch`
+//!                                               in-app update: compact progress window (when display
+//!                                               is available), wait for PID, install, relaunch, or
+//!                                               expand to full error window on failure
+//!   `<App>Setup.exe --update [<lang> <Dark|Light> <sha256:size>]`
+//!                                               supervised in-app update with compact progress window,
+//!                                               worker image verification, and Drop relaunch guard
+//!   `<App>Setup.exe --apply-update`             supervised worker invoked by `--update`
+//!   `<App>Setup.exe --uninstall [--quiet]`      forwards to the installed uninstaller
+//!   `<App>Setup.exe --launch`                   (Unix) recover interrupted swap and launch app
+//!   `uninstall.exe [--quiet]`                   interactive or quiet uninstaller
 //!
-//! Uninstaller (built without one, installed as `uninstall.exe`):
-//!   `uninstall.exe`                the window: Remove
-//!   `uninstall.exe --quiet`        remove without a window; exit code 1 on failure
-//!
-//! Both take `--lang=ar` or `--lang=en`; otherwise they follow Windows.
-//! The app goes to `%LOCALAPPDATA%\Programs\<App>\<App>.exe`, with a Start
-//! menu shortcut and an Installed apps entry, all for the current user only.
-//! The user's documents and the app's settings are never touched.
+//! Both `--lang=ar` and `--lang=en` override the Windows UI language.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod install;
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(not(windows), path = "other.rs")]
 mod platform;
+#[allow(dead_code)]
+mod theme;
+mod versioned;
 
 use install::{Error, Layout};
+use maktab_kit::update::{
+    closing::CANCELLED,
+    install_paths::{AppPaths, InstallLayout, LAUNCH_WAIT, UPDATE_FAILED},
+};
 use slint::ComponentHandle;
 use std::{
     env,
     ffi::OsString,
-    process::{Command, ExitCode},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 slint::include_modules!();
@@ -34,42 +54,183 @@ const APP: &str = env!("MAKTAB_SETUP_APP");
 const APP_AR: &str = env!("MAKTAB_SETUP_APP_AR");
 const VERSION: &str = env!("MAKTAB_SETUP_VERSION");
 const URL: &str = env!("MAKTAB_SETUP_URL");
+const LAYOUT_MODE: &str = env!("MAKTAB_SETUP_LAYOUT");
+const REGISTRY_KEY: &str = env!("MAKTAB_SETUP_REGISTRY_KEY");
+const UNINSTALLER_NAME: &str = env!("MAKTAB_SETUP_UNINSTALLER_NAME");
+const FAILURE_FLAG_MIN_VERSION: &str = env!("MAKTAB_SETUP_FAILURE_FLAG_MIN_VERSION");
+#[allow(dead_code)]
+const LINUX_DESKTOP_ID: &str = env!("MAKTAB_SETUP_LINUX_DESKTOP_ID");
+const PAYLOAD_SUBDIR: &str = env!("MAKTAB_SETUP_PAYLOAD_SUBDIR");
 /// The app folder as a .tgz; empty in the uninstaller.
-const PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
+/// `static` (not `const`) so the payload is never duplicated in the binary.
+static PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
 
-/// The command line, parsed.
-#[derive(Debug, Default, PartialEq)]
+/// Compile-time verification that `Setup` (whether the shared `ui/setup.slint`
+/// or a custom `MAKTAB_SETUP_WINDOW` replacement) exposes every required
+/// property and callback with the exact expected types. Any mismatch fails
+/// compilation immediately.
+#[allow(dead_code, clippy::type_complexity)]
+fn verify_setup_window_contract(ui: &Setup) {
+    let _: bool = ui.get_dark();
+    ui.set_dark(true);
+    let _: bool = ui.get_rtl();
+    ui.set_rtl(false);
+    let _: bool = ui.get_compact();
+    ui.set_compact(false);
+    let _: bool = ui.get_uninstall();
+    ui.set_uninstall(false);
+    let _: bool = ui.get_updating();
+    ui.set_updating(false);
+    let _: slint::SharedString = ui.get_app();
+    ui.set_app(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_app_ar();
+    ui.set_app_ar(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_version();
+    ui.set_version(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_location();
+    ui.set_location(slint::SharedString::default());
+    let _: Phase = ui.get_phase();
+    ui.set_phase(Phase::Ready);
+    let _: bool = ui.get_app_open();
+    ui.set_app_open(false);
+    let _: bool = ui.get_confirm();
+    ui.set_confirm(false);
+    let _: bool = ui.get_can_cancel();
+    ui.set_can_cancel(true);
+    let _: slint::SharedString = ui.get_progress_text();
+    ui.set_progress_text(slint::SharedString::default());
+    let _: f32 = ui.get_progress();
+    ui.set_progress(0.0);
+    let _: slint::SharedString = ui.get_detail();
+    ui.set_detail(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_notice();
+    ui.set_notice(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_heading();
+    let _: slint::SharedString = ui.get_status();
+    ui.on_go(|| {});
+    ui.on_open_app(|| {});
+    ui.on_quit(|| {});
+    ui.on_drag(|| {});
+    let _tokens = ui.global::<Tokens>();
+}
+
+const _: fn(&Setup) = verify_setup_window_contract;
+
+fn is_versioned() -> bool {
+    LAYOUT_MODE == "versioned"
+}
+
+fn app_paths() -> AppPaths {
+    AppPaths::new(
+        APP,
+        if is_versioned() {
+            InstallLayout::Versioned
+        } else {
+            InstallLayout::Flat
+        },
+    )
+}
+
+/// Parsed command-line mode and flags.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     quiet: bool,
+    /// `--quiet --close`: close a running app cooperatively instead of failing.
+    close: bool,
     /// Some(true) for Arabic, Some(false) for English.
     arabic: Option<bool>,
-    /// The uninstaller's temporary copy, started by the installed one,
-    /// which has this process id.
+    /// Optional theme override (`Some(true)` Dark, `Some(false)` Light).
+    dark: Option<bool>,
+    /// The uninstaller's temporary copy, started by the installed one.
     worker: Option<u32>,
-    /// Optional parent app process id to wait for before swapping the
-    /// installation during an in-app self-update.
+    /// Optional parent app process id to wait for before swapping.
     wait_pid: Option<u32>,
-    /// After a quiet install succeeds, relaunch the installed app; if the
-    /// quiet install fails (for example another instance is open), open the
-    /// setup window showing the error so the failure is never invisible.
+    /// After a quiet install succeeds, relaunch the installed app; on failure
+    /// show the setup error window.
     relaunch: bool,
+    /// Forward to the installed uninstaller (`--uninstall [extra...]`).
+    uninstall_forward: Option<Vec<OsString>>,
+    /// Supervised automatic update mode (`--update [lang theme digest]`).
+    supervised_update: bool,
+    /// Expected `sha256:size` digest for modern `--update`; `None` for legacy bare `--update`.
+    update_digest: Option<String>,
+    /// Supervised worker mode (`--apply-update`).
+    apply_update: bool,
+    /// Unix recovery launcher mode (`--launch`).
+    launch: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
+    let raw: Vec<OsString> = args.into_iter().collect();
+    if let Some(first) = raw.first().and_then(|s| s.to_str()) {
+        match first {
+            "--uninstall" => {
+                return Ok(Args {
+                    uninstall_forward: Some(raw.into_iter().skip(1).collect()),
+                    ..Args::default()
+                });
+            }
+            "--apply-update" => {
+                if raw.len() != 1 {
+                    return Err("Unexpected arguments after --apply-update".into());
+                }
+                return Ok(Args {
+                    apply_update: true,
+                    ..Args::default()
+                });
+            }
+            "--launch" => {
+                if raw.len() != 1 {
+                    return Err("Unexpected arguments after --launch".into());
+                }
+                return Ok(Args {
+                    launch: true,
+                    ..Args::default()
+                });
+            }
+            "--update" => {
+                let rest = &raw[1..];
+                let mut parsed = Args {
+                    supervised_update: true,
+                    ..Args::default()
+                };
+                match rest {
+                    [] => return Ok(parsed),
+                    [lang, theme_arg, digest] if !digest.is_empty() => {
+                        parsed.arabic = Some(lang == "ar");
+                        parsed.dark = match theme_arg.to_str() {
+                            Some("Dark") => Some(true),
+                            Some("Light") => Some(false),
+                            _ => None,
+                        };
+                        let digest_str = digest
+                            .to_str()
+                            .ok_or_else(|| "Installer verification failed".to_owned())?;
+                        parsed.update_digest = Some(digest_str.to_owned());
+                        return Ok(parsed);
+                    }
+                    _ => return Err("Installer verification failed".into()),
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut parsed = Args::default();
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    let mut iter = raw.into_iter();
+    while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--quiet" | "/quiet" | "/S") => parsed.quiet = true,
+            Some("--close") => parsed.close = true,
             Some("--relaunch") => parsed.relaunch = true,
             Some("--lang=ar") => parsed.arabic = Some(true),
             Some("--lang=en") => parsed.arabic = Some(false),
             Some("--uninstall-worker") => {
-                let pid = args.next().and_then(|p| p.to_str()?.parse().ok());
+                let pid = iter.next().and_then(|p| p.to_str()?.parse().ok());
                 parsed.worker = Some(pid.ok_or("--uninstall-worker needs a process id")?);
             }
             Some("--wait-pid") => {
-                let pid = args.next().and_then(|p| p.to_str()?.parse().ok());
+                let pid = iter.next().and_then(|p| p.to_str()?.parse().ok());
                 parsed.wait_pid = Some(pid.ok_or("--wait-pid needs a process id")?);
             }
             _ => return Err(format!("Unknown option {}", arg.to_string_lossy())),
@@ -78,35 +239,448 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
     Ok(parsed)
 }
 
-fn layout() -> Result<Layout, String> {
+fn accepts_failure_flag(installed: &semver::Version) -> bool {
+    if FAILURE_FLAG_MIN_VERSION.is_empty() {
+        return true;
+    }
+    semver::Version::parse(FAILURE_FLAG_MIN_VERSION)
+        .map(|min| installed >= &min)
+        .unwrap_or(true)
+}
+
+fn flat_layout() -> Result<Layout, String> {
     Ok(Layout {
         base: platform::programs()?,
         app: APP.into(),
     })
 }
 
-/// Install, then write the shortcut and the Installed apps entry. The app
-/// is installed even if those fail; their error comes back as a notice.
-fn install(layout: &Layout) -> Result<Option<String>, Error> {
+fn target_dir() -> Result<PathBuf, String> {
+    if is_versioned() {
+        app_paths().destination().map_err(|e| e.to_string())
+    } else {
+        Ok(flat_layout()?.dir())
+    }
+}
+
+fn target_exe(dir: &Path) -> PathBuf {
+    if is_versioned() {
+        app_paths().executable(dir)
+    } else {
+        dir.join(format!("{APP}.exe"))
+    }
+}
+
+fn register_installed(dir: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let exe = target_exe(dir);
+        let icon = dir.join(format!("{APP}.ico"));
+        let uninstaller = dir.join(UNINSTALLER_NAME);
+        let install_location = if is_versioned() {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        let entry = platform::Entry {
+            app: APP,
+            arabic: APP_AR,
+            version: VERSION,
+            url: URL,
+            registry_key: REGISTRY_KEY,
+            install_location,
+            dir,
+            exe: &exe,
+            icon: &icon,
+            uninstaller: &uninstaller,
+            size_kib: install::size_kib(dir),
+        };
+        platform::register(&entry).err()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if is_versioned() {
+            platform::register_linux_desktop(&app_paths(), dir, LINUX_DESKTOP_ID).err()
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Install for flat layout, writing shortcut and Installed apps entry.
+fn install_flat(layout: &Layout) -> Result<Option<String>, Error> {
     install::install(layout, PAYLOAD)?;
-    let (dir, exe, icon, uninstaller) = (
-        layout.dir(),
-        layout.exe(),
-        layout.icon(),
-        layout.uninstaller(),
-    );
-    let entry = platform::Entry {
-        app: APP,
-        arabic: APP_AR,
-        version: VERSION,
-        url: URL,
-        dir: &dir,
-        exe: &exe,
-        icon: &icon,
-        uninstaller: &uninstaller,
-        size_kib: install::size_kib(&dir),
+    Ok(register_installed(&layout.dir()))
+}
+
+/// Remove flat layout app folder, shortcut, and Installed apps entry.
+fn remove_flat(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
+    install::remove(layout, checked)?;
+    platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)
+}
+
+/// Plain next-steps advice for common Windows file-access errors.
+fn advice(error: &str, rtl: bool) -> &'static str {
+    if error.contains("(os error 5)") {
+        if rtl {
+            " رفض نظام Windows الوصول إلى هذا المجلد. تحقق من أذونات المجلد أو من حماية المجلدات في أمن Windows، ثم حاول مرة أخرى."
+        } else {
+            " Windows refused access to that folder. It may belong to another account, if setup was once run as administrator, or Controlled Folder Access may be blocking setup. Allow setup in Windows Security, or give the folder back to your account, then try again."
+        }
+    } else if error.contains("(os error 32)") || error.contains("(os error 33)") {
+        if rtl {
+            " ما يزال أحد الملفات في هذا المجلد قيد الاستخدام. أغلق التطبيق وانتظر لحظة ثم حاول مرة أخرى."
+        } else {
+            " A file in that folder is still in use. Close the app, wait a moment and try again."
+        }
+    } else {
+        ""
+    }
+}
+
+/// Drop guard that ensures the installed app is relaunched after a supervised
+/// update even if a thread panics or setup stops unexpectedly.
+struct Relaunch {
+    paths: AppPaths,
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl Relaunch {
+    fn launch(&mut self, failure: Option<&str>) -> Result<std::process::Child, String> {
+        self.armed = false;
+        let _guard = self
+            .paths
+            .launch_guard(&self.dir, LAUNCH_WAIT)
+            .map_err(|e| e.to_string())?;
+        let installed = self.paths.managed_version(&self.dir)?;
+        let mut command = Command::new(self.paths.executable(&self.dir));
+        if let Some(reason) = failure
+            && accepts_failure_flag(&installed)
+        {
+            let _ = self.paths.write_failure(&self.dir, reason);
+            command.arg(UPDATE_FAILED);
+        }
+        command.spawn().map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Relaunch {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.launch(Some("Setup stopped unexpectedly."));
+        }
+    }
+}
+
+fn supervisor_present(mut pipe: impl Write) -> bool {
+    pipe.write_all(b"finished\n")
+        .and_then(|_| pipe.flush())
+        .is_ok()
+}
+
+fn image_digest(file: &mut std::fs::File) -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = [0u8; 65536];
+    let mut size = 0u64;
+    let mut state = [
+        0x6a09_e667u32,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut block = [0u8; 64];
+    let mut block_len = 0usize;
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let compress = |s: &mut [u32; 8], b: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, ch) in b.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*ch);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *s;
+        for (&k, &wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in s.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
     };
-    Ok(platform::register(&entry).err())
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        size = size.wrapping_add(n as u64);
+        let mut slice = &buf[..n];
+        if block_len > 0 {
+            let take = (64 - block_len).min(slice.len());
+            block[block_len..block_len + take].copy_from_slice(&slice[..take]);
+            block_len += take;
+            slice = &slice[take..];
+            if block_len == 64 {
+                compress(&mut state, &block);
+                block_len = 0;
+            }
+        }
+        while slice.len() >= 64 {
+            let chunk: &[u8; 64] = slice[..64].try_into().unwrap();
+            compress(&mut state, chunk);
+            slice = &slice[64..];
+        }
+        if !slice.is_empty() {
+            block[..slice.len()].copy_from_slice(slice);
+            block_len = slice.len();
+        }
+    }
+    let total_bits = size.wrapping_mul(8);
+    block[block_len] = 0x80;
+    block_len += 1;
+    if block_len > 56 {
+        block[block_len..64].fill(0);
+        compress(&mut state, &block);
+        block_len = 0;
+    }
+    block[block_len..56].fill(0);
+    block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+    compress(&mut state, &block);
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    Ok(format!("{hex}:{size}"))
+}
+
+fn with_worker_image<T>(
+    exe: &Path,
+    expected: Option<&str>,
+    spawn: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    #[cfg(windows)]
+    let (_directory, mut file, exe) =
+        maktab_kit::update::install_paths::open_image(exe).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let mut file = std::fs::File::open(exe).map_err(|e| e.to_string())?;
+    if let Some(expected) = expected
+        && image_digest(&mut file)? != expected
+    {
+        return Err("Installer verification failed".into());
+    }
+    spawn(exe.as_ref())
+}
+
+#[cfg(target_os = "macos")]
+fn remove_private_image(exe: &Path, temp: &Path) {
+    let Some(dir) = exe.parent() else { return };
+    let exe_ok = exe
+        .file_name()
+        .is_some_and(|n| n == format!("{APP}Setup") || n == "MaktabSetup" || n == "BareedSetup");
+    let dir_ok = dir.file_name().is_some_and(|n| {
+        let b = n.as_encoded_bytes();
+        b.starts_with(format!("{APP}Setup-").as_bytes())
+            || b.starts_with(b"MaktabSetup-")
+            || b.starts_with(b"BareedSetup-")
+    });
+    if !exe_ok || !dir_ok || !maktab_kit::update::install_paths::plain(dir, true) {
+        return;
+    }
+    let Some(parent) = dir.parent() else { return };
+    if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), temp.canonicalize())
+        && parent == temp
+    {
+        let _ = std::fs::remove_file(exe);
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn worker_result(child: std::process::Child) -> Result<(), String> {
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let prefix_a = format!("{APP} Setup failed. ");
+        let prefix_b = format!("{APP} setup failed. ");
+        let message = message
+            .trim()
+            .trim_start_matches(&prefix_a)
+            .trim_start_matches(&prefix_b);
+        return Err(if message.is_empty() {
+            "Setup stopped unexpectedly.".to_owned()
+        } else {
+            message.to_owned()
+        });
+    }
+    Ok(())
+}
+
+fn apply_supervised_update(dir: &Path) -> Result<(), String> {
+    if is_versioned() {
+        versioned::run_bounded(
+            &app_paths(),
+            dir,
+            PAYLOAD,
+            PAYLOAD_SUBDIR,
+            VERSION,
+            UNINSTALLER_NAME,
+            &AtomicBool::new(false),
+            true,
+            Some(Duration::from_secs(90)),
+            register_installed,
+            |_, _| {},
+        )?;
+        Ok(())
+    } else {
+        let layout = flat_layout()?;
+        install_flat(&layout).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+fn supervise(_dir: &Path, expected: Option<&str>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if expected.is_none() {
+        return apply_supervised_update(_dir);
+    }
+    #[cfg(target_os = "linux")]
+    let exe = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let child = with_worker_image(&exe, expected, |image| {
+        Command::new(image)
+            .arg("--apply-update")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())
+    });
+    #[cfg(target_os = "macos")]
+    remove_private_image(&exe, &env::temp_dir());
+    worker_result(child?)
+}
+
+fn forward_uninstall(dir: &Path, extra: &[OsString]) -> ExitCode {
+    #[cfg(windows)]
+    {
+        let uninstaller = dir.join(UNINSTALLER_NAME);
+        if !uninstaller.is_file() {
+            return fail(&format!("{APP} is not installed for this user."));
+        }
+        match Command::new(uninstaller).args(extra).status() {
+            Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            Err(e) => fail(&e.to_string()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (dir, extra);
+        fail(&format!(
+            "To remove {APP}, quit it and move {APP} from the Applications folder in your home folder to the Trash."
+        ))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = (dir, extra);
+        fail(&format!(
+            "To remove {APP}, quit it and delete its installation folder."
+        ))
+    }
 }
 
 enum InitialWindow {
@@ -114,71 +688,316 @@ enum InitialWindow {
     Failed(Error),
     InstalledWithNotice(String),
 }
-/// Remove the app's folder, then its shortcut and Installed apps entry.
-fn remove(layout: &Layout, checked: Option<install::Checked>) -> Result<(), Error> {
-    install::remove(layout, checked)?;
-    platform::unregister(APP).map_err(Error::Other)
-}
 
 fn main() -> ExitCode {
+    // Step out of any managed install folder immediately so Windows can rename it.
+    let _ = env::set_current_dir(env::temp_dir());
+
     let args = match parse(env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => return fail(&e),
     };
-    let layout = match layout() {
+
+    if args.launch {
+        #[cfg(unix)]
+        {
+            let paths = app_paths();
+            return match paths
+                .destination()
+                .map_err(|e| e.to_string())
+                .and_then(|dir| paths.launch_managed(&dir))
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            };
+        }
+        #[cfg(not(unix))]
+        {
+            return fail("--launch is only supported on Unix");
+        }
+    }
+
+    let dir = match target_dir() {
+        Ok(dir) => dir,
+        Err(e) => return fail(&e),
+    };
+
+    if let Some(ref extra) = args.uninstall_forward {
+        return forward_uninstall(&dir, extra);
+    }
+
+    if PAYLOAD.is_empty() {
+        let layout = match flat_layout() {
+            Ok(layout) => layout,
+            Err(e) => return fail(&e),
+        };
+        return uninstaller(&args, &layout);
+    }
+
+    if args.apply_update {
+        let result = apply_supervised_update(&dir);
+        if !supervisor_present(std::io::stdout().lock()) {
+            let reason = result.as_ref().err().map(String::as_str);
+            let _ = Relaunch {
+                paths: app_paths(),
+                dir,
+                armed: true,
+            }
+            .launch(reason);
+        }
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        };
+    }
+
+    if args.supervised_update {
+        return run_supervised_update(&args, dir);
+    }
+
+    if args.quiet {
+        return run_quiet(&args, dir);
+    }
+
+    window(&args, dir, false, InitialWindow::Ready)
+}
+
+fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
+    let mut guard = Relaunch {
+        paths: app_paths(),
+        dir: dir.clone(),
+        armed: true,
+    };
+    let dark = args.dark.unwrap_or_else(platform::dark);
+    let rtl = args.arabic.unwrap_or_else(platform::arabic);
+    let expected = args.update_digest.clone();
+
+    let ui = match Setup::new() {
+        Ok(ui) => ui,
+        Err(_) => {
+            // Headless fallback: never block a supervised update if display init fails.
+            let result = std::panic::catch_unwind(|| supervise(&dir, expected.as_deref()))
+                .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
+            let _ = guard.launch(result.as_ref().err().map(String::as_str));
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            };
+        }
+    };
+    ui.set_dark(dark);
+    ui.set_rtl(rtl);
+    ui.set_compact(true);
+    ui.set_app(APP.into());
+    ui.set_app_ar(APP_AR.into());
+    ui.set_version(VERSION.into());
+    ui.set_location(dir.display().to_string().into());
+    ui.set_updating(dir.exists());
+    ui.set_phase(Phase::Busy);
+    ui.set_can_cancel(false);
+    ui.window()
+        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    platform::center_window(ui.window(), 340.0, 112.0);
+    if ui.show().is_err() {
+        let result = std::panic::catch_unwind(|| supervise(&dir, expected.as_deref()))
+            .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
+        let _ = guard.launch(result.as_ref().err().map(String::as_str));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        };
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = dir.clone();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let result = std::panic::catch_unwind(|| supervise(&target, expected.as_deref()))
+            .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
+        let launch = guard
+            .launch(result.as_ref().err().map(String::as_str))
+            .map(|_| ());
+        let _ = tx.send((result, launch));
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+    if let Err(e) = spawned {
+        return fail(&e.to_string());
+    }
+    let _ = slint::run_event_loop();
+    let Ok((result, launch)) = rx.recv() else {
+        return fail("Setup stopped unexpectedly.");
+    };
+    match launch {
+        Ok(()) => match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        },
+        Err(launch_err) => {
+            let message = format!("Setup failed. {}", result.err().unwrap_or(launch_err));
+            window(
+                args,
+                dir,
+                false,
+                InitialWindow::Failed(Error::Other(message)),
+            )
+        }
+    }
+}
+
+fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
+    if let Some(pid) = args.wait_pid {
+        platform::wait_for(pid, 15);
+    }
+
+    // For kit in-app self-updates (`--quiet --relaunch`), show the compact
+    // "Updating <App>..." window while installing if a display is available,
+    // without delaying or breaking headless quiet updates.
+    if args.relaunch && !is_versioned() {
+        return run_quiet_relaunch_with_compact(args, dir);
+    }
+
+    let result: Result<Option<String>, Error> = if is_versioned() {
+        versioned::run_bounded(
+            &app_paths(),
+            &dir,
+            PAYLOAD,
+            PAYLOAD_SUBDIR,
+            VERSION,
+            UNINSTALLER_NAME,
+            &AtomicBool::new(false),
+            args.close,
+            None,
+            register_installed,
+            |_, _| {},
+        )
+        .map_err(Error::Other)
+    } else {
+        match flat_layout() {
+            Ok(layout) => install_flat(&layout),
+            Err(e) => Err(Error::Other(e)),
+        }
+    };
+
+    match result {
+        Ok(notice) => {
+            if let Some(ref notice) = notice {
+                eprintln!("{APP} installed. {notice}");
+            }
+            if args.relaunch {
+                let exe = target_exe(&dir);
+                let launch_res = platform::safe_launch_working_dir(&dir).and_then(|cwd| {
+                    let mut command = Command::new(&exe);
+                    if let Some(cwd) = cwd {
+                        command.current_dir(cwd);
+                    }
+                    platform::spawn_detached(&mut command).map_err(|e| e.to_string())
+                });
+                if let Err(e) = launch_res {
+                    let relaunch_err = format!("Unable to open {APP}: {e}");
+                    let message = match notice {
+                        Some(prev) => format!("{prev}\n{relaunch_err}"),
+                        None => relaunch_err,
+                    };
+                    return window(
+                        args,
+                        dir,
+                        false,
+                        InitialWindow::InstalledWithNotice(message),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) if args.relaunch => window(args, dir, false, InitialWindow::Failed(e)),
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
+    let layout = match flat_layout() {
         Ok(layout) => layout,
         Err(e) => return fail(&e),
     };
-    if PAYLOAD.is_empty() {
-        uninstaller(&args, &layout)
-    } else if args.quiet {
-        if let Some(pid) = args.wait_pid {
-            platform::wait_for(pid, 15);
-        }
-        match install(&layout) {
-            Ok(notice) => {
-                if let Some(ref notice) = notice {
-                    eprintln!("{APP} installed. {notice}");
-                }
-                if args.relaunch {
-                    let exe = layout.exe();
-                    let launch_res =
-                        platform::safe_launch_working_dir(&layout.dir()).and_then(|cwd| {
-                            let mut command = Command::new(&exe);
-                            if let Some(cwd) = cwd {
-                                command.current_dir(cwd);
-                            }
-                            platform::spawn_detached(&mut command).map_err(|e| e.to_string())
-                        });
-                    if let Err(e) = launch_res {
-                        let relaunch_err = format!("Unable to open {APP}: {e}");
-                        let message = match notice {
-                            Some(prev) => format!("{prev}\n{relaunch_err}"),
-                            None => relaunch_err,
-                        };
-                        return window(
-                            &args,
-                            layout,
-                            false,
-                            InitialWindow::InstalledWithNotice(message),
-                        );
-                    }
-                }
-                ExitCode::SUCCESS
+    let do_install = move || -> (Result<Option<String>, Error>, Option<String>) {
+        let res = install_flat(&layout);
+        if let Ok(ref notice) = res {
+            if let Some(notice) = notice {
+                eprintln!("{APP} installed. {notice}");
             }
-            Err(e) if args.relaunch => window(&args, layout, false, InitialWindow::Failed(e)),
-            Err(e) => fail(&e.to_string()),
+            let exe = layout.exe();
+            let launch_res = platform::safe_launch_working_dir(&layout.dir()).and_then(|cwd| {
+                let mut command = Command::new(&exe);
+                if let Some(cwd) = cwd {
+                    command.current_dir(cwd);
+                }
+                platform::spawn_detached(&mut command).map_err(|e| e.to_string())
+            });
+            if let Err(e) = launch_res {
+                let relaunch_err = format!("Unable to open {APP}: {e}");
+                let message = match notice {
+                    Some(prev) => format!("{prev}\n{relaunch_err}"),
+                    None => relaunch_err,
+                };
+                return (Ok(Some(message.clone())), Some(message));
+            }
         }
-    } else {
-        window(&args, layout, false, InitialWindow::Ready)
+        (res, None)
+    };
+
+    // Try showing the compact "Updating <App>…" window; if headless (e.g. CI
+    // without a display), run directly without delaying or failing.
+    let Ok(ui) = Setup::new() else {
+        let (res, relaunch_notice) = do_install();
+        return match (res, relaunch_notice) {
+            (Ok(_), None) => ExitCode::SUCCESS,
+            (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
+            (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
+        };
+    };
+    ui.set_dark(args.dark.unwrap_or_else(platform::dark));
+    ui.set_rtl(args.arabic.unwrap_or_else(platform::arabic));
+    ui.set_compact(true);
+    ui.set_app(APP.into());
+    ui.set_app_ar(APP_AR.into());
+    ui.set_version(VERSION.into());
+    ui.set_location(dir.display().to_string().into());
+    ui.set_updating(true);
+    ui.set_phase(Phase::Busy);
+    ui.set_can_cancel(false);
+    ui.window()
+        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    platform::center_window(ui.window(), 340.0, 112.0);
+    if ui.show().is_err() {
+        let (res, relaunch_notice) = do_install();
+        return match (res, relaunch_notice) {
+            (Ok(_), None) => ExitCode::SUCCESS,
+            (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
+            (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
+        };
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = do_install();
+        let _ = tx.send(outcome);
+        let _ = slint::invoke_from_event_loop(|| {
+            let _ = slint::quit_event_loop();
+        });
+    });
+    let _ = slint::run_event_loop();
+    let Ok((res, relaunch_notice)) = rx.recv() else {
+        return fail("Setup stopped unexpectedly.");
+    };
+    match (res, relaunch_notice) {
+        (Ok(_), None) => ExitCode::SUCCESS,
+        (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
+        (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
     }
 }
 
 /// A quiet uninstall reports how the removal went, so it removes in this
-/// process instead of handing over to a detached copy. Windows lets a running
-/// program be renamed on its own volume, so it first moves itself out of the
-/// folder it removes, to the temporary folder. None if it cannot: the caller
-/// then hands over as the window does.
+/// process instead of handing over to a detached copy.
 fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     let me = env::current_exe().ok()?;
     if let Some(cwd) = platform::working_dir(&layout.dir()) {
@@ -188,8 +1007,6 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
         (Ok(me), Ok(dir)) => me.starts_with(dir),
         _ => false,
     };
-    // Check the folder before moving out of it: a partial install that has
-    // only this uninstaller would no longer look like the app afterwards.
     let checked = if inside {
         match install::check(layout) {
             Ok(checked) => Some(checked),
@@ -205,10 +1022,9 @@ fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
     } else {
         None
     };
-    let result = remove(layout, checked);
+    let result = remove_flat(layout, checked);
     if let Some((me, parked)) = parked {
         if result.is_err() && layout.dir().is_dir() {
-            // Still installed: put the uninstaller back for Installed apps.
             let _ = std::fs::rename(&parked, &me);
         }
         if parked.exists() {
@@ -229,8 +1045,6 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         return code;
     }
     let Some(parent) = args.worker else {
-        // Running from the folder it removes: hand over to a copy in the
-        // temporary folder, which waits for this process to exit.
         let copy = platform::worker_copy(APP);
         let started = env::current_exe()
             .map_err(|e| e.to_string())
@@ -261,12 +1075,12 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     };
     platform::wait_for(parent, 15);
     let code = if args.quiet {
-        match remove(layout, None) {
+        match remove_flat(layout, None) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&e.to_string()),
         }
     } else {
-        window(args, layout.clone(), true, InitialWindow::Ready)
+        window(args, layout.dir(), true, InitialWindow::Ready)
     };
     if let Ok(me) = env::current_exe() {
         platform::delete_self_later(&me);
@@ -275,24 +1089,33 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
 }
 
 fn fail(message: &str) -> ExitCode {
-    eprintln!("{APP} setup failed. {message}");
+    eprintln!("{APP} Setup failed. {message}");
     ExitCode::FAILURE
 }
 
-fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) -> ExitCode {
+fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) -> ExitCode {
     let ui = match Setup::new() {
         Ok(ui) => ui,
         Err(e) => return fail(&e.to_string()),
     };
-    let tokens = ui.global::<Tokens>();
-    tokens.set_rtl(args.arabic.unwrap_or_else(platform::arabic));
-    tokens.set_dark(platform::dark());
+    let dark = args.dark.unwrap_or_else(platform::dark);
+    let rtl = args.arabic.unwrap_or_else(platform::arabic);
+    ui.set_dark(dark);
+    ui.set_rtl(rtl);
+    ui.set_compact(false);
     ui.set_uninstall(uninstall);
-    ui.set_updating(layout.installed());
+    let installed = if is_versioned() {
+        dir.exists()
+    } else {
+        target_exe(&dir).is_file()
+    };
+    ui.set_updating(installed);
     ui.set_app(APP.into());
     ui.set_app_ar(APP_AR.into());
     ui.set_version(VERSION.into());
-    ui.set_location(layout.dir().display().to_string().into());
+    ui.set_location(dir.display().to_string().into());
+    ui.set_can_cancel(true);
+
     match initial {
         InitialWindow::Ready => {}
         InitialWindow::InstalledWithNotice(notice) => {
@@ -309,46 +1132,146 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
         }
     }
 
+    let cancel = Arc::new(AtomicBool::new(false));
+    let paths = app_paths();
+
     let weak = ui.as_weak();
-    let target = layout.clone();
+    ui.on_drag(move || {
+        if let Some(ui) = weak.upgrade() {
+            platform::drag_window(ui.window());
+        }
+    });
+
+    let weak = ui.as_weak();
+    let target_dir = dir.clone();
+    let cancel_go = cancel.clone();
+    let paths_go = paths.clone();
     ui.on_go(move || {
         let Some(ui) = weak.upgrade() else { return };
         if ui.get_phase() == Phase::Busy {
             return;
         }
+        if !uninstall
+            && is_versioned()
+            && ui.get_phase() != Phase::Done
+            && !ui.get_confirm()
+            && paths_go.is_running(&target_dir)
+        {
+            ui.set_phase(Phase::Ready);
+            ui.set_confirm(true);
+            let msg = if ui.get_rtl() {
+                format!("{APP_AR} مفتوح. سيغلقه الإعداد لإكمال التحديث؛ احفظ عملك أولاً.")
+            } else {
+                format!("{APP} is open. Setup will close it to finish, so save your work in {APP} first.")
+            };
+            ui.set_detail(msg.into());
+            return;
+        }
+        cancel_go.store(false, Ordering::Release);
         ui.set_phase(Phase::Busy);
+        ui.set_can_cancel(true);
         ui.set_app_open(false);
         ui.set_detail("".into());
         ui.set_notice("".into());
+        ui.set_progress(-1.0);
         let weak = weak.clone();
-        let target = target.clone();
+        let target = target_dir.clone();
+        let cancel_worker = cancel_go.clone();
+        let paths_worker = paths_go.clone();
         std::thread::spawn(move || {
-            let result = if uninstall {
-                remove(&target, None).map(|()| None)
+            let result: Result<Option<String>, Error> = if uninstall {
+                match flat_layout() {
+                    Ok(layout) => remove_flat(&layout, None).map(|()| None),
+                    Err(e) => Err(Error::Other(e)),
+                }
+            } else if is_versioned() {
+                let mut prev = (String::new(), true);
+                let weak_prog = weak.clone();
+                versioned::run_bounded(
+                    &paths_worker,
+                    &target,
+                    PAYLOAD,
+                    PAYLOAD_SUBDIR,
+                    VERSION,
+                    UNINSTALLER_NAME,
+                    &cancel_worker,
+                    true,
+                    None,
+                    register_installed,
+                    move |msg, can_cancel| {
+                        if prev.0 == msg && prev.1 == can_cancel {
+                            return;
+                        }
+                        prev = (msg.to_owned(), can_cancel);
+                        let text = prev.0.clone();
+                        let _ = weak_prog.upgrade_in_event_loop(move |ui| {
+                            ui.set_progress_text(text.into());
+                            ui.set_can_cancel(can_cancel);
+                        });
+                    },
+                )
+                .map_err(Error::Other)
             } else {
-                install(&target)
+                match flat_layout() {
+                    Ok(layout) => {
+                        let weak_prog = weak.clone();
+                        let _ = weak_prog.upgrade_in_event_loop(|ui| {
+                            ui.set_can_cancel(false);
+                        });
+                        install_flat(&layout)
+                    }
+                    Err(e) => Err(Error::Other(e)),
+                }
             };
-            let _ = weak.upgrade_in_event_loop(move |ui| match result {
-                Ok(notice) => {
-                    ui.set_notice(notice.unwrap_or_default().into());
-                    ui.set_phase(Phase::Done);
-                }
-                Err(Error::AppOpen) => {
-                    ui.set_app_open(true);
-                    ui.set_phase(Phase::Failed);
-                }
-                Err(Error::Other(message)) => {
-                    ui.set_detail(message.into());
-                    ui.set_phase(Phase::Failed);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_can_cancel(true);
+                ui.set_progress(1.0);
+                match result {
+                    Ok(notice) => {
+                        ui.set_confirm(false);
+                        if let Some(notice) = notice {
+                            let text = if is_versioned() {
+                                format!(
+                                    "Installed for this user. Your existing data and settings were left untouched. {notice} Open {APP} from its folder: {}",
+                                    target_exe(&target).display()
+                                )
+                            } else {
+                                notice
+                            };
+                            ui.set_notice(text.into());
+                        } else if is_versioned() {
+                            ui.set_detail(
+                                "Installed for this user. Your existing mail and settings were left untouched."
+                                    .into(),
+                            );
+                        }
+                        ui.set_phase(Phase::Done);
+                    }
+                    Err(Error::Other(ref msg)) if msg == CANCELLED => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Err(Error::AppOpen) => {
+                        ui.set_confirm(false);
+                        ui.set_app_open(true);
+                        ui.set_phase(Phase::Failed);
+                    }
+                    Err(Error::Other(message)) => {
+                        ui.set_confirm(false);
+                        let rtl = ui.get_rtl();
+                        let full = format!("{message}{}", advice(&message, rtl));
+                        ui.set_detail(full.into());
+                        ui.set_phase(Phase::Failed);
+                    }
                 }
             });
         });
     });
+
     let weak = ui.as_weak();
-    let exe = layout.exe();
-    let dir = layout.dir();
+    let exe = target_exe(&dir);
+    let open_dir = dir.clone();
     ui.on_open_app(move || {
-        let launch_res = platform::safe_launch_working_dir(&dir).and_then(|cwd| {
+        let launch_res = platform::safe_launch_working_dir(&open_dir).and_then(|cwd| {
             let mut command = Command::new(&exe);
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
@@ -367,24 +1290,37 @@ fn window(args: &Args, layout: Layout, uninstall: bool, initial: InitialWindow) 
             }
         }
     });
+
     let weak = ui.as_weak();
+    let cancel_quit = cancel.clone();
     ui.on_quit(move || {
-        if weak
-            .upgrade()
-            .is_some_and(|ui| ui.get_phase() != Phase::Busy)
-        {
-            let _ = slint::quit_event_loop();
+        if let Some(ui) = weak.upgrade() {
+            if ui.get_phase() != Phase::Busy {
+                let _ = slint::quit_event_loop();
+            } else if ui.get_can_cancel() {
+                cancel_quit.store(true, Ordering::Release);
+                ui.set_can_cancel(false);
+            }
         }
     });
-    // Closing the window mid-install would leave the swap half done.
+
     let weak = ui.as_weak();
-    ui.window()
-        .on_close_requested(move || match weak.upgrade() {
-            Some(ui) if ui.get_phase() == Phase::Busy => {
-                slint::CloseRequestResponse::KeepWindowShown
-            }
-            _ => slint::CloseRequestResponse::HideWindow,
-        });
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade()
+            && ui.get_phase() == Phase::Busy
+        {
+            ui.invoke_quit();
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
+
+    let (w, h) = if is_versioned() {
+        (540.0, 380.0)
+    } else {
+        (520.0, 380.0)
+    };
+    platform::center_window(ui.window(), w, h);
     if let Err(e) = ui.run() {
         return fail(&e.to_string());
     }
@@ -411,9 +1347,15 @@ mod tests {
             Args {
                 quiet: true,
                 arabic: Some(true),
-                worker: None,
-                wait_pid: None,
-                relaunch: false,
+                ..Args::default()
+            }
+        );
+        assert_eq!(
+            args(&["--quiet", "--close"]).unwrap(),
+            Args {
+                quiet: true,
+                close: true,
+                ..Args::default()
             }
         );
         assert_eq!(
@@ -421,19 +1363,59 @@ mod tests {
             Args {
                 quiet: true,
                 arabic: Some(false),
-                worker: None,
                 wait_pid: Some(1234),
                 relaunch: true,
+                ..Args::default()
             }
         );
         assert_eq!(
             args(&["--uninstall-worker", "42", "--lang=en"]).unwrap(),
             Args {
-                quiet: false,
                 arabic: Some(false),
                 worker: Some(42),
-                wait_pid: None,
-                relaunch: false,
+                ..Args::default()
+            }
+        );
+        // Bareed supervised update CLI compatibility: bare --update (legacy)
+        // and modern `--update <lang> <theme> <sha256:size>`, rejecting partial args.
+        assert_eq!(
+            args(&["--update"]).unwrap(),
+            Args {
+                supervised_update: true,
+                ..Args::default()
+            }
+        );
+        assert_eq!(
+            args(&["--update", "ar", "Dark", "abc:123"]).unwrap(),
+            Args {
+                supervised_update: true,
+                arabic: Some(true),
+                dark: Some(true),
+                update_digest: Some("abc:123".into()),
+                ..Args::default()
+            }
+        );
+        assert!(args(&["--update", "en", "Dark"]).is_err());
+        assert!(args(&["--update", "en", "Dark", ""]).is_err());
+        assert_eq!(
+            args(&["--apply-update"]).unwrap(),
+            Args {
+                apply_update: true,
+                ..Args::default()
+            }
+        );
+        assert_eq!(
+            args(&["--uninstall", "--quiet"]).unwrap(),
+            Args {
+                uninstall_forward: Some(vec![OsString::from("--quiet")]),
+                ..Args::default()
+            }
+        );
+        assert_eq!(
+            args(&["--launch"]).unwrap(),
+            Args {
+                launch: true,
+                ..Args::default()
             }
         );
         assert!(args(&["--uninstall-worker"]).is_err());
@@ -444,25 +1426,53 @@ mod tests {
     }
 
     #[test]
-    fn the_window_builds_in_both_languages() {
-        i_slint_backend_testing::init_no_event_loop();
-        let ui = Setup::new().unwrap();
-        ui.set_app("Demo".into());
-        ui.set_app_ar("تجربة".into());
-        ui.global::<Tokens>().set_rtl(true);
-        assert_eq!(ui.get_heading(), "تثبيت تجربة");
-        ui.global::<Tokens>().set_rtl(false);
-        ui.set_updating(true);
-        assert_eq!(ui.get_heading(), "Update Demo");
-        ui.set_uninstall(true);
-        ui.set_phase(Phase::Done);
-        assert_eq!(ui.get_heading(), "Demo was removed");
-        ui.set_phase(Phase::Failed);
-        ui.set_app_open(true);
-        assert_eq!(ui.get_status(), "Demo is open. Close it, then try again.");
+    fn detached_worker_detects_lost_supervisor() {
+        struct Disconnected;
+        impl Write for Disconnected {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(!supervisor_present(Disconnected));
+        assert!(supervisor_present(Vec::new()));
     }
 
-    /// Render the window's states as PNG files into $MAKTAB_SETUP_SCREENSHOTS:
+    #[test]
+    fn the_window_builds_in_both_languages_and_compact_mode() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Setup::new().unwrap();
+        verify_setup_window_contract(&ui);
+        ui.set_app("Demo".into());
+        ui.set_app_ar("تجربة".into());
+        ui.set_rtl(true);
+        if !is_versioned() {
+            assert_eq!(ui.get_heading(), "تثبيت تجربة");
+            ui.set_rtl(false);
+            ui.set_updating(true);
+            assert_eq!(ui.get_heading(), "Update Demo");
+            ui.set_uninstall(true);
+            ui.set_phase(Phase::Done);
+            assert_eq!(ui.get_heading(), "Demo was removed");
+            ui.set_phase(Phase::Failed);
+            ui.set_app_open(true);
+            assert_eq!(ui.get_status(), "Demo is open. Close it, then try again.");
+        }
+        ui.set_compact(true);
+        assert!(ui.get_compact());
+    }
+
+    #[test]
+    fn advice_explains_windows_access_and_sharing_errors() {
+        assert!(advice("Denied (os error 5)", false).contains("Windows refused access"));
+        assert!(advice("Busy (os error 32)", false).contains("still in use"));
+        assert!(advice("Busy (os error 33)", true).contains("قيد الاستخدام"));
+        assert_eq!(advice("Other error", false), "");
+    }
+
+    /// Render the window's states as PNG files into `$MAKTAB_SETUP_SCREENSHOTS`:
     /// `cargo test -p maktab-setup -- --ignored --exact tests::screenshots`.
     #[test]
     #[ignore = "writes PNG files; run on its own"]
@@ -476,43 +1486,35 @@ mod tests {
                 Ok(self.0.clone())
             }
         }
-        let folder = std::path::PathBuf::from(
+        let folder = PathBuf::from(
             env::var_os("MAKTAB_SETUP_SCREENSHOTS").unwrap_or_else(|| "screenshots".into()),
         );
         std::fs::create_dir_all(&folder).unwrap();
-        let (width, height) = (520, 330);
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
-        window.set_size(slint::PhysicalSize::new(width, height));
+        let (full_w, full_h) = if is_versioned() {
+            (540u32, 380u32)
+        } else {
+            (520u32, 380u32)
+        };
+        window.set_size(slint::PhysicalSize::new(full_w, full_h));
         let ui = Setup::new().unwrap();
         ui.show().unwrap();
         ui.set_app(APP.into());
         ui.set_app_ar(APP_AR.into());
         ui.set_version(VERSION.into());
-        ui.set_location(r"C:\Users\Name\AppData\Local\Programs\App".into());
-        let shots: [(&str, bool, bool, bool, Phase); 6] = [
-            ("install-en-dark", false, true, false, Phase::Ready),
-            ("install-ar-dark", true, true, false, Phase::Ready),
-            ("installed-en-light", false, false, false, Phase::Done),
-            ("open-ar-light", true, false, false, Phase::Failed),
-            ("uninstall-en-light", false, false, true, Phase::Ready),
-            ("uninstall-ar-dark", true, true, true, Phase::Ready),
-        ];
-        for (name, rtl, dark, uninstall, phase) in shots {
-            let tokens = ui.global::<Tokens>();
-            tokens.set_rtl(rtl);
-            tokens.set_dark(dark);
-            ui.set_uninstall(uninstall);
-            ui.set_app_open(phase == Phase::Failed);
-            ui.set_phase(phase);
+        ui.set_location(format!(r"C:\Users\Name\AppData\Local\Programs\{APP}").into());
+
+        let render = |name: &str, w: u32, h: u32| {
+            window.set_size(slint::PhysicalSize::new(w, h));
             slint::platform::update_timers_and_animations();
-            let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+            let mut pixels = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
             window.request_redraw();
             window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, width as usize);
+                renderer.render(&mut pixels, w as usize);
             });
             let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
             let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
@@ -521,6 +1523,156 @@ mod tests {
                 .unwrap()
                 .write_image_data(&bytes)
                 .unwrap();
+        };
+
+        let shots: &[(&str, bool, bool, bool, bool, Phase, bool)] = &[
+            (
+                "install-en-dark",
+                false,
+                true,
+                false,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "install-en-light",
+                false,
+                false,
+                false,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "install-ar-dark",
+                true,
+                true,
+                false,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "install-ar-light",
+                true,
+                false,
+                false,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "busy-en-light",
+                false,
+                false,
+                false,
+                false,
+                Phase::Busy,
+                false,
+            ),
+            (
+                "installed-en-light",
+                false,
+                false,
+                false,
+                false,
+                Phase::Done,
+                false,
+            ),
+            (
+                "open-ar-light",
+                true,
+                false,
+                false,
+                false,
+                Phase::Failed,
+                false,
+            ),
+            (
+                "uninstall-en-light",
+                false,
+                false,
+                true,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "uninstall-ar-dark",
+                true,
+                true,
+                true,
+                false,
+                Phase::Ready,
+                false,
+            ),
+            (
+                "compact-en-dark",
+                false,
+                true,
+                false,
+                true,
+                Phase::Busy,
+                true,
+            ),
+            (
+                "compact-en-light",
+                false,
+                false,
+                false,
+                true,
+                Phase::Busy,
+                true,
+            ),
+            (
+                "compact-ar-dark",
+                true,
+                true,
+                false,
+                true,
+                Phase::Busy,
+                true,
+            ),
+            (
+                "compact-ar-light",
+                true,
+                false,
+                false,
+                true,
+                Phase::Busy,
+                true,
+            ),
+        ];
+
+        for &(name, rtl, dark, uninstall, updating, phase, compact) in shots {
+            ui.set_compact(compact);
+            ui.set_rtl(rtl);
+            ui.set_dark(dark);
+            ui.set_uninstall(uninstall);
+            ui.set_updating(updating);
+            ui.set_app_open(phase == Phase::Failed);
+            ui.set_detail(if phase == Phase::Failed {
+                "Windows refused access (os error 5).".into()
+            } else {
+                "".into()
+            });
+            ui.set_progress(if phase == Phase::Busy { 0.65 } else { 0.0 });
+            ui.set_progress_text(if phase == Phase::Busy && !compact {
+                if rtl {
+                    "جارٍ تجهيز ملفات التطبيق…".into()
+                } else {
+                    "Preparing application files…".into()
+                }
+            } else {
+                "".into()
+            });
+            ui.set_phase(phase);
+            if compact {
+                render(name, 340, 112);
+            } else {
+                render(name, full_w, full_h);
+            }
         }
     }
 }

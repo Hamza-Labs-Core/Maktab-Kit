@@ -26,25 +26,30 @@ winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
 # showing the window, and fall back to a message box when stderr leads
 # nowhere. Pulls no external dependencies (no Slint).
 console = []
+# Lightweight install-path, cooperative close, and Windows uninstall helpers
+# (zero HTTP/TLS/Slint dependencies so standalone uninstallers stay small).
+uninstall = [
+    "dep:getrandom",
+    "dep:libc",
+    "dep:semver",
+    "dep:tempfile",
+    "dep:windows-sys",
+]
 # Signed in-app self-update support: Ed25519 feed verification, HTTPS-only
 # streaming downloads with SHA-256 checks, background scheduling, bilingual
 # status formatting, and safe setup / archive install handoff. Off by default
 # so crates that only want UI chrome or `console` stay lean.
 update = [
+    "uninstall",
     "dep:ed25519-dalek",
     "dep:flate2",
-    "dep:getrandom",
-    "dep:libc",
-    "dep:semver",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
     "dep:tar",
-    "dep:tempfile",
     "dep:tracing",
     "dep:ureq",
     "dep:url",
-    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -71,8 +76,12 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Security_Isolation",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
@@ -88,7 +97,7 @@ i-slint-backend-testing = "=1.19.1"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [workspace]
-members = ["examples/gallery", "setup"]
+members = ["examples/gallery", "setup", "uninstaller"]
 # The kit has no renderer of its own (apps choose theirs): build it together
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]

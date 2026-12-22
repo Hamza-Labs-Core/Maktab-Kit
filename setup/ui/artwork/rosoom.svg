@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="92" viewBox="0 0 520 92">
+  <!-- Rosoom precision diagram node & curve motif (#06b6d4) -->
+  <circle cx="350" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="380" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="410" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="440" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="470" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="500" cy="20" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="350" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="380" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="410" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="440" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="470" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="500" cy="50" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="350" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="380" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="410" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="440" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="470" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <circle cx="500" cy="80" r="1.5" fill="#06b6d4" fill-opacity="0.22"/>
+  <path d="M384 30 C424 30 412 66 456 66" fill="none" stroke="#06b6d4" stroke-opacity="0.44" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="384" y1="30" x2="432" y2="30" stroke="#06b6d4" stroke-opacity="0.28" stroke-width="1.2" stroke-dasharray="3 3"/>
+  <circle cx="432" cy="30" r="3.5" fill="#06b6d4" fill-opacity="0.48"/>
+  <rect x="364" y="18" width="24" height="24" rx="6" fill="#06b6d4" fill-opacity="0.16" stroke="#06b6d4" stroke-opacity="0.48" stroke-width="1.5"/>
+  <path d="M474 48 L492 66 L474 84 L456 66 Z" fill="#06b6d4" fill-opacity="0.16" stroke="#06b6d4" stroke-opacity="0.48" stroke-width="1.5"/>
+</svg>

@@ -77,6 +77,86 @@ on:
         description: Optional HTTPS URL where the signed release.json is hosted (shown in the run summary)
         type: string
         default: ''
+      brand:
+        description: Optional built-in setup brand preset (nosos, jadawel, wathaeq, rosoom, shara2e7, bareed, maktab); defaults from app-name
+        type: string
+        default: ''
+      tagline:
+        description: Optional short English tagline shown in the setup header
+        type: string
+        default: ''
+      tagline-ar:
+        description: Optional short Arabic tagline shown in the setup header
+        type: string
+        default: ''
+      artwork:
+        description: Optional path in the caller repo to header artwork (.svg or .png)
+        type: string
+        default: ''
+      compact-logo:
+        description: Optional path in the caller repo to a wide/compact logo (.png or .svg)
+        type: string
+        default: ''
+      setup-window:
+        description: Optional path in the caller repo to a custom .slint file replacing setup/ui/setup.slint (compile-time checked)
+        type: string
+        default: ''
+      font:
+        description: Optional setup UI font family (default Alexandria)
+        type: string
+        default: ''
+      radius:
+        description: Optional setup corner radius in logical px (0..=24)
+        type: string
+        default: ''
+      bg-light:
+        description: Optional light-mode setup background (#rrggbb)
+        type: string
+        default: ''
+      bg-dark:
+        description: Optional dark-mode setup background (#rrggbb)
+        type: string
+        default: ''
+      header-light:
+        description: Optional light-mode setup header background (#rrggbb)
+        type: string
+        default: ''
+      header-dark:
+        description: Optional dark-mode setup header background (#rrggbb)
+        type: string
+        default: ''
+      surface-light:
+        description: Optional light-mode setup card surface (#rrggbb)
+        type: string
+        default: ''
+      surface-dark:
+        description: Optional dark-mode setup card surface (#rrggbb)
+        type: string
+        default: ''
+      button-light:
+        description: Optional light-mode setup primary button (#rrggbb)
+        type: string
+        default: ''
+      button-dark:
+        description: Optional dark-mode setup primary button (#rrggbb)
+        type: string
+        default: ''
+      button-text-light:
+        description: Optional light-mode setup primary button text (#rrggbb)
+        type: string
+        default: ''
+      button-text-dark:
+        description: Optional dark-mode setup primary button text (#rrggbb)
+        type: string
+        default: ''
+      text-light:
+        description: Optional light-mode setup primary text (#rrggbb)
+        type: string
+        default: ''
+      text-dark:
+        description: Optional dark-mode setup primary text (#rrggbb)
+        type: string
+        default: ''
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
@@ -264,10 +344,33 @@ jobs:
           MAKTAB_SETUP_ACCENT: ${{ inputs.accent }}
           MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
           MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
+          MAKTAB_SETUP_BRAND: ${{ inputs.brand }}
+          MAKTAB_SETUP_TAGLINE: ${{ inputs.tagline }}
+          MAKTAB_SETUP_TAGLINE_AR: ${{ inputs.tagline-ar }}
+          MAKTAB_SETUP_FONT: ${{ inputs.font }}
+          MAKTAB_SETUP_RADIUS: ${{ inputs.radius }}
+          MAKTAB_SETUP_BG_LIGHT: ${{ inputs.bg-light }}
+          MAKTAB_SETUP_BG_DARK: ${{ inputs.bg-dark }}
+          MAKTAB_SETUP_HEADER_LIGHT: ${{ inputs.header-light }}
+          MAKTAB_SETUP_HEADER_DARK: ${{ inputs.header-dark }}
+          MAKTAB_SETUP_SURFACE_LIGHT: ${{ inputs.surface-light }}
+          MAKTAB_SETUP_SURFACE_DARK: ${{ inputs.surface-dark }}
+          MAKTAB_SETUP_BUTTON_LIGHT: ${{ inputs.button-light }}
+          MAKTAB_SETUP_BUTTON_DARK: ${{ inputs.button-dark }}
+          MAKTAB_SETUP_BUTTON_TEXT_LIGHT: ${{ inputs.button-text-light }}
+          MAKTAB_SETUP_BUTTON_TEXT_DARK: ${{ inputs.button-text-dark }}
+          MAKTAB_SETUP_TEXT_LIGHT: ${{ inputs.text-light }}
+          MAKTAB_SETUP_TEXT_DARK: ${{ inputs.text-dark }}
+          SETUP_ARTWORK_REL: ${{ inputs.artwork }}
+          SETUP_COMPACT_LOGO_REL: ${{ inputs.compact-logo }}
+          SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:MAKTAB_SETUP_VERSION = $env:VERSION
           $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
+          if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
+          if ($env:SETUP_COMPACT_LOGO_REL) { $env:MAKTAB_SETUP_COMPACT_LOGO = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_COMPACT_LOGO_REL }
+          if ($env:SETUP_WINDOW_REL) { $env:MAKTAB_SETUP_WINDOW = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_WINDOW_REL }
           $app = New-Item -ItemType Directory -Force dist/app
           New-Item -ItemType Directory -Force dist/out | Out-Null
           Copy-Item "target/release/$env:BINARY.exe" (Join-Path $app "$env:APP.exe")
@@ -301,10 +404,33 @@ jobs:
           MAKTAB_SETUP_ACCENT: ${{ inputs.accent }}
           MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
           MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
+          MAKTAB_SETUP_BRAND: ${{ inputs.brand }}
+          MAKTAB_SETUP_TAGLINE: ${{ inputs.tagline }}
+          MAKTAB_SETUP_TAGLINE_AR: ${{ inputs.tagline-ar }}
+          MAKTAB_SETUP_FONT: ${{ inputs.font }}
+          MAKTAB_SETUP_RADIUS: ${{ inputs.radius }}
+          MAKTAB_SETUP_BG_LIGHT: ${{ inputs.bg-light }}
+          MAKTAB_SETUP_BG_DARK: ${{ inputs.bg-dark }}
+          MAKTAB_SETUP_HEADER_LIGHT: ${{ inputs.header-light }}
+          MAKTAB_SETUP_HEADER_DARK: ${{ inputs.header-dark }}
+          MAKTAB_SETUP_SURFACE_LIGHT: ${{ inputs.surface-light }}
+          MAKTAB_SETUP_SURFACE_DARK: ${{ inputs.surface-dark }}
+          MAKTAB_SETUP_BUTTON_LIGHT: ${{ inputs.button-light }}
+          MAKTAB_SETUP_BUTTON_DARK: ${{ inputs.button-dark }}
+          MAKTAB_SETUP_BUTTON_TEXT_LIGHT: ${{ inputs.button-text-light }}
+          MAKTAB_SETUP_BUTTON_TEXT_DARK: ${{ inputs.button-text-dark }}
+          MAKTAB_SETUP_TEXT_LIGHT: ${{ inputs.text-light }}
+          MAKTAB_SETUP_TEXT_DARK: ${{ inputs.text-dark }}
+          SETUP_ARTWORK_REL: ${{ inputs.artwork }}
+          SETUP_COMPACT_LOGO_REL: ${{ inputs.compact-logo }}
+          SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:MAKTAB_SETUP_VERSION = $env:VERSION
           $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
+          if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
+          if ($env:SETUP_COMPACT_LOGO_REL) { $env:MAKTAB_SETUP_COMPACT_LOGO = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_COMPACT_LOGO_REL }
+          if ($env:SETUP_WINDOW_REL) { $env:MAKTAB_SETUP_WINDOW = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_WINDOW_REL }
           tar -czf dist/payload.tgz -C dist/app .
           if ($LASTEXITCODE) { throw 'Packing the app failed' }
           tar -tzvf dist/payload.tgz

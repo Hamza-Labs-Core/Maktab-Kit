@@ -1454,11 +1454,31 @@ pub fn build_windows_setup_args_for_options(options: WindowsHandoffOptions) -> V
     args
 }
 
+/// Checks whether an Authenticode signer X.500 subject string matches the
+/// required `expected_publisher` token (exact case-sensitive substring after
+/// rejecting empty inputs).
+pub fn publisher_subject_matches(subject: &str, expected_publisher: &str) -> bool {
+    let expected = expected_publisher.trim();
+    !expected.is_empty() && subject.contains(expected)
+}
+
 /// Verifies the Windows Authenticode signature of `path` using `WinVerifyTrust`
 /// according to `policy`. On non-Windows platforms this is a no-op under
 /// `VerifyIfSigned`/`Skip` and returns `AuthenticodeFailed` under
 /// `RequireValid`.
 pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<(), UpdateError> {
+    verify_authenticode_with_publisher(path, policy, None)
+}
+
+/// Verifies the Windows Authenticode signature of `path` using `WinVerifyTrust`
+/// and, when `expected_publisher` is `Some`, extracts the signer certificate
+/// subject from the embedded PKCS#7 signature and verifies it matches
+/// `expected_publisher`.
+pub fn verify_authenticode_with_publisher(
+    path: &Path,
+    policy: AuthenticodePolicy,
+    expected_publisher: Option<&str>,
+) -> Result<(), UpdateError> {
     if policy == AuthenticodePolicy::Skip {
         return Ok(());
     }
@@ -1510,6 +1530,14 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
             let _ = WinVerifyTrust(ptr::null_mut(), &mut action, (&raw mut data).cast());
         }
         if status == 0 {
+            if let Some(expected) = expected_publisher {
+                let subject = read_authenticode_signer_subject(&wide_path)?;
+                if !publisher_subject_matches(&subject, expected) {
+                    return Err(UpdateError::AuthenticodeFailed(format!(
+                        "unexpected signer subject '{subject}' (expected '{expected}')"
+                    )));
+                }
+            }
             return Ok(());
         }
         if status == TRUST_E_NOSIGNATURE && policy == AuthenticodePolicy::VerifyIfSigned {
@@ -1522,7 +1550,7 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, expected_publisher);
         if policy == AuthenticodePolicy::RequireValid {
             return Err(UpdateError::AuthenticodeFailed(
                 "Authenticode verification is only available on Windows".into(),
@@ -1530,6 +1558,273 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateError> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
+        CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
+        CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
+    let mut encoding = 0u32;
+    let mut content_type = 0u32;
+    let mut format_type = 0u32;
+    let mut store: *mut core::ffi::c_void = ptr::null_mut();
+    let mut msg: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: `wide_path` is NUL-terminated UTF-16; output pointers are valid locals.
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide_path.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &mut encoding,
+            &mut content_type,
+            &mut format_type,
+            &mut store,
+            &mut msg,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || store.is_null() || msg.is_null() {
+        unsafe {
+            if !store.is_null() {
+                CertCloseStore(store, 0);
+            }
+            if !msg.is_null() {
+                CryptMsgClose(msg);
+            }
+        }
+        return Err(UpdateError::AuthenticodeFailed(
+            "unable to read embedded Authenticode certificate".into(),
+        ));
+    }
+
+    let result = (|| {
+        let mut signer_len = 0u32;
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                ptr::null_mut(),
+                &mut signer_len,
+            )
+        } == 0
+            || signer_len < size_of::<CMSG_SIGNER_INFO>() as u32
+        {
+            return Err(UpdateError::AuthenticodeFailed(
+                "missing Authenticode signer info".into(),
+            ));
+        }
+        let mut buf = vec![0u8; signer_len as usize];
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                buf.as_mut_ptr().cast(),
+                &mut signer_len,
+            )
+        } == 0
+        {
+            return Err(UpdateError::AuthenticodeFailed(
+                "unable to extract Authenticode signer info".into(),
+            ));
+        }
+        // SAFETY: `buf` was populated by `CryptMsgGetParam` with a valid
+        // `CMSG_SIGNER_INFO` header.
+        let signer = unsafe { &*(buf.as_ptr() as *const CMSG_SIGNER_INFO) };
+        let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
+        cert_info.Issuer = signer.Issuer;
+        cert_info.SerialNumber = signer.SerialNumber;
+        let cert_ctx = unsafe {
+            CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                (&raw const cert_info).cast(),
+                ptr::null(),
+            )
+        };
+        if cert_ctx.is_null() {
+            return Err(UpdateError::AuthenticodeFailed(
+                "signer certificate not found in Authenticode store".into(),
+            ));
+        }
+        let needed = unsafe {
+            CertGetNameStringW(
+                cert_ctx,
+                CERT_NAME_RDN_TYPE,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        let subject = if needed > 1 {
+            let mut name_buf = vec![0u16; needed as usize];
+            let written = unsafe {
+                CertGetNameStringW(
+                    cert_ctx,
+                    CERT_NAME_RDN_TYPE,
+                    0,
+                    ptr::null_mut(),
+                    name_buf.as_mut_ptr(),
+                    needed,
+                )
+            };
+            if written > 1 {
+                String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        unsafe { CertFreeCertificateContext(cert_ctx) };
+        if subject.is_empty() {
+            return Err(UpdateError::AuthenticodeFailed(
+                "empty Authenticode signer subject".into(),
+            ));
+        }
+        Ok(subject)
+    })();
+
+    unsafe {
+        CertCloseStore(store, 0);
+        CryptMsgClose(msg);
+    }
+    result
+}
+
+impl StagedUpdate {
+    /// Pins/seals the staged setup image against concurrent modification
+    /// (Windows `open_image` handle pinning, Linux sealed `memfd_create`, or
+    /// macOS `0700` private directory copy), re-verifies exact size and
+    /// SHA-256, and passes the verified executable path to `run`.
+    pub fn with_verified_image<T>(
+        &self,
+        run: impl FnOnce(&Path) -> Result<T, UpdateError>,
+    ) -> Result<T, UpdateError> {
+        let cache = self
+            .path
+            .parent()
+            .ok_or_else(|| UpdateError::UnsafePath("Missing update directory".into()))?;
+        if !is_plain_object(cache, true)? {
+            return Err(UpdateError::UnsafePath(cache.display().to_string()));
+        }
+        #[cfg(windows)]
+        let (_dir_pin, mut file, exe) = super::install_paths::open_image(&self.path)
+            .map_err(|e| UpdateError::UnsafePath(e.to_string()))?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let f = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&self.path)?;
+            let meta = f.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(UpdateError::UnsafePath(self.path.display().to_string()));
+            }
+            f
+        };
+        #[cfg(target_os = "linux")]
+        let (mut file, exe) = {
+            use std::io::Seek;
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let fd = unsafe {
+                libc::memfd_create(
+                    c"MaktabSetup".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut image = unsafe { fs::File::from_raw_fd(fd) };
+            std::io::copy(
+                &mut file.take(self.asset.size.saturating_add(1)),
+                &mut image,
+            )?;
+            let seals =
+                libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            image.rewind()?;
+            let path = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
+            (image, path)
+        };
+        #[cfg(target_os = "macos")]
+        let (private, mut file, exe) = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let private = tempfile::Builder::new()
+                .prefix("MaktabSetup-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let path = private.path().join("MaktabSetup");
+            let mut copy = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(&path)?;
+            std::io::copy(&mut file.take(self.asset.size.saturating_add(1)), &mut copy)?;
+            drop(copy);
+            let f = fs::File::open(&path)?;
+            (private, f, path)
+        };
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        let (mut file, exe) = (file, self.path.clone());
+
+        verify_file_sha256(&mut file, self.asset.size, &self.asset.sha256)?;
+        let result = run(&exe);
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            let _ = private.keep();
+        }
+        result
+    }
+}
+
+/// Launches a verified setup executable using the supervised update protocol
+/// (`--update <lang> <Dark|Light> <sha256:size>`), pinning/sealing the image
+/// and verifying Authenticode + optional publisher before spawning.
+pub fn handoff_supervised_update(
+    staged: &StagedUpdate,
+    lang: Lang,
+    dark: bool,
+    authenticode: AuthenticodePolicy,
+    expected_publisher: Option<&str>,
+    log_file: Option<&Path>,
+) -> Result<Child, UpdateError> {
+    let theme = if dark { "Dark" } else { "Light" };
+    let digest_arg = format!("{}:{}", staged.asset.sha256, staged.asset.size);
+    staged.with_verified_image(|exe| {
+        verify_authenticode_with_publisher(exe, authenticode, expected_publisher)?;
+        log_event(
+            log_file,
+            "INFO",
+            "handoff_supervised_update",
+            &format!("exe={} lang={} theme={theme}", exe.display(), lang.code()),
+        );
+        let mut cmd = Command::new(exe);
+        cmd.arg("--update")
+            .arg(lang.code())
+            .arg(theme)
+            .arg(&digest_arg)
+            .current_dir(env::temp_dir());
+        cmd.spawn()
+            .map_err(|e| UpdateError::LaunchFailed(e.to_string()))
+    })
 }
 
 /// Re-verifies `staged` (plain regular file, exact size, exact SHA-256, and

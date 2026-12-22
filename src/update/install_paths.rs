@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Managed per-user installation paths, install/update locking, interrupted
+//! swap recovery (`launch_guard`), failure-reason handoff (`--update-failed`),
+//! and Windows image handle pinning (`open_image`).
+//!
+//! Generalizes Bareed's `src/install_paths.rs` so every Maktab suite app (both
+//! `Versioned` layouts like Bareed's `Programs\Bareed\current` and `Flat`
+//! layouts like `Programs\Nosos`) shares the exact same protections.
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// Command-line flag passed when relaunching the app after a failed update.
+pub const UPDATE_FAILED: &str = "--update-failed";
+
+/// Maximum retry count for transient Windows sharing/access errors.
+pub const SETTLE_RETRIES: u32 = 120;
+
+/// Pause between settle retries.
+pub const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// Launch-guard wait budget: covers recovery, backup removal, both swap moves
+/// and both rollback moves, plus extraction, registration, and lock handoff.
+pub const LAUNCH_WAIT: Duration =
+    Duration::from_secs(90).saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
+
+/// Directory layout used by an application's per-user installation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallLayout {
+    /// Flat per-user install folder (`%LOCALAPPDATA%\Programs\<App>\<App>.exe`).
+    #[default]
+    Flat,
+    /// Versioned per-user install folder matching Bareed:
+    /// - Windows: `%LOCALAPPDATA%\Programs\<App>\current\<App>.exe`
+    /// - Linux: `$HOME/.local/opt/<App>/current/<App>`
+    /// - macOS: `$HOME/Applications/<App>.app/Contents/MacOS/<App>`
+    Versioned,
+}
+
+/// Parameterized path and lock helpers for one Maktab suite application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPaths {
+    /// English application name (e.g. `"Bareed"`, `"Nosos"`).
+    pub app_name: String,
+    /// Lower-case stem used for hidden sibling state files (e.g. `"bareed"`).
+    pub stem: String,
+    /// Flat or Versioned install layout.
+    pub layout: InstallLayout,
+}
+
+impl AppPaths {
+    /// Creates [`AppPaths`] with `stem` derived as `app_name.to_ascii_lowercase()`.
+    pub fn new(app_name: impl Into<String>, layout: InstallLayout) -> Self {
+        let app_name = app_name.into();
+        let stem = app_name.to_ascii_lowercase();
+        Self {
+            app_name,
+            stem,
+            layout,
+        }
+    }
+
+    /// Standard Bareed path configuration (`Programs\Bareed\current`, `.bareed-*`).
+    pub fn bareed() -> Self {
+        Self::new("Bareed", InstallLayout::Versioned)
+    }
+
+    /// Reads an absolute directory from environment variable `var`.
+    pub fn base(var: &str) -> io::Result<PathBuf> {
+        env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other(format!("Missing {var} directory")))
+    }
+
+    /// Per-user installation directory for this app on the current OS.
+    pub fn destination(&self) -> io::Result<PathBuf> {
+        match self.layout {
+            InstallLayout::Flat => {
+                #[cfg(windows)]
+                {
+                    Ok(Self::base("LOCALAPPDATA")?
+                        .join("Programs")
+                        .join(&self.app_name))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(Self::base("HOME")?
+                        .join("Library/Application Support/HamzaLabs")
+                        .join(&self.app_name)
+                        .join("app"))
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    if let Ok(xdg) = Self::base("XDG_DATA_HOME") {
+                        return Ok(xdg.join("HamzaLabs").join(&self.app_name).join("app"));
+                    }
+                    Ok(Self::base("HOME")?
+                        .join(".local/share/HamzaLabs")
+                        .join(&self.app_name)
+                        .join("app"))
+                }
+            }
+            InstallLayout::Versioned => {
+                #[cfg(windows)]
+                {
+                    Ok(Self::base("LOCALAPPDATA")?
+                        .join("Programs")
+                        .join(&self.app_name)
+                        .join("current"))
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    Ok(Self::base("HOME")?
+                        .join(".local/opt")
+                        .join(&self.app_name)
+                        .join("current"))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(Self::base("HOME")?
+                        .join("Applications")
+                        .join(format!("{}.app", self.app_name)))
+                }
+                #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+                {
+                    Ok(Self::base("HOME")?
+                        .join(".local/opt")
+                        .join(&self.app_name)
+                        .join("current"))
+                }
+            }
+        }
+    }
+
+    /// Path to the app executable inside `dir`.
+    pub fn executable(&self, dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            dir.join(format!("{}.exe", self.app_name))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match self.layout {
+                InstallLayout::Versioned => dir.join("Contents/MacOS").join(&self.app_name),
+                InstallLayout::Flat => dir.join(&self.stem),
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            match self.layout {
+                InstallLayout::Versioned => dir.join(&self.app_name),
+                InstallLayout::Flat => dir.join(&self.stem),
+            }
+        }
+    }
+
+    /// Path to the managed version marker file inside `dir`.
+    pub fn marker(&self, dir: &Path) -> PathBuf {
+        let name = format!(".{}-version", self.stem);
+        #[cfg(target_os = "macos")]
+        if self.layout == InstallLayout::Versioned {
+            return dir.join("Contents/Resources").join(name);
+        }
+        dir.join(name)
+    }
+
+    /// Sibling directory holding lock/state files (`dir.parent()`).
+    fn state_parent(dir: &Path) -> io::Result<&Path> {
+        dir.parent()
+            .ok_or_else(|| io::Error::other("Missing install parent directory"))
+    }
+
+    /// Cooperative quit-request lock file (`<parent>/.<stem>-quit`).
+    pub fn quit_request(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-quit", self.stem))
+    }
+
+    /// Install/update coordination lock file (`<parent>/.<stem>-install.lock`).
+    pub fn lock_path(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-install.lock", self.stem))
+    }
+
+    /// Backup folder holding the previous installation during swap (`<parent>/.<stem>-previous`).
+    pub fn previous(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-previous", self.stem))
+    }
+
+    /// Side folder for an unfinished uninstall (`<parent>/.<stem>-unfinished-uninstall`).
+    pub fn unfinished_uninstall(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-unfinished-uninstall", self.stem))
+    }
+
+    /// Sanitized update-failure message file (`<parent>/.<stem>-update-failed`).
+    pub fn failure_path(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-update-failed", self.stem))
+    }
+
+    /// Linux desktop-entry recovery launcher (`<parent>/.<stem>-recover`).
+    pub fn recover_launcher(&self, dir: &Path) -> PathBuf {
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{}-recover", self.stem))
+    }
+
+    /// Opens (creating if needed) the install coordination lock file for `dir`.
+    pub fn lock(&self, dir: &Path) -> io::Result<fs::File> {
+        let parent = Self::state_parent(dir)?;
+        if !parent.is_dir() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.lock_path(dir))
+    }
+
+    /// Acquires a shared lock when the current executable is running from its
+    /// managed per-user installation directory. Returns `Ok(None)` when running
+    /// outside the managed install (e.g. a dev build).
+    pub fn installed_lock(&self) -> io::Result<Option<fs::File>> {
+        let dest = self.destination()?;
+        if env::current_exe()?.canonicalize()?
+            != self.executable(&dest).canonicalize().unwrap_or_default()
+        {
+            return Ok(None);
+        }
+        let guard = self.lock(&dest)?;
+        guard.try_lock_shared().map_err(|_| {
+            io::Error::other(format!(
+                "{} Setup is updating the app. Try again when it finishes.",
+                self.app_name
+            ))
+        })?;
+        Ok(Some(guard))
+    }
+
+    /// Returns `true` if a running copy of the app currently holds the install
+    /// lock for `dir`.
+    pub fn is_running(&self, dir: &Path) -> bool {
+        dir.parent().is_some_and(|p| p.is_dir())
+            && self.lock(dir).is_ok_and(|f| f.try_lock().is_err())
+    }
+
+    /// Writes a sanitized (<=512 bytes, no control chars) failure reason next
+    /// to `dir` for the relaunched app to display and consume.
+    pub fn write_failure(&self, dir: &Path, reason: &str) -> io::Result<()> {
+        use io::Write;
+        let parent = Self::state_parent(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut text = String::new();
+        for c in reason.chars().filter(|c| !c.is_control()) {
+            if text.len() + c.len_utf8() > 512 {
+                break;
+            }
+            text.push(c);
+        }
+        file.write_all(text.as_bytes())?;
+        file.persist(self.failure_path(dir)).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    /// Reads and deletes the update failure reason file if it is a plain file
+    /// with valid sanitized text.
+    pub fn take_failure(&self, dir: &Path) -> Option<String> {
+        use io::Read;
+        let path = self.failure_path(dir);
+        if !plain(&path, false) {
+            return None;
+        }
+        let mut opts = fs::File::options();
+        opts.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut opts,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut opts,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let mut reason = String::new();
+        let result = opts.open(&path).ok()?.take(513).read_to_string(&mut reason);
+        let _ = fs::remove_file(path);
+        result.ok()?;
+        (!reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control))
+            .then_some(reason)
+    }
+
+    /// Reads and validates the installed semver version from `dir`, refusing
+    /// unmanaged directories or symlink/reparse tricks.
+    pub fn managed_version(&self, dir: &Path) -> Result<semver::Version, String> {
+        let marker = self.marker(dir);
+        if !plain(dir, true) || !plain(&self.executable(dir), false) || !plain(&marker, false) {
+            return Err("Unexpected installation directory".into());
+        }
+        let value = fs::read_to_string(&marker)
+            .map_err(|_| format!("Existing folder is not managed by {} Setup", self.app_name))?;
+        value
+            .trim()
+            .parse::<semver::Version>()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Acquires a shared install lock that must outlive validation and process
+    /// launch. If `dir` is missing because a previous swap was interrupted,
+    /// promotes to an exclusive lock and restores `.{stem}-previous` before
+    /// re-acquiring the shared lock. Never restores a backup while another
+    /// installer owns the swap.
+    pub fn launch_guard(&self, dir: &Path, limit: Duration) -> io::Result<fs::File> {
+        let guard = self.lock(dir)?;
+        let start = Instant::now();
+        let wait = || {
+            let remaining = limit.saturating_sub(start.elapsed());
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+        };
+        loop {
+            if start.elapsed() >= limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Timed out waiting for {} Setup", self.app_name),
+                ));
+            }
+            match guard.try_lock_shared() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    wait();
+                    continue;
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if dir.try_exists()? {
+                return Ok(guard);
+            }
+            guard.unlock()?;
+            match guard.try_lock() {
+                Ok(()) => {
+                    if !dir.try_exists()? {
+                        let previous = self.previous(dir);
+                        self.managed_version(&previous).map_err(io::Error::other)?;
+                        match fs::rename(&previous, dir) {
+                            Err(e)
+                                if cfg!(windows)
+                                    && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
+                            {
+                                wait()
+                            }
+                            other => other?,
+                        }
+                    }
+                    guard.unlock()?;
+                }
+                Err(fs::TryLockError::WouldBlock) => wait(),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// Unix helper used by `.desktop` / `--launch` launchers to recover an
+    /// interrupted swap under [`Self::launch_guard`] and spawn the managed app.
+    #[cfg(unix)]
+    pub fn launch_managed(&self, dir: &Path) -> Result<(), String> {
+        let _guard = self
+            .launch_guard(dir, LAUNCH_WAIT)
+            .map_err(|e| e.to_string())?;
+        self.managed_version(dir)?;
+        std::process::Command::new(self.executable(dir))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Returns `true` iff `path` is a real regular file (or directory when
+/// `directory == true`) and NOT a symlink or Windows reparse point.
+pub fn plain(path: &Path, directory: bool) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x0000_0400 != 0 {
+        return false;
+    }
+    if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    }
+}
+
+#[cfg(windows)]
+fn resolved_final_path(file: &fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: `file` is an open Win32 handle; `buf` holds `buf.len()` u16 units.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+/// Pins an installer executable and its parent directory on Windows through
+/// open handles without following reparse points, returning the verified final
+/// path so a concurrent swap/link cannot redirect `CreateProcess`.
+#[cfg(windows)]
+pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing update directory"))?;
+    let canonical = parent.canonicalize()?;
+    let dir = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent)?;
+    if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || resolved_final_path(&dir)? != canonical
+    {
+        return Err(io::Error::other("Unsafe update directory"));
+    }
+    let file = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let exe = resolved_final_path(&file)?;
+    if exe.parent() != Some(canonical.as_path())
+        || file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(io::Error::other("Unsafe installer path"));
+    }
+    Ok((dir, file, exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(paths: &AppPaths, dir: &Path, version: &str) {
+        let exe = paths.executable(dir);
+        let marker = paths.marker(dir);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&exe, b"fixture").unwrap();
+        fs::write(&marker, version).unwrap();
+    }
+
+    #[test]
+    fn launch_deadline_covers_setup_and_recovery_contention() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        assert!(LAUNCH_WAIT >= Duration::from_secs(90) + SETTLE_DELAY * SETTLE_RETRIES * 6);
+        let current = temp.path().join("current");
+        let holder = paths.lock(&current).unwrap();
+        for exclusive in [true, false] {
+            if exclusive {
+                holder.lock().unwrap();
+            } else {
+                holder.lock_shared().unwrap();
+            }
+            let error = paths
+                .launch_guard(&current, Duration::from_millis(50))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            holder.unlock().unwrap();
+        }
+    }
+
+    #[test]
+    fn launch_waits_for_swap_and_keeps_shared_lock_through_validation() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        let previous = paths.previous(&current);
+        let swap = paths.lock(&current).unwrap();
+        swap.lock().unwrap();
+        fixture(&paths, &previous, "0.6.33");
+        let pending = current.clone();
+        let worker_paths = paths.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let launch = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            worker_paths.launch_guard(&pending, LAUNCH_WAIT).unwrap()
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!current.exists() && !launch.is_finished());
+        fixture(&paths, &current, "0.6.34");
+        swap.unlock().unwrap();
+        let guard = launch.join().unwrap();
+        assert!(matches!(swap.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        assert_eq!(
+            paths.managed_version(&current).unwrap().to_string(),
+            "0.6.34"
+        );
+        drop(guard);
+        swap.try_lock().unwrap();
+        fs::rename(&current, temp.path().join("abandoned")).unwrap();
+        swap.unlock().unwrap();
+        let _guard = paths.launch_guard(&current, LAUNCH_WAIT).unwrap();
+        assert_eq!(
+            paths.managed_version(&current).unwrap().to_string(),
+            "0.6.33"
+        );
+        assert!(!previous.exists());
+    }
+
+    #[test]
+    fn write_and_take_failure_sanitizes_bounds_and_consumes() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        fs::create_dir_all(&current).unwrap();
+        let noisy = format!("line1\n\x07{}", "x".repeat(2000));
+        paths.write_failure(&current, &noisy).unwrap();
+        let got = paths.take_failure(&current).unwrap();
+        assert!(got.len() <= 512);
+        assert!(!got.chars().any(char::is_control));
+        assert!(got.starts_with("line1"));
+        assert!(paths.take_failure(&current).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_image_pins_regular_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("Setup.exe");
+        fs::write(&file, b"hello").unwrap();
+        let (_dir, _fh, resolved) = open_image(&file).unwrap();
+        assert_eq!(resolved, file.canonicalize().unwrap());
+    }
+}

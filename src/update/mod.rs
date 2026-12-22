@@ -30,43 +30,61 @@
 //!     `..`, absolute paths, escaping links, and archive bombs), and swaps into
 //!     the install directory atomically.
 
+pub mod closing;
+#[cfg(feature = "update")]
 pub mod handoff;
+pub mod install_paths;
+#[cfg(feature = "update")]
 pub mod net;
+#[cfg(feature = "update")]
 pub mod schedule;
+#[cfg(feature = "update")]
 pub mod status;
+pub mod uninstall;
+#[cfg(feature = "update")]
 pub mod verify;
 
+#[cfg(feature = "update")]
 pub use handoff::{
     AuthenticodePolicy, DEFAULT_MAX_UNPACKED_BYTES, INSTALL_MANIFEST, INSTALL_MARKER,
     InstallDirSafety, MAX_INSTALL_SCAN_DEPTH, MAX_INSTALL_SCAN_ENTRIES, StagedUpdate,
     WindowsHandoffOptions, WindowsHandoffResult, build_windows_setup_args,
     build_windows_setup_args_for_options, default_install_dir, default_staging_dir,
-    extract_tar_gz_safely, install_tar_gz_atomically, launch_windows_setup, path_is_inside_dir,
+    extract_tar_gz_safely, handoff_supervised_update, install_tar_gz_atomically,
+    launch_windows_setup, path_is_inside_dir, publisher_subject_matches,
     recover_interrupted_install, scan_install_dir_safety, verify_authenticode,
+    verify_authenticode_with_publisher,
 };
+#[cfg(feature = "update")]
 pub use net::{
     BACKGROUND_SHARE, DEFAULT_ALLOWED_DOWNLOAD_HOSTS, DOWNLOAD_IDLE, DownloadRequest, FEED_TIMEOUT,
     MAX_REDIRECTS, TransferError, cleanup_stale_downloads, download_verified_asset,
     fetch_feed_bytes, forget_partial, is_public_ip, validate_download_url, validate_feed_url,
 };
+#[cfg(feature = "update")]
 pub use schedule::{
     Gate, RECHECK_FLOOR, RECHECK_INTERVAL, RECHECK_JITTER, RECHECK_TICK, RETRY_FIRST,
     RETRY_LONGEST, Recheck, Skip, TransferCause, awake, clock, random_sample, recheck_delay,
     retry_delay, spread,
 };
+#[cfg(feature = "update")]
 pub use status::{
     Lang, StatusState, UpdateError, format_status, format_status_ar, format_status_en,
 };
+#[cfg(feature = "update")]
 pub use verify::{
     CURRENT_TARGET, DEFAULT_MAX_ASSET_BYTES, DEFAULT_MAX_FEED_BYTES, ReleaseAsset, ReleaseEnvelope,
     ReleaseManifest, VerifiedUpdate, VerifyOptions, decode_hex, encode_hex, is_allowed_upgrade,
     sign_manifest, verify_feed_bytes, verifying_key_from_bytes, verifying_key_from_hex,
 };
 
+#[cfg(feature = "update")]
 use std::{path::PathBuf, sync::atomic::AtomicBool, time::Duration};
+#[cfg(feature = "update")]
 use url::Url;
 
 /// Parameterized configuration for a suite application's self-updater.
+#[cfg(feature = "update")]
 #[derive(Clone, Debug)]
 pub struct UpdateConfig {
     /// English application name (e.g. `"Nosos"`).
@@ -108,6 +126,11 @@ pub struct UpdateConfig {
     pub download_idle_timeout: Duration,
     /// Windows Authenticode verification policy (default: [`AuthenticodePolicy::VerifyIfSigned`]).
     pub authenticode_policy: AuthenticodePolicy,
+    /// Optional expected Windows Authenticode signer subject substring
+    /// (e.g. `"Open Source Developer Mahmoud Darwish"`). Checked whenever
+    /// Authenticode verification runs and finds a signature (or always under
+    /// [`AuthenticodePolicy::RequireValid`]).
+    pub expected_publisher: Option<String>,
     /// Optional diagnostic log file path (defaults to `staging_dir/update.log`).
     pub log_file: Option<PathBuf>,
     /// Explicit test hook allowing `http://127.0.0.1:...` / `http://[::1]:...`
@@ -115,6 +138,7 @@ pub struct UpdateConfig {
     allow_insecure_loopback: bool,
 }
 
+#[cfg(feature = "update")]
 impl UpdateConfig {
     /// Creates an [`UpdateConfig`] with secure defaults and standard per-user
     /// install/staging directories.
@@ -185,6 +209,7 @@ impl UpdateConfig {
             feed_timeout: FEED_TIMEOUT,
             download_idle_timeout: DOWNLOAD_IDLE,
             authenticode_policy: AuthenticodePolicy::VerifyIfSigned,
+            expected_publisher: None,
             log_file,
             allow_insecure_loopback: false,
         }
@@ -280,6 +305,7 @@ impl UpdateConfig {
 
 /// High-level updater coordinating feed checks, streaming downloads,
 /// scheduling, and safe install handoff.
+#[cfg(feature = "update")]
 #[derive(Debug)]
 pub struct Updater {
     config: UpdateConfig,
@@ -287,6 +313,7 @@ pub struct Updater {
     status: StatusState,
 }
 
+#[cfg(feature = "update")]
 impl Updater {
     /// Creates a new [`Updater`] for `config`.
     pub fn new(config: UpdateConfig) -> Self {
@@ -511,6 +538,26 @@ impl Updater {
         )
     }
 
+    /// Launches a verified Windows/Unix setup binary using the supervised
+    /// `--update <lang> <Dark|Light> <sha256:size>` protocol (with Windows
+    /// handle pinning, Linux `memfd_create` sealing, or macOS 0700 private
+    /// copy).
+    pub fn handoff_supervised_update(
+        &self,
+        staged: &StagedUpdate,
+        lang: Lang,
+        dark: bool,
+    ) -> Result<std::process::Child, UpdateError> {
+        handoff_supervised_update(
+            staged,
+            lang,
+            dark,
+            self.config.authenticode_policy,
+            self.config.expected_publisher.as_deref(),
+            self.config.log_file.as_deref(),
+        )
+    }
+
     /// Atomically extracts and installs a verified macOS/Linux `.tar.gz` update.
     pub fn handoff_unix_archive(
         &self,
@@ -528,5 +575,5 @@ impl Updater {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "update"))]
 mod tests;

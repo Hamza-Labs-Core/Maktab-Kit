@@ -1323,6 +1323,7 @@ impl Layout {
         self.dir().join(format!("{}.exe", self.app))
     }
 
+    #[allow(dead_code)]
     pub fn icon(&self) -> PathBuf {
         self.dir().join(format!("{}.ico", self.app))
     }
@@ -1331,6 +1332,7 @@ impl Layout {
         self.dir().join("uninstall.exe")
     }
 
+    #[allow(dead_code)]
     pub fn installed(&self) -> bool {
         self.exe().is_file()
     }

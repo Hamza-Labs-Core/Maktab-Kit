@@ -14,8 +14,9 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, POINT},
     Globalization::GetUserDefaultUILanguage,
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
     System::{
         Com::CoTaskMemFree,
         Registry::{
@@ -25,7 +26,17 @@ use windows_sys::Win32::{
         },
         Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
-    UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath},
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::ReleaseCapture,
+        Shell::{
+            FOLDERID_Documents, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST,
+            SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath,
+        },
+        WindowsAndMessaging::{
+            GetCursorPos, GetMessagePos, HTCAPTION, PostMessageW, WM_LBUTTONUP, WM_NCLBUTTONDOWN,
+        },
+    },
 };
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -230,6 +241,8 @@ pub struct Entry<'a> {
     pub arabic: &'a str,
     pub version: &'a str,
     pub url: &'a str,
+    pub registry_key: &'a str,
+    pub install_location: &'a Path,
     pub dir: &'a Path,
     pub exe: &'a Path,
     pub icon: &'a Path,
@@ -237,8 +250,23 @@ pub struct Entry<'a> {
     pub size_kib: u64,
 }
 
-fn key_name(app: &str) -> String {
-    format!(r"{UNINSTALL_KEY}\HamzaLabs.{app}")
+fn uninstall_parent() -> Option<String> {
+    if let Some(root) = env::var(maktab_kit::update::uninstall::BAREED_TEST_ROOT)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env::var(maktab_kit::update::uninstall::MAKTAB_TEST_ROOT)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+    {
+        return maktab_kit::update::uninstall::test_parent(&root);
+    }
+    Some(UNINSTALL_KEY.to_owned())
+}
+
+fn key_name(registry_key: &str) -> Option<String> {
+    Some(format!(r"{}\{registry_key}", uninstall_parent()?))
 }
 
 /// Write the Start menu shortcut and the Installed apps entry. Both are
@@ -269,6 +297,7 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     if let Err(e) = write_entry(entry) {
         failed.push(format!("Installed apps entry: {e}"));
     }
+    refresh_icons(entry.exe, entry.app);
     if failed.is_empty() {
         Ok(())
     } else {
@@ -276,11 +305,86 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     }
 }
 
+/// Notify Windows Explorer that the executable and Start menu shortcut changed
+/// so cached taskbar/Start menu icons refresh immediately after an update.
+pub fn refresh_icons(exe: &Path, app: &str) {
+    let mut paths = vec![exe.to_path_buf()];
+    if let Ok(link) = shortcut_path(app) {
+        paths.push(link);
+    }
+    for path in paths {
+        let w = wide_path(&path);
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEITEM as i32,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
+    }
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST | SHCNF_FLUSH,
+            ptr::null(),
+            ptr::null(),
+        );
+    }
+}
+
+/// Centre a Slint window on the monitor currently holding the pointer.
+pub fn center_window(window: &slint::Window, logical_w: f32, logical_h: f32) {
+    unsafe {
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let (mut dpi, mut unused) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused) != 0 {
+            dpi = 96;
+        }
+        let scale = dpi as f32 / 96.0;
+        let width = (logical_w * scale).round() as i32;
+        let height = (logical_h * scale).round() as i32;
+        let work = info.rcWork;
+        let x = work.left + (work.right - work.left - width).max(0) / 2;
+        let y = work.top + (work.bottom - work.top - height).max(0) / 2;
+        window.set_position(slint::PhysicalPosition::new(x, y));
+    }
+}
+
+/// Start a native drag on a frameless window (used by Bareed's setup window).
+pub fn drag_window(window: &slint::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window_handle = window.window_handle();
+    let Ok(handle) = window_handle.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    unsafe {
+        let position = GetMessagePos() as isize;
+        PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, position);
+    }
+}
+
 fn write_entry(entry: &Entry) -> Result<(), String> {
-    let icon = if entry.icon.is_file() {
-        entry.icon
+    let Some(reg_path) = key_name(entry.registry_key) else {
+        return Ok(());
+    };
+    let display_icon = if entry.icon.is_file() {
+        entry.icon.display().to_string()
     } else {
-        entry.exe
+        format!("{},0", entry.exe.display())
     };
     let uninstall = format!("\"{}\"", entry.uninstaller.display());
     // (name, value, a path whose slashes become backslashes)
@@ -288,8 +392,12 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
         ("DisplayName", entry.app.to_string(), false),
         ("DisplayVersion", entry.version.to_string(), false),
         ("Publisher", "Hamza Labs".to_string(), false),
-        ("DisplayIcon", icon.display().to_string(), true),
-        ("InstallLocation", entry.dir.display().to_string(), true),
+        ("DisplayIcon", display_icon, true),
+        (
+            "InstallLocation",
+            entry.install_location.display().to_string(),
+            true,
+        ),
         ("UninstallString", uninstall.clone(), true),
         ("QuietUninstallString", format!("{uninstall} --quiet"), true),
         ("URLInfoAbout", entry.url.to_string(), false),
@@ -303,7 +411,7 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
             u32::try_from(entry.size_kib).unwrap_or(u32::MAX),
         ),
     ];
-    let path = wide(key_name(entry.app));
+    let path = wide(reg_path);
     let mut key: HKEY = ptr::null_mut();
     let status = unsafe {
         RegCreateKeyExW(
@@ -362,7 +470,7 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
 }
 
 /// Remove the Start menu shortcut and the Installed apps entry.
-pub fn unregister(app: &str) -> Result<(), String> {
+pub fn unregister(app: &str, registry_key: &str) -> Result<(), String> {
     let mut failed = Vec::new();
     if let Ok(link) = shortcut_path(app)
         && let Err(e) = std::fs::remove_file(&link)
@@ -370,9 +478,11 @@ pub fn unregister(app: &str) -> Result<(), String> {
     {
         failed.push(format!("Start menu shortcut: {e}"));
     }
-    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key_name(app)).as_ptr()) };
-    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-        failed.push(format!("Installed apps entry: error {status}"));
+    if let Some(reg_path) = key_name(registry_key) {
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            failed.push(format!("Installed apps entry: error {status}"));
+        }
     }
     if failed.is_empty() {
         Ok(())

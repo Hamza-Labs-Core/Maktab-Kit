@@ -1341,10 +1341,118 @@ impl Layout {
         format!(".{}-{kind}-", self.app)
     }
 
-    /// Remove what an interrupted install or removal left beside the app,
-    /// scanning BOTH `.<App>-old-*` and `.<App>-new-*` fail-closed and
-    /// removing them non-recursively.
-    fn tidy(&self) {
+    fn setup_lock_path(&self) -> PathBuf {
+        self.base.join(format!(".{}-setup.lock", self.app))
+    }
+
+    /// Acquires an exclusive per-app setup lock so two setups or uninstallers
+    /// for the same app cannot race on `<base>\<App>` or `.<App>-old-*`.
+    /// Removes the lock file cleanly on drop when unlocked.
+    fn acquire_setup_lock(&self) -> Result<SetupLock, Error> {
+        fs::create_dir_all(&self.base)?;
+        let path = self.setup_lock_path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && is_symlink_or_reparse(&meta)
+        {
+            return Err(Error::Other(format!(
+                "Refusing to lock {}: lock path is a symlink.",
+                path.display()
+            )));
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(SetupLock {
+                file: Some(file),
+                path,
+            }),
+            Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
+                "Another {} setup is already running. Finish or close it, then try again.",
+                self.app
+            ))),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Collects plain (non-symlink/non-reparse) `.<App>-old-*` backup folders
+    /// beside `<base>\<App>`.
+    fn old_backups(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.base) else {
+            return Vec::new();
+        };
+        let old_prefix = self.scratch("old");
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(old_prefix.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir()) {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Checks whether a candidate backup folder holds the app, has a valid
+    /// `.maktab-manifest`, and passes the fail-closed safety scan.
+    fn backup_is_verified(&self, candidate: &Path, limits: ScanLimits) -> bool {
+        let exe_ok = fs::symlink_metadata(candidate.join(format!("{}.exe", self.app)))
+            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
+        let uninst_ok = fs::symlink_metadata(candidate.join("uninstall.exe"))
+            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
+        if !(exe_ok || uninst_ok) {
+            return false;
+        }
+        let manifest_ok = fs::symlink_metadata(candidate.join(INSTALL_MANIFEST))
+            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
+        if !manifest_ok {
+            return false;
+        }
+        matches!(
+            scan_install_dir_safety_for_limits(candidate, limits),
+            InstallDirSafety::Clean
+        )
+    }
+
+    /// When `<base>\<App>` is missing after an interrupted update, restores a
+    /// single verified `.<App>-old-*` backup back into place. If there are
+    /// multiple backups or any backup is doubtful, leaves every backup untouched
+    /// and returns `true` so callers preserve them.
+    fn recover_missing_app(&self, ops: &impl Ops, limits: ScanLimits) -> Result<bool, Error> {
+        if dir_entry_exists(&self.dir())? {
+            return Ok(false);
+        }
+        let backups = self.old_backups();
+        match backups.as_slice() {
+            [] => Ok(false),
+            [only] => {
+                if self.backup_is_verified(only, limits) {
+                    settle(ops, || ops.rename(only, &self.dir())).map_err(in_use)?;
+                    Ok(false)
+                } else {
+                    // Doubtful backup: keep it untouched rather than restoring or deleting it.
+                    Ok(true)
+                }
+            }
+            _ => {
+                // Multiple backups exist while the app folder is missing: keep them all.
+                Ok(true)
+            }
+        }
+    }
+
+    /// Remove leftover scratch folders beside the app once a working install or
+    /// clean removal has succeeded, scanning fail-closed and removing
+    /// non-recursively. When `preserve_old` is true, keeps pre-existing
+    /// `.<App>-old-*` folders untouched (only cleaning `.<App>-new-*`).
+    fn tidy(&self, preserve_old: bool) {
         let Ok(entries) = fs::read_dir(&self.base) else {
             return;
         };
@@ -1353,7 +1461,9 @@ impl Layout {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(name.starts_with(new_prefix.as_str()) || name.starts_with(old_prefix.as_str())) {
+            let is_new = name.starts_with(new_prefix.as_str());
+            let is_old = !preserve_old && name.starts_with(old_prefix.as_str());
+            if !(is_new || is_old) {
                 continue;
             }
             let path = entry.path();
@@ -1378,6 +1488,21 @@ impl Layout {
         fs::remove_dir(&aside)?;
         settle(ops, || ops.rename(&self.dir(), &aside)).map_err(in_use)?;
         Ok(aside)
+    }
+}
+
+/// Held for the duration of `install` or `remove`, preventing two setups for
+/// the same app from racing on `<base>\<App>`. Removes the lock file on drop
+/// when no other process holds it.
+struct SetupLock {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1543,10 +1668,15 @@ fn install_with_limits(
     limits: ScanLimits,
 ) -> Result<(), Error> {
     fs::create_dir_all(&layout.base)?;
+    let _setup_lock = layout.acquire_setup_lock()?;
+    // If an earlier update stopped after `set_aside` and before the final
+    // rename, restore a single verified backup BEFORE unpacking so a failed
+    // unpack or safety check still leaves the old app working and startable.
+    // Never delete `.<App>-old-*` folders before a working app is in place.
+    let preserve_preexisting_old = layout.recover_missing_app(ops, limits)?;
     if dir_entry_exists(&layout.dir())? {
         check_holds_app(layout, "installed")?;
     }
-    layout.tidy();
     let stage = VerifiedTempDir::new_in(&layout.base, &layout.scratch("new"), ops)?;
     tar::Archive::new(GzDecoder::new(payload))
         .unpack(stage.path())
@@ -1631,6 +1761,13 @@ fn install_with_limits(
             aside.display()
         );
     }
+    // Only now that a verified working app is in place at `dir`, clean up
+    // leftover scratch folders. When recovery declined multiple/doubtful
+    // backups (`preserve_preexisting_old`), `remove_verified_install_dir` still
+    // preserves any folder with user files or symlinks while cleaning clean
+    // leftovers once the new app is safely installed.
+    layout.tidy(false);
+    let _ = preserve_preexisting_old;
     Ok(())
 }
 
@@ -1643,8 +1780,14 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
 
 fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Result<(), Error> {
     let dir = layout.dir();
-    layout.tidy();
+    if !layout.base.exists() {
+        return Ok(());
+    }
+    let _setup_lock = layout.acquire_setup_lock()?;
     if !dir_entry_exists(&dir)? {
+        // Explicit removal when the app folder is already absent: tidy safe
+        // leftovers (skipping any folder with user files or symlinks).
+        layout.tidy(false);
         return Ok(());
     }
     if checked.is_none() {
@@ -1669,7 +1812,11 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
         }
     }
     match ops.remove_verified_dir(&aside) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // Only tidy leftover scratch folders after the app itself is gone.
+            layout.tidy(false);
+            Ok(())
+        }
         Err(RemoveDirError::Unsafe(unsafe_state)) => {
             let reason = describe_unsafety(&unsafe_state);
             let mut message = format!(
@@ -2882,5 +3029,119 @@ mod tests {
             );
             assert_eq!(fs::read(&user_file).unwrap(), b"keep-deck");
         }
+    }
+
+    #[test]
+    fn interrupted_update_recovers_backup_when_rerun_with_broken_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"working-v1")])).unwrap();
+        // Simulate crash between `set_aside` and final rename: `<App>` is missing,
+        // `.<App>-old-crash1` holds the sole surviving copy.
+        let backup = layout.base.join(".Demo-old-crash1");
+        fs::rename(layout.dir(), &backup).unwrap();
+        assert!(!layout.dir().exists());
+
+        // Re-running with a broken (corrupt gzip) payload must recover the old app
+        // first and leave it back at `<base>\<App>` and startable.
+        let err = install(&layout, b"not-a-valid-gzip-archive").unwrap_err();
+        assert!(err.to_string().contains("Unable to unpack"), "{err}");
+        assert!(layout.exe().is_file(), "old app must be restored");
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"working-v1");
+        assert!(!backup.exists(), "restored backup moved back to app folder");
+    }
+
+    #[test]
+    fn interrupted_update_recovers_backup_and_upgrades_with_good_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"working-v1")])).unwrap();
+        let backup = layout.base.join(".Demo-old-crash2");
+        fs::rename(layout.dir(), &backup).unwrap();
+
+        install(&layout, &payload(&[("Demo.exe", b"working-v2")])).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"working-v2");
+        assert!(
+            layout.old_backups().is_empty(),
+            "old backup cleaned only after v2 is in place"
+        );
+    }
+
+    #[test]
+    fn interrupted_update_keeps_both_backups_when_two_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        // Stage first backup outside `base` while installing v2 so both
+        // verified backups exist simultaneously when `Demo` is missing.
+        let staging = temp.path().join("tmp-b1");
+        fs::rename(layout.dir(), &staging).unwrap();
+        install(&layout, &payload(&[("Demo.exe", b"v2")])).unwrap();
+        let backup1 = layout.base.join(".Demo-old-first");
+        let backup2 = layout.base.join(".Demo-old-second");
+        fs::rename(&staging, &backup1).unwrap();
+        fs::rename(layout.dir(), &backup2).unwrap();
+        assert!(!layout.dir().exists());
+
+        // Broken payload: neither backup is chosen or deleted.
+        assert!(install(&layout, b"broken").is_err());
+        assert!(!layout.dir().exists());
+        assert_eq!(fs::read(backup1.join("Demo.exe")).unwrap(), b"v1");
+        assert_eq!(fs::read(backup2.join("Demo.exe")).unwrap(), b"v2");
+
+        // Good payload: installs v3 cleanly, then tidies old verified backups
+        // only once v3 is safely in place.
+        install(&layout, &payload(&[("Demo.exe", b"v3")])).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v3");
+    }
+
+    #[test]
+    fn interrupted_update_keeps_doubtful_backup_without_manifest_or_with_user_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        fs::write(layout.dir().join("notes.docx"), b"user-doc").unwrap();
+        let backup = layout.base.join(".Demo-old-doubtful");
+        fs::rename(layout.dir(), &backup).unwrap();
+
+        assert!(install(&layout, b"broken").is_err());
+        assert!(!layout.dir().exists());
+        assert_eq!(fs::read(backup.join("notes.docx")).unwrap(), b"user-doc");
+    }
+
+    #[test]
+    fn failed_remove_does_not_tidy_backups_before_app_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        // Put a user file in `Demo` so `remove` refuses and rolls back.
+        fs::write(layout.dir().join("report.docx"), b"mine").unwrap();
+        // Put a clean old backup beside it: a failed removal must NOT tidy it.
+        let backup = layout.base.join(".Demo-old-beside");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("Demo.exe"), b"old").unwrap();
+
+        assert!(remove(&layout, None).is_err());
+        assert!(
+            backup.join("Demo.exe").is_file(),
+            "failed remove must not tidy leftovers before removing the app"
+        );
+    }
+
+    #[test]
+    fn concurrent_setup_for_same_app_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let held = layout.acquire_setup_lock().unwrap();
+
+        let err = install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+
+        let rm_err = remove(&layout, None).unwrap_err();
+        assert!(rm_err.to_string().contains("already running"), "{rm_err}");
+
+        drop(held);
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
     }
 }

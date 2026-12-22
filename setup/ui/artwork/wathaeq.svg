@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="520" height="92" viewBox="0 0 520 92">
-  <!-- Wathaeq verified document & seal motif (#e11d48) -->
-  <rect x="366" y="12" width="66" height="68" rx="8" fill="#e11d48" fill-opacity="0.08" stroke="#e11d48" stroke-opacity="0.22" stroke-width="1"/>
-  <rect x="378" y="25" width="28" height="4.5" rx="2.2" fill="#e11d48" fill-opacity="0.30"/>
-  <rect x="378" y="37" width="42" height="3.5" rx="1.75" fill="#e11d48" fill-opacity="0.18"/>
-  <rect x="378" y="47" width="34" height="3.5" rx="1.75" fill="#e11d48" fill-opacity="0.15"/>
-  <circle cx="464" cy="48" r="30" fill="#e11d48" fill-opacity="0.09" stroke="#e11d48" stroke-opacity="0.24" stroke-width="1.2"/>
-  <circle cx="464" cy="48" r="22" fill="none" stroke="#e11d48" stroke-opacity="0.36" stroke-width="1.4" stroke-dasharray="4 3"/>
-  <path d="M454 48.5 L461 55.5 L475 41.5" fill="none" stroke="#e11d48" stroke-opacity="0.52" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48">
+  <!-- Wathaeq verified document & upright check seal motif (#e11d48, never flipped) -->
+  <rect x="8" y="4" width="66" height="40" rx="6" fill="#e11d48" fill-opacity="0.10" stroke="#e11d48" stroke-opacity="0.30" stroke-width="1"/>
+  <rect x="17" y="12" width="28" height="4" rx="2" fill="#e11d48" fill-opacity="0.42"/>
+  <rect x="17" y="21" width="46" height="3.2" rx="1.6" fill="#e11d48" fill-opacity="0.24"/>
+  <rect x="17" y="29" width="36" height="3.2" rx="1.6" fill="#e11d48" fill-opacity="0.20"/>
+  <circle cx="114" cy="24" r="20" fill="#e11d48" fill-opacity="0.12" stroke="#e11d48" stroke-opacity="0.34" stroke-width="1.2"/>
+  <circle cx="114" cy="24" r="14.5" fill="none" stroke="#e11d48" stroke-opacity="0.46" stroke-width="1.3" stroke-dasharray="3.5 2.5"/>
+  <path d="M107 24.5 L112 29.5 L122 19.5" fill="none" stroke="#e11d48" stroke-opacity="0.72" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="520" height="92" viewBox="0 0 520 92">
-  <!-- Shara2e7 layered slide stage motif (#f97316) -->
-  <rect x="364" y="10" width="96" height="54" rx="8" fill="#f97316" fill-opacity="0.09" stroke="#f97316" stroke-opacity="0.20" stroke-width="1"/>
-  <rect x="380" y="19" width="102" height="58" rx="9" fill="#f97316" fill-opacity="0.12" stroke="#f97316" stroke-opacity="0.28" stroke-width="1"/>
-  <rect x="396" y="28" width="104" height="56" rx="9" fill="#f97316" fill-opacity="0.14" stroke="#f97316" stroke-opacity="0.42" stroke-width="1.2"/>
-  <path d="M402 74 Q426 58 450 67 T494 64 V78 H402 Z" fill="#f97316" fill-opacity="0.28"/>
-  <circle cx="474" cy="46" r="8" fill="#f97316" fill-opacity="0.34"/>
-  <rect x="410" y="42" width="32" height="5" rx="2.5" fill="#f97316" fill-opacity="0.38"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48">
+  <!-- Shara2e7 layered slide deck motif (#f97316, never flipped) -->
+  <rect x="10" y="3" width="96" height="30" rx="6" fill="#f97316" fill-opacity="0.11" stroke="#f97316" stroke-opacity="0.24" stroke-width="1"/>
+  <rect x="24" y="8.5" width="102" height="32" rx="6.5" fill="#f97316" fill-opacity="0.14" stroke="#f97316" stroke-opacity="0.34" stroke-width="1"/>
+  <rect x="38" y="14" width="104" height="31" rx="6.5" fill="#f97316" fill-opacity="0.18" stroke="#f97316" stroke-opacity="0.52" stroke-width="1.2"/>
+  <path d="M43 40 Q68 29 92 35 T136 33 V42 H43 Z" fill="#f97316" fill-opacity="0.34"/>
+  <circle cx="118" cy="24" r="5" fill="#f97316" fill-opacity="0.42"/>
+  <rect x="50" y="21" width="32" height="4" rx="2" fill="#f97316" fill-opacity="0.48"/>
 </svg>

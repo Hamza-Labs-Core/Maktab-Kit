@@ -14,14 +14,6 @@ export { Tokens }
 /// What the window is doing.
 export enum Phase { ready, busy, done, failed }
 
-/// A row that runs from the start edge, mirrored in Arabic.
-component Line inherits FlexboxLayout {
-    in property <bool> rtl: Tokens.rtl;
-    flex-direction: root.rtl ? row-reverse : row;
-    flex-wrap: no-wrap;
-    cross-axis-alignment: center;
-}
-
 component Para inherits Text {
     in property <bool> rtl: Tokens.rtl;
     wrap: word-wrap;
@@ -195,6 +187,31 @@ export component Setup inherits Window {
         : root.notice != "" ? root.notice
         : "";
 
+    // Layout geometry probes used by automated EN/AR non-overlap & alignment tests.
+    out property <length> layout-header-width: header-band.width;
+    out property <length> layout-logo-x: header-logo.x;
+    out property <length> layout-logo-width: header-logo.width;
+    out property <length> layout-text-x: header-text.x;
+    out property <length> layout-text-width: header-text.width;
+    out property <length> layout-text-height: header-text.height;
+    out property <length> layout-text-content-height: header-text-col.preferred-height;
+    out property <length> layout-controls-x: header-controls.x;
+    out property <length> layout-controls-y: header-controls.y;
+    out property <length> layout-controls-width: header-controls.width;
+    out property <length> layout-controls-height: header-controls.height;
+    out property <length> layout-artwork-x: header-artwork.x;
+    out property <length> layout-artwork-y: header-artwork.y;
+    out property <length> layout-artwork-width: header-artwork.width;
+    out property <length> layout-artwork-height: header-artwork.height;
+    out property <length> layout-footer-width: footer-row.width;
+    out property <length> layout-footer-note-x: footer-note.x;
+    out property <length> layout-footer-note-width: footer-note.width;
+    out property <length> layout-footer-buttons-x: footer-btns.x;
+    out property <length> layout-footer-buttons-width: footer-btns.width;
+    out property <length> layout-card-label-bottom: location-label-row.y + location-label-row.height;
+    out property <length> layout-card-path-top: location-path-box.y;
+    out property <string> layout-version-text: ver-label.text;
+
     title: root.compact
         ? (root.rtl ? "جارٍ تحديث " + root.app-ar + "…" : "Updating " + root.app + "…")
         : root.uninstall
@@ -235,10 +252,11 @@ export component Setup inherits Window {
             padding-bottom: 16px;
             spacing: 12px;
 
-            Line {
-                rtl: root.rtl;
-                spacing: 10px;
+            Rectangle {
+                height: 30px;
                 Rectangle {
+                    x: root.rtl ? parent.width - self.width : 0px;
+                    y: 0px;
                     width: 30px;
                     height: 30px;
                     border-radius: Brand.radius;
@@ -252,16 +270,9 @@ export component Setup inherits Window {
                         image-fit: contain;
                     }
                 }
-                Para {
-                    rtl: root.rtl;
-                    horizontal-stretch: 1;
-                    text: root.rtl ? "جارٍ تحديث " + root.name + "…" : "Updating " + root.name + "…";
-                    color: root.text-col;
-                    font-size: 14.5px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-                Rectangle {
+                compact-ver-pill := Rectangle {
+                    x: root.rtl ? 0px : parent.width - self.width;
+                    y: 5px;
                     width: compact-ver.preferred-width + 14px;
                     height: 20px;
                     border-radius: 10px;
@@ -276,6 +287,19 @@ export component Setup inherits Window {
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
+                }
+                Text {
+                    x: root.rtl ? compact-ver-pill.width + 8px : 38px;
+                    y: 0px;
+                    width: parent.width - 38px - compact-ver-pill.width - 8px;
+                    height: parent.height;
+                    text: root.rtl ? "جارٍ تحديث " + root.name + "…" : "Updating " + root.name + "…";
+                    color: root.text-col;
+                    font-size: 14.5px;
+                    font-weight: 600;
+                    horizontal-alignment: root.rtl ? right : left;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
             }
 
@@ -307,22 +331,19 @@ export component Setup inherits Window {
     }
 
     // Full 520x380 setup / update / uninstall window.
-    if !root.compact: VerticalLayout {
+    full-view := VerticalLayout {
+        visible: !root.compact;
+        x: 0px;
+        y: 0px;
+        width: root.compact ? 0px : parent.width;
+        height: root.compact ? 0px : parent.height;
         spacing: 0px;
 
-        // Top 92px header artwork band in the app's own palette and domain artwork.
-        Rectangle {
-            height: 92px;
+        // Top 98px header band with strictly disjoint text, pinned controls, and artwork zones.
+        header-band := Rectangle {
+            height: 98px;
             background: root.header-bg;
             clip: true;
-
-            Image {
-                width: 100%;
-                height: 100%;
-                source: Brand.artwork;
-                image-fit: cover;
-                accessible-role: none;
-            }
 
             Rectangle {
                 y: parent.height - 1px;
@@ -331,77 +352,105 @@ export component Setup inherits Window {
                 background: root.border;
             }
 
-            Line {
-                rtl: root.rtl;
-                x: 22px;
-                y: 0px;
-                width: parent.width - 44px;
-                height: parent.height;
-                spacing: 14px;
-
-                Rectangle {
-                    width: 48px;
-                    height: 48px;
-                    border-radius: Brand.radius + 2px;
-                    background: root.surface;
-                    border-width: 1px;
-                    border-color: root.border;
-                    Image {
-                        source: Brand.logo;
-                        width: 32px;
-                        height: 32px;
-                        image-fit: contain;
-                    }
+            // App logo badge anchored to the start edge (left in EN, right in AR).
+            header-logo := Rectangle {
+                width: 48px;
+                height: 48px;
+                x: root.rtl ? parent.width - 20px - self.width : 20px;
+                y: (parent.height - self.height) / 2;
+                border-radius: Brand.radius + 2px;
+                background: root.surface;
+                border-width: 1px;
+                border-color: root.border;
+                Image {
+                    source: Brand.logo;
+                    width: 32px;
+                    height: 32px;
+                    image-fit: contain;
                 }
+            }
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
+            // Title & tagline bounded strictly clear of the trailing controls and artwork.
+            header-text := Rectangle {
+                width: 266px;
+                height: 78px;
+                x: root.rtl
+                    ? parent.width - 20px - 48px - 12px - self.width
+                    : 20px + 48px + 12px;
+                y: 10px;
+
+                header-text-col := VerticalLayout {
+                    width: 100%;
+                    height: 100%;
                     alignment: center;
                     spacing: 3px;
                     Para {
                         rtl: root.rtl;
                         text: root.heading;
                         color: root.text-col;
-                        font-size: 19px;
+                        font-size: 18px;
                         font-weight: 700;
                     }
                     if root.tagline != "": Para {
                         rtl: root.rtl;
                         text: root.tagline;
                         color: root.muted-col;
-                        font-size: 12px;
+                        font-size: 11.5px;
+                    }
+                }
+            }
+
+            // Version pill + language toggle pinned at a fixed trailing-edge corner, clear of artwork.
+            header-controls := Rectangle {
+                y: 10px;
+                height: 28px;
+                width: ver-pill.width + 6px + 28px;
+                x: root.rtl ? 16px : parent.width - 16px - self.width;
+
+                ver-pill := Rectangle {
+                    x: root.rtl ? 28px + 6px : 0px;
+                    y: 3px;
+                    width: ver-label.preferred-width + 14px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: root.surface;
+                    border-width: 1px;
+                    border-color: root.border;
+                    ver-label := Text {
+                        text: "v" + root.version;
+                        color: root.muted-col;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
 
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 6px;
-                    Line {
-                        rtl: root.rtl;
-                        spacing: 6px;
-                        Rectangle {
-                            width: ver-label.preferred-width + 14px;
-                            height: 22px;
-                            border-radius: 11px;
-                            background: root.surface;
-                            border-width: 1px;
-                            border-color: root.border;
-                            ver-label := Text {
-                                text: "v" + root.version;
-                                color: root.muted-col;
-                                font-size: 11px;
-                                font-weight: 600;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                        IconButton {
-                            icon: AppIcons.language;
-                            text: KitText.language-hint;
-                            enabled: !root.busy;
-                            clicked => { root.rtl = !root.rtl; }
-                        }
-                    }
+                IconButton {
+                    x: root.rtl ? 0px : ver-pill.width + 6px;
+                    y: 0px;
+                    size: 28px;
+                    icon: AppIcons.language;
+                    text: KitText.language-hint;
+                    enabled: !root.busy;
+                    clicked => { root.rtl = !root.rtl; }
+                }
+            }
+
+            // Domain artwork positioned cleanly on the trailing side (right in EN, left in AR)
+            // below the pinned controls and never flipped so checkmarks, charts, and lines stay right.
+            header-artwork := Rectangle {
+                width: 148px;
+                height: 48px;
+                x: root.rtl ? 16px : parent.width - 16px - self.width;
+                y: 44px;
+
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: Brand.artwork;
+                    image-fit: contain;
+                    accessible-role: none;
                 }
             }
         }
@@ -409,13 +458,13 @@ export component Setup inherits Window {
         // Body content.
         VerticalLayout {
             vertical-stretch: 1;
-            padding-left: 22px;
-            padding-right: 22px;
+            padding-left: 20px;
+            padding-right: 20px;
             padding-top: 16px;
             padding-bottom: 16px;
             spacing: 14px;
 
-            // Main status & location card.
+            // Main status & location card with tight, uniform vertical spacing.
             Rectangle {
                 vertical-stretch: 1;
                 border-radius: Brand.radius;
@@ -424,74 +473,96 @@ export component Setup inherits Window {
                 border-color: root.phase == Phase.failed ? root.err-border : root.border;
 
                 VerticalLayout {
-                    padding: 14px;
-                    spacing: 10px;
+                    alignment: start;
+                    padding: 16px;
+                    spacing: 12px;
 
-                    Line {
-                        rtl: root.rtl;
-                        alignment: space-between;
-                        spacing: 8px;
-                        Para {
-                            rtl: root.rtl;
-                            text: root.uninstall
-                                ? (root.rtl ? "مكان التطبيق" : "Installed in")
-                                : (root.rtl ? "مكان التثبيت" : "Install location");
-                            color: root.muted-col;
-                            font-size: 11px;
-                            font-weight: 600;
-                        }
-                        Text {
-                            text: root.rtl ? "لهذا المستخدم فقط" : "For this user";
-                            color: root.muted-col;
-                            font-size: 10.5px;
-                        }
-                    }
+                    // Location label tightly paired with the path field.
+                    VerticalLayout {
+                        spacing: 6px;
 
-                    // A file path reads left-to-right in both languages.
-                    Rectangle {
-                        height: 30px;
-                        border-radius: max(4px, Brand.radius - 2px);
-                        background: root.bg;
-                        border-width: 1px;
-                        border-color: root.border;
-                        Text {
-                            x: 10px;
-                            width: parent.width - 20px;
-                            height: parent.height;
-                            text: root.location;
-                            color: root.text-col;
-                            font-size: 11.5px;
-                            overflow: elide;
-                            vertical-alignment: center;
-                            horizontal-alignment: root.rtl ? right : left;
-                            accessible-role: text;
+                        location-label-row := Rectangle {
+                            height: 16px;
+                            Text {
+                                x: root.rtl ? parent.width - self.width : 0px;
+                                y: 0px;
+                                height: parent.height;
+                                text: root.uninstall
+                                    ? (root.rtl ? "مكان التطبيق" : "Installed in")
+                                    : (root.rtl ? "مكان التثبيت" : "Install location");
+                                color: root.muted-col;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                x: root.rtl ? 0px : parent.width - self.width;
+                                y: 0px;
+                                height: parent.height;
+                                text: root.rtl ? "لهذا المستخدم فقط" : "For this user";
+                                color: root.muted-col;
+                                font-size: 10.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // A file path reads left-to-right in both languages.
+                        location-path-box := Rectangle {
+                            height: 32px;
+                            border-radius: max(4px, Brand.radius - 2px);
+                            background: root.bg;
+                            border-width: 1px;
+                            border-color: root.border;
+                            Text {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: root.location;
+                                color: root.text-col;
+                                font-size: 11.5px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-alignment: root.rtl ? right : left;
+                                accessible-role: text;
+                            }
                         }
                     }
 
                     Rectangle { height: 1px; background: root.phase == Phase.failed ? root.err-border : root.border; }
 
-                    Line {
-                        rtl: root.rtl;
-                        spacing: 8px;
+                    // Status row (icon + status message + optional Copy button).
+                    Rectangle {
+                        height: max(22px, status-para.preferred-height);
+
                         Icon {
+                            x: root.rtl ? parent.width - 16px : 0px;
+                            y: 2px;
                             icon: root.phase == Phase.failed ? StateIcons.error
                                 : root.phase == Phase.done ? AppIcons.check
                                 : AppIcons.info;
                             color: root.phase == Phase.failed ? Tokens.err-ink
-                                : root.phase == Phase.done ? root.accent-ink
                                 : root.accent-ink;
                             width: 16px;
                             height: 16px;
                         }
-                        Para {
+
+                        status-para := Para {
                             rtl: root.rtl;
-                            horizontal-stretch: 1;
+                            x: root.rtl
+                                ? (root.copyable-text != "" ? copy-btn.width + 8px : 0px)
+                                : 24px;
+                            y: 0px;
+                            width: parent.width - 24px - (root.copyable-text != "" ? copy-btn.width + 8px : 0px);
                             text: root.status;
                             color: root.phase == Phase.failed ? Tokens.err-ink : root.text-col;
                             font-size: 12.5px;
-                            font-weight: 500;
+                            font-weight: 600;
                         }
-                        if root.copyable-text != "": Rectangle {
+
+                        copy-btn := Rectangle {
+                            visible: root.copyable-text != "";
+                            x: root.rtl ? 0px : parent.width - self.width;
+                            y: -1px;
                             width: copy-text.preferred-width + 18px;
                             height: 24px;
                             border-radius: max(4px, Brand.radius - 2px);
@@ -515,6 +586,7 @@ export component Setup inherits Window {
                                 accessible-role: none;
                             }
                             copy-area := TouchArea {
+                                enabled: root.copyable-text != "";
                                 mouse-cursor: pointer;
                                 clicked => {
                                     details-input.select-all();
@@ -523,6 +595,20 @@ export component Setup inherits Window {
                                 }
                             }
                         }
+                    }
+
+                    // Concise per-user helper note in idle ready state so the card reads evenly.
+                    if root.phase == Phase.ready && !root.confirm && root.copyable-text == "": Para {
+                        rtl: root.rtl;
+                        text: root.uninstall
+                            ? (root.rtl
+                                ? "تُحذف ملفات البرنامج فقط، وتبقى مستنداتك وإعداداتك دون تغيير."
+                                : "Only the program files are removed. Your documents and settings remain intact.")
+                            : (root.rtl
+                                ? "يُثبّت لحسابك فقط على هذا الجهاز، وتستخدم التحديثات القادمة المجلد نفسه تلقائياً."
+                                : "Installed for your account only. Future updates use this same folder automatically.");
+                        color: root.muted-col;
+                        font-size: 11.5px;
                     }
 
                     // Progress bar in the app's own color while busy.
@@ -562,24 +648,54 @@ export component Setup inherits Window {
                 }
             }
 
-            // Footer action row.
-            Line {
-                rtl: root.rtl;
-                alignment: space-between;
-                spacing: 8px;
-                Para {
-                    rtl: root.rtl;
+            // Footer action row: note anchored at start edge, Cancel/Install pinned at trailing edge.
+            footer-row := Rectangle {
+                height: 34px;
+
+                footer-note := Text {
+                    x: root.rtl ? parent.width - self.width : 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: min(self.preferred-width, max(0px, parent.width - footer-btns.width - 12px));
                     text: root.uninstall
                         ? (root.rtl ? "لا تُمسّ مستنداتك وإعداداتك." : "Documents and settings stay untouched.")
                         : (root.rtl ? "دون صلاحيات المسؤول." : "No administrator prompt.");
                     color: root.muted-col;
                     font-size: 11px;
+                    horizontal-alignment: root.rtl ? right : left;
                     vertical-alignment: center;
+                    overflow: elide;
                 }
 
-                Line {
-                    rtl: root.rtl;
+                footer-btns := HorizontalLayout {
+                    x: root.rtl ? 0px : parent.width - self.width;
+                    y: 0px;
+                    width: self.preferred-width;
+                    height: parent.height;
                     spacing: 8px;
+
+                    // In Arabic (RTL), primary action sits at the far left (trailing edge).
+                    if root.rtl && root.phase != Phase.done: BrandButton {
+                        dark: root.dark;
+                        primary: !root.uninstall;
+                        destructive: root.uninstall;
+                        enabled: !root.busy;
+                        label: root.uninstall ? "إزالة"
+                            : root.busy ? "جارٍ التثبيت…"
+                            : root.confirm ? "إغلاق " + root.name + " والتحديث"
+                            : root.updating ? "تحديث"
+                            : "تثبيت";
+                        tooltip: root.uninstall
+                            ? "إزالة " + root.name + " من هذا الجهاز"
+                            : "التثبيت في " + root.location;
+                        clicked => { root.go(); }
+                    }
+                    if root.rtl && root.phase == Phase.done && !root.uninstall: BrandButton {
+                        dark: root.dark;
+                        primary: true;
+                        label: "فتح " + root.name;
+                        clicked => { root.open-app(); }
+                    }
+
                     BrandButton {
                         dark: root.dark;
                         enabled: root.can-cancel;
@@ -587,30 +703,26 @@ export component Setup inherits Window {
                         clicked => { root.quit(); }
                     }
 
-                    if root.phase != Phase.done: BrandButton {
+                    // In English (LTR), primary action sits at the far right (trailing edge).
+                    if !root.rtl && root.phase != Phase.done: BrandButton {
                         dark: root.dark;
                         primary: !root.uninstall;
                         destructive: root.uninstall;
                         enabled: !root.busy;
-                        label: root.uninstall
-                            ? (root.rtl ? "إزالة" : "Remove")
-                            : root.busy
-                                ? (root.rtl ? "جارٍ التثبيت…" : "Installing…")
-                            : root.confirm
-                                ? (root.rtl ? "إغلاق " + root.name + " والتحديث" : "Close " + root.name + " and update")
-                            : root.updating
-                                ? (root.rtl ? "تحديث" : "Update")
-                            : (root.rtl ? "تثبيت" : "Install");
+                        label: root.uninstall ? "Remove"
+                            : root.busy ? "Installing…"
+                            : root.confirm ? "Close " + root.name + " and update"
+                            : root.updating ? "Update"
+                            : "Install";
                         tooltip: root.uninstall
-                            ? (root.rtl ? "إزالة " + root.name + " من هذا الجهاز" : "Remove " + root.name + " from this device")
-                            : (root.rtl ? "التثبيت في " : "Install into ") + root.location;
+                            ? "Remove " + root.name + " from this device"
+                            : "Install into " + root.location;
                         clicked => { root.go(); }
                     }
-
-                    if root.phase == Phase.done && !root.uninstall: BrandButton {
+                    if !root.rtl && root.phase == Phase.done && !root.uninstall: BrandButton {
                         dark: root.dark;
                         primary: true;
-                        label: root.rtl ? "فتح " + root.name : "Open " + root.name;
+                        label: "Open " + root.name;
                         clicked => { root.open-app(); }
                     }
                 }

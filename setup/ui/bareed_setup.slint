@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Bareed's exact setup and compact-update window, using the shared `Setup`
 // contract so `maktab-setup` drives it identically while preserving Bareed's
-// existing look pixel for pixel (light and dark).
+// existing English look pixel for pixel (light and dark) and providing a
+// mirrored Arabic layout in Bareed's exact same visual style.
 import { Tokens } from "@maktab-kit/kit.slint";
 import { Brand } from "@setup-brand/brand.slint";
 
@@ -25,7 +26,19 @@ component Button inherits Rectangle {
     opacity: !active ? 0.55 : hit.has-hover ? 0.86 : 1;
     accessible-role: button;
     accessible-label: label;
+    accessible-enabled: root.active;
     accessible-action-default => { if active { root.clicked(); } }
+    focus := FocusScope {
+        enabled: root.active;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                if root.active { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
     caption := Text {
         text: root.label;
         color: #ffffff;
@@ -33,11 +46,19 @@ component Button inherits Rectangle {
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
     hit := TouchArea {
         enabled: root.active;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+    // Visible only on keyboard focus, so unfocused English pixels stay 0-diff.
+    if focus.has-focus: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 2px;
+        border-color: #c4aafc;
+        background: transparent;
     }
 }
 
@@ -71,20 +92,28 @@ export component Setup inherits Window {
         : root.detail;
 
     out property <string> heading:
-        root.finished ? "Bareed is ready"
-        : root.updating ? "Update Bareed Desktop"
-        : "Install Bareed Desktop";
+        root.rtl
+            ? (root.finished ? "بريد جاهز"
+                : root.updating ? "تحديث بريد لسطح المكتب"
+                : "تثبيت بريد لسطح المكتب")
+            : (root.finished ? "Bareed is ready"
+                : root.updating ? "Update Bareed Desktop"
+                : "Install Bareed Desktop");
     out property <string> status:
-        root.failed ? "Setup didn't finish"
-        : root.busy ? "Bareed Setup"
-        : "Mail and settings stay separate";
+        root.rtl
+            ? (root.failed ? "لم يكتمل الإعداد"
+                : root.busy ? "إعداد بريد"
+                : "البريد والإعدادات تبقى منفصلة")
+            : (root.failed ? "Setup didn't finish"
+                : root.busy ? "Bareed Setup"
+                : "Mail and settings stay separate");
 
     callback go();
     callback open-app();
     callback quit();
     callback drag();
 
-    title: "Bareed Setup";
+    title: root.rtl ? "إعداد بريد" : "Bareed Setup";
     no-frame: true;
     default-font-family: "Alexandria";
     width: root.compact ? 340px : 540px;
@@ -112,7 +141,8 @@ export component Setup inherits Window {
         }
     }
 
-    if !root.compact: Rectangle {
+    // English main window: kept verbatim pixel-for-pixel identical to Bareed's original setup.slint.
+    if !root.compact && !root.rtl: Rectangle {
         border-width: 1px;
         border-color: (root.dark ? #3a3a44 : #d6d3df);
         background: @radial-gradient(circle, (root.dark ? #16122b : #f1edff) 0%, (root.dark ? #0b0b0e : #faf9fd) 85%);
@@ -173,17 +203,39 @@ export component Setup inherits Window {
             y: 14px;
             width: 36px;
             height: 36px;
+            accessible-role: button;
+            accessible-label: "Close";
+            accessible-enabled: root.can-cancel;
+            accessible-action-default => { if root.can-cancel { root.quit(); } }
+            close-focus-en := FocusScope {
+                enabled: root.can-cancel;
+                focus-on-click: false;
+                key-pressed(e) => {
+                    if e.text == Key.Return || e.text == " " {
+                        if root.can-cancel { root.quit(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
             Text {
                 text: "\u{00d7}";
                 color: (root.dark ? #d4d4dc : #49465a);
                 font-size: 19px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+                accessible-role: none;
             }
             TouchArea {
                 enabled: root.can-cancel;
                 mouse-cursor: pointer;
                 clicked => { root.quit(); }
+            }
+            if close-focus-en.has-focus: Rectangle {
+                border-radius: 8px;
+                border-width: 2px;
+                border-color: #c4aafc;
+                background: transparent;
             }
         }
         Rectangle {
@@ -306,6 +358,19 @@ export component Setup inherits Window {
                     details.copy();
                     details.clear-selection();
                 }
+                copy-focus-en := FocusScope {
+                    enabled: root.failed || root.noted;
+                    focus-on-click: false;
+                    key-pressed(e) => {
+                        if e.text == Key.Return || e.text == " " {
+                            details.select-all();
+                            details.copy();
+                            details.clear-selection();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 Text {
                     text: "Copy";
                     color: (root.dark ? #f4f4f6 : #181620);
@@ -313,6 +378,7 @@ export component Setup inherits Window {
                     font-weight: 600;
                     horizontal-alignment: center;
                     vertical-alignment: center;
+                    accessible-role: none;
                 }
                 copy-hit := TouchArea {
                     mouse-cursor: pointer;
@@ -321,6 +387,12 @@ export component Setup inherits Window {
                         details.copy();
                         details.clear-selection();
                     }
+                }
+                if copy-focus-en.has-focus: Rectangle {
+                    border-radius: 13px;
+                    border-width: 2px;
+                    border-color: #c4aafc;
+                    background: transparent;
                 }
             }
             // Selectable, so an error can be copied with the mouse or Ctrl+C.
@@ -384,6 +456,336 @@ export component Setup inherits Window {
                         root.go();
                     }
                 }
+            }
+        }
+    }
+
+    // Arabic (RTL) main window: Bareed's exact same layout and styling, mirrored right-to-left.
+    if !root.compact && root.rtl: Rectangle {
+        border-width: 1px;
+        border-color: (root.dark ? #3a3a44 : #d6d3df);
+        background: @radial-gradient(circle, (root.dark ? #16122b : #f1edff) 0%, (root.dark ? #0b0b0e : #faf9fd) 85%);
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: 56px;
+            background: (root.dark ? #131218 : #ffffff);
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: (root.dark ? #2c2c34 : #dcd9e4);
+            }
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.drag();
+                    }
+                }
+            }
+        }
+        Text {
+            x: 462px;
+            y: 20px;
+            width: 51px;
+            text: "بريد";
+            font-size: 16px;
+            font-weight: 700;
+            horizontal-alignment: right;
+            color: (root.dark ? #ededf0 : #252331);
+        }
+        Rectangle {
+            x: 398px;
+            y: 23px;
+            width: 54px;
+            height: 20px;
+            border-radius: 10px;
+            border-color: (root.dark ? #4c4c55 : #cbc8d5);
+            border-width: 1px;
+            background: (root.dark ? #2e2e35 : #eceaf4);
+            Text {
+                text: "v" + root.version;
+                color: (root.dark ? #ededf0 : #252331);
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            x: 268px;
+            y: 25px;
+            width: 120px;
+            text: "لهذا المستخدم";
+            font-size: 11px;
+            horizontal-alignment: right;
+            color: (root.dark ? #c2c2ca : #504d61);
+        }
+        Rectangle {
+            x: 22px;
+            y: 14px;
+            width: 36px;
+            height: 36px;
+            accessible-role: button;
+            accessible-label: "إغلاق";
+            accessible-enabled: root.can-cancel;
+            accessible-action-default => { if root.can-cancel { root.quit(); } }
+            close-focus-ar := FocusScope {
+                enabled: root.can-cancel;
+                focus-on-click: false;
+                key-pressed(e) => {
+                    if e.text == Key.Return || e.text == " " {
+                        if root.can-cancel { root.quit(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            Text {
+                text: "\u{00d7}";
+                color: (root.dark ? #d4d4dc : #49465a);
+                font-size: 19px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            TouchArea {
+                enabled: root.can-cancel;
+                mouse-cursor: pointer;
+                clicked => { root.quit(); }
+            }
+            if close-focus-ar.has-focus: Rectangle {
+                border-radius: 8px;
+                border-width: 2px;
+                border-color: #c4aafc;
+                background: transparent;
+            }
+        }
+        Rectangle {
+            x: 461px;
+            y: 69px;
+            width: 52px;
+            height: 52px;
+            background: (root.dark ? #15151b : #ffffff);
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: (root.dark ? #393942 : #d9d6e1);
+            Image {
+                source: Brand.logo;
+                width: 29px;
+                height: 29px;
+            }
+        }
+        Text {
+            x: 27px;
+            y: 71px;
+            width: 418px;
+            color: (root.dark ? #f4f4f6 : #181620);
+            font-size: 21px;
+            horizontal-alignment: right;
+            text: root.heading;
+        }
+        Text {
+            x: 27px;
+            y: 102px;
+            width: 418px;
+            color: (root.dark ? #c2c2ca : #504d61);
+            font-size: 13px;
+            horizontal-alignment: right;
+            text: "بريد الإصدار v" + root.version + " لحسابك. دون صلاحيات المسؤول.";
+        }
+        Rectangle {
+            x: 27px;
+            y: 137px;
+            width: 486px;
+            height: 168px;
+            background: (root.dark ? #15151b : #ffffff);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: (root.dark ? #393942 : #d9d6e1);
+            Text {
+                x: 269px;
+                y: 17px;
+                width: 200px;
+                color: (root.dark ? #b8b8c2 : #575468);
+                font-size: 10px;
+                horizontal-alignment: right;
+                text: "مسار التثبيت";
+            }
+            Text {
+                x: 17px;
+                y: 17px;
+                color: (root.dark ? #a6a6b0 : #625e70);
+                font-size: 10px;
+                text: "ثابت";
+            }
+            Rectangle {
+                x: 17px;
+                y: 38px;
+                width: 452px;
+                height: 34px;
+                border-radius: 7px;
+                background: (root.dark ? #0b0b0e : #faf9fd);
+                border-color: (root.dark ? #3a3a44 : #d6d3df);
+                border-width: 1px;
+                Text {
+                    x: 13px;
+                    width: 426px;
+                    text: root.location;
+                    color: (root.dark ? #ededf0 : #252331);
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                x: 17px;
+                y: 84px;
+                width: 452px;
+                height: 1px;
+                background: (root.dark ? #33333b : #dedbe5);
+            }
+            Rectangle {
+                x: 445px;
+                y: 98px;
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                border-color: root.failed ? #c45a5a : #55555f;
+                border-width: 1px;
+                Text {
+                    text: root.failed ? "!" : "+";
+                    color: root.failed ? (root.dark ? #ff9a9a : #a92121) : (root.dark ? #c4aafc : #5932b3);
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                x: 92px;
+                y: 97px;
+                width: 343px;
+                font-size: 13px;
+                color: root.failed ? (root.dark ? #ffb4b4 : #a92121) : (root.dark ? #f4f4f6 : #181620);
+                font-weight: 600;
+                horizontal-alignment: right;
+                text: root.status;
+            }
+            Rectangle {
+                x: 17px;
+                y: 94px;
+                width: 65px;
+                height: 26px;
+                border-radius: 13px;
+                visible: root.failed || root.noted;
+                border-width: 1px;
+                border-color: #55555f;
+                background: copy-hit-ar.has-hover ? (root.dark ? #2c2b33 : #dad6ee) : (root.dark ? #212027 : #eeeaf7);
+                accessible-role: button;
+                accessible-label: root.failed ? "نسخ الخطأ" : "نسخ الرسالة";
+                accessible-action-default => {
+                    details-ar.select-all();
+                    details-ar.copy();
+                    details-ar.clear-selection();
+                }
+                copy-focus-ar := FocusScope {
+                    enabled: root.failed || root.noted;
+                    focus-on-click: false;
+                    key-pressed(e) => {
+                        if e.text == Key.Return || e.text == " " {
+                            details-ar.select-all();
+                            details-ar.copy();
+                            details-ar.clear-selection();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                Text {
+                    text: "نسخ";
+                    color: (root.dark ? #f4f4f6 : #181620);
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                copy-hit-ar := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        details-ar.select-all();
+                        details-ar.copy();
+                        details-ar.clear-selection();
+                    }
+                }
+                if copy-focus-ar.has-focus: Rectangle {
+                    border-radius: 13px;
+                    border-width: 2px;
+                    border-color: #c4aafc;
+                    background: transparent;
+                }
+            }
+            Flickable {
+                x: 16px;
+                y: 122px;
+                width: 419px;
+                height: 42px;
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: max(self.height, details-ar.preferred-height);
+                details-ar := TextInput {
+                    width: parent.width;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                    horizontal-alignment: right;
+                    color: root.failed ? (root.dark ? #ffd0d0 : #992424) : (root.dark ? #c2c2ca : #504d61);
+                    selection-background-color: #5a43c8;
+                    selection-foreground-color: #ffffff;
+                    text: root.message == ""
+                        ? "تبقى رسائلك وحساباتك وتفضيلاتك في ملف تعريف المستخدم دون أن تتأثر بالتثبيت أو التحديث."
+                        : root.message;
+                }
+            }
+        }
+        Text {
+            x: 332px;
+            y: 331px;
+            width: 180px;
+            visible: !root.confirm;
+            color: (root.dark ? #b4b4bd : #575468);
+            font-size: 11px;
+            horizontal-alignment: right;
+            text: "المثبّت نفسه يتولى التحديثات";
+        }
+        HorizontalLayout {
+            x: 27px;
+            y: 321px;
+            width: 328px;
+            height: 36px;
+            spacing: 10px;
+            alignment: start;
+            Button {
+                primary: true;
+                active: !root.busy;
+                label: root.finished ? "فتح بريد"
+                    : root.busy ? "جارٍ التثبيت…"
+                    : root.confirm ? "إغلاق بريد والتحديث"
+                    : root.updating ? "تحديث"
+                    : "تثبيت  \u{2190}";
+                clicked => {
+                    if root.finished {
+                        root.open-app();
+                    } else {
+                        root.go();
+                    }
+                }
+            }
+            Button {
+                label: root.finished ? "إغلاق" : "إلغاء";
+                active: root.can-cancel;
+                clicked => { root.quit(); }
             }
         }
     }

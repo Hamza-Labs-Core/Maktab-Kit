@@ -98,9 +98,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          declare -A APP_VERSIONS=(
+            [bareed]="0.6.57"
+            [nosos]="0.1.7"
+            [jadawel]="0.1.8"
+            [wathaeq]="0.1.7"
+            [rosoom]="0.1.5"
+            [shara2e7]="0.1.7"
+          )
           for brand in bareed nosos jadawel wathaeq rosoom shara2e7; do
-            ver="0.9.2"
-            if [[ "$brand" == "bareed" ]]; then ver="0.6.57"; fi
+            ver="${APP_VERSIONS[$brand]}"
+            MAKTAB_SETUP_BRAND="$brand" \
+            MAKTAB_SETUP_VERSION="$ver" \
+              cargo test -p maktab-setup --locked --bin maktab-setup
             MAKTAB_SETUP_BRAND="$brand" \
             MAKTAB_SETUP_VERSION="$ver" \
             MAKTAB_SETUP_SCREENSHOTS="$GITHUB_WORKSPACE/screenshots/setup/$brand" \
@@ -114,7 +124,15 @@ jobs:
           MAKTAB_SETUP_VERSION="0.6.57" \
           MAKTAB_BAREED_BASELINE_DIR="$GITHUB_WORKSPACE/bareed-parity/before" \
             cargo test -p maktab-setup --locked --test bareed_pixel_parity -- --ignored --exact render_bareed_baseline
-          for shot in install-en-dark install-en-light compact-en-dark compact-en-light compact-ar-dark compact-ar-light; do
+          for shot in \
+            install-en-dark install-en-light \
+            install-en-dark-125 install-en-dark-150 install-en-dark-200 \
+            install-en-light-125 install-en-light-150 install-en-light-200 \
+            confirm-en-dark confirm-en-light \
+            error-en-dark error-en-light \
+            notice-en-dark notice-en-light \
+            finished-en-dark finished-en-light \
+            compact-en-dark compact-en-light compact-ar-dark compact-ar-light; do
             cp "$GITHUB_WORKSPACE/screenshots/setup/bareed/$shot.png" "$GITHUB_WORKSPACE/bareed-parity/after/$shot.png"
           done
           python3 .github/kit-unchanged/compare.py \

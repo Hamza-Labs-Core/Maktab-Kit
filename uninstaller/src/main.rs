@@ -188,6 +188,7 @@ mod windows {
         if let Some(code) = uninstall::relocate(&cfg, &dir).map_err(|e| plan.reason(&e))? {
             std::process::exit(code);
         }
+        let run_once = plan.scope.run_once();
         let result = if quiet {
             uninstall::run(
                 &plan,
@@ -202,6 +203,7 @@ mod windows {
         uninstall::leave(
             &cfg.worker_prefix,
             result.as_ref().ok().and_then(|p| p.as_deref()),
+            run_once.as_deref(),
         );
         result.map(|_| ())
     }

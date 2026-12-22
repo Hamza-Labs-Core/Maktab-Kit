@@ -890,7 +890,24 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
         .map_err(Error::Other)
     } else {
         match flat_layout() {
-            Ok(layout) => install_flat(&layout),
+            Ok(layout) => {
+                if args.close && layout.dir().exists() {
+                    let paths = app_paths();
+                    match maktab_kit::update::closing::close(
+                        &paths,
+                        &layout.dir(),
+                        &AtomicBool::new(false),
+                        true,
+                        Some(Duration::from_secs(60)),
+                        &mut |_, _| {},
+                    ) {
+                        Ok(_lock) => install_flat(&layout),
+                        Err(e) => Err(Error::Other(e)),
+                    }
+                } else {
+                    install_flat(&layout)
+                }
+            }
             Err(e) => Err(Error::Other(e)),
         }
     };
@@ -1109,6 +1126,14 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Whether Cancel stays enabled immediately after clicking the primary action.
+/// Only versioned installs have a cancellable pre-commit wait/stage phase;
+/// flat installs and removals start irreversible work immediately and must
+/// disable Cancel synchronously in the click event.
+fn initial_can_cancel_on_go(uninstall: bool, versioned: bool) -> bool {
+    !uninstall && versioned
+}
+
 fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) -> ExitCode {
     let ui = match Setup::new() {
         Ok(ui) => ui,
@@ -1185,7 +1210,10 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
         }
         cancel_go.store(false, Ordering::Release);
         ui.set_phase(Phase::Busy);
-        ui.set_can_cancel(true);
+        // Disable Cancel synchronously in the click event before any
+        // irreversible operation (flat install or removal); only versioned
+        // install has a genuinely cancellable pre-commit phase.
+        ui.set_can_cancel(initial_can_cancel_on_go(uninstall, is_versioned()));
         ui.set_app_open(false);
         ui.set_detail("".into());
         ui.set_notice("".into());
@@ -1229,13 +1257,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                 .map_err(Error::Other)
             } else {
                 match flat_layout() {
-                    Ok(layout) => {
-                        let weak_prog = weak.clone();
-                        let _ = weak_prog.upgrade_in_event_loop(|ui| {
-                            ui.set_can_cancel(false);
-                        });
-                        install_flat(&layout)
-                    }
+                    Ok(layout) => install_flat(&layout),
                     Err(e) => Err(Error::Other(e)),
                 }
             };
@@ -1456,10 +1478,81 @@ mod tests {
         assert!(supervisor_present(Vec::new()));
     }
 
+    struct TestHeadlessPlatform;
+    thread_local! {
+        static TEST_WINDOW: std::cell::RefCell<
+            Option<std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    impl slint::platform::Platform for TestHeadlessPlatform {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError>
+        {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            TEST_WINDOW.with(|slot| *slot.borrow_mut() = Some(win.clone()));
+            Ok(win)
+        }
+    }
+
+    fn new_test_ui(
+        w: u32,
+        h: u32,
+    ) -> (
+        Setup,
+        std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+    ) {
+        // Slint 1.19's `set_platform` initializes a thread-local platform slot;
+        // call it once per test thread so parallel tests never fall back to winit.
+        let _ = slint::platform::set_platform(Box::new(TestHeadlessPlatform));
+        let ui = Setup::new().unwrap();
+        let win = TEST_WINDOW.with(|slot| slot.borrow().clone()).unwrap();
+        win.set_size(slint::PhysicalSize::new(w, h));
+        ui.show().unwrap();
+        (ui, win)
+    }
+
+    fn render_frame(
+        win: &slint::platform::software_renderer::MinimalSoftwareWindow,
+        w: u32,
+        h: u32,
+        scale: f32,
+    ) -> Vec<slint::Rgb8Pixel> {
+        win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        win.set_size(slint::PhysicalSize::new(w, h));
+        slint::platform::update_timers_and_animations();
+        let mut pixels = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
+        win.request_redraw();
+        win.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, w as usize);
+        });
+        pixels
+    }
+
+    #[test]
+    fn cancel_is_disabled_synchronously_on_flat_install_and_removal() {
+        assert!(!initial_can_cancel_on_go(false, false));
+        assert!(!initial_can_cancel_on_go(true, false));
+        assert!(!initial_can_cancel_on_go(true, true));
+        assert!(initial_can_cancel_on_go(false, true));
+    }
+
+    #[test]
+    fn legacy_desktop_relaunch_uses_no_unknown_flags() {
+        if FAILURE_FLAG_MIN_VERSION == "0.6.35" {
+            assert!(!accepts_failure_flag(&semver::Version::new(0, 6, 33)));
+            assert!(!accepts_failure_flag(&semver::Version::new(0, 6, 34)));
+            assert!(accepts_failure_flag(&semver::Version::new(0, 6, 35)));
+            assert!(accepts_failure_flag(&semver::Version::new(0, 6, 57)));
+        }
+    }
+
     #[test]
     fn the_window_builds_in_both_languages_and_compact_mode() {
-        i_slint_backend_testing::init_no_event_loop();
-        let ui = Setup::new().unwrap();
+        let (ui, _win) = new_test_ui(520, 380);
         verify_setup_window_contract(&ui);
         ui.set_app("Demo".into());
         ui.set_app_ar("تجربة".into());
@@ -1481,6 +1574,283 @@ mod tests {
     }
 
     #[test]
+    fn version_pill_uses_app_version_not_kit_version() {
+        let (ui, _win) = new_test_ui(520, 380);
+        ui.set_version(VERSION.into());
+        assert_eq!(ui.get_version().as_str(), VERSION);
+        if let Some(expected) = option_env!("MAKTAB_SETUP_EXPECT_VERSION") {
+            assert_eq!(VERSION, expected);
+        }
+        #[cfg(maktab_default_setup_window)]
+        {
+            assert_eq!(ui.get_layout_version_text().as_str(), format!("v{VERSION}"));
+            // Distinct app version overrides kit's CARGO_PKG_VERSION in the pill.
+            ui.set_version("0.1.8".into());
+            assert_eq!(ui.get_layout_version_text().as_str(), "v0.1.8");
+            assert_ne!(
+                ui.get_layout_version_text().as_str(),
+                format!("v{}", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
+
+    #[cfg(maktab_default_setup_window)]
+    #[test]
+    fn layout_assertions_v1_to_v5_en_and_ar() {
+        let (ui, win) = new_test_ui(520, 380);
+        ui.set_compact(false);
+        ui.set_dark(true);
+        ui.set_app("Jadawel".into());
+        ui.set_app_ar("جداول".into());
+        ui.set_version("0.1.8".into());
+        ui.set_location(r"C:\Users\Name\AppData\Local\Programs\Jadawel".into());
+
+        // --- English (LTR) ---
+        ui.set_rtl(false);
+        let _ = render_frame(&win, 520, 380, 1.0);
+
+        let header_w = ui.get_layout_header_width();
+        let text_x = ui.get_layout_text_x();
+        let text_w = ui.get_layout_text_width();
+        let text_h = ui.get_layout_text_height();
+        let text_content_h = ui.get_layout_text_content_height();
+        let ctrl_x = ui.get_layout_controls_x();
+        let ctrl_y = ui.get_layout_controls_y();
+        let ctrl_w = ui.get_layout_controls_width();
+        let ctrl_h = ui.get_layout_controls_height();
+        let art_x = ui.get_layout_artwork_x();
+        let art_y = ui.get_layout_artwork_y();
+        let art_w = ui.get_layout_artwork_width();
+        let footer_w = ui.get_layout_footer_width();
+        let note_x = ui.get_layout_footer_note_x();
+        let note_w = ui.get_layout_footer_note_width();
+        let btns_x = ui.get_layout_footer_buttons_x();
+        let btns_w = ui.get_layout_footer_buttons_width();
+        let label_bottom = ui.get_layout_card_label_bottom();
+        let path_top = ui.get_layout_card_path_top();
+
+        // V1 (LTR): footer note at start edge, Cancel/Install pinned at trailing right edge.
+        assert!(
+            note_x <= 1.0,
+            "EN footer note should be at start edge, got x={note_x}"
+        );
+        assert!(
+            (footer_w - (btns_x + btns_w)).abs() <= 1.5,
+            "EN footer buttons must be pinned to trailing edge: footer_w={footer_w}, btns_x={btns_x}, btns_w={btns_w}"
+        );
+        assert!(
+            note_x + note_w + 8.0 <= btns_x,
+            "EN footer note and buttons must not overlap: note_end={}, btns_x={btns_x}",
+            note_x + note_w
+        );
+
+        // V2 (LTR): version pill + globe pinned at fixed trailing edge, clear of artwork.
+        let ctrl_right_en = ctrl_x + ctrl_w;
+        assert!(
+            (ctrl_right_en - (header_w - 16.0)).abs() <= 1.5,
+            "EN header controls must be pinned 16px from right edge: ctrl_right={ctrl_right_en}, header_w={header_w}"
+        );
+        assert!(
+            ctrl_y + ctrl_h <= art_y,
+            "EN header controls must sit clear above artwork: ctrl_bottom={}, art_y={art_y}",
+            ctrl_y + ctrl_h
+        );
+        // Fixed trailing position does not shift when app name changes length.
+        ui.set_app("Shara2e7".into());
+        let _ = render_frame(&win, 520, 380, 1.0);
+        let ctrl_right_en_long = ui.get_layout_controls_x() + ui.get_layout_controls_width();
+        assert!(
+            (ctrl_right_en - ctrl_right_en_long).abs() <= 0.5,
+            "EN header controls trailing anchor shifted across app names: {ctrl_right_en} vs {ctrl_right_en_long}"
+        );
+
+        // V3 & V4 (LTR): artwork on right half, strictly disjoint from text box.
+        assert!(
+            art_w > 0.0 && art_x > header_w / 2.0,
+            "EN artwork should be on right half, got x={art_x}, w={art_w}"
+        );
+        assert!(
+            text_x + text_w + 8.0 <= art_x,
+            "EN header text must not overlap artwork: text_end={}, art_x={art_x}",
+            text_x + text_w
+        );
+        assert!(
+            text_x + text_w + 8.0 <= ctrl_x,
+            "EN header text must not overlap controls: text_end={}, ctrl_x={ctrl_x}",
+            text_x + text_w
+        );
+        assert!(
+            text_content_h <= text_h,
+            "EN header text must fit inside header text box: content_h={text_content_h}, box_h={text_h}"
+        );
+
+        // V5: tight, even gap between location label and path input box.
+        let gap = path_top - label_bottom;
+        assert!(
+            (4.0..=10.0).contains(&gap),
+            "install card label-to-path gap should be tight (4..=10px), got {gap}px"
+        );
+
+        // --- Arabic (RTL) ---
+        ui.set_rtl(true);
+        let _ = render_frame(&win, 520, 380, 1.0);
+
+        let text_x_ar = ui.get_layout_text_x();
+        let text_w_ar = ui.get_layout_text_width();
+        let text_h_ar = ui.get_layout_text_height();
+        let text_content_h_ar = ui.get_layout_text_content_height();
+        let ctrl_x_ar = ui.get_layout_controls_x();
+        let ctrl_y_ar = ui.get_layout_controls_y();
+        let ctrl_w_ar = ui.get_layout_controls_width();
+        let ctrl_h_ar = ui.get_layout_controls_height();
+        let art_x_ar = ui.get_layout_artwork_x();
+        let art_y_ar = ui.get_layout_artwork_y();
+        let art_w_ar = ui.get_layout_artwork_width();
+        let footer_w_ar = ui.get_layout_footer_width();
+        let note_x_ar = ui.get_layout_footer_note_x();
+        let note_w_ar = ui.get_layout_footer_note_width();
+        let btns_x_ar = ui.get_layout_footer_buttons_x();
+        let btns_w_ar = ui.get_layout_footer_buttons_width();
+
+        // V1 (RTL): footer note at right start edge, Cancel/Install pinned at left trailing edge.
+        assert!(
+            btns_x_ar <= 1.5,
+            "AR footer buttons must be pinned to left trailing edge, got x={btns_x_ar}"
+        );
+        assert!(
+            (footer_w_ar - (note_x_ar + note_w_ar)).abs() <= 1.5,
+            "AR footer note must be at right start edge: footer_w={footer_w_ar}, note_end={}",
+            note_x_ar + note_w_ar
+        );
+        assert!(
+            btns_x_ar + btns_w_ar + 8.0 <= note_x_ar,
+            "AR footer buttons and note must not overlap: btns_end={}, note_x={note_x_ar}",
+            btns_x_ar + btns_w_ar
+        );
+
+        // V2 (RTL): version pill + globe pinned 16px from left trailing edge, clear of artwork.
+        assert!(
+            (ctrl_x_ar - 16.0).abs() <= 1.5,
+            "AR header controls must be pinned 16px from left edge, got x={ctrl_x_ar}"
+        );
+        assert!(
+            ctrl_y_ar + ctrl_h_ar <= art_y_ar,
+            "AR header controls must sit clear above artwork: ctrl_bottom={}, art_y={art_y_ar}",
+            ctrl_y_ar + ctrl_h_ar
+        );
+
+        // V3 (RTL): artwork moves to opposite (left) half in Arabic.
+        assert!(
+            art_x_ar + art_w_ar < header_w / 2.0,
+            "AR artwork must move to left half: art_end={}, half={}",
+            art_x_ar + art_w_ar,
+            header_w / 2.0
+        );
+
+        // V4 (RTL): artwork and controls strictly clear of Arabic logo + text.
+        assert!(
+            text_x_ar + text_w_ar <= header_w,
+            "AR header text must stay inside header bounds"
+        );
+        assert!(
+            art_x_ar + art_w_ar + 8.0 <= text_x_ar,
+            "AR artwork must not overlap header text: art_end={}, text_x={text_x_ar}",
+            art_x_ar + art_w_ar
+        );
+        assert!(
+            ctrl_x_ar + ctrl_w_ar + 8.0 <= text_x_ar,
+            "AR controls must not overlap header text: ctrl_end={}, text_x={text_x_ar}",
+            ctrl_x_ar + ctrl_w_ar
+        );
+        assert!(
+            text_content_h_ar <= text_h_ar,
+            "AR header text must fit inside header text box: content_h={text_content_h_ar}, box_h={text_h_ar}"
+        );
+    }
+
+    /// U7: Verify actual rendered header background pixels behind the text area
+    /// achieve WCAG AA (>= 4.5:1) contrast with the app's heading and tagline
+    /// text colors in light & dark, English & Arabic — proving artwork never
+    /// bleeds behind the text and rendered contrast holds.
+    #[cfg(maktab_default_setup_window)]
+    #[test]
+    fn rendered_header_contrast_meets_wcag_aa_in_en_and_ar() {
+        let (ui, win) = new_test_ui(520, 380);
+        ui.set_compact(false);
+        ui.set_app("".into());
+        ui.set_app_ar("".into());
+        ui.set_version(VERSION.into());
+        let preset =
+            theme::preset_for(env!("MAKTAB_SETUP_BRAND")).unwrap_or_else(theme::default_preset);
+        let palette = theme::derive_palette(theme::Rgb::parse_hex(preset.accent_hex).unwrap());
+
+        for (dark, mode) in [(false, palette.light), (true, palette.dark)] {
+            for rtl in [false, true] {
+                ui.set_dark(dark);
+                ui.set_rtl(rtl);
+                let pixels = render_frame(&win, 520, 380, 1.0);
+                let x0 = (ui.get_layout_text_x().round() as usize).min(519);
+                let x1 = ((ui.get_layout_text_x() + ui.get_layout_text_width()).round() as usize)
+                    .min(520);
+                for sample_y in [12usize, 84usize] {
+                    for x in (x0..x1).step_by(6) {
+                        let px = pixels[sample_y * 520 + x];
+                        let rendered_bg = theme::Rgb::new(px.r, px.g, px.b);
+                        let text_ratio = mode.text.contrast_ratio(rendered_bg);
+                        let muted_ratio = mode.text_muted.contrast_ratio(rendered_bg);
+                        assert!(
+                            text_ratio >= theme::WCAG_AA_TEXT,
+                            "dark={dark} rtl={rtl} at ({x},{sample_y}): heading contrast {text_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
+                        );
+                        assert!(
+                            muted_ratio >= theme::WCAG_AA_TEXT,
+                            "dark={dark} rtl={rtl} at ({x},{sample_y}): tagline contrast {muted_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(maktab_default_setup_window))]
+    #[test]
+    fn bareed_window_supports_arabic_and_keyboard_while_preserving_english() {
+        let (ui, win) = new_test_ui(540, 380);
+        ui.set_version(VERSION.into());
+        ui.set_rtl(false);
+        assert_eq!(ui.get_heading(), "Install Bareed Desktop");
+        assert_eq!(ui.get_status(), "Mail and settings stay separate");
+        ui.set_rtl(true);
+        assert_eq!(ui.get_heading(), "تثبيت بريد لسطح المكتب");
+        assert_eq!(ui.get_status(), "البريد والإعدادات تبقى منفصلة");
+        ui.set_updating(true);
+        assert_eq!(ui.get_heading(), "تحديث بريد لسطح المكتب");
+        ui.set_phase(Phase::Done);
+        assert_eq!(ui.get_heading(), "بريد جاهز");
+
+        // U3: Verify keyboard Tab + Space operation on Bareed's full window.
+        ui.set_phase(Phase::Ready);
+        ui.set_updating(false);
+        ui.set_rtl(false);
+        let _ = render_frame(&win, 540, 380, 1.0);
+        let quit_hits = Arc::new(AtomicBool::new(false));
+        let quit_flag = quit_hits.clone();
+        ui.on_quit(move || quit_flag.store(true, Ordering::Release));
+        win.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Tab.into(),
+        });
+        win.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+            text: slint::platform::Key::Tab.into(),
+        });
+        win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: " ".into() });
+        win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: " ".into() });
+        assert!(
+            quit_hits.load(Ordering::Acquire),
+            "Tab + Space must activate Bareed's Close button via keyboard"
+        );
+    }
+
+    #[test]
     fn advice_explains_windows_access_and_sharing_errors() {
         assert!(advice("Denied (os error 5)", false).contains("Windows refused access"));
         assert!(advice("Busy (os error 32)", false).contains("still in use"));
@@ -1493,44 +1863,32 @@ mod tests {
     #[test]
     #[ignore = "writes PNG files; run on its own"]
     fn screenshots() {
-        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-        use slint::platform::{Platform, PlatformError, WindowAdapter};
-        use std::rc::Rc;
-        struct Headless(Rc<MinimalSoftwareWindow>);
-        impl Platform for Headless {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(self.0.clone())
-            }
-        }
         let folder = PathBuf::from(
             env::var_os("MAKTAB_SETUP_SCREENSHOTS").unwrap_or_else(|| "screenshots".into()),
         );
         std::fs::create_dir_all(&folder).unwrap();
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
         let (full_w, full_h) = if is_versioned() {
             (540u32, 380u32)
         } else {
             (520u32, 380u32)
         };
-        window.set_size(slint::PhysicalSize::new(full_w, full_h));
-        let ui = Setup::new().unwrap();
-        ui.show().unwrap();
+        let (ui, window) = new_test_ui(full_w, full_h);
         ui.set_app(APP.into());
         ui.set_app_ar(APP_AR.into());
         ui.set_version(VERSION.into());
-        ui.set_location(format!(r"C:\Users\Name\AppData\Local\Programs\{APP}").into());
+        let install_loc = if is_versioned() {
+            format!(r"C:\Users\Name\AppData\Local\Programs\{APP}\current")
+        } else {
+            format!(r"C:\Users\Name\AppData\Local\Programs\{APP}")
+        };
+        ui.set_location(install_loc.into());
 
-        let render = |name: &str, w: u32, h: u32| {
-            window.set_size(slint::PhysicalSize::new(w, h));
-            slint::platform::update_timers_and_animations();
-            let mut pixels = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
-            window.request_redraw();
-            window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, w as usize);
-            });
+        let render_scaled = |name: &str, logical_w: u32, logical_h: u32, scale: f32| {
+            let pw = (logical_w as f32 * scale).round() as u32;
+            let ph = (logical_h as f32 * scale).round() as u32;
+            let pixels = render_frame(&window, pw, ph, scale);
             let file = std::fs::File::create(folder.join(format!("{name}.png"))).unwrap();
-            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), pw, ph);
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
             let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
@@ -1540,6 +1898,7 @@ mod tests {
                 .write_image_data(&bytes)
                 .unwrap();
         };
+        let render = |name: &str, w: u32, h: u32| render_scaled(name, w, h, 1.0);
 
         let shots: &[(&str, bool, bool, bool, bool, Phase, bool)] = &[
             (
@@ -1667,6 +2026,8 @@ mod tests {
             ui.set_dark(dark);
             ui.set_uninstall(uninstall);
             ui.set_updating(updating);
+            ui.set_confirm(false);
+            ui.set_notice("".into());
             ui.set_app_open(phase == Phase::Failed);
             ui.set_detail(if phase == Phase::Failed {
                 "Windows refused access (os error 5).".into()
@@ -1688,6 +2049,63 @@ mod tests {
                 render(name, 340, 112);
             } else {
                 render(name, full_w, full_h);
+            }
+        }
+
+        // U6: Extra Bareed parity states (confirm, error, notice, finished, high-DPI 125/150/200%).
+        if is_versioned() {
+            for (dark, suffix) in [(true, "dark"), (false, "light")] {
+                ui.set_compact(false);
+                ui.set_rtl(false);
+                ui.set_dark(dark);
+                ui.set_uninstall(false);
+                ui.set_app_open(false);
+                ui.set_progress(0.0);
+                ui.set_progress_text("".into());
+
+                // Update confirmation state
+                ui.set_updating(true);
+                ui.set_confirm(true);
+                ui.set_notice("".into());
+                ui.set_detail(
+                    "Bareed is open. Setup will close it to finish, so save your work in Bareed first."
+                        .into(),
+                );
+                ui.set_phase(Phase::Ready);
+                render(&format!("confirm-en-{suffix}"), full_w, full_h);
+
+                // Error state with Copy button
+                ui.set_updating(false);
+                ui.set_confirm(false);
+                ui.set_notice("".into());
+                ui.set_detail("Windows refused access to that folder (os error 5).".into());
+                ui.set_phase(Phase::Failed);
+                render(&format!("error-en-{suffix}"), full_w, full_h);
+
+                // Finished with notice + Copy button
+                ui.set_detail("".into());
+                ui.set_notice(
+                    "Installed for this user. Start menu shortcut could not be written.".into(),
+                );
+                ui.set_phase(Phase::Done);
+                render(&format!("notice-en-{suffix}"), full_w, full_h);
+
+                // Finished cleanly
+                ui.set_notice("".into());
+                ui.set_detail(
+                    "Installed for this user. Your existing mail and settings were left untouched."
+                        .into(),
+                );
+                ui.set_phase(Phase::Done);
+                render(&format!("finished-en-{suffix}"), full_w, full_h);
+
+                // High-DPI ready install states (125%, 150%, 200%)
+                ui.set_detail("".into());
+                ui.set_notice("".into());
+                ui.set_phase(Phase::Ready);
+                for (scale, pct) in [(1.25f32, "125"), (1.5f32, "150"), (2.0f32, "200")] {
+                    render_scaled(&format!("install-en-{suffix}-{pct}"), full_w, full_h, scale);
+                }
             }
         }
     }

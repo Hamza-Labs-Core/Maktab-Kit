@@ -298,6 +298,31 @@ mod tests {
     }
 
     #[test]
+    fn versioned_install_cancels_before_commit_without_touching_existing_install() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Programs/Bareed/current");
+        fixture(&paths, &dir, "0.6.56");
+        let cancel = AtomicBool::new(true);
+        let err = run_bounded(
+            &paths,
+            &dir,
+            b"",
+            "app",
+            "0.6.57",
+            "BareedUninstall.exe",
+            &cancel,
+            false,
+            None,
+            |_| None,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.56");
+    }
+
+    #[test]
     fn versioned_install_upgrade_rollback_and_downgrade_guard() {
         let paths = AppPaths::bareed();
         let tmp = tempfile::tempdir().unwrap();

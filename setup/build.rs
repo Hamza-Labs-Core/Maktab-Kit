@@ -325,6 +325,10 @@ export global Brand {{\n\
             manifest.join("ui/setup.slint")
         }
     });
+    println!("cargo::rustc-check-cfg=cfg(maktab_default_setup_window)");
+    if window_slint == manifest.join("ui/setup.slint") {
+        println!("cargo::rustc-cfg=maktab_default_setup_window");
+    }
 
     let kit = manifest.join("../ui");
     let config = slint_build::CompilerConfiguration::new().with_library_paths(HashMap::from([

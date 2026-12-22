@@ -77,73 +77,92 @@ fn is_app_bundle(dir: &Path) -> bool {
 }
 
 fn versioned_tree_policy(paths: &AppPaths, uninstaller_name: &str) -> OwnedTreePolicy {
-    OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], true)
+    let mut policy = OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], false);
+    if paths.stem.eq_ignore_ascii_case("bareed") {
+        policy.add_legacy_known_hashes_hex(
+            maktab_kit::update::uninstall::BAREED_RELEASED_DOC_HASHES
+                .iter()
+                .copied(),
+        );
+    }
+    policy
 }
 
-/// N2: Cleans a staged wrapper directory (`.{stem}-stage-XXXXXX`) by first
-/// verifying and removing `stage/app` (and `stage/ready` if a crash happened
-/// during an unfinished-uninstall rename) against the manifest at the REAL
-/// payload root (`app/.maktab-manifest`), then removing the empty wrapper dir.
+/// Q1/N2: Delegates to the ONE shared `owned_tree::clean_stage_dir` used by
+/// both `versioned.rs` and `uninstall.rs`, checking the real payload root
+/// (`app/` or `payload_subdir`, plus `ready/` if a crash happened mid-swap).
 fn clean_stage_wrapper(
     paths: &AppPaths,
     stage_dir: &Path,
     payload_subdir: &str,
     uninstaller_name: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut kept = Vec::new();
-    let app_policy = OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], false);
+    let app_policy = versioned_tree_policy(paths, uninstaller_name);
+    let sub = if payload_subdir.is_empty() {
+        "app"
+    } else {
+        payload_subdir
+    };
+    // If a crash left a `ready` subdir (unfinished-uninstall staging), clean it too.
+    let ready_dir = stage_dir.join("ready");
+    let mut extra_kept = Vec::new();
+    if let Ok(meta) = fs::symlink_metadata(&ready_dir)
+        && !owned_tree::is_symlink_or_reparse(&meta)
+        && meta.is_dir()
+    {
+        match remove_owned_tree(&ready_dir, &app_policy) {
+            Ok(out) => extra_kept.extend(out.kept),
+            Err(e) => return Err(format!("Could not clean {}: {e}", ready_dir.display())),
+        }
+    }
+    let out = owned_tree::clean_stage_dir(stage_dir, sub, &app_policy)
+        .map_err(|e| format!("Could not clean {}: {e}", stage_dir.display()))?;
+    extra_kept.extend(out.kept);
+    extra_kept.sort();
+    extra_kept.dedup();
+    Ok(extra_kept)
+}
 
-    // Clean any nested payload root (`app` or configured `payload_subdir`, plus
-    // `ready` from unfinished-uninstall swap) against its own `.maktab-manifest`.
-    let mut subdirs: Vec<&str> = Vec::new();
-    if !payload_subdir.is_empty() {
-        subdirs.push(payload_subdir);
-    }
-    if !subdirs.iter().any(|s| s.eq_ignore_ascii_case("app")) {
-        subdirs.push("app");
-    }
-    if !subdirs.iter().any(|s| s.eq_ignore_ascii_case("ready")) {
-        subdirs.push("ready");
-    }
-    for sub in subdirs {
-        let sub_path = stage_dir.join(sub);
-        if let Ok(meta) = fs::symlink_metadata(&sub_path) {
-            if owned_tree::is_symlink_or_reparse(&meta) {
-                kept.push(sub_path);
-            } else if meta.is_dir() {
-                match remove_owned_tree(&sub_path, &app_policy) {
-                    Ok(out) => kept.extend(out.kept),
-                    Err(e) => {
-                        return Err(format!("Could not clean {}: {e}", sub_path.display()));
-                    }
-                }
+/// Unpacks a gzipped tar archive into `dest` routing every directory creation
+/// and streamed file write through `fs_ops` so fault injection covers every
+/// extraction step (including `DiskFullPartialWrite`).
+fn unpack_tar_via_fs_ops(payload: &[u8], dest: &Path) -> Result<(), String> {
+    let mut archive = tar::Archive::new(GzDecoder::new(payload));
+    let entries = archive.entries().map_err(|e| e.to_string())?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(format!("Unsafe archive entry path: {}", rel.display()));
+        }
+        let out_path = dest.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs_ops::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = out_path.parent()
+                && !parent.exists()
+            {
+                fs_ops::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs_ops::write_streamed(&out_path, &mut entry).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
             }
         }
     }
-
-    // Now remove the stage wrapper itself if empty; if unknown files or kept
-    // subdirectories remain directly in the wrapper, report their exact paths
-    // without ever deleting any file not in a manifest.
-    if stage_dir.join(owned_tree::INSTALL_MANIFEST).is_file() {
-        match remove_owned_tree(stage_dir, &app_policy) {
-            Ok(out) => kept.extend(out.kept),
-            Err(e) => return Err(format!("Could not clean {}: {e}", stage_dir.display())),
-        }
-    } else if fs::symlink_metadata(stage_dir).is_ok() {
-        let wrapper_policy = OwnedTreePolicy {
-            legacy_known_files: Vec::new(),
-            legacy_known_paths: Vec::new(),
-            require_manifest: false,
-            remove_root_if_empty: true,
-            ..OwnedTreePolicy::default()
-        };
-        match remove_owned_tree(stage_dir, &wrapper_policy) {
-            Ok(out) => kept.extend(out.kept),
-            Err(e) => return Err(format!("Could not clean {}: {e}", stage_dir.display())),
-        }
-    }
-
-    Ok(kept)
+    Ok(())
 }
 
 fn random_suffix_6() -> String {
@@ -228,8 +247,7 @@ impl OwnedStageGuard {
         payload_subdir: &str,
         uninstaller_name: &str,
     ) -> io::Result<Self> {
-        let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(base)?;
-        let path = dir.keep();
+        let path = fs_ops::temp_dir_in(base, prefix)?;
         Ok(Self {
             path: Some(path),
             paths: paths.clone(),
@@ -241,6 +259,26 @@ impl OwnedStageGuard {
     fn path(&self) -> &Path {
         self.path.as_deref().unwrap_or_else(|| Path::new(""))
     }
+
+    /// Explicitly cleans up the active stage directory and returns any kept
+    /// paths or cleanup errors so the caller ALWAYS reports them instead of
+    /// dropping errors silently in `Drop`.
+    fn finish_cleanup(mut self, kept: &mut Vec<PathBuf>, sweep_errors: &mut Vec<String>) {
+        if let Some(dir) = self.path.take() {
+            match clean_stage_wrapper(
+                &self.paths,
+                &dir,
+                &self.payload_subdir,
+                &self.uninstaller_name,
+            ) {
+                Ok(stage_kept) => kept.extend(stage_kept),
+                Err(err_msg) => {
+                    kept.push(dir);
+                    sweep_errors.push(err_msg);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for OwnedStageGuard {
@@ -248,13 +286,15 @@ impl Drop for OwnedStageGuard {
         if fs_ops::is_power_loss_active() {
             return;
         }
-        if let Some(dir) = self.path.take() {
-            let _ = clean_stage_wrapper(
+        if let Some(dir) = self.path.take()
+            && let Err(e) = clean_stage_wrapper(
                 &self.paths,
                 &dir,
                 &self.payload_subdir,
                 &self.uninstaller_name,
-            );
+            )
+        {
+            eprintln!("stage cleanup error for {}: {e}", dir.display());
         }
     }
 }
@@ -591,20 +631,9 @@ fn replace(
         }
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::ffi::OsStrExt;
-            let a = std::ffi::CString::new(current.as_os_str().as_bytes())
-                .map_err(|e| e.to_string())?;
-            let b =
-                std::ffi::CString::new(next.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-            let exchange = || -> io::Result<()> {
-                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            };
-            exchange().map_err(|e| e.to_string())?;
+            fs_ops::exchange_dirs(current, next).map_err(|e| e.to_string())?;
             if let Err(e) = register() {
-                exchange().map_err(|err| err.to_string())?;
+                fs_ops::exchange_dirs(current, next).map_err(|err| err.to_string())?;
                 return Err(e);
             }
             fs_ops::rename(next, previous).map_err(|e| e.to_string())?;
@@ -719,9 +748,7 @@ pub fn run_bounded_typed(
         OwnedStageGuard::create(base, &stage_prefix, paths, payload_subdir, uninstaller_name)
             .map_err(|e| VersionedError::Other(e.to_string()))?;
     let active_stage_path = stage.path().to_path_buf();
-    tar::Archive::new(GzDecoder::new(payload))
-        .unpack(stage.path())
-        .map_err(|e| VersionedError::Other(e.to_string()))?;
+    unpack_tar_via_fs_ops(payload, stage.path()).map_err(VersionedError::Other)?;
     let next = if payload_subdir.is_empty() {
         stage.path().to_path_buf()
     } else {
@@ -819,6 +846,9 @@ pub fn run_bounded_typed(
             ));
         }
     }
+    // Explicitly clean up the active stage wrapper and report any kept files or
+    // cleanup errors alongside stale-stage sweep results (never silently dropped).
+    stage.finish_cleanup(&mut kept, &mut sweep_errors);
     kept.sort();
     kept.dedup();
     let kept_notice = format_kept_notice(&kept, &sweep_errors);

@@ -123,7 +123,7 @@ pub fn settle(
         match step() {
             Err(e) if tries < SETTLE_RETRIES && busy(&e) => {
                 tries += 1;
-                thread::sleep(SETTLE_DELAY);
+                super::fs_ops::sleep_retry(SETTLE_DELAY);
                 if hold(path, stoppable, tries) {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED));
                 }

@@ -885,10 +885,10 @@ pub(crate) fn remove_verified_install_dir_with_hook(
     remove_verified_install_dir_inner(
         dir,
         before_delete,
-        |p| fs::remove_file(p),
-        |p| fs::remove_dir(p),
+        super::fs_ops::remove_file,
+        super::fs_ops::remove_dir,
         is_transient_fs_error,
-        |_, _| std::thread::sleep(std::time::Duration::from_millis(100)),
+        |_, _| super::fs_ops::sleep_retry(std::time::Duration::from_millis(100)),
     )
 }
 
@@ -1391,7 +1391,7 @@ pub fn recover_interrupted_install(
         )));
     }
     if let Some(aside) = backups.pop() {
-        settle_fs(|| fs::rename(&aside, install_dir))?;
+        settle_fs(|| super::fs_ops::rename(&aside, install_dir))?;
         return Ok(true);
     }
     Ok(false)
@@ -2240,7 +2240,7 @@ fn install_tar_gz_atomically_inner(
 
     let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
-        settle_fs(|| fs::rename(&norm_install_dir, &aside))?;
+        settle_fs(|| super::fs_ops::rename(&norm_install_dir, &aside))?;
         Some(aside)
     } else {
         None
@@ -2261,7 +2261,7 @@ fn install_tar_gz_atomically_inner(
                 let rb_res: std::io::Result<()> = if fail_rollback {
                     Err(std::io::Error::other("injected rollback failure"))
                 } else {
-                    settle_fs(|| fs::rename(aside, &norm_install_dir))
+                    settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
                 };
                 if let Err(rb_err) = rb_res {
                     detail.push_str(&format!(
@@ -2280,11 +2280,11 @@ fn install_tar_gz_atomically_inner(
 
     let stage_path = stage_temp.path().to_path_buf();
     let swap_res = if payload_root == stage_path {
-        settle_fs(|| fs::rename(&stage_path, &norm_install_dir))
+        settle_fs(|| super::fs_ops::rename(&stage_path, &norm_install_dir))
     } else {
-        let res = settle_fs(|| fs::rename(&payload_root, &norm_install_dir));
+        let res = settle_fs(|| super::fs_ops::rename(&payload_root, &norm_install_dir));
         if res.is_ok() {
-            let _ = settle_fs(|| fs::remove_dir(&stage_path));
+            let _ = settle_fs(|| super::fs_ops::remove_dir(&stage_path));
         }
         res
     };
@@ -2295,7 +2295,7 @@ fn install_tar_gz_atomically_inner(
             norm_install_dir.display()
         );
         if let Some(aside) = &backup_path
-            && let Err(rb_err) = settle_fs(|| fs::rename(aside, &norm_install_dir))
+            && let Err(rb_err) = settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
         {
             detail.push_str(&format!(
                 "; rollback from {} also failed: {rb_err}",
@@ -2407,7 +2407,7 @@ fn settle_fs(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()>
         match op() {
             Err(e) if is_transient_fs_error(&e) && tries < 20 => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                super::fs_ops::sleep_retry(std::time::Duration::from_millis(100));
             }
             other => return other,
         }
@@ -2454,5 +2454,133 @@ mod verified_temp_dir_tests {
             guard.into_path()
         };
         assert_eq!(fs::read(promoted.join("app.bin")).unwrap(), b"promoted");
+    }
+
+    #[test]
+    fn handoff_fault_injection_exhaustive() {
+        use crate::update::fs_ops::{FaultGuard, FaultMode, InjectedErrorKind, PowerLossFault};
+        use flate2::{Compression, write::GzEncoder};
+
+        fn make_tgz(ver: &str) -> Vec<u8> {
+            let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            let exe = format!("demo-exe-{ver}");
+            let mut h = tar::Header::new_gnu();
+            h.set_size(exe.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tar.append_data(&mut h, "Demo.exe", exe.as_bytes()).unwrap();
+            tar.into_inner().unwrap().finish().unwrap()
+        }
+
+        let tgz_v2 = make_tgz("2.0.0");
+        let tgz_v3 = make_tgz("3.0.0");
+
+        fn stage_tgz(dir: &Path, name: &str, ver: &str, bytes: &[u8]) -> StagedUpdate {
+            let stage_dir = dir.join("stage");
+            ensure_private_dir(&stage_dir).unwrap();
+            let path = stage_dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let sha =
+                crate::update::verify::encode_hex(&crate::update::owned_tree::sha256_bytes(bytes));
+            StagedUpdate {
+                version: ver.into(),
+                target: "linux-x64".into(),
+                path,
+                asset: ReleaseAsset {
+                    filename: Some(name.into()),
+                    url: Some(format!("https://example.invalid/{name}")),
+                    sha256: sha,
+                    size: bytes.len() as u64,
+                },
+            }
+        }
+
+        let seed = |root: &Path| {
+            let app_dir = root.join("Demo");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::write(app_dir.join("Demo.exe"), b"demo-exe-1.0.0").unwrap();
+            fs::write(app_dir.join(INSTALL_MARKER), "Demo\n").unwrap();
+            write_install_manifest(&app_dir).unwrap();
+            app_dir
+        };
+
+        // Measure total ops K for `install_tar_gz_atomically`.
+        let total_ops = {
+            let tmp = tempfile::tempdir().unwrap();
+            let app_dir = seed(tmp.path());
+            let staged = stage_tgz(tmp.path(), "v2.tgz", "2.0.0", &tgz_v2);
+            let guard = FaultGuard::install(Some(tmp.path().to_path_buf()), FaultMode::RecordOnly);
+            install_tar_gz_atomically(
+                &staged,
+                "Demo",
+                &app_dir,
+                Some(Path::new("Demo.exe")),
+                DEFAULT_MAX_UNPACKED_BYTES,
+                None,
+            )
+            .unwrap();
+            let k = guard.count();
+            drop(guard);
+            assert_eq!(
+                fs::read(app_dir.join("Demo.exe")).unwrap(),
+                b"demo-exe-2.0.0"
+            );
+            k
+        };
+        assert!(total_ops > 0);
+
+        for n in 1..=total_ops {
+            for mode in [
+                FaultMode::PowerLossAt(n),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::PersistentAccessDenied),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::SharingViolation),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::DiskFullPartialWrite),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let app_dir = seed(tmp.path());
+                let staged = stage_tgz(tmp.path(), "v2.tgz", "2.0.0", &tgz_v2);
+                let guard = FaultGuard::install(Some(tmp.path().to_path_buf()), mode);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = install_tar_gz_atomically(
+                        &staged,
+                        "Demo",
+                        &app_dir,
+                        Some(Path::new("Demo.exe")),
+                        DEFAULT_MAX_UNPACKED_BYTES,
+                        None,
+                    );
+                }));
+                if let Err(payload) = res
+                    && !payload.is::<PowerLossFault>()
+                {
+                    std::panic::resume_unwind(payload);
+                }
+                assert!(guard.fired(), "handoff {mode:?} must fire");
+                drop(guard);
+
+                // Recovery via `recover_interrupted_install` + next update to v3 must succeed!
+                let _ = recover_interrupted_install(&app_dir, "Demo");
+                let staged3 = stage_tgz(tmp.path(), "v3.tgz", "3.0.0", &tgz_v3);
+                install_tar_gz_atomically(
+                    &staged3,
+                    "Demo",
+                    &app_dir,
+                    Some(Path::new("Demo.exe")),
+                    DEFAULT_MAX_UNPACKED_BYTES,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("handoff {mode:?} recovery failed: {e}"));
+                assert_eq!(
+                    fs::read(app_dir.join("Demo.exe")).unwrap(),
+                    b"demo-exe-3.0.0"
+                );
+            }
+        }
+        eprintln!("HANDOFF_FAULT_INJECTION_SUMMARY: ops={total_ops}");
     }
 }

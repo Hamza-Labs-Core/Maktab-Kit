@@ -3,18 +3,28 @@
 //! owned-tree cleanup, and uninstall.
 //!
 //! In release/production builds (without `test` or `fault-injection`), every
-//! function compiles directly to `std::fs::*` with zero overhead.
+//! function compiles directly to `std::fs::*` / platform syscalls with zero
+//! overhead.
 //!
 //! In test builds (`#[cfg(any(test, feature = "fault-injection"))]`), a
 //! thread-local fault injector can:
 //! - record every mutating operation (`rename`, `remove_file`, `remove_dir`,
-//!   `write`, `create_dir_all`, `copy`) and report total operation count `K`,
+//!   `create_dir`, `create_dir_all`, `create_file`, `write`, `write_streamed`,
+//!   `copy`, `temp_dir_in`, `open_lock`, `exchange_dirs`, `deferred_delete`,
+//!   `register_app`, `switch_uninstaller`, `unregister_app`) and report total
+//!   operation count `K`,
 //! - simulate an instant power loss (`PowerLossFault`) at operation `N`
 //!   (disabling temporary-stage Drop cleanup during unwind so the exact
 //!   crashed on-disk state is preserved), or
-//! - return an injected I/O error at operation `N`.
+//! - return an injected I/O error at operation `N` with specific error kinds
+//!   (`Other`, `PersistentAccessDenied`, `SharingViolation`,
+//!   `DiskFullPartialWrite`).
 
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
 #[cfg(any(test, feature = "fault-injection"))]
 mod inject {
@@ -32,14 +42,32 @@ mod inject {
         pub path: PathBuf,
     }
 
+    /// Specific OS/I/O error classes injected by fault-injection tests.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum InjectedErrorKind {
+        /// Generic I/O failure on op `N`.
+        Other,
+        /// Persistent `AccessDenied` (raw OS error 5 on Windows / `PermissionDenied`
+        /// on Unix) that keeps failing on subsequent retries on the same path
+        /// so settle loops exhaust cleanly.
+        PersistentAccessDenied,
+        /// Windows sharing violation (raw OS error 32 / `ResourceBusy` on Unix)
+        /// that keeps failing on subsequent retries on the same path.
+        SharingViolation,
+        /// Simulates disk full AFTER writing a partial prefix to disk.
+        DiskFullPartialWrite,
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum FaultMode {
         /// Count operations without injecting any fault.
         RecordOnly,
         /// Trigger simulated power loss right BEFORE executing 1-based op `N`.
         PowerLossAt(usize),
-        /// Return an I/O error instead of executing 1-based op `N`.
+        /// Return a generic I/O error instead of executing 1-based op `N`.
         ErrorAt(usize),
+        /// Return a specific [`InjectedErrorKind`] at 1-based op `N`.
+        ErrorKindAt(usize, InjectedErrorKind),
     }
 
     #[derive(Default)]
@@ -51,6 +79,10 @@ mod inject {
         ops: Vec<(&'static str, PathBuf)>,
         power_loss_tripped: bool,
         fired: bool,
+        /// When a persistent error (`PersistentAccessDenied` / `SharingViolation`)
+        /// triggers on a path, keep failing retries on that same path so retry
+        /// loops genuinely exhaust instead of succeeding on attempt 2.
+        persistent_err: Option<(PathBuf, InjectedErrorKind)>,
     }
 
     thread_local! {
@@ -72,6 +104,7 @@ mod inject {
                 st.ops.clear();
                 st.power_loss_tripped = false;
                 st.fired = false;
+                st.persistent_err = None;
             });
             Self
         }
@@ -104,51 +137,154 @@ mod inject {
         STATE.with(|s| s.borrow().power_loss_tripped)
     }
 
+    /// Returns `true` while a `FaultGuard` is installed on the current thread.
+    pub fn is_fault_guard_active() -> bool {
+        STATE.with(|s| s.borrow().active)
+    }
+
+    fn make_io_error(
+        kind: InjectedErrorKind,
+        n: usize,
+        op: &'static str,
+        path: &Path,
+    ) -> io::Error {
+        match kind {
+            InjectedErrorKind::Other => io::Error::other(format!(
+                "injected fs fault at op #{n} ({op} {})",
+                path.display()
+            )),
+            InjectedErrorKind::PersistentAccessDenied => {
+                #[cfg(windows)]
+                {
+                    io::Error::from_raw_os_error(5)
+                }
+                #[cfg(not(windows))]
+                {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "injected access denied at op #{n} ({op} {})",
+                            path.display()
+                        ),
+                    )
+                }
+            }
+            InjectedErrorKind::SharingViolation => {
+                #[cfg(windows)]
+                {
+                    io::Error::from_raw_os_error(32)
+                }
+                #[cfg(not(windows))]
+                {
+                    io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        format!(
+                            "injected sharing violation at op #{n} ({op} {})",
+                            path.display()
+                        ),
+                    )
+                }
+            }
+            InjectedErrorKind::DiskFullPartialWrite => io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("injected disk full at op #{n} ({op} {})", path.display()),
+            ),
+        }
+    }
+
+    /// Outcome of `before_op_detailed`: either proceed normally, perform a
+    /// partial write and then return `StorageFull`, or fail immediately.
+    pub enum PreOp {
+        Proceed,
+        PartialWriteThenStorageFull(io::Error),
+    }
+
     /// Checks and records one mutating filesystem operation.
-    pub fn before_op(kind: &'static str, path: &Path) -> io::Result<()> {
-        let action = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            if !st.active || st.power_loss_tripped {
-                return None;
-            }
-            if let Some(ref root) = st.scope_root
-                && !path.starts_with(root)
-            {
-                return None;
-            }
-            st.count += 1;
-            let n = st.count;
-            st.ops.push((kind, path.to_path_buf()));
-            match st.mode {
-                Some(FaultMode::PowerLossAt(target)) if n == target => {
-                    st.power_loss_tripped = true;
-                    st.fired = true;
-                    Some(Ok(PowerLossFault {
-                        op_index: n,
-                        kind,
-                        path: path.to_path_buf(),
-                    }))
+    pub fn before_op_detailed(
+        kind: &'static str,
+        path: &Path,
+        supports_partial_write: bool,
+    ) -> io::Result<PreOp> {
+        let action: Option<Result<PowerLossFault, Result<io::Error, io::Error>>> =
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if !st.active || st.power_loss_tripped {
+                    return None;
                 }
-                Some(FaultMode::ErrorAt(target)) if n == target => {
-                    st.fired = true;
-                    Some(Err(io::Error::other(format!(
-                        "injected fs fault at op #{n} ({kind} {})",
-                        path.display()
-                    ))))
+                if let Some(ref root) = st.scope_root
+                    && !path.starts_with(root)
+                {
+                    return None;
                 }
-                _ => None,
-            }
-        });
+                // If a persistent error already triggered on this exact path, keep
+                // failing retries on it without advancing the op counter.
+                if let Some((ref stuck_path, err_kind)) = st.persistent_err
+                    && stuck_path == path
+                {
+                    let n = st.count;
+                    return Some(Err(Err(make_io_error(err_kind, n, kind, path))));
+                }
+                st.count += 1;
+                let n = st.count;
+                st.ops.push((kind, path.to_path_buf()));
+                match st.mode {
+                    Some(FaultMode::PowerLossAt(target)) if n == target => {
+                        st.power_loss_tripped = true;
+                        st.fired = true;
+                        Some(Ok(PowerLossFault {
+                            op_index: n,
+                            kind,
+                            path: path.to_path_buf(),
+                        }))
+                    }
+                    Some(FaultMode::ErrorAt(target)) if n == target => {
+                        st.fired = true;
+                        Some(Err(Err(make_io_error(
+                            InjectedErrorKind::Other,
+                            n,
+                            kind,
+                            path,
+                        ))))
+                    }
+                    Some(FaultMode::ErrorKindAt(target, err_kind)) if n == target => {
+                        st.fired = true;
+                        if matches!(
+                            err_kind,
+                            InjectedErrorKind::PersistentAccessDenied
+                                | InjectedErrorKind::SharingViolation
+                        ) {
+                            st.persistent_err = Some((path.to_path_buf(), err_kind));
+                        }
+                        let err = make_io_error(err_kind, n, kind, path);
+                        if err_kind == InjectedErrorKind::DiskFullPartialWrite
+                            && supports_partial_write
+                        {
+                            Some(Err(Ok(err)))
+                        } else {
+                            Some(Err(Err(err)))
+                        }
+                    }
+                    _ => None,
+                }
+            });
         match action {
             Some(Ok(fault)) => std::panic::panic_any(fault),
-            Some(Err(e)) => Err(e),
-            None => Ok(()),
+            Some(Err(Ok(storage_full_err))) => {
+                Ok(PreOp::PartialWriteThenStorageFull(storage_full_err))
+            }
+            Some(Err(Err(err))) => Err(err),
+            None => Ok(PreOp::Proceed),
         }
+    }
+
+    pub fn before_op(kind: &'static str, path: &Path) -> io::Result<()> {
+        let _ = before_op_detailed(kind, path, false)?;
+        Ok(())
     }
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
-pub use inject::{FaultGuard, FaultMode, PowerLossFault, is_power_loss_active};
+pub use inject::{FaultGuard, FaultMode, InjectedErrorKind, PowerLossFault, is_power_loss_active};
 
 /// Returns `false` in production builds; `true` during simulated power-loss
 /// unwinds in fault-injection tests so `Drop` guards preserve crash state.
@@ -156,6 +292,17 @@ pub use inject::{FaultGuard, FaultMode, PowerLossFault, is_power_loss_active};
 #[inline]
 pub fn is_power_loss_active() -> bool {
     false
+}
+
+/// Records an external state-changing operation (such as registration,
+/// shortcut update, or deferred delete) through the same fault layer.
+#[inline]
+pub fn record_hook(kind: &'static str, path: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op(kind, path)?;
+    #[cfg(not(any(test, feature = "fault-injection")))]
+    let _ = (kind, path);
+    Ok(())
 }
 
 #[inline]
@@ -180,10 +327,10 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
 }
 
 #[inline]
-pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+pub fn create_dir(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
-    inject::before_op("write", path)?;
-    fs::write(path, contents)
+    inject::before_op("create_dir", path)?;
+    fs::create_dir(path)
 }
 
 #[inline]
@@ -194,8 +341,121 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
 }
 
 #[inline]
+pub fn create_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("create_file", path)?;
+    fs::File::create(path)
+}
+
+#[inline]
+pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let bytes = contents.as_ref();
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let inject::PreOp::PartialWriteThenStorageFull(err) =
+        inject::before_op_detailed("write", path, true)?
+    {
+        let half = (bytes.len() / 2).max(usize::from(!bytes.is_empty()));
+        let _ = fs::write(path, &bytes[..half.min(bytes.len())]);
+        return Err(err);
+    }
+    fs::write(path, bytes)
+}
+
+/// Streams `reader` into a newly created file at `path`. Under
+/// `DiskFullPartialWrite` fault injection, writes a truncated prefix to `path`
+/// and then returns `io::ErrorKind::StorageFull`.
+pub fn write_streamed(path: &Path, reader: &mut impl Read) -> io::Result<u64> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    let partial_err = match inject::before_op_detailed("write_streamed", path, true)? {
+        inject::PreOp::Proceed => None,
+        inject::PreOp::PartialWriteThenStorageFull(err) => Some(err),
+    };
+    let mut file = fs::File::create(path)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(err) = partial_err {
+        let mut buf = [0u8; 64];
+        let n = reader.read(&mut buf)?;
+        let half = (n / 2).max(usize::from(n > 0));
+        if half > 0 {
+            let _ = io::Write::write_all(&mut file, &buf[..half]);
+        }
+        return Err(err);
+    }
+    io::copy(reader, &mut file)
+}
+
+#[inline]
 pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     #[cfg(any(test, feature = "fault-injection"))]
-    inject::before_op("copy", to)?;
+    if let inject::PreOp::PartialWriteThenStorageFull(err) =
+        inject::before_op_detailed("copy", to, true)?
+    {
+        if let Ok(bytes) = fs::read(from) {
+            let half = (bytes.len() / 2).max(usize::from(!bytes.is_empty()));
+            let _ = fs::write(to, &bytes[..half.min(bytes.len())]);
+        }
+        return Err(err);
+    }
     fs::copy(from, to)
+}
+
+/// Creates a persisted temporary directory inside `base` with `prefix`.
+#[inline]
+pub fn temp_dir_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("temp_dir_in", base)?;
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(base)?;
+    Ok(dir.keep())
+}
+
+/// Opens (creating if needed) a lock file through the fault layer.
+#[inline]
+pub fn open_lock(path: &Path) -> io::Result<fs::File> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("open_lock", path)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+/// Atomically exchanges two directories (`renamex_np(..., RENAME_SWAP)` on
+/// macOS; recorded as `"exchange_dirs"` through the fault layer).
+#[cfg(target_os = "macos")]
+pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("exchange_dirs", a)?;
+    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Records a deferred shell delete in the fault layer and executes `schedule`.
+#[inline]
+pub fn schedule_deferred_delete(path: &Path, schedule: impl FnOnce(&Path)) -> io::Result<()> {
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("deferred_delete", path)?;
+    schedule(path);
+    Ok(())
+}
+
+/// Sleeps `delay` between filesystem retry attempts in production; under an
+/// active thread-local `FaultGuard` in fault-injection tests, skips the wall
+/// sleep while still letting every retry loop run all `SETTLE_RETRIES`
+/// iterations and exhaust deterministically.
+#[inline]
+pub fn sleep_retry(delay: std::time::Duration) {
+    #[cfg(any(test, feature = "fault-injection"))]
+    if inject::is_fault_guard_active() {
+        return;
+    }
+    std::thread::sleep(delay);
 }

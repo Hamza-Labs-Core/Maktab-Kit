@@ -25,7 +25,6 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    thread,
     time::Duration,
 };
 
@@ -1402,13 +1401,21 @@ impl Layout {
         self.app_paths().removing_dir(&self.dir())
     }
 
+    /// Q3: Fixed, discoverable recovery uninstaller beside `<base>\<App>`.
+    pub fn recovery_uninstaller(&self) -> PathBuf {
+        self.app_paths().recovery_uninstaller(&self.dir())
+    }
+
+    /// Q3: Fixed parking location for `<dir>\uninstall.exe` after registration
+    /// has already been switched to [`Self::recovery_uninstaller`].
+    pub fn parked_uninstaller(&self) -> PathBuf {
+        self.app_paths().parked_uninstaller(&self.dir())
+    }
+
     /// Parks a non-empty folder containing preserved unknown/edited files
     /// under `.<App>-kept-*` so `<base>\<App>` and `.<App>-removing` stay clear.
     fn park_kept_dir(&self, ops: &impl Ops, source: &Path) -> io::Result<PathBuf> {
-        let parked = tempfile::Builder::new()
-            .prefix(&self.scratch("kept"))
-            .tempdir_in(&self.base)?
-            .keep();
+        let parked = fs_ops::temp_dir_in(&self.base, &self.scratch("kept"))?;
         fs_ops::remove_dir(&parked)?;
         settle(ops, || ops.rename(source, &parked))?;
         Ok(parked)
@@ -1425,7 +1432,7 @@ impl Layout {
     /// processes may open or lock it) to prevent the A-release / B-lock /
     /// A-unlink / C-create-new-inode race.
     pub fn acquire_setup_lock(&self) -> Result<SetupLock, Error> {
-        fs::create_dir_all(&self.base)?;
+        fs_ops::create_dir_all(&self.base)?;
         let path = self.setup_lock_path();
         if let Ok(meta) = fs::symlink_metadata(&path)
             && is_symlink_or_reparse(&meta)
@@ -1435,12 +1442,7 @@ impl Layout {
                 path.display()
             )));
         }
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
+        let file = fs_ops::open_lock(&path)?;
         match file.try_lock() {
             Ok(()) => Ok(SetupLock { file }),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
@@ -1630,14 +1632,41 @@ impl Layout {
     /// Rename the install folder out of the way, waiting a little for
     /// Windows (or a virus scan) to let go of it.
     fn set_aside(&self, ops: &impl Ops) -> Result<PathBuf, Error> {
-        let aside = tempfile::Builder::new()
-            .prefix(&self.scratch("old"))
-            .tempdir_in(&self.base)?
-            .keep();
+        let aside = fs_ops::temp_dir_in(&self.base, &self.scratch("old"))?;
         fs_ops::remove_dir(&aside)?;
         settle(ops, || ops.rename(&self.dir(), &aside)).map_err(in_use)?;
         Ok(aside)
     }
+}
+
+/// Q3: Injectable registration & shortcut layer shared between production
+/// Windows registry/Start-menu registration (`windows.rs`) and fault-injection
+/// tests so the registered uninstall command is verified and executed directly
+/// after every simulated crash.
+pub trait RegistrationStore {
+    fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String>;
+    fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String>;
+    fn unregister_app(&self) -> Result<(), String>;
+}
+
+/// Q3: Removes any leftover `.<App>-uninstall-recovery.exe` and
+/// `.<App>-uninstall-parked.exe` once the app is either cleanly registered at
+/// `<dir>\uninstall.exe` or fully unregistered. Returns any paths still held
+/// open so the caller can schedule deferred deletion.
+pub fn reconcile_recovery_uninstaller(layout: &Layout) -> Vec<PathBuf> {
+    let mut deferred = Vec::new();
+    for path in [layout.recovery_uninstaller(), layout.parked_uninstaller()] {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        if fs_ops::remove_file(&path).is_err() && path.exists() {
+            deferred.push(path);
+        }
+    }
+    deferred
 }
 
 /// Held for the duration of an install or removal (including registration /
@@ -1720,7 +1749,7 @@ trait Ops: Sized {
 
     /// The wait between two tries.
     fn pause(&self) {
-        thread::sleep(Duration::from_millis(250));
+        fs_ops::sleep_retry(Duration::from_millis(250));
     }
 }
 
@@ -1823,10 +1852,7 @@ struct VerifiedTempDir<'a, O: Ops> {
 
 impl<'a, O: Ops> VerifiedTempDir<'a, O> {
     fn new_in(parent: &Path, prefix: &str, ops: &'a O) -> io::Result<Self> {
-        let path = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(parent)?
-            .keep();
+        let path = fs_ops::temp_dir_in(parent, prefix)?;
         Ok(Self {
             path: Some(path),
             extracted_files: Vec::new(),
@@ -1956,33 +1982,24 @@ fn unpack_tar_with_cancel<O: Ops>(
             {
                 create_stage_dirs(stage, &root, parent)?;
             }
-            let mut out = fs::File::create(&dest)
-                .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 16384];
-            loop {
-                if gate.is_cancelled() {
-                    drop(out);
-                    let _ = fs_ops::remove_file(&dest);
-                    return Err(Error::Cancelled);
-                }
-                let n = entry
-                    .read(&mut buf)
-                    .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
-                if n == 0 {
-                    break;
-                }
-                use std::io::Write;
-                out.write_all(&buf[..n])
-                    .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
-                hasher.update(&buf[..n]);
+            if gate.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            stage.record_file(dest, hasher.finalize());
+            fs_ops::write_streamed(&dest, &mut entry)
+                .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+            if gate.is_cancelled() {
+                let _ = fs_ops::remove_file(&dest);
+                return Err(Error::Cancelled);
+            }
+            let digest = sha256_regular_file(&dest)
+                .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
+            stage.record_file(dest, digest);
         } else {
-            return Err(Error::Other(format!(
+            return Err(format!(
                 "Unable to unpack the app: unsupported archive entry {}",
                 raw_path.display()
-            )));
+            )
+            .into());
         }
     }
     Ok(())
@@ -1998,7 +2015,7 @@ fn create_stage_dirs<O: Ops>(
         if let Component::Normal(part) = comp {
             cur.push(part);
             if !cur.exists() {
-                fs::create_dir(&cur)
+                fs_ops::create_dir(&cur)
                     .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
             }
             stage.record_dir(cur.clone());
@@ -2033,6 +2050,7 @@ pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
 /// running copy through G4 (`closing::close_app`), enforcing downgrade checks
 /// (X8), `CancelGate` cancellation before commit (G2/X5), and G1 owned-tree
 /// cleanup of backups (W9/X2).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn install_with_notice_closing(
     layout: &Layout,
@@ -2127,10 +2145,41 @@ fn install_with_limits(
 #[allow(clippy::too_many_arguments)]
 fn install_locked(
     layout: &Layout,
+    lock: &SetupLock,
+    payload: &[u8],
+    incoming_version: Option<&str>,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    ops: &impl Ops,
+    limits: ScanLimits,
+    before_commit_hook: impl FnOnce(),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    install_locked_inner(
+        layout,
+        lock,
+        payload,
+        incoming_version,
+        allow_close,
+        None,
+        gate,
+        notify,
+        ops,
+        limits,
+        before_commit_hook,
+        on_committing,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_locked_inner(
+    layout: &Layout,
     _lock: &SetupLock,
     payload: &[u8],
     incoming_version: Option<&str>,
     allow_close: bool,
+    reg: Option<&dyn RegistrationStore>,
     gate: &CancelGate,
     notify: &mut dyn FnMut(&str, bool),
     ops: &impl Ops,
@@ -2241,8 +2290,48 @@ fn install_locked(
         }
     }
 
+    // Q3: If replacing an existing install under a RegistrationStore, switch
+    // the registered uninstall command to the fixed discoverable recovery
+    // uninstaller BEFORE `set_aside` moves `<dir>` away! That guarantees the
+    // registered uninstall command ALWAYS points to an existing executable on
+    // disk even if power is lost between `set_aside` and `rename(stage, dir)`.
+    let uninstaller_path = layout.uninstaller();
+    let recovery_path = layout.recovery_uninstaller();
+    let mut switched_to_recovery = false;
+    if let Some(store) = reg
+        && dir_entry_exists(&dir)?
+        && uninstaller_path.is_file()
+    {
+        fs_ops::copy(&uninstaller_path, &recovery_path).map_err(|e| {
+            Error::Other(format!(
+                "Unable to stage recovery uninstaller {}: {e}",
+                recovery_path.display()
+            ))
+        })?;
+        store
+            .switch_uninstaller(&recovery_path)
+            .map_err(Error::Other)?;
+        switched_to_recovery = true;
+    }
+
+    let restore_reg_after_rollback = |switched: bool| {
+        if switched
+            && uninstaller_path.is_file()
+            && let Some(store) = reg
+            && store.switch_uninstaller(&uninstaller_path).is_ok()
+        {
+            let _ = fs_ops::remove_file(&recovery_path);
+        }
+    };
+
     let aside = if dir_entry_exists(&dir)? {
-        Some(layout.set_aside(ops)?)
+        match layout.set_aside(ops) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                restore_reg_after_rollback(switched_to_recovery);
+                return Err(e);
+            }
+        }
     } else {
         None
     };
@@ -2271,6 +2360,8 @@ fn install_locked(
                         " The previous version could not be put back either ({back}); it is in {}.",
                         aside.display()
                     );
+                } else {
+                    restore_reg_after_rollback(switched_to_recovery);
                 }
                 drop(stage);
                 return Err(Error::Other(message));
@@ -2282,13 +2373,15 @@ fn install_locked(
     if let Err(e) = settle(ops, || ops.rename(&stage_path, &dir)) {
         let mut message = format!("Unable to put the new version in {}: {e}", dir.display());
         // Put the previous version back.
-        if let Some(aside) = &aside
-            && let Err(back) = settle(ops, || ops.rename(aside, &dir))
-        {
-            message += &format!(
-                " The previous version could not be put back either ({back}); it is in {}.",
-                aside.display()
-            );
+        if let Some(aside) = &aside {
+            if let Err(back) = settle(ops, || ops.rename(aside, &dir)) {
+                message += &format!(
+                    " The previous version could not be put back either ({back}); it is in {}.",
+                    aside.display()
+                );
+            } else {
+                restore_reg_after_rollback(switched_to_recovery);
+            }
         }
         drop(stage);
         return Err(Error::Other(message));
@@ -2375,6 +2468,7 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
 /// through G4 (`closing::close_app`), supporting `CancelGate` cancellation
 /// before the first irreversible step (G2/X5), and returning a notice if
 /// doubtful backup folders or sweep errors were reported (G1/X2/N7).
+#[cfg(test)]
 pub fn remove_with_notice_closing(
     layout: &Layout,
     lock: &SetupLock,
@@ -2389,6 +2483,7 @@ pub fn remove_with_notice_closing(
         lock,
         checked,
         allow_close,
+        None,
         None,
         gate,
         notify,
@@ -2406,6 +2501,7 @@ pub fn remove_with_notice_closing(
 /// recoverable copy until removal succeeds, restoring it if removal rolls back
 /// intact). Returns `(notice, Option<parked_path>)` so the caller schedules
 /// `delete_self_later` on success.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn remove_with_parked_exe_closing(
     layout: &Layout,
@@ -2422,6 +2518,7 @@ pub fn remove_with_parked_exe_closing(
         None,
         allow_close,
         Some(park_dest),
+        None,
         gate,
         notify,
         &Real,
@@ -2429,6 +2526,81 @@ pub fn remove_with_parked_exe_closing(
         || {},
         on_committing,
     )
+}
+
+/// Q3: Full flat install/update + registration + recovery-uninstaller
+/// reconciliation under `lock`. Reconciles any leftover recovery/parked
+/// uninstaller ONLY AFTER `reg.register_app` points back to `<dir>\uninstall.exe`.
+#[allow(clippy::too_many_arguments)]
+pub fn install_with_registration(
+    layout: &Layout,
+    lock: &SetupLock,
+    payload: &[u8],
+    incoming_version: Option<&str>,
+    allow_close: bool,
+    gate: &CancelGate,
+    reg: &dyn RegistrationStore,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    let kept_notice = install_locked_inner(
+        layout,
+        lock,
+        payload,
+        incoming_version,
+        allow_close,
+        Some(reg),
+        gate,
+        notify,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )?;
+    let reg_err = reg.register_app(&layout.dir(), &layout.uninstaller()).err();
+    if reg_err.is_none() {
+        let _ = reconcile_recovery_uninstaller(layout);
+    }
+    let combined = match (kept_notice, reg_err) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    Ok(combined)
+}
+
+/// Q3/N3/N4: Full flat uninstall with crash-safe recovery uninstaller protocol
+/// under `lock`.
+#[allow(clippy::too_many_arguments)]
+pub fn remove_with_recovery_uninstaller(
+    layout: &Layout,
+    lock: &SetupLock,
+    checked: Option<Checked>,
+    allow_close: bool,
+    park_exe: bool,
+    gate: &CancelGate,
+    reg: &dyn RegistrationStore,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<(Option<String>, Vec<PathBuf>), Error> {
+    let (notice, _) = remove_locked_inner(
+        layout,
+        lock,
+        checked,
+        allow_close,
+        park_exe.then(|| layout.parked_uninstaller()),
+        Some(reg),
+        gate,
+        notify,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )?;
+    reg.unregister_app().map_err(Error::Other)?;
+    let deferred = reconcile_recovery_uninstaller(layout);
+    Ok((notice, deferred))
 }
 
 #[cfg(test)]
@@ -2494,6 +2666,7 @@ fn remove_locked(
         checked,
         allow_close,
         None,
+        None,
         gate,
         notify,
         ops,
@@ -2511,6 +2684,7 @@ fn remove_locked_inner(
     checked: Option<Checked>,
     allow_close: bool,
     park_dest: Option<PathBuf>,
+    reg: Option<&dyn RegistrationStore>,
     gate: &CancelGate,
     notify: &mut dyn FnMut(&str, bool),
     ops: &impl Ops,
@@ -2579,13 +2753,36 @@ fn remove_locked_inner(
     notify(&format!("Removing {}...", layout.app), false);
     on_committing();
 
-    // N3: Only AFTER commit, park the installed uninstaller to a recoverable
-    // path if requested (e.g. quiet worker running while parent uninstall.exe waits).
+    // Q3/N3: Only AFTER commit:
+    // 1. Copy `<dir>\uninstall.exe` to fixed discoverable `.<App>-uninstall-recovery.exe`.
+    // 2. Switch registration to `recovery` FIRST so the registered uninstall
+    //    command ALWAYS points to an existing executable even on power loss!
+    // 3. Only THEN park `<dir>\uninstall.exe` if requested.
     let uninstaller_path = layout.uninstaller();
+    let recovery_path = layout.recovery_uninstaller();
+    let mut switched_to_recovery = false;
+    if reg.is_some() && uninstaller_path.is_file() {
+        fs_ops::copy(&uninstaller_path, &recovery_path).map_err(|e| {
+            Error::Other(format!(
+                "Unable to stage recovery uninstaller {}: {e}",
+                recovery_path.display()
+            ))
+        })?;
+        if let Some(store) = reg {
+            store
+                .switch_uninstaller(&recovery_path)
+                .map_err(Error::Other)?;
+            switched_to_recovery = true;
+        }
+    }
     let parked_exe = if let Some(ref dest) = park_dest
         && uninstaller_path.is_file()
     {
         if let Err(e) = settle(ops, || ops.rename(&uninstaller_path, dest)) {
+            if switched_to_recovery && let Some(store) = reg {
+                let _ = store.switch_uninstaller(&uninstaller_path);
+                let _ = fs_ops::remove_file(&recovery_path);
+            }
             return Err(Error::Other(format!(
                 "Unable to park {}: {e}",
                 uninstaller_path.display()
@@ -2596,7 +2793,7 @@ fn remove_locked_inner(
         None
     };
 
-    let restore_parked_if_intact = |parked: &Option<PathBuf>| {
+    let restore_parked_and_reg_if_intact = |parked: &Option<PathBuf>| {
         if let Some(dest) = parked
             && dir.is_dir()
             && dest.is_file()
@@ -2604,12 +2801,19 @@ fn remove_locked_inner(
         {
             let _ = settle(ops, || ops.rename(dest, &uninstaller_path));
         }
+        if switched_to_recovery
+            && uninstaller_path.is_file()
+            && let Some(store) = reg
+            && store.switch_uninstaller(&uninstaller_path).is_ok()
+        {
+            let _ = fs_ops::remove_file(&recovery_path);
+        }
     };
 
     let aside = match layout.set_aside(ops) {
         Ok(aside) => aside,
         Err(e) => {
-            restore_parked_if_intact(&parked_exe);
+            restore_parked_and_reg_if_intact(&parked_exe);
             return Err(e);
         }
     };
@@ -2632,31 +2836,64 @@ fn remove_locked_inner(
             if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
                 message += &format!(" What is left is in {} ({back}).", aside.display());
             } else {
-                restore_parked_if_intact(&parked_exe);
+                restore_parked_and_reg_if_intact(&parked_exe);
             }
             return Err(Error::Other(message));
         }
     }
 
-    // N4: Move into the explicit interrupted-removal folder `.{App}-removing`
-    // (or stay in `aside` if `.{App}-removing` already exists from a prior
-    // interrupted run, which will be cleaned during tidy).
-    let remove_target = if !dir_entry_exists(&removing)? {
-        match settle(ops, || ops.rename(&aside, &removing)) {
-            Ok(()) => removing.clone(),
-            Err(_) => aside.clone(),
+    // N4 (strict): NEVER unlink any file unless the move into `.<App>-removing`
+    // succeeded! If `.<App>-removing` already exists from a prior interrupted
+    // run, clear/park it first; if moving `aside -> removing` fails, roll back
+    // `aside -> dir` untouched with zero files unlinked.
+    let mut pre_kept = Vec::new();
+    if dir_entry_exists(&removing)? {
+        let prev_has_manifest = removing.join(INSTALL_MANIFEST).is_file();
+        let prev_policy = layout.owned_tree_policy(limits, prev_has_manifest);
+        match ops.remove_owned_tree(&removing, &prev_policy) {
+            Ok(out) if out.kept.is_empty() && !removing.exists() => {}
+            Ok(_) => {
+                if let Ok(parked) = layout.park_kept_dir(ops, &removing) {
+                    pre_kept.push(parked);
+                }
+            }
+            Err(_) => {}
         }
-    } else {
-        aside.clone()
-    };
+    }
+    if dir_entry_exists(&removing)? {
+        let mut message = format!(
+            "Unable to prepare removal folder {}: previous interrupted removal could not be cleared.",
+            removing.display()
+        );
+        if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
+            message += &format!(" What is left is in {} ({back}).", aside.display());
+        } else {
+            restore_parked_and_reg_if_intact(&parked_exe);
+        }
+        return Err(Error::Other(message));
+    }
+    if let Err(e) = settle(ops, || ops.rename(&aside, &removing)) {
+        let mut message = format!(
+            "Unable to move {} into {}: {e}",
+            aside.display(),
+            removing.display()
+        );
+        if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
+            message += &format!(" What is left is in {} ({back}).", aside.display());
+        } else {
+            restore_parked_and_reg_if_intact(&parked_exe);
+        }
+        return Err(Error::Other(message));
+    }
+    let remove_target = removing.clone();
 
-    // G1/N4: Delete ONLY through `owned_tree::remove_owned_tree` (manifest
-    // SHA-256 verified, keeping `.maktab-manifest` whenever any file stays).
+    // G1/N4: Delete ONLY from `.<App>-removing` through `owned_tree::remove_owned_tree`
+    // (manifest SHA-256 verified, keeping `.maktab-manifest` whenever any file stays).
     let has_manifest = remove_target.join(INSTALL_MANIFEST).is_file();
     let policy = layout.owned_tree_policy(limits, has_manifest);
     match ops.remove_owned_tree(&remove_target, &policy) {
         Ok(out) => {
-            let mut kept = Vec::new();
+            let mut kept = pre_kept;
             let mut sweep_errors = Vec::new();
             if !out.kept.is_empty() || remove_target.exists() {
                 // Unknown or user-modified files stayed untouched (and manifest
@@ -2686,7 +2923,7 @@ fn remove_locked_inner(
             if let Err(back) = settle(ops, || ops.rename(&remove_target, &dir)) {
                 message += &format!(" What is left is in {} ({back}).", remove_target.display());
             } else {
-                restore_parked_if_intact(&parked_exe);
+                restore_parked_and_reg_if_intact(&parked_exe);
             }
             Err(Error::Other(message))
         }
@@ -2706,7 +2943,7 @@ fn remove_locked_inner(
                     message +=
                         &format!(" What is left is in {} ({back}).", remove_target.display());
                 } else {
-                    restore_parked_if_intact(&parked_exe);
+                    restore_parked_and_reg_if_intact(&parked_exe);
                 }
             } else {
                 message += &format!(
@@ -4688,11 +4925,57 @@ mod tests {
         )
         .unwrap();
 
-        // Fail partway through removal AFTER Demo.exe has already been deleted!
+        // Record the exact op index where removal unlinks inside `.Demo-removing`
+        // so we deterministically fail mid-delete AFTER entering `.Demo-removing`.
+        let remove_op = {
+            let probe_tmp = tempfile::tempdir().unwrap();
+            let probe_layout = Layout {
+                base: probe_tmp.path().to_path_buf(),
+                app: "Demo".to_owned(),
+            };
+            install(
+                &probe_layout,
+                &payload(&[
+                    ("Demo.exe", b"v1"),
+                    ("helper.dll", b"h1"),
+                    ("uninstall.exe", b"u1"),
+                ]),
+            )
+            .unwrap();
+            let probe_lock = probe_layout.acquire_setup_lock().unwrap();
+            let probe_guard = maktab_kit::update::fs_ops::FaultGuard::install(
+                Some(probe_tmp.path().to_path_buf()),
+                maktab_kit::update::fs_ops::FaultMode::RecordOnly,
+            );
+            remove_locked(
+                &probe_layout,
+                &probe_lock,
+                None,
+                false,
+                &CancelGate::new(),
+                &mut |_, _| {},
+                &Real,
+                ScanLimits::DEFAULT,
+                || {},
+                || {},
+            )
+            .unwrap();
+            let ops = probe_guard.ops();
+            drop(probe_guard);
+            ops.iter()
+                .position(|(kind, p)| {
+                    *kind == "remove_file" && p.to_string_lossy().contains(".Demo-removing")
+                })
+                .expect("expected remove_file inside .Demo-removing")
+                + 2 // fail on the 2nd file unlink inside `.Demo-removing` so 1 file is already deleted
+        };
+
+        // Fail partway through removal AFTER at least one file inside `.Demo-removing`
+        // has already been deleted!
         let lock = layout.acquire_setup_lock().unwrap();
         let guard = maktab_kit::update::fs_ops::FaultGuard::install(
             Some(temp.path().to_path_buf()),
-            maktab_kit::update::fs_ops::FaultMode::ErrorAt(5),
+            maktab_kit::update::fs_ops::FaultMode::ErrorAt(remove_op),
         );
         let res = remove_locked(
             &layout,
@@ -4880,5 +5163,189 @@ mod tests {
                 "versioned OwnedTreePolicy({os:?}) must cleanly remove owned files: {v_out:?}"
             );
         }
+    }
+
+    #[test]
+    fn q3_recovery_uninstaller_registered_before_park_and_reconciled() {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct MockReg {
+            events: RefCell<Vec<String>>,
+            current_uninstaller: RefCell<Option<PathBuf>>,
+        }
+        impl RegistrationStore for MockReg {
+            fn register_app(&self, _dir: &Path, uninstaller: &Path) -> Result<(), String> {
+                *self.current_uninstaller.borrow_mut() = Some(uninstaller.to_path_buf());
+                self.events
+                    .borrow_mut()
+                    .push(format!("register:{}", uninstaller.display()));
+                Ok(())
+            }
+            fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String> {
+                assert!(
+                    uninstaller.is_file(),
+                    "Q3: switched uninstaller must ALREADY exist on disk: {}",
+                    uninstaller.display()
+                );
+                *self.current_uninstaller.borrow_mut() = Some(uninstaller.to_path_buf());
+                self.events
+                    .borrow_mut()
+                    .push(format!("switch:{}", uninstaller.display()));
+                Ok(())
+            }
+            fn unregister_app(&self) -> Result<(), String> {
+                *self.current_uninstaller.borrow_mut() = None;
+                self.events.borrow_mut().push("unregister".into());
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let reg = MockReg::default();
+        let lock = layout.acquire_setup_lock().unwrap();
+        install_with_registration(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v1"), ("uninstall.exe", b"u1")]),
+            Some("1.0.0"),
+            false,
+            &CancelGate::new(),
+            &reg,
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            *reg.current_uninstaller.borrow(),
+            Some(layout.uninstaller())
+        );
+
+        // Run quiet uninstall with recovery uninstaller; verify switch happens BEFORE removal
+        // and recovery exe is cleaned up after unregister!
+        let (notice, deferred) = remove_with_recovery_uninstaller(
+            &layout,
+            &lock,
+            None,
+            false,
+            true,
+            &CancelGate::new(),
+            &reg,
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert!(notice.is_none());
+        assert!(deferred.is_empty());
+        assert!(!layout.dir().exists());
+        assert!(!layout.recovery_uninstaller().exists());
+        assert!(!layout.parked_uninstaller().exists());
+        assert_eq!(*reg.current_uninstaller.borrow(), None);
+        let events = reg.events.borrow();
+        let switch_idx = events
+            .iter()
+            .position(|e| e.starts_with("switch:") && e.contains(".Demo-uninstall-recovery.exe"))
+            .expect("Q3: must switch registration to fixed recovery uninstaller before parking");
+        let unreg_idx = events
+            .iter()
+            .position(|e| e == "unregister")
+            .expect("Q3: must unregister after removal");
+        assert!(switch_idx < unreg_idx);
+
+        // If an earlier power loss left recovery + parked uninstallers behind,
+        // the next install reconciles and removes them cleanly!
+        drop(events);
+        fs::write(layout.recovery_uninstaller(), b"leftover-rec").unwrap();
+        fs::write(layout.parked_uninstaller(), b"leftover-park").unwrap();
+        install_with_registration(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v2"), ("uninstall.exe", b"u2")]),
+            Some("2.0.0"),
+            false,
+            &CancelGate::new(),
+            &reg,
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert!(!layout.recovery_uninstaller().exists());
+        assert!(!layout.parked_uninstaller().exists());
+        assert_eq!(
+            *reg.current_uninstaller.borrow(),
+            Some(layout.uninstaller())
+        );
+    }
+
+    #[test]
+    fn n4_no_unlinking_when_move_into_removing_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("helper.dll", b"h1"),
+                ("uninstall.exe", b"u1"),
+            ]),
+        )
+        .unwrap();
+
+        // Fail specifically on the rename `aside -> .Demo-removing`!
+        struct FailRemovingRename {
+            removing: PathBuf,
+        }
+        impl Ops for FailRemovingRename {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.removing {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected removing rename failure",
+                    ));
+                }
+                Real.rename(from, to)
+            }
+            fn remove_owned_tree(
+                &self,
+                path: &Path,
+                policy: &OwnedTreePolicy,
+            ) -> Result<OwnedTreeOutcome, OwnedTreeError> {
+                Real.remove_owned_tree(path, policy)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                Real.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                Real.remove_dir(path)
+            }
+        }
+
+        let lock = layout.acquire_setup_lock().unwrap();
+        let ops = FailRemovingRename {
+            removing: layout.removing_dir(),
+        };
+        let err = remove_locked(
+            &layout,
+            &lock,
+            None,
+            false,
+            &CancelGate::new(),
+            &mut |_, _| {},
+            &ops,
+            ScanLimits::DEFAULT,
+            || {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(".Demo-removing")
+                && err.to_string().contains("injected removing rename failure"),
+            "{err}"
+        );
+        // ZERO files unlinked: `Demo` rolled back completely intact!
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
+        assert_eq!(fs::read(layout.dir().join("helper.dll")).unwrap(), b"h1");
+        assert_eq!(fs::read(layout.uninstaller()).unwrap(), b"u1");
     }
 }

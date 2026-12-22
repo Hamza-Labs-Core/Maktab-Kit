@@ -469,11 +469,63 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
     result
 }
 
+/// Q3: Updates `UninstallString` and `QuietUninstallString` under
+/// `HKCU\...\Uninstall\<registry_key>` to point to `uninstaller` (used to
+/// switch registration to the fixed discoverable recovery uninstaller BEFORE
+/// parking/moving `<dir>\uninstall.exe`).
+pub fn switch_uninstaller(registry_key: &str, uninstaller: &Path) -> Result<(), String> {
+    let _ = maktab_kit::update::fs_ops::record_hook("switch_uninstaller", uninstaller);
+    let Some(reg_path) = key_name(registry_key) else {
+        return Ok(());
+    };
+    let uninstall = format!("\"{}\"", uninstaller.display());
+    let path = wide(reg_path);
+    let mut key: HKEY = ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &mut key,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("the registry refused the key (error {status})"));
+    }
+    let mut result = Ok(());
+    for (name, value) in [
+        ("UninstallString", uninstall.clone()),
+        ("QuietUninstallString", format!("{uninstall} --quiet")),
+    ] {
+        let data = wide_path(&value);
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                wide(name).as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            result = Err(format!("the registry refused {name} (error {status})"));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    result
+}
+
 /// Remove the Start menu shortcut and the Installed apps entry.
 pub fn unregister(app: &str, registry_key: &str) -> Result<(), String> {
     let mut failed = Vec::new();
     if let Ok(link) = shortcut_path(app)
-        && let Err(e) = std::fs::remove_file(&link)
+        && let Err(e) = maktab_kit::update::fs_ops::remove_file(&link)
         && e.kind() != std::io::ErrorKind::NotFound
     {
         failed.push(format!("Start menu shortcut: {e}"));
@@ -519,12 +571,14 @@ pub fn delete_self_later(exe: &Path) {
     if exe.as_os_str().to_string_lossy().contains('"') {
         return;
     }
-    let _ = Command::new("cmd.exe")
-        .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
-        .env("MAKTAB_DEL", exe)
-        .current_dir(env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let _ = maktab_kit::update::fs_ops::schedule_deferred_delete(exe, |target| {
+        let _ = Command::new("cmd.exe")
+            .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
+            .env("MAKTAB_DEL", target)
+            .current_dir(env::temp_dir())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    });
 }
 
 /// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),

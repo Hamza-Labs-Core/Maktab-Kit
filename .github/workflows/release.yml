@@ -512,9 +512,9 @@ jobs:
             Start-Sleep -Seconds 1
           }
           $allowedLocks = @(".$env:APP-setup.lock", ".$($env:APP.ToLowerInvariant())-install.lock")
+          Start-Sleep -Seconds 5
           $left = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -Force -Filter ".$env:APP-*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $allowedLocks })
           if ($left) { throw "Uninstall left $($left.Name -join ', ')" }
-          Start-Sleep -Seconds 5
           $copies = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter "$env:APP-uninstall-*.exe" -ErrorAction SilentlyContinue)
           if ($copies) { Write-Host "::warning::The uninstaller's temporary copy is still there: $($copies.Name -join ', ')" }
           $rows += '| Uninstall | folder, shortcut and Installed apps entry removed |'
@@ -538,8 +538,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (feed signer)
-        if: inputs.publish-feed
+      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (release scripts)
+        if: inputs.publish-feed || inputs.publish
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Hamza-Labs-Core/Maktab-Kit
@@ -595,7 +595,7 @@ jobs:
         if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
         env:
           TAG: ${{ github.ref_name }}
-          TITLE: ${{ inputs.app }} ${{ needs.check.outputs.version }}
+          TITLE: ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
           NOTES_FILE: packaging/notes/v${{ needs.check.outputs.version }}.md
           DIST_DIR: dist
         run: bash .maktab-kit/.github/scripts/publish_app_release.sh

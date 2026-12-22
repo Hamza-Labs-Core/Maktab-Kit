@@ -33,7 +33,7 @@ fn main() {
     #[cfg(windows)]
     if let Err(e) = windows::start() {
         eprintln!("{APP} uninstall failed. {e}");
-        std::process::exit(1);
+        std::process::exit(i32::from(e.exit_code()));
     }
     #[cfg(not(windows))]
     {
@@ -49,8 +49,11 @@ fn main() {
 mod windows {
     use super::*;
     use maktab_kit::update::{
+        closing::CancelGate,
         install_paths::{AppPaths, InstallLayout},
-        uninstall::{self, AppUninstallConfig, CANCELLED, Done, Plan, Scope, shown},
+        uninstall::{
+            self, AppUninstallConfig, CANCELLED, Done, Plan, Scope, UninstallError, shown,
+        },
     };
     use std::{
         env,
@@ -102,6 +105,7 @@ mod windows {
                 ".maktab-manifest".into(),
                 ".maktab-version".into(),
             ],
+            legacy_doc_hashes: Vec::new(),
         }
     }
 
@@ -166,12 +170,12 @@ mod windows {
         text.encode_utf16().chain([0]).collect()
     }
 
-    pub fn start() -> Result<(), String> {
+    pub fn start() -> Result<(), UninstallError> {
         let quiet = env::args_os().skip(1).any(|a| a == "--quiet");
         let result = run_uninstall(quiet);
         if let (Err(e), false) = (&result, quiet) {
             let ar = arabic();
-            let text = wide(&say(ar, "Uninstall didn't finish. {0}", e));
+            let text = wide(&say(ar, "Uninstall didn't finish. {0}", e.message()));
             let title = wide(&say(ar, "Uninstall {app}", ""));
             let style = MB_OK | MB_ICONERROR | if ar { MB_RTLREADING | MB_RIGHT } else { 0 };
             unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
@@ -179,32 +183,40 @@ mod windows {
         result
     }
 
-    fn run_uninstall(quiet: bool) -> Result<(), String> {
+    fn run_uninstall(quiet: bool) -> Result<(), UninstallError> {
         let cfg = config();
         let words: uninstall::Say = if !quiet && arabic() {
             say_arabic
         } else {
             uninstall::english
         };
-        let dir = cfg.paths.destination().map_err(|e| e.to_string())?;
+        let dir = cfg
+            .paths
+            .destination()
+            .map_err(|e| UninstallError::Other(e.to_string()))?;
         let _ = env::set_current_dir(env::temp_dir());
-        let mut plan =
-            Plan::system(cfg.clone(), &dir, PROFILE_SUBPATH).map_err(|e| e.to_string())?;
+        let mut plan = Plan::system(cfg.clone(), &dir, PROFILE_SUBPATH)
+            .map_err(|e| UninstallError::Other(e.to_string()))?;
         plan.say = words;
-        if let Some(code) = uninstall::relocate(&cfg, &dir).map_err(|e| plan.reason(&e))? {
+        if let Some(code) =
+            uninstall::relocate(&cfg, &dir).map_err(|e| UninstallError::Other(plan.reason(&e)))?
+        {
             std::process::exit(code);
         }
         let run_once = plan.scope.run_once();
         let result = if quiet {
-            uninstall::run(
+            // G4: Quiet uninstall uses the exact same `run_with_gate_typed` ->
+            // `closing::close_app` path as every other entry point and preserves
+            // exit code 7 (`EXIT_CLOSE_MANUALLY`).
+            uninstall::run_with_gate_typed(
                 &plan,
-                &AtomicBool::new(false),
+                &CancelGate::new(),
                 Some(Duration::from_secs(90)),
                 |_, _| {},
             )
             .map(|d| d.parked)
         } else {
-            interactive(&dir, &mut plan)
+            interactive(&dir, &mut plan).map_err(UninstallError::Other)
         };
         uninstall::leave(
             &cfg.worker_prefix,

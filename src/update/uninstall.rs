@@ -25,7 +25,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::Duration,
 };
 
@@ -119,11 +118,200 @@ pub struct AppUninstallConfig {
     pub allowed_profile_tmp_prefix: Option<String>,
     /// Optional extra fixed sibling entries in the app's parent folder (e.g. `"providers"`).
     pub extra_program_entries: Vec<String>,
-    /// X3: Exact app payload filenames allowed to be deleted inside `current`
-    /// (and stage folders) when no `.maktab-manifest` is present (e.g. legacy
-    /// Bareed installs before manifest writing). Unknown files are kept and reported.
+    /// X3/Q2: Exact non-editable binary/marker filenames allowed to be deleted
+    /// inside `current` when no `.maktab-manifest` is present. NEVER list
+    /// user-editable documents (README.md, LICENSE.txt, etc.) here — put their
+    /// shipped SHA-256 digests in [`Self::legacy_doc_hashes`] instead!
     pub known_app_files: Vec<String>,
+    /// Q2: Embedded `(lowercase_rel_path, sha256_hex)` pairs for user-editable
+    /// documents shipped by older releases without `.maktab-manifest`. Only
+    /// unchanged copies matching one of these digests are removed; edited
+    /// copies are ALWAYS kept and reported.
+    pub legacy_doc_hashes: Vec<(String, String)>,
 }
+
+/// Q2: Exact LF and CRLF SHA-256 digests of user-editable documents shipped
+/// across every released Bareed version (`v0.6.10`..`v0.6.58` + HEAD) before
+/// `.maktab-manifest` existed. Unchanged copies are cleanly removed on
+/// uninstall; ANY user edit fails the SHA-256 match and is kept and reported.
+pub const BAREED_RELEASED_DOC_HASHES: &[(&str, &str)] = &[
+    (
+        "readme.md",
+        "14b5514e81a6be6ee82b2c3ebae80404427396fe83fb318285ef7da1a82022c9",
+    ),
+    (
+        "readme.md",
+        "18bb29dbaa135a373aa13fb2d20bcc89a9347f3a22ec08fbfe2abc293080d626",
+    ),
+    (
+        "readme.md",
+        "1a3de750c7f28e42e6a4ffd9b71e00f7a08bcd23fff0cc64a085a95aa5a71624",
+    ),
+    (
+        "readme.md",
+        "26cd6cf5d90868e1cb5781f94e255837a8deaf1605deb74a7948c0997cd91ad9",
+    ),
+    (
+        "readme.md",
+        "40ce00e1d46ea5d4775c03305aed79600eac97376f4885df1bec944b0c385391",
+    ),
+    (
+        "readme.md",
+        "5b67b7a175748316543c932c00246e00566fa99658b98729f9718b563981c67a",
+    ),
+    (
+        "readme.md",
+        "5d8643f00fda16041ec26fe469c3de257adf1f03c5d6258a7d6757d682984ec0",
+    ),
+    (
+        "readme.md",
+        "6cce6fb7c9ba6ad5bf41631eff52669b126a8ec7d51b57379a9575ee71d1a30a",
+    ),
+    (
+        "readme.md",
+        "85b2546d82c34531489fd28265c02ed302a9cfb9d9d1ade89565b5ab3d796744",
+    ),
+    (
+        "readme.md",
+        "a2fa25c545816173be91f31739b7d27f706342ecfbb20f83489f8d556f8db888",
+    ),
+    (
+        "readme.md",
+        "a73fcaa1ccaa63d1c85ce9d2a0cc26127708b758b8cf9cf86c32c2e0ed368a0c",
+    ),
+    (
+        "readme.md",
+        "ae62515a8d4c3557bb584dbed0348078e5b9421222b49082733047f8e79c2805",
+    ),
+    (
+        "readme.md",
+        "ba39a51e96c1549c44d8df381bb779ccb40e0408aedd4b4a54ecf4fda4a81099",
+    ),
+    (
+        "readme.md",
+        "c094c69955f4c9ad6f63f41a6c1803cb6335fb913d7018e111825538df7dea5e",
+    ),
+    (
+        "readme.md",
+        "d64026f7ca0844fdc4f5197a4a1cb372613f532a9378ef5ab8726de6d5fcf867",
+    ),
+    (
+        "readme.md",
+        "eb0d389e845fd7dfcb07cb80e34d40bbed35590ae27d00cc7280deb148604e5e",
+    ),
+    (
+        "readme.md",
+        "f1718edfbb51754010319949ffd4857b579270c48c33c1aa36e724aa96f86888",
+    ),
+    (
+        "readme.md",
+        "f3e7e4650fc5f14528bc8a7d7786f82493d61e8257b2b45fd6d7ec6887231051",
+    ),
+    (
+        "license.txt",
+        "96174e16bd53a26a0d71663b48f541fcf796637401a9886eb66bee6b73fe6d60",
+    ),
+    (
+        "license.txt",
+        "d8d2562a7cb68ffdfe91fc66af1ed4a8a4e272aa4ab59bea7451ba34b9aba3d4",
+    ),
+    (
+        "ofl-notosansarabic.txt",
+        "a7a5a25eb188bf1cd96982030d53e23c33485c69b1044a562254226857ee13af",
+    ),
+    (
+        "ofl-notosansarabic.txt",
+        "fa27a4641d00020ca4522b71d7e9d2eddafcd5031a2e55b4cfb3eedfe33a865a",
+    ),
+    (
+        "ofl-alexandria.txt",
+        "56372aed19c2701f50e6e784110af55bf8796ed51648805324ad1adb0a3860bb",
+    ),
+    (
+        "ofl-alexandria.txt",
+        "f26bcd4d98e9f5b035f52df3760c9fa3daa1ae7d253f1453c7435e9f8241c2ed",
+    ),
+    (
+        "third-party-notices.txt",
+        "151d68b61cfda3d9c614c6830d68f79ff62726b10747811bbd7fe27f9d57de90",
+    ),
+    (
+        "third-party-notices.txt",
+        "206d8d27c4dc061000154bc8a05644a1b1295bda22971c0dec8406c84daecdcc",
+    ),
+    (
+        "third-party-notices.txt",
+        "2ac315a657d876c040bc597383d534cf0515c099ff21267aa5a7a802086a2882",
+    ),
+    (
+        "third-party-notices.txt",
+        "4118e83e94fb359a5f29d9e19596c5863c1477f2ecbac9e954ee502f767f248b",
+    ),
+    (
+        "third-party-notices.txt",
+        "4d23c7cd18865d6b3dee0406ea9f54ff9ed9a5f7dd517a631fd63bdd8b0f1a28",
+    ),
+    (
+        "third-party-notices.txt",
+        "526ed94855c7e9bf05842988d21b1e33adee5f4c529e58b105a06f9fda33435e",
+    ),
+    (
+        "third-party-notices.txt",
+        "544388346d202b25e8284718c64dd52756c82358527c13daf86a6d1c51af04fa",
+    ),
+    (
+        "third-party-notices.txt",
+        "5ec335bbfa9e7f00fcd247a5057bb3b1eeb87831548e7cd506dbd70da0912ce2",
+    ),
+    (
+        "third-party-notices.txt",
+        "67df6e79c0249c6e6641befcf60bf466edaec9c2249add529be8d2da5672a5c1",
+    ),
+    (
+        "third-party-notices.txt",
+        "6b284a71e207a5218d855a3f82cb1c669176e18e66fa5626008274fb4359c718",
+    ),
+    (
+        "third-party-notices.txt",
+        "72a92818d23d8cbff1713f5ee37676a0be31adf18d2baf2055a03823d0fd08f5",
+    ),
+    (
+        "third-party-notices.txt",
+        "7db71e5a32bf49f4f6a87d060d0f23a18f3d6b7fdc88830e25773e62531fbd62",
+    ),
+    (
+        "third-party-notices.txt",
+        "807e8b573be8bcea2b2b94a82da764d2acb1aecd88e8137b423214d7ba1350dd",
+    ),
+    (
+        "third-party-notices.txt",
+        "834bed62e75551430b7ce90c5438b74e0b22d984c41cc30977a621eb6c1e13ee",
+    ),
+    (
+        "third-party-notices.txt",
+        "8bd8343f8643d7cfb3614477276b4091f3e69af939eec3874750bc789b5a0367",
+    ),
+    (
+        "third-party-notices.txt",
+        "949fdc0d83de81c731819685213b3559c07977a6edb77a877c97cdc9cf819454",
+    ),
+    (
+        "third-party-notices.txt",
+        "9c38c38682cd8d9a6f103f2e96b88132094c9cfa51bacc125b7cc26c05aab09f",
+    ),
+    (
+        "third-party-notices.txt",
+        "ba18c76f76f5a93d2c347d8fa779647de81ef486a7a6677ea67ae088f9c055fc",
+    ),
+    (
+        "third-party-notices.txt",
+        "f193e8e3a48733ba1bd9e0e026a27b3fa62f4c172dc2ab61eff70a992d2186ad",
+    ),
+    (
+        "third-party-notices.txt",
+        "f985fe1c1b53d8119ff4ff44e51065fd5136497fc0557d165ddab10c02181fbf",
+    ),
+];
 
 impl AppUninstallConfig {
     /// Standard Bareed uninstall configuration matching Bareed's `packaging/uninstall.rs`.
@@ -155,12 +343,11 @@ impl AppUninstallConfig {
                 ".maktab-manifest".into(),
                 "logo.png".into(),
                 "logo-small.svg".into(),
-                "README.md".into(),
-                "LICENSE.txt".into(),
-                "THIRD-PARTY-NOTICES.txt".into(),
-                "OFL-NotoSansArabic.txt".into(),
-                "OFL-Alexandria.txt".into(),
             ],
+            legacy_doc_hashes: BAREED_RELEASED_DOC_HASHES
+                .iter()
+                .map(|(rel, hex)| ((*rel).to_owned(), (*hex).to_owned()))
+                .collect(),
         }
     }
 
@@ -332,32 +519,39 @@ pub fn register(cfg: &AppUninstallConfig, dir: &Path, scope: &Scope) -> io::Resu
 }
 
 /// Program entries in the install parent `base` that setup created (excluding
-/// permanent lock files `.{stem}-install.lock` / `.<App>-setup.lock`).
-///
-/// W3: Selects sibling entries strictly by `cfg.paths.layout`:
-/// - `Versioned` (`Programs\<App>`): `"current"`, `.{stem}-previous`,
-///   `.{stem}-unfinished-uninstall`, `.{stem}-stage-<6 alnum>`,
-///   `cfg.extra_program_entries`, and plain state files.
-/// - `Flat` (`Programs`): `cfg.paths.app_name`, `.<App>-old-<alnum>`,
-///   `.<App>-stage-<alnum>`, and plain state files. NEVER selects `"current"`.
-pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
+/// permanent lock files `.{stem}-install.lock` / `.<App>-setup.lock`), also
+/// returning any directory-listing errors so callers report them instead of
+/// silently ignoring them.
+pub fn program_files_checked(
+    cfg: &AppUninstallConfig,
+    base: &Path,
+) -> (Vec<PathBuf>, Vec<(PathBuf, io::Error)>) {
     let stem = &cfg.paths.stem;
     let state_files = [
         format!(".{stem}-quit"),
         format!(".{stem}-update-failed"),
         format!(".{stem}-recover"),
     ];
-    let Ok(entries) = fs::read_dir(base) else {
-        return Vec::new();
+    let entries = match fs::read_dir(base) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+        Err(e) => return (Vec::new(), vec![(base.to_path_buf(), e)]),
     };
-    let mut found: Vec<_> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if state_files.iter().any(|f| f == name.as_ref()) {
-                return true;
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push((base.to_path_buf(), e));
+                continue;
             }
+        };
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let selected = if state_files.iter().any(|f| f == name.as_ref()) {
+            true
+        } else {
             match cfg.paths.layout {
                 InstallLayout::Versioned => {
                     let versioned_dirs = [
@@ -395,11 +589,19 @@ pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
                         || is_flat_scratch(&stage_prefix)
                 }
             }
-        })
-        .map(|entry| entry.path())
-        .collect();
+        };
+        if selected {
+            found.push(entry.path());
+        }
+    }
     found.sort();
-    found
+    (found, errors)
+}
+
+/// Program entries in the install parent `base` that setup created (excluding
+/// permanent lock files `.{stem}-install.lock` / `.<App>-setup.lock`).
+pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
+    program_files_checked(cfg, base).0
 }
 
 /// Staged `<App>Setup-*` installer files inside `updates` (preserving the
@@ -572,7 +774,7 @@ fn patient<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         match step() {
             Err(e) if tries < PATIENCE && closing::busy(&e) => {
                 tries += 1;
-                thread::sleep(SETTLE_DELAY);
+                fs_ops::sleep_retry(SETTLE_DELAY);
             }
             other => return other,
         }
@@ -719,7 +921,8 @@ fn remove_empty_parent(parent: &Path) {
 }
 
 /// Builds the G1 [`OwnedTreePolicy`] for removing an app or backup folder in
-/// `uninstall.rs` using relative paths only.
+/// `uninstall.rs` using relative paths only (with Q2 embedded release doc
+/// SHA-256 hashes so edited documents are NEVER deleted by name alone).
 fn uninstall_tree_policy(
     cfg: &AppUninstallConfig,
     skip_uninstaller: bool,
@@ -729,7 +932,12 @@ fn uninstall_tree_policy(
         &cfg.paths,
         &cfg.uninstaller_name,
         &cfg.known_app_files,
-        !skip_uninstaller,
+        false,
+    );
+    policy.add_legacy_known_hashes_hex(
+        cfg.legacy_doc_hashes
+            .iter()
+            .map(|(rel, hex)| (rel.as_str(), hex.as_str())),
     );
     if skip_uninstaller {
         policy.skip_names = vec![cfg.uninstaller_name.clone()];
@@ -737,6 +945,21 @@ fn uninstall_tree_policy(
     }
     policy.require_manifest = require_manifest;
     policy
+}
+
+fn is_stage_dir_name(cfg: &AppUninstallConfig, name: &str) -> bool {
+    match cfg.paths.layout {
+        InstallLayout::Versioned => {
+            let prefix = format!(".{}-stage-", cfg.paths.stem);
+            name.strip_prefix(&prefix)
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        }
+        InstallLayout::Flat => {
+            let stage_prefix = cfg.paths.scratch_prefix("stage");
+            name.strip_prefix(&stage_prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        }
+    }
 }
 
 /// X3: Validates the installation root before parking or deleting anything.
@@ -898,10 +1121,43 @@ fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
     }))
 }
 
-/// Executes `plan`, closing a running copy cooperatively, removing program
-/// files, shortcuts, staged updates, optional user profile data, optional
-/// Windows AppContainer profiles, and the Installed apps entry (rolling back
-/// on failure).
+/// Typed uninstall error preserving [`closing::EXIT_CLOSE_MANUALLY`] (`7`)
+/// across quiet and interactive uninstall entry points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UninstallError {
+    MustCloseManually(String),
+    Cancelled,
+    Other(String),
+}
+
+impl UninstallError {
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::MustCloseManually(_) => closing::EXIT_CLOSE_MANUALLY,
+            Self::Cancelled | Self::Other(_) => 1,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::MustCloseManually(m) | Self::Other(m) => m,
+            Self::Cancelled => CANCELLED,
+        }
+    }
+}
+
+impl std::fmt::Display for UninstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for UninstallError {}
+
+/// Executes `plan`, closing a running copy cooperatively via the shared
+/// `closing::close_app` routine, removing program files, shortcuts, staged
+/// updates, optional user profile data, optional Windows AppContainer profiles,
+/// and the Installed apps entry (rolling back on failure).
 pub fn run(
     plan: &Plan,
     cancel: &AtomicBool,
@@ -913,6 +1169,7 @@ pub fn run(
         let _ = gate.request_cancel();
     }
     run_with_gate_inner(plan, &gate, Some(cancel), limit, || {}, notify)
+        .map_err(|e| e.message().to_owned())
 }
 
 /// G2/W5: Same as [`run`], coordinated through one atomic [`CancelGate`]
@@ -924,6 +1181,17 @@ pub fn run_with_gate(
     limit: Option<Duration>,
     notify: impl FnMut(&str, bool),
 ) -> Result<Done, String> {
+    run_with_gate_typed(plan, gate, limit, notify).map_err(|e| e.message().to_owned())
+}
+
+/// Typed variant of [`run_with_gate`] preserving [`UninstallError::MustCloseManually`]
+/// (exit code `7`) for quiet and interactive uninstallers alike.
+pub fn run_with_gate_typed(
+    plan: &Plan,
+    gate: &CancelGate,
+    limit: Option<Duration>,
+    notify: impl FnMut(&str, bool),
+) -> Result<Done, UninstallError> {
     run_with_gate_inner(plan, gate, None, limit, || {}, notify)
 }
 
@@ -934,25 +1202,30 @@ fn run_with_gate_inner(
     limit: Option<Duration>,
     before_commit_hook: impl FnOnce(),
     mut notify: impl FnMut(&str, bool),
-) -> Result<Done, String> {
+) -> Result<Done, UninstallError> {
     let dir = &plan.dir;
     let base = dir.parent().unwrap_or(dir);
     let mut done = Done::default();
-    // G3/G4: Take the permanent install lock and close any running copy first
-    // before validating/reading/moving/deleting anything.
+    if legacy_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let _ = gate.request_cancel();
+    }
+    // G3/G4: Take the permanent install lock and close any running copy through
+    // the ONE shared `closing::close_app` routine across EVERY uninstall path.
     let _lock = if base.is_dir() {
-        let close_res = if let Some(cancel) = legacy_cancel {
-            closing::close(&plan.config.paths, dir, cancel, true, limit, &mut notify)
-        } else {
-            closing::close_app(&plan.config.paths, dir, gate, true, limit, &mut notify)
-                .map_err(|e| e.into_message())
-        };
-        Some(close_res.map_err(|e| plan.explain_str(&e))?)
+        let lock = closing::close_app(&plan.config.paths, dir, gate, true, limit, &mut notify)
+            .map_err(|e| match e {
+                closing::CloseError::MustCloseManually(m) => {
+                    UninstallError::MustCloseManually(plan.explain_str(&m))
+                }
+                closing::CloseError::Cancelled => UninstallError::Cancelled,
+                other => UninstallError::Other(plan.explain_str(&other.into_message())),
+            })?;
+        Some(lock)
     } else {
         None
     };
     // X3: Validate installation root under the lock before deleting or parking.
-    validate_install_root(plan)?;
+    validate_install_root(plan).map_err(UninstallError::Other)?;
 
     if legacy_cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         let _ = gate.request_cancel();
@@ -960,16 +1233,17 @@ fn run_with_gate_inner(
     before_commit_hook();
     // G2/W5: Atomic commit boundary immediately before the first deletion/move.
     if !gate.begin_commit() {
-        return Err(CANCELLED.into());
+        return Err(UninstallError::Cancelled);
     }
     let removing_msg = format!("Removing {}...", plan.config.paths.app_name);
     notify(&removing_msg, false);
     let mut left = Vec::new();
     let mut kept_unknown = Vec::new();
-    for path in program_files(&plan.config, base)
-        .into_iter()
-        .filter(|p| p != dir)
-    {
+    let (entries, list_errors) = program_files_checked(&plan.config, base);
+    for (bad_path, err) in list_errors {
+        left.push(plan.item(&bad_path, &err));
+    }
+    for path in entries.into_iter().filter(|p| p != dir) {
         let meta = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -987,23 +1261,38 @@ fn run_with_gate_inner(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            // W3/G1: Extra managed directories (such as `providers`) require a
-            // manifest so unknown user files are never deleted; backup/stage/
-            // unfinished-uninstall dirs use `uninstall_tree_policy` via G1.
-            let require_manifest = plan
-                .config
-                .extra_program_entries
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&name));
-            let policy = uninstall_tree_policy(&plan.config, false, require_manifest);
-            match remove_owned_tree(&path, &policy) {
-                Ok(out) => kept_unknown.extend(out.kept),
-                Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
-                Err(OwnedTreeError::Io {
-                    path: bad,
-                    source: e,
-                    ..
-                }) => left.push(plan.item(&bad, &e)),
+            if is_stage_dir_name(&plan.config, &name) {
+                // Q1: Use THE single shared stage cleanup checking the payload
+                // root (`app/`), never legacy-deleting nested files or manifests!
+                let policy = uninstall_tree_policy(&plan.config, false, false);
+                match super::owned_tree::clean_stage_dir(&path, "app", &policy) {
+                    Ok(out) => kept_unknown.extend(out.kept),
+                    Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
+                    Err(OwnedTreeError::Io {
+                        path: bad,
+                        source: e,
+                        ..
+                    }) => left.push(plan.item(&bad, &e)),
+                }
+            } else {
+                // W3/G1: Extra managed directories (such as `providers`) require a
+                // manifest so unknown user files are never deleted; backup/
+                // unfinished-uninstall dirs use `uninstall_tree_policy` via G1.
+                let require_manifest = plan
+                    .config
+                    .extra_program_entries
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&name));
+                let policy = uninstall_tree_policy(&plan.config, false, require_manifest);
+                match remove_owned_tree(&path, &policy) {
+                    Ok(out) => kept_unknown.extend(out.kept),
+                    Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
+                    Err(OwnedTreeError::Io {
+                        path: bad,
+                        source: e,
+                        ..
+                    }) => left.push(plan.item(&bad, &e)),
+                }
             }
         } else if let Err(e) = remove_single_entry(&path) {
             left.push(plan.item(&path, &e));
@@ -1018,10 +1307,10 @@ fn run_with_gate_inner(
                 kept_unknown.extend(out.kept);
             }
             Err(OwnedTreeError::UnsafeRoot(p)) => {
-                return Err(format!(
+                return Err(UninstallError::Other(format!(
                     "Refusing to uninstall {}: installation folder is a link.",
                     shown(&p)
-                ));
+                )));
             }
             Err(OwnedTreeError::Io {
                 path, source: e, ..
@@ -1029,7 +1318,7 @@ fn run_with_gate_inner(
         }
     }
     if !left.is_empty() {
-        return Err(plan.unfinished(&left));
+        return Err(UninstallError::Other(plan.unfinished(&left)));
     }
     kept_unknown.sort();
     kept_unknown.dedup();
@@ -1053,7 +1342,7 @@ fn run_with_gate_inner(
     }
     if plan.delete_data {
         let profile_kept = remove_profile_data(plan)
-            .map_err(|(path, e)| plan.unfinished(&[plan.item(&path, &e)]))?;
+            .map_err(|(path, e)| UninstallError::Other(plan.unfinished(&[plan.item(&path, &e)])))?;
         done.kept.extend(profile_kept);
         if let Some(parent) = plan.profile.parent() {
             remove_empty_parent(parent);
@@ -1085,7 +1374,7 @@ fn run_with_gate_inner(
             }
         }
     }
-    done.parked = finish(plan, kept_in_dir)?;
+    done.parked = finish(plan, kept_in_dir).map_err(UninstallError::Other)?;
     // G3/W6: Never delete the lock file's name! `_lock` drops here and unlocks
     // explicitly via `FileLock::drop` while leaving the lock file in place so
     // concurrent processes can never race on a recreated inode.
@@ -1250,7 +1539,9 @@ pub fn leave(worker_prefix: &str, parked: Option<&Path>, run_once: Option<&str>)
         && let Some(mut command) =
             system_folder().and_then(|sys| cleanup_cmd(&sys, &folders, run_once))
     {
-        let _ = command.spawn();
+        let _ = fs_ops::schedule_deferred_delete(&folders[0], |_| {
+            let _ = command.spawn();
+        });
     }
 }
 
@@ -1642,6 +1933,11 @@ mod tests {
             let dir = temp.path().join("Local/Programs/Bareed/current");
             fixture(&cfg, &dir);
             fs::write(dir.join("README.md"), b"read me").unwrap();
+            crate::update::owned_tree::write_manifest(
+                &dir,
+                crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+            )
+            .unwrap();
             let worker = temp.path().join("worker");
             fs::create_dir(&worker).unwrap();
             let plan = Plan {
@@ -2241,6 +2537,11 @@ mod tests {
         }
         fs::write(&marker, "0.6.57").unwrap();
         fs::write(current.join("README.md"), b"readme").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &current,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
         fs::write(current.join("archive.db"), b"user-db").unwrap();
 
         // Unknown non-6-char stage folder name must not be touched at all.
@@ -2315,6 +2616,7 @@ mod tests {
             PathBuf::from("Contents/MacOS/Bareed"),
             PathBuf::from("Contents/Resources/.bareed-version"),
         ];
+        policy.keep_marker_if_nonempty = Some(PathBuf::from("Contents/Resources/.bareed-version"));
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(out.kept.is_empty());
         assert!(!app_dir.exists());
@@ -2329,7 +2631,10 @@ mod tests {
         fs::write(&extra_res, b"keep-res").unwrap();
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(!exe.exists());
-        assert!(!marker.exists());
+        assert!(
+            marker.exists(),
+            "N1 pre-manifest: version marker stays as ownership record while unknown user files stay"
+        );
         assert!(!macos.exists(), "empty MacOS folder should be pruned");
         assert!(
             resources.exists(),
@@ -2366,6 +2671,7 @@ mod tests {
             allowed_profile_tmp_prefix: None,
             extra_program_entries: Vec::new(),
             known_app_files: vec!["Nosos.exe".into(), "uninstall.exe".into()],
+            legacy_doc_hashes: Vec::new(),
         };
         let selected = program_files(&flat_cfg, &programs);
         assert!(
@@ -2500,7 +2806,7 @@ mod tests {
             |_, _| {},
         )
         .unwrap_err();
-        assert_eq!(err, CANCELLED);
+        assert_eq!(err, UninstallError::Cancelled);
         assert!(
             cfg.paths.executable(&current).is_file(),
             "W5: cancel before begin_commit must leave executable untouched"
@@ -2541,5 +2847,147 @@ mod tests {
         let reacquire = cfg.paths.lock(&current).unwrap();
         reacquire.try_lock().unwrap();
         let _ = reacquire.unlock();
+    }
+
+    #[test]
+    fn q1_uninstaller_cleans_stage_via_payload_root_and_preserves_edited_readme_and_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Programs/Bareed");
+        let current = base.join("current");
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        fixture(&cfg, &current);
+
+        // Leftover stage folder with real payload root `app/` containing
+        // `.maktab-manifest`, an unchanged binary, AND a user-edited README.md.
+        let stage = base.join(".bareed-stage-Q1Test");
+        let stage_app = stage.join("app");
+        let stage_exe = cfg.paths.executable(&stage_app);
+        fs::create_dir_all(stage_exe.parent().unwrap()).unwrap();
+        fs::write(&stage_exe, b"stage-exe").unwrap();
+        fs::write(stage_app.join("README.md"), b"original-stage-readme").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &stage_app,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+        fs::write(stage_app.join("README.md"), b"user-edited-stage-readme").unwrap();
+        fs::write(stage.join("ready"), b"").unwrap();
+
+        let plan = Plan {
+            config: cfg,
+            dir: current,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: temp.path().join("profile"),
+            packages: None,
+            worker: temp.path().join("worker"),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            !stage_exe.exists(),
+            "Q1: unchanged stage executable should be removed"
+        );
+        assert_eq!(
+            fs::read(stage_app.join("README.md")).unwrap(),
+            b"user-edited-stage-readme",
+            "Q1: uninstaller stage cleanup must preserve edited README.md under app/"
+        );
+        assert!(
+            stage_app
+                .join(crate::update::owned_tree::INSTALL_MANIFEST)
+                .is_file(),
+            "Q1/N1: uninstaller stage cleanup must preserve nested app/.maktab-manifest"
+        );
+        assert!(
+            done.kept.iter().any(|p| p.ends_with("README.md")),
+            "Q1: kept stage file must be reported in done.kept: {:?}",
+            done.kept
+        );
+    }
+
+    #[test]
+    fn q2_uninstaller_pre_manifest_bareed_removes_unchanged_docs_and_keeps_edited_readme() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Programs/Bareed");
+        let current = base.join("current");
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        fixture(&cfg, &current);
+        // No `.maktab-manifest` (exact layout of released Bareed 0.6.10..0.6.58).
+        assert!(
+            !current
+                .join(crate::update::owned_tree::INSTALL_MANIFEST)
+                .exists()
+        );
+
+        // User edited README.md -> MUST BE KEPT AND REPORTED!
+        fs::write(current.join("README.md"), b"my-custom-notes-in-readme").unwrap();
+
+        // Add a real unchanged doc hash entry to verify unchanged released docs ARE removed.
+        let sample_doc = b"unchanged-released-license-bytes";
+        let sample_hex = {
+            use sha2::Digest;
+            let h = sha2::Sha256::digest(sample_doc);
+            let mut s = String::with_capacity(64);
+            for b in h {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+        fs::write(current.join("LICENSE.txt"), sample_doc).unwrap();
+        let mut cfg_with_sample = cfg;
+        cfg_with_sample
+            .legacy_doc_hashes
+            .push(("LICENSE.txt".into(), sample_hex));
+
+        let plan = Plan {
+            config: cfg_with_sample,
+            dir: current.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: temp.path().join("profile"),
+            packages: None,
+            worker: temp.path().join("worker"),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            !current.join("LICENSE.txt").exists(),
+            "Q2: unchanged released doc matching embedded SHA-256 should be removed"
+        );
+        assert_eq!(
+            fs::read(current.join("README.md")).unwrap(),
+            b"my-custom-notes-in-readme",
+            "Q2: edited README.md in pre-manifest Bareed must NEVER be deleted by name alone"
+        );
+        assert!(done.kept.iter().any(|p| p.ends_with("README.md")));
+        assert!(done.problems.iter().any(|p| p.contains("README.md")));
+    }
+
+    #[test]
+    fn q_exit_code_7_and_program_files_checked_listing_errors() {
+        let err = UninstallError::MustCloseManually("close Bareed manually".into());
+        assert_eq!(
+            err.exit_code(),
+            crate::update::closing::EXIT_CLOSE_MANUALLY,
+            "typed MustCloseManually must preserve EXIT_CLOSE_MANUALLY (7)"
+        );
+        assert_eq!(UninstallError::Cancelled.exit_code(), 1);
+        assert_eq!(UninstallError::Other("boom".into()).exit_code(), 1);
+
+        // `program_files_checked` must surface listing errors (e.g. parent is a file).
+        let temp = tempfile::tempdir().unwrap();
+        let not_a_dir = temp.path().join("not-a-dir");
+        fs::write(&not_a_dir, b"file").unwrap();
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        let (entries, errors) = program_files_checked(&cfg, &not_a_dir);
+        assert!(entries.is_empty());
+        assert!(
+            !errors.is_empty(),
+            "listing errors from program_files_checked must be reported"
+        );
     }
 }

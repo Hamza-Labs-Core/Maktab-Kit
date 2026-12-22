@@ -312,8 +312,69 @@ fn register_installed(dir: &Path) -> Option<String> {
     }
 }
 
-/// X4/X5/X6/X8/G4: Install for flat layout while holding the persistent setup
-/// lock across shared `closing::close_app`, install, and Windows registration.
+/// Q3: Production [`install::RegistrationStore`] bridging Windows registry /
+/// Start-menu registration cleanly into flat install, update, and recovery
+/// uninstall.
+struct LiveRegistration;
+
+impl install::RegistrationStore for LiveRegistration {
+    fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String> {
+        let _ = maktab_kit::update::fs_ops::record_hook("register_app", uninstaller);
+        #[cfg(windows)]
+        {
+            let paths = app_paths();
+            let exe = paths.executable(dir);
+            let icon = dir.join(format!("{APP}.ico"));
+            let entry = platform::Entry {
+                app: APP,
+                arabic: APP_AR,
+                version: VERSION,
+                url: URL,
+                registry_key: REGISTRY_KEY,
+                install_location: dir,
+                dir,
+                exe: &exe,
+                icon: &icon,
+                uninstaller,
+                size_kib: install::size_kib(dir),
+            };
+            platform::register(&entry)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+
+    fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            platform::switch_uninstaller(REGISTRY_KEY, uninstaller)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = maktab_kit::update::fs_ops::record_hook("switch_uninstaller", uninstaller);
+            Ok(())
+        }
+    }
+
+    fn unregister_app(&self) -> Result<(), String> {
+        let _ = maktab_kit::update::fs_ops::record_hook("unregister_app", Path::new(REGISTRY_KEY));
+        #[cfg(windows)]
+        {
+            platform::unregister(APP, REGISTRY_KEY)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// X4/X5/X6/X8/G4/Q3: Install for flat layout while holding the persistent setup
+/// lock across shared `closing::close_app`, install, Windows registration, and
+/// recovery-uninstaller reconciliation.
 fn install_flat(
     layout: &Layout,
     allow_close: bool,
@@ -323,28 +384,23 @@ fn install_flat(
 ) -> Result<Option<String>, Error> {
     let lock = layout.acquire_setup_lock()?;
     notify("Preparing application files...", true);
-    let kept_notice = install::install_with_notice_closing(
+    let reg = LiveRegistration;
+    install::install_with_registration(
         layout,
         &lock,
         PAYLOAD,
         Some(VERSION),
         allow_close,
         gate,
+        &reg,
         notify,
         on_committing,
-    )?;
-    let reg_notice = register_installed(&layout.dir());
-    let combined = match (kept_notice, reg_notice) {
-        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    Ok(combined)
+    )
 }
 
-/// X4/X5/G4: Remove flat layout app folder, shortcut, and Installed apps entry
-/// while holding `lock` across shared `closing::close_app` through unregistration.
+/// X4/X5/G4/Q3: Remove flat layout app folder, shortcut, and Installed apps entry
+/// while holding `lock` across shared `closing::close_app`, recovery uninstaller
+/// handoff, and unregistration.
 fn remove_flat_locked(
     layout: &Layout,
     lock: &install::SetupLock,
@@ -354,16 +410,24 @@ fn remove_flat_locked(
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
     notify(&format!("Removing {APP}..."), true);
-    let kept_notice = install::remove_with_notice_closing(
+    let reg = LiveRegistration;
+    let (kept_notice, deferred) = install::remove_with_recovery_uninstaller(
         layout,
         lock,
         checked,
         false,
+        false,
         gate,
+        &reg,
         notify,
         on_committing,
     )?;
-    platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)?;
+    #[cfg(windows)]
+    for path in deferred {
+        platform::delete_self_later(&path);
+    }
+    #[cfg(not(windows))]
+    let _ = deferred;
     Ok(kept_notice)
 }
 
@@ -918,10 +982,15 @@ fn supervise(_dir: &Path, expected: Option<&str>) -> Result<Option<String>, Erro
 fn forward_uninstall(dir: &Path, extra: &[OsString]) -> ExitCode {
     #[cfg(windows)]
     {
-        let uninstaller = dir.join(UNINSTALLER_NAME);
-        if !uninstaller.is_file() {
+        let primary = dir.join(UNINSTALLER_NAME);
+        let recovery = app_paths().recovery_uninstaller(dir);
+        let uninstaller = if primary.is_file() {
+            primary
+        } else if recovery.is_file() {
+            recovery
+        } else {
             return fail(&format!("{APP} is not installed for this user."));
-        }
+        };
         match Command::new(uninstaller).args(extra).status() {
             Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
             Err(e) => fail(&e.to_string()),
@@ -1356,23 +1425,22 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         };
     };
     let code = if args.quiet {
-        let parked_dest = platform::worker_copy(APP);
         let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
-            let (notice, parked) = install::remove_with_parked_exe_closing(
+            let reg = LiveRegistration;
+            let (notice, deferred) = install::remove_with_recovery_uninstaller(
                 layout,
                 &lock,
+                None,
                 args.close,
-                parked_dest,
+                true,
                 &gate,
+                &reg,
                 &mut |_, _| {},
                 || {},
             )?;
-            platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)?;
-            if let Some(parked) = parked
-                && parked.exists()
-            {
-                platform::delete_self_later(&parked);
+            for path in deferred {
+                platform::delete_self_later(&path);
             }
             Ok(notice)
         });
@@ -3117,6 +3185,140 @@ mod tests {
     }
 
     #[test]
+    fn q5_release_workflow_every_script_and_input_available_under_all_combinations() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+
+        // 1. Collect all declared `on.workflow_call.inputs` names and assert
+        //    EVERY `${{ inputs.<name> }}` referenced anywhere is declared!
+        let mut declared_inputs = std::collections::BTreeSet::new();
+        let mut in_inputs = false;
+        for line in workflow.lines() {
+            if line.trim() == "inputs:" && line.starts_with("    ") {
+                in_inputs = true;
+                continue;
+            }
+            if in_inputs {
+                if !line.starts_with("      ") && !line.trim().is_empty() {
+                    break;
+                }
+                if line.starts_with("      ")
+                    && !line.starts_with("        ")
+                    && let Some(name) = line.trim().strip_suffix(':')
+                {
+                    declared_inputs.insert(name.to_owned());
+                }
+            }
+        }
+        assert!(
+            declared_inputs.contains("app-name")
+                && declared_inputs.contains("publish")
+                && declared_inputs.contains("publish-feed"),
+            "failed to parse release.yml inputs: {declared_inputs:?}"
+        );
+
+        // Scan every `inputs.<ident>` token across the entire workflow!
+        let mut cursor = workflow.as_str();
+        while let Some(pos) = cursor.find("inputs.") {
+            let after = &cursor[pos + "inputs.".len()..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            assert!(
+                declared_inputs.contains(&name),
+                "Q5: release.yml references undeclared input `inputs.{name}` (declared: {declared_inputs:?})"
+            );
+            cursor = &after[name.len()..];
+        }
+
+        // 2. Parse the `release:` job's steps and verify for EVERY combination of
+        //    `(publish, publish-feed)` that every `.maktab-kit/...` script executed
+        //    has `.maktab-kit` checked out in an earlier enabled step AND exists in repo!
+        let release_pos = workflow.find("\n  release:\n").expect("release job");
+        let release_job = &workflow[release_pos..];
+        let mut steps: Vec<(Option<String>, String)> = Vec::new();
+        let mut cur_if: Option<String> = None;
+        let mut cur_body = String::new();
+        let mut in_steps = false;
+        for line in release_job.lines() {
+            if line.trim() == "steps:" {
+                in_steps = true;
+                continue;
+            }
+            if !in_steps {
+                continue;
+            }
+            if line.starts_with("      - ") {
+                if !cur_body.is_empty() {
+                    steps.push((cur_if.take(), std::mem::take(&mut cur_body)));
+                }
+                cur_if = None;
+                cur_body.push_str(line);
+                cur_body.push('\n');
+            } else {
+                let trimmed = line.trim();
+                if let Some(cond) = trimmed.strip_prefix("if:") {
+                    cur_if = Some(cond.trim().to_owned());
+                }
+                cur_body.push_str(line);
+                cur_body.push('\n');
+            }
+        }
+        if !cur_body.is_empty() {
+            steps.push((cur_if, cur_body));
+        }
+
+        let eval_cond = |cond: Option<&str>, publish: bool, publish_feed: bool| -> bool {
+            let Some(c) = cond else { return true };
+            // Evaluate on a v* tag push (`startsWith(github.ref, 'refs/tags/v') == true`).
+            match c {
+                "inputs.publish-feed" => publish_feed,
+                "inputs.publish-feed || inputs.publish"
+                | "inputs.publish || inputs.publish-feed" => publish_feed || publish,
+                "inputs.publish && startsWith(github.ref, 'refs/tags/v')" => publish,
+                other => panic!("Q5: unhandled step condition in release job: `{other}`"),
+            }
+        };
+
+        for publish in [false, true] {
+            for publish_feed in [false, true] {
+                let mut checked_out_kit = false;
+                for (cond, body) in &steps {
+                    if !eval_cond(cond.as_deref(), publish, publish_feed) {
+                        continue;
+                    }
+                    if body.contains("uses: actions/checkout@")
+                        && body.contains("path: .maktab-kit")
+                    {
+                        checked_out_kit = true;
+                    }
+                    // Any step referencing `.maktab-kit/<script>` MUST have `.maktab-kit`
+                    // already checked out in this exact input combination, and the script
+                    // must exist in this repository!
+                    let mut scan = body.as_str();
+                    while let Some(idx) = scan.find(".maktab-kit/") {
+                        let after = &scan[idx + ".maktab-kit/".len()..];
+                        let rel: String = after
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                            .collect();
+                        assert!(
+                            checked_out_kit,
+                            "Q5: release job runs `.maktab-kit/{rel}` with publish={publish}, publish-feed={publish_feed} without checking out `.maktab-kit`!"
+                        );
+                        assert!(
+                            root.join(&rel).is_file(),
+                            "Q5: referenced script `.maktab-kit/{rel}` does not exist in repository"
+                        );
+                        scan = &after[rel.len()..];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w11_plural_and_singular_kept_backups_notices_translate_to_arabic() {
         let singular = localize_runtime_message(
             "Kept unverified backup folder untouched: C:\\Programs\\.Nosos-old-1.",
@@ -3202,7 +3404,8 @@ case "$1 $2" in
   "release view")
     if [[ "$*" == *"--json isDraft"* ]]; then
       case "$FAKE_STATE" in
-        missing) exit 1 ;;
+        missing) echo "release not found" >&2; exit 1 ;;
+        api_error) echo "HTTP 500 Internal Server Error" >&2; exit 1 ;;
         draft) echo "true" ;;
         public) echo "false" ;;
       esac
@@ -3272,5 +3475,12 @@ esac
         assert!(err3.contains("already published"), "{err3}");
         assert!(!calls3.contains("release upload"));
         assert!(!calls3.contains("release edit"));
+
+        // 4. O4: Lookup error (not a real 404) -> fails cleanly without creating a draft!
+        let (ok4, calls4, err4) = run_case("api_error", false);
+        assert!(!ok4);
+        assert!(err4.contains("Failed to query release state"), "{err4}");
+        assert!(!calls4.contains("release create"));
+        assert!(!calls4.contains("release edit"));
     }
 }

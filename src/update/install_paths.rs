@@ -398,6 +398,33 @@ impl AppPaths {
         }
     }
 
+    /// Q3: Fixed, discoverable recovery uninstaller path beside `dir`.
+    /// During quiet uninstall, registration switches to this path BEFORE
+    /// parking/removing `<dir>\uninstall.exe`, so the registered uninstall
+    /// command ALWAYS points to an existing executable that can finish removal.
+    pub fn recovery_uninstaller(&self, dir: &Path) -> PathBuf {
+        let stem = match self.layout {
+            InstallLayout::Flat => &self.app_name,
+            InstallLayout::Versioned => &self.stem,
+        };
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{stem}-uninstall-recovery.exe"))
+    }
+
+    /// Q3: Fixed sibling parking path used when moving `<dir>\uninstall.exe`
+    /// aside after registration has already been switched to
+    /// [`Self::recovery_uninstaller`].
+    pub fn parked_uninstaller(&self, dir: &Path) -> PathBuf {
+        let stem = match self.layout {
+            InstallLayout::Flat => &self.app_name,
+            InstallLayout::Versioned => &self.stem,
+        };
+        dir.parent()
+            .unwrap_or(dir)
+            .join(format!(".{stem}-uninstall-parked.exe"))
+    }
+
     /// Sibling directory holding lock/state files (`dir.parent()`).
     fn state_parent(dir: &Path) -> io::Result<&Path> {
         dir.parent()
@@ -450,14 +477,9 @@ impl AppPaths {
     pub fn lock(&self, dir: &Path) -> io::Result<fs::File> {
         let parent = Self::state_parent(dir)?;
         if !parent.is_dir() {
-            fs::create_dir_all(parent)?;
+            fs_ops::create_dir_all(parent)?;
         }
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.lock_path(dir))
+        fs_ops::open_lock(&self.lock_path(dir))
     }
 
     /// Acquires a shared lock when the current executable is running from its

@@ -17,7 +17,7 @@ use std::{
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    process::{Child, ExitStatus},
 };
 
 /// Default maximum total unpacked size when extracting a `.tar.gz` update
@@ -1864,7 +1864,7 @@ pub fn handoff_supervised_update(
             "handoff_supervised_update",
             &format!("exe={} lang={} theme={theme}", exe.display(), lang.code()),
         );
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::update::command_without_console(exe);
         cmd.arg("--update")
             .arg(lang.code())
             .arg(theme)
@@ -1900,7 +1900,7 @@ pub fn launch_windows_setup(
             "launch_windows_setup",
             &format!("exe={} args={args:?}", exe.display()),
         );
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::update::command_without_console(exe);
         cmd.args(&args).current_dir(env::temp_dir());
         cmd.spawn()
             .map_err(|e| UpdateError::LaunchFailed(e.to_string()))

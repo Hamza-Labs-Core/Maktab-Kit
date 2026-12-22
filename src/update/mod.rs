@@ -577,5 +577,19 @@ impl Updater {
     }
 }
 
+/// Start helpers without allocating a console. GUI windows and redirected streams still work.
+pub fn command_without_console(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let command = std::process::Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut hidden = command;
+        hidden.creation_flags(CREATE_NO_WINDOW);
+        hidden
+    };
+    command
+}
+
 #[cfg(all(test, feature = "update"))]
 mod tests;

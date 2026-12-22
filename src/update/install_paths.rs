@@ -785,7 +785,7 @@ impl AppPaths {
             .launch_guard(dir, LAUNCH_WAIT)
             .map_err(|e| e.to_string())?;
         self.managed_version(dir)?;
-        std::process::Command::new(self.executable(dir))
+        crate::update::command_without_console(self.executable(dir))
             .spawn()
             .map_err(|e| e.to_string())?;
         Ok(())

@@ -2,7 +2,7 @@
 //! Lightweight per-user Windows uninstaller (`BareedUninstall.exe` or
 //! `uninstall.exe`), powered by `maktab_kit::update::uninstall` and native
 //! Windows TaskDialogs (zero Slint/HTTP/TLS dependencies, < 1 MiB).
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 const APP: &str = env!("MAKTAB_UNINSTALL_APP");

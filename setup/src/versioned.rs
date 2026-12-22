@@ -1218,7 +1218,7 @@ mod tests {
         let next = temp.path().join("next");
         fixture(&paths, &current, "0.1.0");
         fixture(&paths, &next, crate::VERSION);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "versioned::tests::abrupt_exit_during_swap_restores_managed_app",
@@ -1355,7 +1355,7 @@ mod tests {
         let stop = || {
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("BareedUninstall.exe"), b"uninstaller").unwrap();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            let status = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
                 .args([
                     "versioned::tests::a_setup_stopped_after_setting_the_uninstaller_aside_loses_nothing",
                     "--exact",

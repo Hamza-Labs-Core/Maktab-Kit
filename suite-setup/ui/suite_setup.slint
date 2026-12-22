@@ -39,6 +39,7 @@ export struct AppRowData {
     is-failed: bool,
     is-blocked: bool,
     error-detail: string,
+    download-url: string,
     expanded: bool,
 }
 
@@ -241,6 +242,7 @@ export component SuiteSetup inherits Window {
     callback retry-failed();
     callback retry-online();
     callback open-official-download();
+    callback open-app-download(string);
     callback close-open-app();
     callback skip-open-app();
     callback open-installed-apps();
@@ -362,9 +364,15 @@ export component SuiteSetup inherits Window {
             root.overall-status :
             root.effective-selection-summary;
 
-    // Layout geometry probes for automated V3/V4/S8/S13/Y1-Y4/Z10 assertions.
+    // Layout geometry probes for automated V3/V4/S8/S13/Y1-Y4/Z10/small-screen assertions.
+    out property <length> layout-window-width: root.width;
     out property <length> layout-window-height: root.height;
+    out property <length> layout-header-y: header-band.y;
+    out property <length> layout-header-height: header-band.height;
     out property <length> layout-header-width: header-band.width;
+    out property <length> layout-banner-y: banner-section.y;
+    out property <length> layout-banner-height: banner-section.height;
+    out property <length> layout-list-y: list-section.y;
     out property <length> layout-text-x: header-text.x;
     out property <length> layout-text-width: header-text.width;
     out property <length> layout-controls-x: header-controls.x;
@@ -682,7 +690,7 @@ export component SuiteSetup inherits Window {
             }
 
             // 3. Inline State Banner (Open-App / Unknown-Version / Cancelling / Partial-Fail / Offline)
-            Rectangle {
+            banner-section := Rectangle {
                 visible: root.show-banner;
                 height: root.show-banner ? banner-inner.preferred-height + 8px : 0px;
                 background: transparent;
@@ -861,7 +869,7 @@ export component SuiteSetup inherits Window {
             }
 
             // 4. Scrollable Six-App List (Y1: visible scrollbar + bottom fade when overflowing)
-            Rectangle {
+            list-section := Rectangle {
                 vertical-stretch: 1;
                 clip: true;
 
@@ -951,6 +959,17 @@ export component SuiteSetup inherits Window {
                                 Row {
                                     rtl: root.rtl;
                                     spacing: 8px;
+
+                                    if app.download-url != "": SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "صفحة التنزيل" : "Download";
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.open-app-download(app.download-url); }
+                                    }
 
                                     if app.error-detail != "": SuiteButton {
                                         compact: true;

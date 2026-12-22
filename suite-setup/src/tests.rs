@@ -18,16 +18,17 @@
 
 use crate::{
     ActiveBanner, AppRowData, DEFAULT_WIN_H, DEFAULT_WIN_W, OverallActivity, PromptCoordinator,
-    SuitePhase, SuiteSetup, UiSnapshot,
+    SuitePhase, SuiteSetup, UiSnapshot, apply_cancel_or_close,
     catalog::{
         AppId, AppSpec, InstallInspector, InstalledState, InstallerCliStyle, OFFICIAL_PUBLISHER,
         inspect_dir, inspect_dir_for, official_catalog,
     },
     engine::{
         AppAvailability, AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase,
-        ProgressObserver, QuietObserver, RetryAction, SuiteCancel, SuiteEngine, SuiteExitCode,
-        SuiteReason, entry_progress, evaluate_suite_presentation, format_entry_badge, format_size,
-        format_transfer_progress, parse_newer_suite_version,
+        ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
+        SuiteExitCode, SuiteReason, entry_progress, evaluate_suite_presentation,
+        evaluate_suite_state, format_entry_badge, format_size, format_transfer_progress,
+        parse_newer_suite_version,
     },
     icon_for, parse_hex_color, platform, render_snapshot,
     source::{
@@ -481,17 +482,20 @@ fn m3_unset_floor_and_below_floor_feeds_are_refused_in_engine_and_runner() {
     assert!(
         matches!(
             engine.entries[0].availability,
-            AppAvailability::FeedFailed {
-                reason: SuiteReason::FloorUnset { .. },
-                ..
-            }
+            AppAvailability::NotAvailableHereYet { .. }
         ),
-        "M3: unset floor must refuse feed with FloorUnset, got {:?}",
+        "M3/Minor: unset floor must mark NotAvailableHereYet unticked, got {:?}",
         engine.entries[0].availability
     );
+    assert!(!engine.entries[0].selected);
     assert!(engine.entries[0].verified_asset.is_none());
+    assert!(
+        engine.entries[0]
+            .download_page_url()
+            .is_some_and(|u| u.starts_with("https://"))
+    );
 
-    // 2. Configured floor `0.2.0` must refuse v0.9.2-era `0.1.7` and allow `0.2.0` with `--close`.
+    // 2. Configured floor `0.2.0` must refuse v0.9.2-era `0.1.7` and mark NotAvailableHereYet.
     unset_specs[0].min_version = Some(Version::new(0, 2, 0));
     let source2 = FakeSource::new();
     populate_good_feeds(&source2, &keys, &[(AppId::Nosos, "0.1.7")]);
@@ -509,14 +513,13 @@ fn m3_unset_floor_and_below_floor_feeds_are_refused_in_engine_and_runner() {
     assert!(
         matches!(
             engine2.entries[0].availability,
-            AppAvailability::FeedFailed {
-                reason: SuiteReason::FeedBelowMinVersion { .. },
-                ..
-            }
+            AppAvailability::NotAvailableHereYet { .. }
         ),
-        "M3: feed below floor must be refused, got {:?}",
+        "M3/Minor: feed below floor must mark NotAvailableHereYet, got {:?}",
         engine2.entries[0].availability
     );
+    assert!(!engine2.entries[0].selected);
+    assert!(engine2.entries[0].verified_asset.is_none());
 
     // 3. Defense-in-depth in real production `SystemInstallerRunner::run_quiet_setup_inner`:
     //    refuses unset floor AND below-floor version before touching the staged binary.
@@ -1490,7 +1493,7 @@ fn s11_s12_mid_run_language_switch_and_full_per_app_errors() {
     ));
 
     let mut snap = UiSnapshot::new(entries);
-    snap.phase = SuitePhase::PartialFail;
+    snap.mode = SessionMode::AfterBatch { cancelled: false };
     snap.activity = OverallActivity::PartialFail;
     snap.banner = ActiveBanner::PartialFail {
         succeeded: 4,
@@ -1635,9 +1638,13 @@ fn s1_and_s10_release_workflow_enforces_gh_repo_stable_tags_draft_verify_and_che
     // S1: GH_REPO is explicitly set in publish job env.
     assert!(workflow.contains("GH_REPO: ${{ github.repository }}"));
     assert!(workflow.contains("bash .github/scripts/publish_maktab_setup.sh"));
-    // Minor: Every stable Kit release is checked by verify-published-release on publish/edit.
+    // Minor: Every stable Kit release (including drafts before promotion) is checked.
     assert!(workflow.contains("verify-published-release"));
-    assert!(workflow.contains("types: [published, edited]"));
+    assert!(workflow.contains("types: [created, edited, published]"));
+    assert!(workflow.contains("draft release (before promotion)"));
+    assert!(
+        !workflow.contains("if [[ \"$IS_DRAFT\" == \"true\" || \"$IS_PRERELEASE\" == \"true\" ]]")
+    );
     // Z4 + S10 + M3: Stable tag guard, draft-then-publish, already-public refusal,
     // checksum content verification, never mark older as Latest, M3 floor gate.
     assert!(script.contains("^v([0-9]+)\\.([0-9]+)\\.([0-9]+)$"));
@@ -1751,11 +1758,15 @@ case "$cmd" in
       if [[ -n "${FAKE_CURRENT_LATEST:-}" ]]; then
         echo "$FAKE_CURRENT_LATEST"
       else
+        echo "release not found (HTTP 404)" >&2
         exit 1
       fi
     elif [[ "$*" == *"--json isDraft"* ]]; then
       case "$FAKE_RELEASE_STATE" in
-        missing) exit 1 ;;
+        missing)
+          echo "release not found (HTTP 404)" >&2
+          exit 1
+          ;;
         draft) echo "true" ;;
         public) echo "false" ;;
       esac
@@ -2296,11 +2307,13 @@ fn z9_old_replayed_feed_below_builtin_min_version_is_rejected() {
     assert!(
         matches!(
             engine.entries[0].availability,
-            AppAvailability::FeedFailed { .. }
+            AppAvailability::NotAvailableHereYet { .. }
         ),
-        "Z9: replayed old feed below built-in min_version must be rejected, got {:?}",
+        "Z9/Minor: replayed old feed below built-in min_version must be rejected as NotAvailableHereYet, got {:?}",
         engine.entries[0].availability
     );
+    assert!(!engine.entries[0].selected);
+    assert!(engine.entries[0].verified_asset.is_none());
 }
 
 #[test]
@@ -3212,6 +3225,7 @@ fn screenshots() {
                     is_failed: failed,
                     is_blocked: blocked,
                     error_detail: err_detail.into(),
+                    download_url: "".into(),
                     expanded: !err_detail.is_empty(),
                 }
             })
@@ -4246,40 +4260,93 @@ fn minor_selection_frozen_on_finished_screens_and_small_work_areas_never_overflo
 
     // 2. Selection checkboxes are frozen (disabled) on Done, PartialFail, Cancelled, Offline!
     let (ui, win) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
-    let entries: Vec<AppEntry> = official_catalog()
-        .into_iter()
-        .map(|s| {
-            let mut e = AppEntry::new(s, true);
-            e.availability = AppAvailability::NotInstalled {
-                latest: Version::new(0, 2, 0),
-            };
-            e
-        })
-        .collect();
-    for finished_phase in [
-        SuitePhase::Done,
-        SuitePhase::PartialFail,
-        SuitePhase::Cancelled,
-        SuitePhase::Offline,
+    let make_finished_entries = |mode_tag: &str| -> Vec<AppEntry> {
+        official_catalog()
+            .into_iter()
+            .map(|s| {
+                let mut e = AppEntry::new(s, true);
+                match mode_tag {
+                    "done" => {
+                        e.availability = AppAvailability::UpToDate {
+                            installed: Version::new(0, 2, 0),
+                        };
+                        e.run_state = AppRunState::Done {
+                            version: Version::new(0, 2, 0),
+                            was_update: false,
+                        };
+                    }
+                    "partial" => {
+                        e.availability = AppAvailability::NotInstalled {
+                            latest: Version::new(0, 2, 0),
+                        };
+                        e.run_state =
+                            AppRunState::Failed(SuiteReason::Update(UpdateError::ChecksumMismatch));
+                    }
+                    "cancelled" => {
+                        e.availability = AppAvailability::NotInstalled {
+                            latest: Version::new(0, 2, 0),
+                        };
+                        e.run_state = AppRunState::Cancelled;
+                    }
+                    "offline" => {
+                        e.availability = AppAvailability::FeedFailed {
+                            installed: InstalledState::NotInstalled,
+                            offline: true,
+                            reason: SuiteReason::Update(UpdateError::Network("offline".into())),
+                        };
+                    }
+                    _ => {
+                        e.availability = AppAvailability::NotInstalled {
+                            latest: Version::new(0, 2, 0),
+                        };
+                    }
+                }
+                e
+            })
+            .collect()
+    };
+    for (tag, mode, expected_phase) in [
+        (
+            "done",
+            SessionMode::AfterBatch { cancelled: false },
+            SuitePhase::Done,
+        ),
+        (
+            "partial",
+            SessionMode::AfterBatch { cancelled: false },
+            SuitePhase::PartialFail,
+        ),
+        (
+            "cancelled",
+            SessionMode::AfterBatch { cancelled: true },
+            SuitePhase::Cancelled,
+        ),
+        (
+            "offline",
+            SessionMode::AfterCheck { cancelled: false },
+            SuitePhase::Offline,
+        ),
     ] {
-        let mut snap = UiSnapshot::new(entries.clone());
-        snap.phase = finished_phase;
+        let mut snap = UiSnapshot::new(make_finished_entries(tag));
+        snap.mode = mode;
         render_snapshot(&ui, &snap, Lang::En);
         let _ = render_suite_frame(&win, DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+        assert_eq!(ui.get_phase(), expected_phase);
         assert!(
             ui.get_selection_locked(),
-            "selection must be locked in {finished_phase:?}"
+            "selection must be locked in {expected_phase:?}"
         );
         assert!(
             ui.get_probe_select_all_disabled(),
-            "select-all checkbox must be disabled in {finished_phase:?}"
+            "select-all checkbox must be disabled in {expected_phase:?}"
         );
     }
     // Verify Ready unlocks selection again.
-    let mut ready_snap = UiSnapshot::new(entries);
-    ready_snap.phase = SuitePhase::Ready;
+    let mut ready_snap = UiSnapshot::new(make_finished_entries("ready"));
+    ready_snap.mode = SessionMode::AfterCheck { cancelled: false };
     render_snapshot(&ui, &ready_snap, Lang::En);
     let _ = render_suite_frame(&win, DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    assert_eq!(ui.get_phase(), SuitePhase::Ready);
     assert!(!ui.get_selection_locked());
     assert!(!ui.get_probe_select_all_disabled());
 }
@@ -4304,5 +4371,867 @@ fn m1_suite_setup_production_code_has_no_remove_dir_all() {
             !code_only.contains("remove_dir_all"),
             "M1: suite-setup/src/{file} must not use recursive remove_dir_all"
         );
+    }
+}
+
+#[test]
+fn o1_cancel_stalled_connect_and_stalled_body_responds_under_one_second_and_isolates_newer_run() {
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let keys = signing_keys_for_all();
+    let payload_ok = b"good-installer-bytes-for-second-run";
+
+    // Case A: server accepts TCP connection and sends NOTHING (stalled connect/headers).
+    let stall_accept = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_accept_addr = stall_accept.local_addr().unwrap();
+    let (stop_tx1, stop_rx1) = std::sync::mpsc::channel::<()>();
+    let t1 = std::thread::spawn(move || {
+        if let Ok((stream, _)) = stall_accept.accept() {
+            // Keep socket open without sending any response until test drops stop_tx1.
+            let _ = stop_rx1.recv_timeout(std::time::Duration::from_secs(10));
+            drop(stream);
+        }
+    });
+
+    // Case B: server sends HTTP headers + first chunk, then stalls mid-body.
+    let stall_body = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stall_body_addr = stall_body.local_addr().unwrap();
+    let (stop_tx2, stop_rx2) = std::sync::mpsc::channel::<()>();
+    let t2 = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = stall_body.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = std::io::Read::read(&mut stream, &mut req_buf);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\nhello-partial"
+            );
+            let _ = stream.flush();
+            let _ = stop_rx2.recv_timeout(std::time::Duration::from_secs(10));
+            drop(stream);
+        }
+    });
+
+    // Helper: run a real OnlinePackageSource download against a stalled URL,
+    // cancel after 100ms, and assert run_batch_with_cancel returns in < 1.0s!
+    let run_stalled_case = |label: &str, installer_url: String| {
+        let mut spec = test_catalog_with_keys(&keys)
+            .into_iter()
+            .find(|s| s.id == AppId::Nosos)
+            .unwrap();
+        spec.allowed_hosts = vec!["127.0.0.1".into()];
+        let feed_server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed_addr = feed_server.local_addr().unwrap();
+        spec.feed_url = format!("http://{feed_addr}/release.json");
+
+        let feed_bytes = signed_feed_json(
+            &keys[&AppId::Nosos],
+            "0.2.0",
+            2026_0601_0000,
+            "windows-x64",
+            &[b'x'; 10000],
+            Some(&installer_url),
+            Some("NososSetup-0.2.0-windows-x64.exe"),
+        );
+        let feed_thread = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = feed_server.accept() {
+                let mut buf = [0u8; 512];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    feed_bytes.len()
+                );
+                let _ = s.write_all(&feed_bytes);
+                let _ = s.flush();
+            }
+        });
+
+        let installed = Arc::new(Mutex::new(HashMap::new()));
+        let inspector = FakeInspector {
+            installed: installed.clone(),
+            exe_root: PathBuf::new(),
+        };
+        let runner = FakeRunner::with_installed(installed);
+        let mut engine = SuiteEngine::new(
+            vec![spec],
+            None,
+            "windows-x64",
+            OnlinePackageSource {
+                allow_localhost_http: true,
+                log_file: None,
+            },
+            runner,
+            inspector,
+            None,
+        );
+        engine.refresh_all(Lang::En);
+        let _ = feed_thread.join();
+        assert!(
+            matches!(
+                engine.entries[0].availability,
+                AppAvailability::NotInstalled { .. }
+            ),
+            "{label}: feed must load cleanly: {:?}",
+            engine.entries[0].availability
+        );
+
+        let cancel = Arc::new(SuiteCancel::new());
+        let cancel_bg = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            cancel_bg.request_cancel();
+        });
+        let started = std::time::Instant::now();
+        let mut obs = QuietObserver { allow_close: false };
+        let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut obs);
+        let elapsed = started.elapsed();
+        assert!(
+            summary.cancelled && summary.exit_code == SuiteExitCode::Cancelled as u8,
+            "{label}: expected Cancelled summary, got {summary:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "O1 ({label}): cancel must respond in < 1s (took {elapsed:?})"
+        );
+        assert!(
+            engine.runner.executed.lock().unwrap().is_empty(),
+            "O1 ({label}): cancelled download must never launch child installer"
+        );
+    };
+
+    run_stalled_case(
+        "stalled-connect",
+        format!("http://{stall_accept_addr}/NososSetup-0.2.0-windows-x64.exe"),
+    );
+    run_stalled_case(
+        "stalled-body",
+        format!("http://{stall_body_addr}/NososSetup-0.2.0-windows-x64.exe"),
+    );
+
+    // Also verify a brand-new run succeeds immediately while abandoned threads are still open!
+    let good_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let good_addr = good_srv.local_addr().unwrap();
+    let good_feed = signed_feed_json(
+        &keys[&AppId::Nosos],
+        "0.2.0",
+        2026_0601_0000,
+        "windows-x64",
+        payload_ok,
+        Some(&format!(
+            "http://{good_addr}/NososSetup-0.2.0-windows-x64.exe"
+        )),
+        Some("NososSetup-0.2.0-windows-x64.exe"),
+    );
+    let good_srv_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = good_srv.accept() {
+                let mut buf = [0u8; 512];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body: &[u8] = if req.contains("release.json") {
+                    &good_feed
+                } else {
+                    payload_ok
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(body);
+                let _ = s.flush();
+            }
+        }
+    });
+    let mut spec_ok = test_catalog_with_keys(&keys)
+        .into_iter()
+        .find(|s| s.id == AppId::Nosos)
+        .unwrap();
+    spec_ok.allowed_hosts = vec!["127.0.0.1".into()];
+    spec_ok.feed_url = format!("http://{good_addr}/release.json");
+    let installed_ok = Arc::new(Mutex::new(HashMap::new()));
+    let inspector_ok = FakeInspector {
+        installed: installed_ok.clone(),
+        exe_root: PathBuf::new(),
+    };
+    let runner_ok = FakeRunner::with_installed(installed_ok);
+    let mut engine_ok = SuiteEngine::new(
+        vec![spec_ok],
+        None,
+        "windows-x64",
+        OnlinePackageSource {
+            allow_localhost_http: true,
+            log_file: None,
+        },
+        runner_ok,
+        inspector_ok,
+        None,
+    );
+    engine_ok.refresh_all(Lang::En);
+    let mut obs_ok = QuietObserver { allow_close: false };
+    let res_ok = engine_ok.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut obs_ok);
+    assert_eq!(res_ok.exit_code, SuiteExitCode::Success as u8);
+    let _ = good_srv_thread.join();
+
+    drop(stop_tx1);
+    drop(stop_tx2);
+    let _ = t1.join();
+    let _ = t2.join();
+}
+
+#[test]
+fn o2_reload_failed_feeds_keeps_ready_while_healthy_apps_exist() {
+    let keys = signing_keys_for_all();
+    let source = FakeSource::new();
+    populate_good_feeds(
+        &source,
+        &keys,
+        &[
+            (AppId::Bareed, "0.6.59"),
+            (AppId::Nosos, "0.2.0"),
+            (AppId::Jadawel, "0.2.0"),
+            (AppId::Wathaeq, "0.2.0"),
+            (AppId::Rosoom, "0.2.0"),
+        ],
+    );
+    // Shara2e7 fails offline initially AND fails offline again when reloading failed feeds.
+    source.feeds.lock().unwrap().insert(
+        AppId::Shara2e7,
+        Err(UpdateError::Network("connection refused".into())),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
+    let mut engine = SuiteEngine::new(
+        test_catalog_with_keys(&keys),
+        None,
+        "windows-x64",
+        source,
+        runner,
+        inspector,
+        None,
+    );
+    let first = engine.refresh_all(Lang::En);
+    assert!(
+        !first.all_offline,
+        "initial refresh with 5 healthy apps must not be all_offline"
+    );
+
+    // Retry failed feeds (only Shara2e7 is retried, and it is still offline).
+    let retry = engine.retry_failed_feeds_with_cancel(Lang::En, &SuiteCancel::new());
+    assert!(
+        !retry.all_offline,
+        "O2: retrying 1 failed feed must NOT turn all_offline=true while 5 healthy apps exist!"
+    );
+    let pres = evaluate_suite_presentation(
+        &engine.entries,
+        PresentationPhase::Ready,
+        false,
+        false,
+        Lang::En,
+    );
+    assert!(
+        pres.primary_enabled && pres.actionable_count == 5,
+        "O2: all 5 healthy apps must stay installable: {pres:?}"
+    );
+}
+
+#[test]
+fn o4_publish_maktab_setup_fails_on_latest_lookup_error_and_handles_real_404() {
+    let bash = if cfg!(windows) {
+        [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            "bash",
+        ]
+        .into_iter()
+        .find(|p| *p == "bash" || Path::new(p).is_file())
+        .unwrap_or("bash")
+    } else {
+        "bash"
+    };
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("../.github/scripts/publish_maktab_setup.sh");
+    let temp = tempfile::tempdir().unwrap();
+    let assets_dir = temp.path().join("assets");
+    fs::create_dir_all(&assets_dir).unwrap();
+    let exe_bytes = b"signed-maktab-setup-o4";
+    let exe_hash = sha256_hex(exe_bytes);
+    fs::write(assets_dir.join("MaktabSetup-windows-x64.exe"), exe_bytes).unwrap();
+    fs::write(
+        assets_dir.join("MaktabSetup-SHA256SUMS.txt"),
+        format!("{exe_hash} *MaktabSetup-windows-x64.exe\n"),
+    )
+    .unwrap();
+
+    let keys = signing_keys_for_all();
+    let feed_dir = temp.path().join("feeds");
+    fs::create_dir_all(&feed_dir).unwrap();
+    let mut apps_obj = serde_json::Map::new();
+    for id in AppId::ALL {
+        let slug = id.slug();
+        let key = &keys[&id];
+        let feed_bytes = signed_feed_json(
+            key,
+            "0.2.0",
+            2026_0601_0000,
+            "windows-x64",
+            b"payload",
+            None,
+            None,
+        );
+        fs::write(feed_dir.join(format!("{slug}.json")), &feed_bytes).unwrap();
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "min_new_setup_version".into(),
+            serde_json::Value::String("0.2.0".into()),
+        );
+        entry.insert(
+            "public_key_hex".into(),
+            serde_json::Value::String(encode_hex(key.verifying_key().as_bytes())),
+        );
+        entry.insert(
+            "feed_url".into(),
+            serde_json::Value::String(format!("https://example.invalid/{slug}/release.json")),
+        );
+        apps_obj.insert(slug.into(), serde_json::Value::Object(entry));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("apps".into(), serde_json::Value::Object(apps_obj));
+    let floors_path = temp.path().join("floors.json");
+    fs::write(&floors_path, serde_json::to_vec_pretty(&root).unwrap()).unwrap();
+
+    let fake_gh = temp.path().join("fake_gh_o4.sh");
+    fs::write(
+        &fake_gh,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "release view")
+    if [[ "$*" == *"--json tagName"* ]]; then
+      case "$FAKE_LATEST_MODE" in
+        http500) echo "HTTP 500: Internal Server Error" >&2; exit 1 ;;
+        notfound) echo "release not found (HTTP 404)" >&2; exit 1 ;;
+        garbage) echo "not-a-semver-tag"; exit 0 ;;
+        v099) echo "v0.9.9"; exit 0 ;;
+      esac
+    elif [[ "$*" == *"--json isDraft"* ]]; then
+      case "$FAKE_TAG_MODE" in
+        http500) echo "HTTP 500: Internal Server Error" >&2; exit 1 ;;
+        missing) echo "release not found (HTTP 404)" >&2; exit 1 ;;
+        draft) echo "true"; exit 0 ;;
+      esac
+    elif [[ "$*" == *"--json assets"* ]]; then
+      printf 'MaktabSetup-windows-x64.exe\nMaktabSetup-SHA256SUMS.txt\n'
+    fi
+    ;;
+  "release create"|"release upload"|"release edit")
+    exit 0
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run = |latest_mode: &str, tag_mode: &str, tag: &str| {
+        let log = temp.path().join(format!("o4-{latest_mode}-{tag_mode}.log"));
+        let _ = fs::remove_file(&log);
+        let out = std::process::Command::new(bash)
+            .arg(&script)
+            .env("GH_BIN", &fake_gh)
+            .env("GH_REPO", "Hamza-Labs-Core/Maktab-Kit")
+            .env("EVENT", "push")
+            .env("TAG", tag)
+            .env("PUBLISH", "false")
+            .env("ASSETS_DIR", &assets_dir)
+            .env("FLOORS_FILE", &floors_path)
+            .env("FLOORS_FEED_DIR", &feed_dir)
+            .env("FAKE_LATEST_MODE", latest_mode)
+            .env("FAKE_TAG_MODE", tag_mode)
+            .env("FAKE_GH_LOG", &log)
+            .output()
+            .expect("run publish_maktab_setup.sh");
+        (
+            out.status.success(),
+            fs::read_to_string(&log).unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. HTTP 500 when querying Latest MUST fail (never default to --latest!).
+    let (ok, calls, err) = run("http500", "missing", "v0.9.5");
+    assert!(
+        !ok,
+        "O4: Latest lookup HTTP 500 must fail rather than defaulting to --latest: calls={calls} err={err}"
+    );
+    assert!(
+        !calls.contains("release edit"),
+        "must never publish on lookup error"
+    );
+
+    // 2. Malformed tag from Latest lookup MUST fail!
+    let (ok, calls, err) = run("garbage", "missing", "v0.9.5");
+    assert!(
+        !ok,
+        "O4: unexpected Latest tag output must fail: calls={calls} err={err}"
+    );
+    assert!(!calls.contains("release edit"));
+
+    // 3. HTTP 500 when querying target tag state MUST fail!
+    let (ok, calls, err) = run("v099", "http500", "v0.9.5");
+    assert!(
+        !ok,
+        "O4: target tag lookup HTTP 500 must fail: calls={calls} err={err}"
+    );
+    assert!(!calls.contains("release create"));
+
+    // 4. Real 404 ("no releases yet") MUST succeed and promote --latest!
+    let (ok, calls, err) = run("notfound", "missing", "v0.9.5");
+    assert!(ok, "O4: real 404 no-releases-yet must succeed: {err}");
+    assert!(calls.contains("release edit v0.9.5 --draft=false --latest"));
+}
+
+#[test]
+fn minor_disk_full_through_real_batch_cleans_staging_and_reports_clear_message() {
+    struct DiskFullSource {
+        feed: Vec<u8>,
+        staged_dir_seen: Arc<Mutex<Option<PathBuf>>>,
+    }
+    impl PackageSource for DiskFullSource {
+        fn fetch_feed(&self, _app: &AppSpec) -> Result<Vec<u8>, UpdateError> {
+            Ok(self.feed.clone())
+        }
+        fn fetch_installer(
+            &self,
+            app: &AppSpec,
+            _version: &str,
+            _target: &str,
+            _asset: &ReleaseAsset,
+            staging_dir: &Path,
+            _cancel: &AtomicBool,
+            on_progress: &mut dyn FnMut(u64, u64),
+        ) -> Result<PathBuf, UpdateError> {
+            fs::create_dir_all(staging_dir).unwrap();
+            let partial = staging_dir.join(format!("{}Setup-partial.exe", app.name_en));
+            fs::write(&partial, b"partial-before-disk-full").unwrap();
+            *self.staged_dir_seen.lock().unwrap() = Some(staging_dir.to_path_buf());
+            on_progress(24, 1024);
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "No space left on device (disk full)",
+            );
+            Err(UpdateError::Io(io_err.to_string()))
+        }
+    }
+
+    let keys = signing_keys_for_all();
+    let feed = signed_feed_json(
+        &keys[&AppId::Nosos],
+        "0.2.0",
+        2026_0601_0000,
+        "windows-x64",
+        b"installer-bytes",
+        None,
+        None,
+    );
+    let staged_seen = Arc::new(Mutex::new(None));
+    let source = DiskFullSource {
+        feed,
+        staged_dir_seen: staged_seen.clone(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
+    let spec = test_catalog_with_keys(&keys)
+        .into_iter()
+        .find(|s| s.id == AppId::Nosos)
+        .unwrap();
+    let mut engine = SuiteEngine::new(
+        vec![spec],
+        None,
+        "windows-x64",
+        source,
+        runner,
+        inspector,
+        None,
+    );
+    engine.refresh_all(Lang::En);
+    let mut obs = QuietObserver { allow_close: false };
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut obs);
+    assert_eq!(summary.exit_code, SuiteExitCode::Failed as u8);
+    assert_eq!(summary.failed.len(), 1);
+    let seen = staged_seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("fetch_installer must have run");
+    assert!(
+        !seen.exists(),
+        "disk-full failure must clean per-app staging dir {}",
+        seen.display()
+    );
+    if let Some(stage_root) = seen.parent() {
+        assert!(
+            !stage_root.exists(),
+            "disk-full failure must clean private staging root {}",
+            stage_root.display()
+        );
+    }
+    let msg_en = engine.entries[0].detail_reason(Lang::En).unwrap();
+    let msg_ar = engine.entries[0].detail_reason(Lang::Ar).unwrap();
+    assert!(
+        msg_en.to_ascii_lowercase().contains("space")
+            || msg_en.to_ascii_lowercase().contains("disk"),
+        "EN error must mention disk space: {msg_en}"
+    );
+    assert!(
+        msg_ar.contains("مساحة") || msg_ar.contains("disk") || msg_ar.contains("space"),
+        "AR error must explain disk space failure: {msg_ar}"
+    );
+}
+
+#[test]
+fn minor_floor_unset_or_old_feed_shows_not_available_here_yet_unticked_with_download_link() {
+    let keys = signing_keys_for_all();
+    // 1. Unset floor
+    let mut unset_spec = official_catalog()
+        .into_iter()
+        .find(|s| s.id == AppId::Nosos)
+        .unwrap();
+    unset_spec.public_key_hex = encode_hex(keys[&AppId::Nosos].verifying_key().as_bytes());
+    let src1 = FakeSource::new();
+    populate_good_feeds(&src1, &keys, &[(AppId::Nosos, "0.1.7")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let (r1, i1) = new_fake_pair(tmp.path().to_owned());
+    let mut e1 = SuiteEngine::new(
+        vec![unset_spec.clone()],
+        None,
+        "windows-x64",
+        src1,
+        r1,
+        i1,
+        None,
+    );
+    e1.refresh_all(Lang::En);
+    assert!(
+        !e1.entries[0].selected,
+        "Minor: unset floor app must be unticked"
+    );
+    assert!(
+        !e1.entries[0].is_failed(),
+        "Minor: unset floor app must NOT show as a hard Check failed error"
+    );
+    let (badge_en, _) = format_entry_badge(&e1.entries[0], Lang::En);
+    let (badge_ar, _) = format_entry_badge(&e1.entries[0], Lang::Ar);
+    assert_eq!(badge_en, "Not available here yet");
+    assert_eq!(badge_ar, "غير متاح هنا بعد");
+
+    // 2. Feed older than floor
+    let mut old_spec = unset_spec;
+    old_spec.min_version = Some(Version::new(0, 2, 0));
+    let src2 = FakeSource::new();
+    populate_good_feeds(&src2, &keys, &[(AppId::Nosos, "0.1.7")]);
+    let (r2, i2) = new_fake_pair(tmp.path().to_owned());
+    let mut e2 = SuiteEngine::new(vec![old_spec], None, "windows-x64", src2, r2, i2, None);
+    e2.refresh_all(Lang::En);
+    assert!(
+        !e2.entries[0].selected,
+        "Minor: below-floor app must be unticked"
+    );
+    assert!(!e2.entries[0].is_failed());
+    let (badge2_en, _) = format_entry_badge(&e2.entries[0], Lang::En);
+    assert_eq!(badge2_en, "Not available here yet");
+    assert!(
+        e2.entries[0]
+            .download_page_url()
+            .is_some_and(|u| u == "https://github.com/Hamza-Labs-Core/Nosos/releases/latest"),
+        "Minor: download link must point to the app's official download page"
+    );
+    assert!(
+        e2.entries[0].detail_reason(Lang::En).is_none(),
+        "Minor: NotAvailableHereYet must not show an internal Check failed explanation"
+    );
+}
+
+#[test]
+fn o5_unified_presentation_drives_interactive_and_quiet_exit_codes_including_cancel_while_checking()
+{
+    let cat = official_catalog();
+    let make = |id: AppId, selected: bool, avail: AppAvailability, run: AppRunState| {
+        let spec = cat.iter().find(|s| s.id == id).unwrap().clone();
+        let mut e = AppEntry::new(spec, selected);
+        if matches!(
+            avail,
+            AppAvailability::NotInstalled { .. } | AppAvailability::UpdateAvailable { .. }
+        ) {
+            e.verified_asset = Some((
+                Version::new(0, 2, 0),
+                ReleaseAsset {
+                    size: 1024,
+                    sha256: "ab".repeat(32),
+                    url: None,
+                    filename: None,
+                },
+            ));
+        }
+        e.availability = avail;
+        e.run_state = run;
+        e
+    };
+
+    // 1. Cancel/close while Checking -> closes immediately AND returns Cancelled (3)!
+    let mut checking = UiSnapshot::new(vec![make(
+        AppId::Bareed,
+        true,
+        AppAvailability::Checking,
+        AppRunState::Idle,
+    )]);
+    checking.mode = SessionMode::Checking;
+    assert!(
+        apply_cancel_or_close(&mut checking, Lang::En),
+        "O5: closing while Checking must close window immediately"
+    );
+    let p_check_cancel = checking.presentation(Lang::En);
+    assert_eq!(p_check_cancel.phase, PresentationPhase::Cancelled);
+    assert_eq!(p_check_cancel.exit_code, SuiteExitCode::Cancelled);
+
+    // 2. Close on Ready with actionable apps -> Cancelled (3), never silent 0!
+    let mut ready_actionable = UiSnapshot::new(vec![make(
+        AppId::Nosos,
+        true,
+        AppAvailability::NotInstalled {
+            latest: Version::new(0, 2, 0),
+        },
+        AppRunState::Idle,
+    )]);
+    ready_actionable.mode = SessionMode::AfterCheck { cancelled: false };
+    assert!(apply_cancel_or_close(&mut ready_actionable, Lang::En));
+    assert_eq!(
+        ready_actionable.presentation(Lang::En).exit_code,
+        SuiteExitCode::Cancelled
+    );
+
+    // 3. Close on Ready when ALL apps are confirmed current -> Success (0)!
+    let mut ready_current = UiSnapshot::new(vec![make(
+        AppId::Nosos,
+        false,
+        AppAvailability::UpToDate {
+            installed: Version::new(0, 2, 0),
+        },
+        AppRunState::Idle,
+    )]);
+    ready_current.mode = SessionMode::AfterCheck { cancelled: false };
+    assert!(apply_cancel_or_close(&mut ready_current, Lang::En));
+    assert_eq!(
+        ready_current.presentation(Lang::En).exit_code,
+        SuiteExitCode::Success
+    );
+
+    // 4. AfterCheck with 5 healthy + 1 offline -> stays Ready (O2), NOT Offline!
+    let five_healthy_one_offline = vec![
+        make(
+            AppId::Bareed,
+            true,
+            AppAvailability::NotInstalled {
+                latest: Version::new(0, 6, 59),
+            },
+            AppRunState::Idle,
+        ),
+        make(
+            AppId::Nosos,
+            true,
+            AppAvailability::FeedFailed {
+                installed: InstalledState::NotInstalled,
+                offline: true,
+                reason: SuiteReason::Update(UpdateError::Network("offline".into())),
+            },
+            AppRunState::Idle,
+        ),
+    ];
+    let p_o2 = evaluate_suite_state(
+        &five_healthy_one_offline,
+        SessionMode::AfterCheck { cancelled: false },
+        false,
+        Lang::En,
+    );
+    assert_eq!(p_o2.phase, PresentationPhase::Ready);
+    assert_eq!(p_o2.retry_action, RetryAction::ReloadFailedFeeds);
+
+    // 5. AfterBatch PartialFail -> PartialFail phase + PartialFailure exit code (2) on close!
+    let mut partial = UiSnapshot::new(vec![
+        make(
+            AppId::Bareed,
+            true,
+            AppAvailability::UpToDate {
+                installed: Version::new(0, 6, 59),
+            },
+            AppRunState::Done {
+                version: Version::new(0, 6, 59),
+                was_update: false,
+            },
+        ),
+        make(
+            AppId::Nosos,
+            true,
+            AppAvailability::NotInstalled {
+                latest: Version::new(0, 2, 0),
+            },
+            AppRunState::Failed(SuiteReason::Update(UpdateError::ChecksumMismatch)),
+        ),
+    ]);
+    partial.mode = SessionMode::AfterBatch { cancelled: false };
+    assert!(apply_cancel_or_close(&mut partial, Lang::En));
+    let p_partial = partial.presentation(Lang::En);
+    assert_eq!(p_partial.phase, PresentationPhase::PartialFail);
+    assert_eq!(p_partial.exit_code, SuiteExitCode::PartialFailure);
+
+    // 6. AfterBatch Done -> Done phase + Success (0)!
+    let done = evaluate_suite_state(
+        &[make(
+            AppId::Bareed,
+            true,
+            AppAvailability::UpToDate {
+                installed: Version::new(0, 6, 59),
+            },
+            AppRunState::Done {
+                version: Version::new(0, 6, 59),
+                was_update: false,
+            },
+        )],
+        SessionMode::AfterBatch { cancelled: false },
+        false,
+        Lang::En,
+    );
+    assert_eq!(done.phase, PresentationPhase::Done);
+    assert_eq!(done.exit_code, SuiteExitCode::Success);
+}
+
+#[test]
+fn minor_small_screens_rendered_all_controls_reachable_in_en_and_ar() {
+    // Smallest supported work areas (e.g. 1366x768 @ 125%-150% and 1024x600).
+    for (w, h) in [(680u32, 500u32), (620u32, 460u32)] {
+        for rtl in [false, true] {
+            let lang = Lang::from_rtl(rtl);
+            let (ui, win) = new_test_suite_ui(w, h);
+            ui.set_rtl(rtl);
+
+            let make_entries = |with_failure: bool| -> Vec<AppEntry> {
+                official_catalog()
+                    .into_iter()
+                    .map(|spec| {
+                        let is_last = spec.id == AppId::Shara2e7;
+                        let mut e = AppEntry::new(spec, true);
+                        e.availability = AppAvailability::NotInstalled {
+                            latest: Version::new(0, 2, 0),
+                        };
+                        e.verified_asset = Some((
+                            Version::new(0, 2, 0),
+                            ReleaseAsset {
+                                size: 32 * 1024 * 1024,
+                                sha256: "11".repeat(32),
+                                url: None,
+                                filename: None,
+                            },
+                        ));
+                        if with_failure && is_last {
+                            e.run_state = AppRunState::Failed(SuiteReason::Update(
+                                UpdateError::Io("No space left on device".into()),
+                            ));
+                        } else if with_failure {
+                            e.run_state = AppRunState::Done {
+                                version: Version::new(0, 2, 0),
+                                was_update: false,
+                            };
+                        }
+                        e
+                    })
+                    .collect()
+            };
+
+            for (label, mode, banner, with_fail) in [
+                (
+                    "ready",
+                    SessionMode::AfterCheck { cancelled: false },
+                    ActiveBanner::None,
+                    false,
+                ),
+                (
+                    "open-app",
+                    SessionMode::PromptOpenApp,
+                    ActiveBanner::OpenApp {
+                        app_en: "Bareed".into(),
+                        app_ar: "بريد".into(),
+                        supports_close: true,
+                    },
+                    false,
+                ),
+                (
+                    "partial-fail",
+                    SessionMode::AfterBatch { cancelled: false },
+                    ActiveBanner::PartialFail {
+                        succeeded: 5,
+                        failed: 1,
+                        skipped: 0,
+                        unconfirmed: 0,
+                    },
+                    true,
+                ),
+            ] {
+                let mut snap = UiSnapshot::new(make_entries(with_fail));
+                snap.mode = mode;
+                snap.banner = banner;
+                if with_fail {
+                    snap.sync_row_auto_expand(AppId::Shara2e7.index());
+                }
+                render_snapshot(&ui, &snap, lang);
+                let _ = render_suite_frame(&win, w, h);
+
+                let wh = ui.get_layout_window_height();
+                let header_y = ui.get_layout_header_y();
+                let header_h = ui.get_layout_header_height();
+                let banner_y = ui.get_layout_banner_y();
+                let banner_h = ui.get_layout_banner_height();
+                let list_y = ui.get_layout_list_y();
+                let list_h = ui.get_layout_list_height();
+                let list_content_h = ui.get_layout_list_content_height();
+                let footer_y = ui.get_layout_footer_y();
+                let footer_h = ui.get_layout_footer_height();
+
+                assert!(
+                    header_h > 80.0 && header_y + header_h <= footer_y + 1.0,
+                    "{w}x{h} rtl={rtl} {label}: header out of bounds ({header_y}+{header_h}, footer_y={footer_y})"
+                );
+                if label != "ready" {
+                    assert!(
+                        banner_h > 24.0
+                            && banner_y >= header_y + header_h - 1.0
+                            && banner_y + banner_h <= list_y + 1.0,
+                        "{w}x{h} rtl={rtl} {label}: banner must be visible above list (banner={banner_y}+{banner_h}, list_y={list_y})"
+                    );
+                }
+                assert!(
+                    list_h >= 60.0 && list_y + list_h <= footer_y + 1.0,
+                    "{w}x{h} rtl={rtl} {label}: scrollable list must fit between header/banner and footer (list={list_y}+{list_h}, footer_y={footer_y})"
+                );
+                assert!(
+                    footer_h >= 40.0 && footer_y + footer_h <= wh + 1.5,
+                    "{w}x{h} rtl={rtl} {label}: footer buttons must stay completely reachable inside {wh}px (footer={footer_y}+{footer_h})"
+                );
+                // Verify scrolling reaches the 6th row when content overflows the viewport.
+                if list_content_h > list_h + 2.0 {
+                    ui.invoke_scroll_to_row(5);
+                    let _ = render_suite_frame(&win, w, h);
+                    assert!(
+                        ui.get_layout_list_viewport_y() < 0.0,
+                        "{w}x{h} rtl={rtl} {label}: scroll_to_row(5) must scroll overflowing list"
+                    );
+                }
+            }
+        }
     }
 }

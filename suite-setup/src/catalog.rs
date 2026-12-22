@@ -195,6 +195,20 @@ impl AppSpec {
         }
     }
 
+    /// Official HTTPS download page for this application (shown when the app
+    /// cannot be installed through Maktab Setup yet).
+    pub fn download_page_url(&self) -> String {
+        if self.id == AppId::Bareed {
+            return "https://bareed.hamzalabs.dev/".to_owned();
+        }
+        let trimmed = self.download_base_url.trim_end_matches('/');
+        if let Some(prefix) = trimmed.strip_suffix("/releases/download") {
+            format!("{prefix}/releases/latest")
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
     /// Resolves the installer HTTPS download URL for `version` and `target`.
     /// Works identically for Bareed 0.6.57 (which omits `url` and `filename` in
     /// `release.json`), Bareed's first kit release, and all five kit apps.

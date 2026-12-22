@@ -19,7 +19,7 @@ on:
   push:
     tags: ['v*']
   release:
-    types: [published, edited]
+    types: [created, edited, published]
   workflow_dispatch:
     inputs:
       publish:
@@ -159,7 +159,8 @@ jobs:
 
   # Every stable Maktab-Kit release MUST carry MaktabSetup-windows-x64.exe
   # because the website downloads from /releases/latest/download/MaktabSetup-windows-x64.exe.
-  # Fails loudly if any stable release is published outside this workflow without it.
+  # Checks BOTH drafts (before promotion) and published stable releases so a
+  # missing installer is caught while the release is still a draft!
   verify-published-release:
     name: Verify stable release carries MaktabSetup-windows-x64.exe
     if: github.event_name == 'release'
@@ -174,23 +175,27 @@ jobs:
       IS_DRAFT: ${{ github.event.release.draft }}
       IS_PRERELEASE: ${{ github.event.release.prerelease }}
     steps:
-      - name: Check required MaktabSetup assets on stable published release
+      - name: Check required MaktabSetup assets on stable release (including draft before promotion)
         run: |
-          if [[ "$IS_DRAFT" == "true" || "$IS_PRERELEASE" == "true" ]]; then
-            echo "Skipping draft/prerelease $TAG."
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            echo "Skipping prerelease $TAG."
             exit 0
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Skipping non-stable tag $TAG."
             exit 0
           fi
+          stage="published release"
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            stage="draft release (before promotion)"
+          fi
           assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
           if ! grep -qx 'MaktabSetup-windows-x64.exe' <<< "$assets"; then
-            echo "::error::Stable Maktab-Kit release $TAG is missing MaktabSetup-windows-x64.exe (breaks /releases/latest/download/)" >&2
+            echo "::error::Stable Maktab-Kit $stage $TAG is missing MaktabSetup-windows-x64.exe (upload and verify before publishing)" >&2
             exit 1
           fi
           if ! grep -qx 'MaktabSetup-SHA256SUMS.txt' <<< "$assets"; then
-            echo "::error::Stable Maktab-Kit release $TAG is missing MaktabSetup-SHA256SUMS.txt" >&2
+            echo "::error::Stable Maktab-Kit $stage $TAG is missing MaktabSetup-SHA256SUMS.txt (upload and verify before publishing)" >&2
             exit 1
           fi
-          echo "Verified $TAG carries MaktabSetup-windows-x64.exe and MaktabSetup-SHA256SUMS.txt."
+          echo "Verified $stage $TAG carries MaktabSetup-windows-x64.exe and MaktabSetup-SHA256SUMS.txt."

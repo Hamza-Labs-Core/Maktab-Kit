@@ -354,10 +354,10 @@ state and app floors first:
 - Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
   workflow (neither automatically on tag push nor manually via
   `workflow_dispatch`) and never marked Latest.
-- **Published-release guard**: `verify-published-release` runs on every
-  `release: [published, edited]` event and fails if any stable `vX.Y.Z`
-  Maktab-Kit release lacks `MaktabSetup-windows-x64.exe` or
-  `MaktabSetup-SHA256SUMS.txt`.
+- **Draft & published release guard**: `verify-published-release` runs on every
+  `release: [created, edited, published]` event (including drafts before
+  promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
+  `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
 
 ### Feed key rotation & format changes (Maktab Setup)
 

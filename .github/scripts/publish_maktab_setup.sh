@@ -95,9 +95,21 @@ if lines != [expected]:
     sys.exit(1)
 PY
 
+# Helper: distinguish real GitHub "not found" (404 / no releases yet) from
+# transient network, auth, rate-limit, or 5xx API failures (O4).
+is_not_found_err() {
+  grep -qiE 'release not found|HTTP 404|Not Found|no releases' <<< "$1"
+}
+
+err_tmp="$(mktemp)"
+trap 'rm -f "$err_tmp"' EXIT
+
 # Decide whether TAG should become Latest: NEVER mark an older version as Latest.
+# O4: Fail on ANY lookup error or unexpected output; only a real 404 means
+# "no releases yet" -> --latest.
 latest_flag="--latest"
-if current_latest="$("$GH_BIN" release view --json tagName --jq '.tagName' 2>/dev/null)"; then
+if current_latest="$("$GH_BIN" release view --json tagName --jq '.tagName' 2>"$err_tmp")"; then
+  current_latest="${current_latest//$'\r'/}"
   if [[ "$current_latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
     CUR_MAJOR="${BASH_REMATCH[1]}"
     CUR_MINOR="${BASH_REMATCH[2]}"
@@ -108,35 +120,60 @@ if current_latest="$("$GH_BIN" release view --json tagName --jq '.tagName' 2>/de
       latest_flag="--latest=false"
       echo "Current Latest release is $current_latest (> $TAG); publishing $TAG without moving Latest."
     fi
+  else
+    echo "::error::Unexpected Latest release tag '$current_latest' (expected vX.Y.Z)" >&2
+    exit 1
+  fi
+else
+  err_text="$(cat "$err_tmp")"
+  if is_not_found_err "$err_text"; then
+    echo "No prior releases exist yet (404); $TAG will become Latest."
+  else
+    echo "::error::Failed to query current Latest release: $err_text" >&2
+    exit 1
   fi
 fi
 
 # Inspect existing release state before touching anything.
+# O4: Fail on any lookup error; only a real 404 means the release does not exist.
 state_output=""
-if state_output="$("$GH_BIN" release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+if state_output="$("$GH_BIN" release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err_tmp")"; then
+  state_output="${state_output//$'\r'/}"
   if [[ "$state_output" == "false" ]]; then
     echo "::error::Release $TAG is already published; refusing to overwrite live release assets" >&2
     exit 1
   elif [[ "$state_output" == "true" ]]; then
-    echo "Existing draft release found for $TAG; uploading assets and publishing."
+    echo "Existing draft release found for $TAG; uploading assets and verifying before publish."
     "$GH_BIN" release upload "$TAG" "$EXE_PATH" "$SUMS_PATH" --clobber
   else
     echo "::error::Unexpected release state for $TAG: '$state_output'" >&2
     exit 1
   fi
 else
-  echo "No existing release for $TAG; creating draft release."
-  "$GH_BIN" release create "$TAG" \
-    --draft \
-    --verify-tag \
-    --title "Maktab Setup $TAG" \
-    --generate-notes
-  "$GH_BIN" release upload "$TAG" "$EXE_PATH" "$SUMS_PATH" --clobber
+  err_text="$(cat "$err_tmp")"
+  if is_not_found_err "$err_text"; then
+    echo "No existing release for $TAG; creating draft release with assets."
+    "$GH_BIN" release create "$TAG" \
+      --draft \
+      --verify-tag \
+      --title "Maktab Setup $TAG" \
+      --generate-notes
+    "$GH_BIN" release upload "$TAG" "$EXE_PATH" "$SUMS_PATH" --clobber
+  else
+    echo "::error::Failed to query release state for $TAG: $err_text" >&2
+    exit 1
+  fi
 fi
 
-# Verify both required assets exist on the release BEFORE making it public.
+# Verify the release is STILL a draft and carries BOTH required assets BEFORE promotion.
+draft_check="$("$GH_BIN" release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err_tmp" || true)"
+draft_check="${draft_check//$'\r'/}"
+if [[ "$draft_check" == "false" ]]; then
+  echo "::error::Release $TAG became public before draft asset verification completed" >&2
+  exit 1
+fi
 assets="$("$GH_BIN" release view "$TAG" --json assets --jq '.assets[].name')"
-echo "Release assets for $TAG:"
+echo "Draft release assets for $TAG:"
 echo "$assets"
 if ! grep -qx 'MaktabSetup-windows-x64.exe' <<< "$assets"; then
   echo "::error::Release $TAG is missing required asset MaktabSetup-windows-x64.exe" >&2

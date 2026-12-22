@@ -37,9 +37,9 @@ use catalog::{
 };
 use engine::{
     AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase, ProgressObserver,
-    QuietObserver, RetryAction, SuiteCancel, SuiteEngine, SuiteExitCode, default_log_path,
-    entry_progress, evaluate_suite_presentation, format_entry_badge, format_size,
-    parse_newer_suite_version,
+    QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine, SuiteExitCode,
+    SuitePresentation, default_log_path, entry_progress, evaluate_suite_state, format_entry_badge,
+    format_size, parse_newer_suite_version,
 };
 use maktab_kit::update::status::Lang;
 use semver::Version;
@@ -48,7 +48,11 @@ use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
 use std::{
     env,
     process::ExitCode,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
 };
 
 slint::include_modules!();
@@ -130,30 +134,46 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
     )
     .with_watermark_root(Some(platform::default_watermark_root()));
     let refresh = engine.refresh_all(lang);
-    if refresh.all_offline {
+    let check_pres = evaluate_suite_state(
+        &engine.entries,
+        SessionMode::AfterCheck {
+            cancelled: refresh.cancelled,
+        },
+        false,
+        lang,
+    );
+    if check_pres.phase == PresentationPhase::Offline {
         for (id, reason) in &refresh.feed_errors {
             eprintln!("Maktab Setup: {} offline: {reason}", id.slug());
         }
-        return ExitCode::from(SuiteExitCode::Offline as u8);
+        return ExitCode::from(check_pres.exit_code as u8);
     }
     let cancel = SuiteCancel::new();
     let mut observer = QuietObserver {
         allow_close: cli.close,
     };
     let summary = engine.run_batch_with_cancel(lang, false, &cancel, &mut observer);
-    for (id, reason) in &summary.failed {
+    let final_pres = evaluate_suite_state(
+        &engine.entries,
+        SessionMode::AfterBatch {
+            cancelled: summary.cancelled,
+        },
+        false,
+        lang,
+    );
+    for (id, reason) in &final_pres.batch_summary.failed {
         eprintln!("Maktab Setup: {} failed: {reason}", id.slug());
     }
-    for id in &summary.skipped {
+    for id in &final_pres.batch_summary.skipped {
         eprintln!("Maktab Setup: {} skipped (incomplete)", id.slug());
     }
-    for id in &summary.unconfirmed {
+    for id in &final_pres.batch_summary.unconfirmed {
         eprintln!(
             "Maktab Setup: {} could not be confirmed after install",
             id.slug()
         );
     }
-    ExitCode::from(summary.exit_code)
+    ExitCode::from(final_pres.exit_code as u8)
 }
 
 fn parse_hex_color(hex: &str) -> Color {
@@ -217,17 +237,60 @@ enum ActiveBanner {
     },
 }
 
-fn to_presentation_phase(phase: SuitePhase) -> PresentationPhase {
+fn from_presentation_phase(phase: PresentationPhase) -> SuitePhase {
     match phase {
-        SuitePhase::Checking => PresentationPhase::Checking,
-        SuitePhase::Ready => PresentationPhase::Ready,
-        SuitePhase::Running => PresentationPhase::Running,
-        SuitePhase::OpenApp => PresentationPhase::OpenApp,
-        SuitePhase::UnknownVersion => PresentationPhase::UnknownVersion,
-        SuitePhase::PartialFail => PresentationPhase::PartialFail,
-        SuitePhase::Cancelled => PresentationPhase::Cancelled,
-        SuitePhase::Offline => PresentationPhase::Offline,
-        SuitePhase::Done => PresentationPhase::Done,
+        PresentationPhase::Checking => SuitePhase::Checking,
+        PresentationPhase::Ready => SuitePhase::Ready,
+        PresentationPhase::Running => SuitePhase::Running,
+        PresentationPhase::OpenApp => SuitePhase::OpenApp,
+        PresentationPhase::UnknownVersion => SuitePhase::UnknownVersion,
+        PresentationPhase::PartialFail => SuitePhase::PartialFail,
+        PresentationPhase::Cancelled => SuitePhase::Cancelled,
+        PresentationPhase::Offline => SuitePhase::Offline,
+        PresentationPhase::Done => SuitePhase::Done,
+    }
+}
+
+#[cfg(test)]
+fn mode_from_test_phase(phase: SuitePhase) -> SessionMode {
+    match phase {
+        SuitePhase::Checking => SessionMode::Checking,
+        SuitePhase::Ready | SuitePhase::Offline => SessionMode::AfterCheck { cancelled: false },
+        SuitePhase::Running => SessionMode::Running,
+        SuitePhase::OpenApp => SessionMode::PromptOpenApp,
+        SuitePhase::UnknownVersion => SessionMode::PromptUnknownVersion,
+        SuitePhase::PartialFail | SuitePhase::Done => SessionMode::AfterBatch { cancelled: false },
+        SuitePhase::Cancelled => SessionMode::AfterBatch { cancelled: true },
+    }
+}
+
+/// O5: Computes the next [`SessionMode`] and whether the window should close
+/// when the user activates Cancel or requests window close. All phase and exit
+/// code decisions go through [`evaluate_suite_state`].
+pub(crate) fn apply_cancel_or_close(snap: &mut UiSnapshot, lang: Lang) -> bool {
+    let pres = snap.presentation(lang);
+    match pres.phase {
+        PresentationPhase::Checking => {
+            snap.mode = SessionMode::AfterCheck { cancelled: true };
+            snap.cancelling = false;
+            true
+        }
+        PresentationPhase::Running
+        | PresentationPhase::OpenApp
+        | PresentationPhase::UnknownVersion => {
+            snap.cancelling = true;
+            false
+        }
+        PresentationPhase::Ready => {
+            if !pres.all_confirmed_current && pres.actionable_count > 0 {
+                snap.mode = SessionMode::AfterCheck { cancelled: true };
+            }
+            true
+        }
+        PresentationPhase::Done
+        | PresentationPhase::PartialFail
+        | PresentationPhase::Cancelled
+        | PresentationPhase::Offline => true,
     }
 }
 
@@ -247,7 +310,7 @@ enum OverallActivity {
 struct UiSnapshot {
     entries: Vec<AppEntry>,
     expanded: Vec<bool>,
-    phase: SuitePhase,
+    mode: SessionMode,
     overall_progress: f32,
     activity: OverallActivity,
     banner: ActiveBanner,
@@ -260,12 +323,16 @@ impl UiSnapshot {
         Self {
             entries,
             expanded: vec![false; len],
-            phase: SuitePhase::Checking,
+            mode: SessionMode::Checking,
             overall_progress: 0.0,
             activity: OverallActivity::None,
             banner: ActiveBanner::None,
             cancelling: false,
         }
+    }
+
+    fn presentation(&self, lang: Lang) -> SuitePresentation {
+        evaluate_suite_state(&self.entries, self.mode, self.cancelling, lang)
     }
 
     fn sync_row_auto_expand(&mut self, idx: usize) {
@@ -300,6 +367,7 @@ fn build_row_models(
                     | AppRunState::Skipped(_)
             );
             let error_detail = entry.detail_reason(lang).unwrap_or_default();
+            let download_url = entry.download_page_url().unwrap_or_default().to_owned();
             let is_expanded = expanded.get(idx).copied().unwrap_or(false);
             AppRowData {
                 id: entry.spec.id.slug().into(),
@@ -320,6 +388,7 @@ fn build_row_models(
                 is_failed,
                 is_blocked,
                 error_detail: error_detail.into(),
+                download_url: download_url.into(),
                 expanded: is_expanded,
             }
         })
@@ -329,13 +398,8 @@ fn build_row_models(
 
 fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     let rtl = lang.is_rtl();
-    let pres = evaluate_suite_presentation(
-        &snap.entries,
-        to_presentation_phase(snap.phase),
-        snap.cancelling,
-        snap.phase == SuitePhase::Cancelled,
-        lang,
-    );
+    let pres = snap.presentation(lang);
+    let ui_phase = from_presentation_phase(pres.phase);
 
     ui.set_apps(build_row_models(ui, &snap.entries, &snap.expanded, lang));
     ui.set_all_checked(pres.selectable_count > 0 && pres.selected_count == pres.selectable_count);
@@ -364,8 +428,10 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
             app_ar,
             state,
         } if matches!(
-            snap.phase,
-            SuitePhase::Running | SuitePhase::OpenApp | SuitePhase::UnknownVersion
+            pres.phase,
+            PresentationPhase::Running
+                | PresentationPhase::OpenApp
+                | PresentationPhase::UnknownVersion
         ) =>
         {
             let name = if rtl { app_ar } else { app_en };
@@ -585,14 +651,14 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_banner_title(title.into());
     ui.set_banner_desc(desc.into());
     ui.set_banner_primary_label(primary_label.into());
-    ui.set_phase(snap.phase);
+    ui.set_phase(ui_phase);
 }
 
 /// Convenience helper for unit tests that sync a slice of entries directly.
 #[cfg(test)]
 fn sync_ui_from_entries(ui: &SuiteSetup, entries: &[AppEntry], lang: Lang) {
     let mut snap = UiSnapshot::new(entries.to_vec());
-    snap.phase = ui.get_phase();
+    snap.mode = mode_from_test_phase(ui.get_phase());
     render_snapshot(ui, &snap, lang);
 }
 
@@ -647,7 +713,54 @@ impl PromptCoordinator {
     }
 }
 
+/// O1: Monotonic run coordinator guaranteeing that an abandoned feed check or
+/// download thread can NEVER mutate a newer run's UI snapshot or cancel state.
+struct ActiveRun {
+    id: AtomicU64,
+    current: Mutex<(Arc<SuiteCancel>, Arc<PromptCoordinator>)>,
+}
+
+impl ActiveRun {
+    fn new() -> Self {
+        Self {
+            id: AtomicU64::new(0),
+            current: Mutex::new((
+                Arc::new(SuiteCancel::new()),
+                Arc::new(PromptCoordinator::new()),
+            )),
+        }
+    }
+
+    fn start_new(&self) -> (u64, Arc<SuiteCancel>, Arc<PromptCoordinator>) {
+        let mut slot = self.current.lock().unwrap();
+        slot.0.request_cancel();
+        slot.1.cancel_and_wake();
+        let next_id = self.id.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = Arc::new(SuiteCancel::new());
+        let prompts = Arc::new(PromptCoordinator::new());
+        *slot = (cancel.clone(), prompts.clone());
+        (next_id, cancel, prompts)
+    }
+
+    fn is_current(&self, id: u64) -> bool {
+        self.id.load(Ordering::Acquire) == id
+    }
+
+    fn cancel_current(&self) {
+        let slot = self.current.lock().unwrap();
+        slot.0.request_cancel();
+        slot.1.cancel_and_wake();
+    }
+
+    fn respond_prompt(&self, decision: OpenAppDecision) {
+        let slot = self.current.lock().unwrap();
+        slot.1.respond(decision);
+    }
+}
+
 struct UiObserver {
+    run_id: u64,
+    active_run: Arc<ActiveRun>,
     weak: slint::Weak<SuiteSetup>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     prompts: Arc<PromptCoordinator>,
@@ -655,51 +768,65 @@ struct UiObserver {
 }
 
 impl UiObserver {
-    fn prompt(&self, phase: SuitePhase, banner: ActiveBanner) -> OpenAppDecision {
-        // Z5: Check cancel atomically while registering the sender; if cancel
-        // won before or during setup, return Cancel immediately without waiting.
-        if self.cancel.is_cancelled() {
+    fn prompt(&self, mode: SessionMode, banner: ActiveBanner) -> OpenAppDecision {
+        // Z5/O1: Check cancel and active run atomically while registering the sender;
+        // if cancel won before or during setup, return Cancel immediately without waiting.
+        if self.cancel.is_cancelled() || !self.active_run.is_current(self.run_id) {
             return OpenAppDecision::Cancel;
         }
         let Some(rx) = self.prompts.register() else {
             return OpenAppDecision::Cancel;
         };
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || !self.active_run.is_current(self.run_id) {
             self.prompts.clear();
             return OpenAppDecision::Cancel;
         }
         {
             let mut snap = self.snapshot.lock().unwrap();
-            snap.phase = phase;
+            snap.mode = mode;
             snap.banner = banner;
         }
         let snap_ref = self.snapshot.clone();
+        let active_ref = self.active_run.clone();
+        let run_id = self.run_id;
         let _ = self.weak.upgrade_in_event_loop(move |ui| {
+            if !active_ref.is_current(run_id) {
+                return;
+            }
             let lang = Lang::from_rtl(ui.get_rtl());
             let snap = snap_ref.lock().unwrap().clone();
             render_snapshot(&ui, &snap, lang);
         });
         let decision = rx.recv().unwrap_or(OpenAppDecision::Cancel);
         self.prompts.clear();
-        {
-            let mut snap = self.snapshot.lock().unwrap();
-            if snap.phase == phase {
-                snap.phase = SuitePhase::Running;
-                snap.banner = ActiveBanner::None;
+        if self.active_run.is_current(self.run_id) {
+            {
+                let mut snap = self.snapshot.lock().unwrap();
+                if snap.mode == mode {
+                    snap.mode = SessionMode::Running;
+                    snap.banner = ActiveBanner::None;
+                }
             }
+            let snap_ref = self.snapshot.clone();
+            let active_ref = self.active_run.clone();
+            let _ = self.weak.upgrade_in_event_loop(move |ui| {
+                if !active_ref.is_current(run_id) {
+                    return;
+                }
+                let lang = Lang::from_rtl(ui.get_rtl());
+                let snap = snap_ref.lock().unwrap().clone();
+                render_snapshot(&ui, &snap, lang);
+            });
         }
-        let snap_ref = self.snapshot.clone();
-        let _ = self.weak.upgrade_in_event_loop(move |ui| {
-            let lang = Lang::from_rtl(ui.get_rtl());
-            let snap = snap_ref.lock().unwrap().clone();
-            render_snapshot(&ui, &snap, lang);
-        });
         decision
     }
 }
 
 impl ProgressObserver for UiObserver {
     fn on_app_update(&mut self, index: usize, entry: &AppEntry, overall_pct: f32) {
+        if !self.active_run.is_current(self.run_id) {
+            return;
+        }
         {
             let mut snap = self.snapshot.lock().unwrap();
             if index < snap.entries.len() {
@@ -714,7 +841,12 @@ impl ProgressObserver for UiObserver {
             };
         }
         let snap_ref = self.snapshot.clone();
+        let active_ref = self.active_run.clone();
+        let run_id = self.run_id;
         let _ = self.weak.upgrade_in_event_loop(move |ui| {
+            if !active_ref.is_current(run_id) {
+                return;
+            }
             let lang = Lang::from_rtl(ui.get_rtl());
             let snap = snap_ref.lock().unwrap().clone();
             render_snapshot(&ui, &snap, lang);
@@ -723,7 +855,7 @@ impl ProgressObserver for UiObserver {
 
     fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision {
         self.prompt(
-            SuitePhase::OpenApp,
+            SessionMode::PromptOpenApp,
             ActiveBanner::OpenApp {
                 app_en: app.name_en.clone(),
                 app_ar: app.name_ar.clone(),
@@ -734,7 +866,7 @@ impl ProgressObserver for UiObserver {
 
     fn on_unknown_version(&mut self, app: &AppSpec, target: &Version) -> OpenAppDecision {
         self.prompt(
-            SuitePhase::UnknownVersion,
+            SessionMode::PromptUnknownVersion,
             ActiveBanner::UnknownVersion {
                 app_en: app.name_en.clone(),
                 app_ar: app.name_ar.clone(),
@@ -792,19 +924,23 @@ fn spawn_refresh(
     weak: slint::Weak<SuiteSetup>,
     engine: Arc<Mutex<LiveEngine>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
-    cancel: Arc<SuiteCancel>,
+    active_run: Arc<ActiveRun>,
     lang: Lang,
     failed_only: bool,
 ) {
-    cancel.reset();
+    let (run_id, cancel, _prompts) = active_run.start_new();
     {
         let mut snap = snapshot.lock().unwrap();
-        snap.phase = SuitePhase::Checking;
+        snap.mode = SessionMode::Checking;
         snap.cancelling = false;
         snap.banner = ActiveBanner::None;
     }
     let snap_init = snapshot.clone();
+    let active_init = active_run.clone();
     let _ = weak.upgrade_in_event_loop(move |ui| {
+        if !active_init.is_current(run_id) {
+            return;
+        }
         ui.set_can_cancel(true);
         let lang = Lang::from_rtl(ui.get_rtl());
         let snap = snap_init.lock().unwrap().clone();
@@ -820,52 +956,56 @@ fn spawn_refresh(
             };
             (s, guard.entries.clone())
         };
-        if summary.cancelled || cancel.is_cancelled() {
-            {
-                let mut snap = snapshot.lock().unwrap();
-                snap.entries = entries;
-                snap.cancelling = false;
-                snap.phase = SuitePhase::Ready;
-                snap.banner = ActiveBanner::None;
-            }
-            let snap_ref = snapshot.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                ui.set_can_cancel(true);
-                let lang = Lang::from_rtl(ui.get_rtl());
-                let snap = snap_ref.lock().unwrap().clone();
-                render_snapshot(&ui, &snap, lang);
-            });
+        if !active_run.is_current(run_id) {
             return;
         }
-        let newer_suite = if summary.all_offline {
+        let was_cancelled = summary.cancelled || cancel.is_cancelled();
+        let pre_pres = evaluate_suite_state(
+            &entries,
+            SessionMode::AfterCheck {
+                cancelled: was_cancelled,
+            },
+            false,
+            lang,
+        );
+        let newer_suite = if was_cancelled || pre_pres.phase == PresentationPhase::Offline {
             None
         } else {
             check_newer_suite_release_online_with_cancel(&cancel)
         };
+        if !active_run.is_current(run_id) {
+            return;
+        }
         {
             let mut snap = snapshot.lock().unwrap();
             snap.entries = entries;
             snap.cancelling = false;
+            snap.mode = SessionMode::AfterCheck {
+                cancelled: was_cancelled || cancel.is_cancelled(),
+            };
             snap.expanded = vec![false; snap.entries.len()];
             for i in 0..snap.entries.len() {
                 snap.sync_row_auto_expand(i);
             }
+            let pres = snap.presentation(lang);
             let any_upgrade_required = snap.entries.iter().any(AppEntry::needs_suite_upgrade);
-            if summary.all_offline {
-                snap.phase = SuitePhase::Offline;
-                snap.banner = ActiveBanner::Offline;
-            } else if any_upgrade_required || newer_suite.is_some() {
-                snap.phase = SuitePhase::Ready;
-                snap.banner = ActiveBanner::SuiteUpgradeRequired {
-                    newer_version: newer_suite,
-                };
-            } else {
-                snap.phase = SuitePhase::Ready;
-                snap.banner = ActiveBanner::None;
-            }
+            snap.banner = match pres.phase {
+                PresentationPhase::Offline => ActiveBanner::Offline,
+                PresentationPhase::Ready if any_upgrade_required || newer_suite.is_some() => {
+                    ActiveBanner::SuiteUpgradeRequired {
+                        newer_version: newer_suite,
+                    }
+                }
+                _ => ActiveBanner::None,
+            };
         }
         let snap_ref = snapshot.clone();
+        let active_ref = active_run.clone();
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !active_ref.is_current(run_id) {
+                return;
+            }
+            ui.set_can_cancel(true);
             let lang = Lang::from_rtl(ui.get_rtl());
             let snap = snap_ref.lock().unwrap().clone();
             render_snapshot(&ui, &snap, lang);
@@ -877,22 +1017,24 @@ fn spawn_install(
     weak: slint::Weak<SuiteSetup>,
     engine: Arc<Mutex<LiveEngine>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
-    cancel: Arc<SuiteCancel>,
-    prompts: Arc<PromptCoordinator>,
+    active_run: Arc<ActiveRun>,
     lang: Lang,
     retry_failed_only: bool,
 ) {
-    cancel.reset();
-    prompts.reset();
+    let (run_id, cancel, prompts) = active_run.start_new();
     {
         let mut snap = snapshot.lock().unwrap();
-        snap.phase = SuitePhase::Running;
+        snap.mode = SessionMode::Running;
         snap.cancelling = false;
         snap.overall_progress = 0.0;
         snap.banner = ActiveBanner::None;
     }
     let snap_init = snapshot.clone();
+    let active_init = active_run.clone();
     let _ = weak.upgrade_in_event_loop(move |ui| {
+        if !active_init.is_current(run_id) {
+            return;
+        }
         ui.set_can_cancel(true);
         let lang = Lang::from_rtl(ui.get_rtl());
         let snap = snap_init.lock().unwrap().clone();
@@ -900,6 +1042,8 @@ fn spawn_install(
     });
     std::thread::spawn(move || {
         let mut observer = UiObserver {
+            run_id,
+            active_run: active_run.clone(),
             weak: weak.clone(),
             snapshot: snapshot.clone(),
             prompts,
@@ -910,11 +1054,17 @@ fn spawn_install(
             let s = guard.run_batch_with_cancel(lang, retry_failed_only, &cancel, &mut observer);
             (s, guard.entries.clone())
         };
+        if !active_run.is_current(run_id) {
+            return;
+        }
         let mut first_failed_idx: Option<usize> = None;
         {
             let mut snap = snapshot.lock().unwrap();
             snap.entries = entries;
             snap.cancelling = false;
+            snap.mode = SessionMode::AfterBatch {
+                cancelled: summary.cancelled,
+            };
             for i in 0..snap.entries.len() {
                 snap.sync_row_auto_expand(i);
                 if first_failed_idx.is_none()
@@ -923,56 +1073,63 @@ fn spawn_install(
                     first_failed_idx = Some(i);
                 }
             }
-            if summary.cancelled {
-                let remaining = snap
-                    .entries
-                    .iter()
-                    .filter(|e| e.needs_batch_continue())
-                    .count();
-                let done_count = summary.succeeded.len();
-                let total = done_count + remaining;
-                snap.overall_progress = if total > 0 {
-                    (done_count as f32 / total as f32).min(0.95)
-                } else {
-                    0.0
-                };
-                snap.phase = SuitePhase::Cancelled;
-                snap.banner = ActiveBanner::Cancelled {
-                    succeeded: done_count,
-                    remaining,
-                };
-                snap.activity = OverallActivity::None;
-            } else if !summary.failed.is_empty()
-                || !summary.skipped.is_empty()
-                || !summary.unconfirmed.is_empty()
-            {
-                let done_count = summary.succeeded.len();
-                let total = done_count
-                    + summary.failed.len()
-                    + summary.skipped.len()
-                    + summary.unconfirmed.len();
-                snap.overall_progress = if total > 0 {
-                    (done_count as f32 / total as f32).min(0.95)
-                } else {
-                    0.0
-                };
-                snap.phase = SuitePhase::PartialFail;
-                snap.activity = OverallActivity::PartialFail;
-                snap.banner = ActiveBanner::PartialFail {
-                    succeeded: summary.succeeded.len(),
-                    failed: summary.failed.len(),
-                    skipped: summary.skipped.len(),
-                    unconfirmed: summary.unconfirmed.len(),
-                };
-            } else {
-                snap.overall_progress = 1.0;
-                snap.phase = SuitePhase::Done;
-                snap.activity = OverallActivity::Done;
-                snap.banner = ActiveBanner::None;
+            let pres = snap.presentation(lang);
+            let bs = &pres.batch_summary;
+            match pres.phase {
+                PresentationPhase::Cancelled => {
+                    let remaining = snap
+                        .entries
+                        .iter()
+                        .filter(|e| e.needs_batch_continue())
+                        .count();
+                    let done_count = bs.succeeded.len();
+                    let total = done_count + remaining;
+                    snap.overall_progress = if total > 0 {
+                        (done_count as f32 / total as f32).min(0.95)
+                    } else {
+                        0.0
+                    };
+                    snap.banner = ActiveBanner::Cancelled {
+                        succeeded: done_count,
+                        remaining,
+                    };
+                    snap.activity = OverallActivity::None;
+                }
+                PresentationPhase::Offline => {
+                    snap.overall_progress = 0.0;
+                    snap.banner = ActiveBanner::Offline;
+                    snap.activity = OverallActivity::None;
+                }
+                PresentationPhase::PartialFail => {
+                    let done_count = bs.succeeded.len();
+                    let total =
+                        done_count + bs.failed.len() + bs.skipped.len() + bs.unconfirmed.len();
+                    snap.overall_progress = if total > 0 {
+                        (done_count as f32 / total as f32).min(0.95)
+                    } else {
+                        0.0
+                    };
+                    snap.activity = OverallActivity::PartialFail;
+                    snap.banner = ActiveBanner::PartialFail {
+                        succeeded: bs.succeeded.len(),
+                        failed: bs.failed.len(),
+                        skipped: bs.skipped.len(),
+                        unconfirmed: bs.unconfirmed.len(),
+                    };
+                }
+                _ => {
+                    snap.overall_progress = 1.0;
+                    snap.activity = OverallActivity::Done;
+                    snap.banner = ActiveBanner::None;
+                }
             }
         }
         let snap_ref = snapshot.clone();
+        let active_ref = active_run.clone();
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !active_ref.is_current(run_id) {
+                return;
+            }
             ui.set_can_cancel(true);
             let lang = Lang::from_rtl(ui.get_rtl());
             let snap = snap_ref.lock().unwrap().clone();
@@ -1016,9 +1173,12 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         .with_watermark_root(Some(platform::default_watermark_root())),
     ));
     let initial_entries = engine.lock().unwrap().entries.clone();
+    let official_download_urls: Vec<String> = official_catalog()
+        .iter()
+        .map(AppSpec::download_page_url)
+        .collect();
     let snapshot = Arc::new(Mutex::new(UiSnapshot::new(initial_entries)));
-    let cancel = Arc::new(SuiteCancel::new());
-    let prompts = Arc::new(PromptCoordinator::new());
+    let active_run = Arc::new(ActiveRun::new());
 
     {
         let snap = snapshot.lock().unwrap().clone();
@@ -1118,8 +1278,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
     let weak = ui.as_weak();
     let engine_go = engine.clone();
     let snap_go = snapshot.clone();
-    let cancel_go = cancel.clone();
-    let prompts_go = prompts.clone();
+    let run_go = active_run.clone();
     ui.on_start_install(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
@@ -1127,8 +1286,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 ui.as_weak(),
                 engine_go.clone(),
                 snap_go.clone(),
-                cancel_go.clone(),
-                prompts_go.clone(),
+                run_go.clone(),
                 lang,
                 false,
             );
@@ -1138,32 +1296,19 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
     let weak = ui.as_weak();
     let engine_retry = engine.clone();
     let snap_retry = snapshot.clone();
-    let cancel_retry = cancel.clone();
-    let prompts_retry = prompts.clone();
+    let run_retry = active_run.clone();
     ui.on_retry_failed(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
-            // Z1/M4: Derive exact retry action from the single presentation
-            // function: Ready -> reload failed feeds; PartialFail/Cancelled ->
-            // continue the incomplete batch (keeping finished apps untouched).
-            let action = {
-                let snap = snap_retry.lock().unwrap();
-                evaluate_suite_presentation(
-                    &snap.entries,
-                    to_presentation_phase(snap.phase),
-                    snap.cancelling,
-                    snap.phase == SuitePhase::Cancelled,
-                    lang,
-                )
-                .retry_action
-            };
+            // Z1/M4/O2/O5: Derive exact retry action from THE ONE presentation function.
+            let action = snapshot_retry_action(&snap_retry, lang);
             match action {
                 RetryAction::ReloadFailedFeeds => {
                     spawn_refresh(
                         ui.as_weak(),
                         engine_retry.clone(),
                         snap_retry.clone(),
-                        cancel_retry.clone(),
+                        run_retry.clone(),
                         lang,
                         true,
                     );
@@ -1173,8 +1318,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                         ui.as_weak(),
                         engine_retry.clone(),
                         snap_retry.clone(),
-                        cancel_retry.clone(),
-                        prompts_retry.clone(),
+                        run_retry.clone(),
                         lang,
                         true,
                     );
@@ -1187,7 +1331,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
     let weak = ui.as_weak();
     let engine_online = engine.clone();
     let snap_online = snapshot.clone();
-    let cancel_online = cancel.clone();
+    let run_online = active_run.clone();
     ui.on_retry_online(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
@@ -1195,7 +1339,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 ui.as_weak(),
                 engine_online.clone(),
                 snap_online.clone(),
-                cancel_online.clone(),
+                run_online.clone(),
                 lang,
                 false,
             );
@@ -1206,14 +1350,21 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         platform::open_official_download_page(SUITE_OFFICIAL_DOWNLOAD_URL);
     });
 
-    let prompts_close = prompts.clone();
-    ui.on_close_open_app(move || {
-        prompts_close.respond(OpenAppDecision::CloseAndContinue);
+    ui.on_open_app_download(move |url| {
+        let url_str = url.as_str();
+        if official_download_urls.iter().any(|u| u == url_str) {
+            platform::open_official_download_page(url_str);
+        }
     });
 
-    let prompts_skip = prompts.clone();
+    let run_close_prompt = active_run.clone();
+    ui.on_close_open_app(move || {
+        run_close_prompt.respond_prompt(OpenAppDecision::CloseAndContinue);
+    });
+
+    let run_skip_prompt = active_run.clone();
     ui.on_skip_open_app(move || {
-        prompts_skip.respond(OpenAppDecision::Skip);
+        run_skip_prompt.respond_prompt(OpenAppDecision::Skip);
     });
 
     let engine_open = engine.clone();
@@ -1226,52 +1377,41 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
 
     let weak = ui.as_weak();
     let snap_cancel = snapshot.clone();
-    let cancel_btn = cancel.clone();
-    let prompts_cancel = prompts.clone();
+    let run_cancel = active_run.clone();
     ui.on_cancel_or_close(move || {
         if let Some(ui) = weak.upgrade() {
-            match ui.get_phase() {
-                SuitePhase::Checking => {
-                    // M5: Cancel parallel feed check immediately and close
-                    // without waiting for any 15s network timeout!
-                    cancel_btn.request_cancel();
-                    let _ = slint::quit_event_loop();
-                }
-                SuitePhase::Running | SuitePhase::OpenApp | SuitePhase::UnknownVersion => {
-                    cancel_btn.request_cancel();
-                    ui.set_can_cancel(false);
-                    {
-                        let mut snap = snap_cancel.lock().unwrap();
-                        snap.cancelling = true;
-                        let lang = Lang::from_rtl(ui.get_rtl());
-                        render_snapshot(&ui, &snap, lang);
-                    }
-                    // Z5: Atomically mark prompt coordinator cancelled and wake any waiting prompt!
-                    prompts_cancel.cancel_and_wake();
-                }
-                _ => {
-                    let _ = slint::quit_event_loop();
-                }
+            let lang = Lang::from_rtl(ui.get_rtl());
+            let mut snap = snap_cancel.lock().unwrap();
+            let should_close = apply_cancel_or_close(&mut snap, lang);
+            if should_close {
+                run_cancel.cancel_current();
+                drop(snap);
+                let _ = slint::quit_event_loop();
+            } else {
+                run_cancel.cancel_current();
+                ui.set_can_cancel(false);
+                render_snapshot(&ui, &snap, lang);
             }
         }
     });
 
-    // S6/M5: Alt+F4 / native window close goes through the exact same cancel path!
+    // S6/M5/O5: Alt+F4 / native window close goes through the exact same path!
     let weak = ui.as_weak();
-    let cancel_close = cancel.clone();
+    let snap_close = snapshot.clone();
+    let run_close = active_run.clone();
     ui.window().on_close_requested(move || {
         if let Some(ui) = weak.upgrade() {
-            match ui.get_phase() {
-                SuitePhase::Checking => {
-                    cancel_close.request_cancel();
-                    return slint::CloseRequestResponse::HideWindow;
-                }
-                SuitePhase::Running | SuitePhase::OpenApp | SuitePhase::UnknownVersion => {
-                    ui.invoke_cancel_or_close();
-                    return slint::CloseRequestResponse::KeepWindowShown;
-                }
-                _ => {}
+            let lang = Lang::from_rtl(ui.get_rtl());
+            let mut snap = snap_close.lock().unwrap();
+            let should_close = apply_cancel_or_close(&mut snap, lang);
+            if should_close {
+                run_close.cancel_current();
+                return slint::CloseRequestResponse::HideWindow;
             }
+            run_close.cancel_current();
+            ui.set_can_cancel(false);
+            render_snapshot(&ui, &snap, lang);
+            return slint::CloseRequestResponse::KeepWindowShown;
         }
         slint::CloseRequestResponse::HideWindow
     });
@@ -1280,7 +1420,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         ui.as_weak(),
         engine.clone(),
         snapshot.clone(),
-        cancel.clone(),
+        active_run.clone(),
         initial_lang,
         false,
     );
@@ -1289,5 +1429,13 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         eprintln!("Maktab Setup window error: {e}");
         return ExitCode::FAILURE;
     }
-    ExitCode::SUCCESS
+    // O5: Interactive window returns the authoritative exit code of its final
+    // presentation state (including Cancelled=3 when closed while Checking).
+    let final_lang = Lang::from_rtl(ui.get_rtl());
+    let final_pres = snapshot.lock().unwrap().presentation(final_lang);
+    ExitCode::from(final_pres.exit_code as u8)
+}
+
+fn snapshot_retry_action(snapshot: &Mutex<UiSnapshot>, lang: Lang) -> RetryAction {
+    snapshot.lock().unwrap().presentation(lang).retry_action
 }

@@ -31,6 +31,7 @@
 //!     the install directory atomically.
 
 pub mod closing;
+pub mod fs_ops;
 #[cfg(feature = "update")]
 pub mod handoff;
 pub mod install_paths;

@@ -15,6 +15,7 @@
 
 use super::{
     closing::{self, CancelGate},
+    fs_ops,
     install_paths::{AppPaths, InstallLayout, SETTLE_DELAY, SETTLE_RETRIES, plain},
     owned_tree::{OwnedTreeError, OwnedTreePolicy, remove_owned_tree},
 };
@@ -589,9 +590,9 @@ fn remove_single_entry(path: &Path) -> io::Result<()> {
     };
     match patient(|| {
         if folder_link(&meta) || meta.is_dir() {
-            fs::remove_dir(path)
+            fs_ops::remove_dir(path)
         } else {
-            fs::remove_file(path)
+            fs_ops::remove_file(path)
         }
     }) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -613,7 +614,7 @@ fn remove_non_install_tree(path: &Path) -> io::Result<()> {
     let mut stack = vec![(path.to_owned(), false)];
     while let Some((cur, expanded)) = stack.pop() {
         if expanded {
-            match patient(|| fs::remove_dir(&cur)) {
+            match patient(|| fs_ops::remove_dir(&cur)) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 other => other?,
             }
@@ -764,7 +765,7 @@ fn random_token() -> String {
 fn park(path: &Path, worker_prefix: &str, worker: &Path, own: &[PathBuf]) -> io::Result<PathBuf> {
     let name = format!("{worker_prefix}{}.exe", random_token());
     let beside = worker.join(&name);
-    if fs::rename(path, &beside).is_ok() {
+    if fs_ops::rename(path, &beside).is_ok() {
         return Ok(beside);
     }
     // <programs>/<App>/current/<Uninstaller>. When <App> is a link to another
@@ -794,10 +795,10 @@ fn park(path: &Path, worker_prefix: &str, worker: &Path, own: &[PathBuf]) -> io:
             continue;
         }
         let parked = folder.join(&name);
-        match patient(|| fs::rename(path, &parked)) {
+        match patient(|| fs_ops::rename(path, &parked)) {
             Ok(()) => return Ok(parked),
             Err(e) => {
-                let _ = fs::remove_dir(&folder);
+                let _ = fs_ops::remove_dir(&folder);
                 last = e;
             }
         }
@@ -807,7 +808,7 @@ fn park(path: &Path, worker_prefix: &str, worker: &Path, own: &[PathBuf]) -> io:
 
 fn unpark(parked: &Path, worker: &Path) {
     if let Some(folder) = parked.parent().filter(|f| *f != worker) {
-        let _ = fs::remove_dir(folder);
+        let _ = fs_ops::remove_dir(folder);
     }
 }
 
@@ -832,7 +833,7 @@ fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
     let restore = || {
         if let Some(parked) = &parked {
             let _ = fs::create_dir(dir);
-            if patient(|| fs::rename(parked, &running)).is_ok() {
+            if patient(|| fs_ops::rename(parked, &running)).is_ok() {
                 unpark(parked, &plan.worker);
             }
         }
@@ -840,7 +841,7 @@ fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
     if let Err(e) = match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(_) => match patient(|| fs::remove_dir(dir)) {
+        Ok(_) => match patient(|| fs_ops::remove_dir(dir)) {
             Ok(()) => Ok(()),
             // X3: When unknown user files were intentionally kept in `dir`,
             // leave `dir` intact holding them instead of rolling back.
@@ -876,7 +877,7 @@ fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
         ));
     }
     Ok(parked.filter(|parked| {
-        let gone = fs::remove_file(parked).is_ok();
+        let gone = fs_ops::remove_file(parked).is_ok();
         if gone {
             unpark(parked, &plan.worker);
         }
@@ -989,7 +990,11 @@ fn run_with_gate_inner(
             match remove_owned_tree(&path, &policy) {
                 Ok(out) => kept_unknown.extend(out.kept),
                 Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
-                Err(OwnedTreeError::Io(bad, e)) => left.push(plan.item(&bad, &e)),
+                Err(OwnedTreeError::Io {
+                    path: bad,
+                    source: e,
+                    ..
+                }) => left.push(plan.item(&bad, &e)),
             }
         } else if let Err(e) = remove_single_entry(&path) {
             left.push(plan.item(&path, &e));
@@ -1009,7 +1014,9 @@ fn run_with_gate_inner(
                     shown(&p)
                 ));
             }
-            Err(OwnedTreeError::Io(path, e)) => left.push(plan.item(&path, &e)),
+            Err(OwnedTreeError::Io {
+                path, source: e, ..
+            }) => left.push(plan.item(&path, &e)),
         }
     }
     if !left.is_empty() {
@@ -1033,7 +1040,7 @@ fn run_with_gate_inner(
         }
     }
     if plain(&updates, true) {
-        let _ = fs::remove_dir(&updates);
+        let _ = fs_ops::remove_dir(&updates);
     }
     if plan.delete_data {
         let profile_kept = remove_profile_data(plan)

@@ -36,6 +36,9 @@ uninstall = [
     "dep:tempfile",
     "dep:windows-sys",
 ]
+# Test-only fault injection hook for `update::fs_ops` (off by default; zero
+# overhead in production builds).
+fault-injection = []
 # Signed in-app self-update support: Ed25519 feed verification, HTTPS-only
 # streaming downloads with SHA-256 checks, background scheduling, bilingual
 # status formatting, and safe setup / archive install handoff. Off by default

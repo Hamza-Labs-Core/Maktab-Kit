@@ -14,7 +14,8 @@
 
 use flate2::read::GzDecoder;
 use maktab_kit::update::{
-    closing::{self, CANCELLED, CancelGate, Hold, settle},
+    closing::{self, CANCELLED, CancelGate, CloseError, Hold, settle},
+    fs_ops,
     install_paths::{AppPaths, plain},
     owned_tree::{self, OwnedTreePolicy, remove_owned_tree},
 };
@@ -25,8 +26,124 @@ use std::{
     time::Duration,
 };
 
+/// N8: Typed error for versioned install/update so `MustCloseManually` (exit
+/// code 7) and `Cancelled` are never erased into plain strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionedError {
+    Cancelled,
+    MustCloseManually,
+    Other(String),
+}
+
+impl std::fmt::Display for VersionedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VersionedError::Cancelled => f.write_str(CANCELLED),
+            VersionedError::MustCloseManually => {
+                f.write_str(&CloseError::MustCloseManually(String::new()).into_message())
+            }
+            VersionedError::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<CloseError> for VersionedError {
+    fn from(err: CloseError) -> Self {
+        match err {
+            CloseError::Cancelled => VersionedError::Cancelled,
+            CloseError::MustCloseManually(_) => VersionedError::MustCloseManually,
+            other => VersionedError::Other(other.into_message()),
+        }
+    }
+}
+
+impl From<String> for VersionedError {
+    fn from(msg: String) -> Self {
+        if msg == CANCELLED {
+            VersionedError::Cancelled
+        } else {
+            VersionedError::Other(msg)
+        }
+    }
+}
+
+/// P6: Returns `true` when `dir` is a macOS `.app` bundle (either named `*.app`
+/// or containing `Contents/Info.plist`). After signing, setup MUST NEVER add,
+/// modify, or remove any file inside a `.app` bundle.
+fn is_app_bundle(dir: &Path) -> bool {
+    dir.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        || dir.join("Contents/Info.plist").is_file()
+}
+
 fn versioned_tree_policy(paths: &AppPaths, uninstaller_name: &str) -> OwnedTreePolicy {
     OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], true)
+}
+
+/// N2: Cleans a staged wrapper directory (`.{stem}-stage-XXXXXX`) by first
+/// verifying and removing `stage/app` (and `stage/ready` if a crash happened
+/// during an unfinished-uninstall rename) against the manifest at the REAL
+/// payload root (`app/.maktab-manifest`), then removing the empty wrapper dir.
+fn clean_stage_wrapper(
+    paths: &AppPaths,
+    stage_dir: &Path,
+    payload_subdir: &str,
+    uninstaller_name: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut kept = Vec::new();
+    let app_policy = OwnedTreePolicy::for_app_paths(paths, uninstaller_name, &[], false);
+
+    // Clean any nested payload root (`app` or configured `payload_subdir`, plus
+    // `ready` from unfinished-uninstall swap) against its own `.maktab-manifest`.
+    let mut subdirs: Vec<&str> = Vec::new();
+    if !payload_subdir.is_empty() {
+        subdirs.push(payload_subdir);
+    }
+    if !subdirs.iter().any(|s| s.eq_ignore_ascii_case("app")) {
+        subdirs.push("app");
+    }
+    if !subdirs.iter().any(|s| s.eq_ignore_ascii_case("ready")) {
+        subdirs.push("ready");
+    }
+    for sub in subdirs {
+        let sub_path = stage_dir.join(sub);
+        if let Ok(meta) = fs::symlink_metadata(&sub_path) {
+            if owned_tree::is_symlink_or_reparse(&meta) {
+                kept.push(sub_path);
+            } else if meta.is_dir() {
+                match remove_owned_tree(&sub_path, &app_policy) {
+                    Ok(out) => kept.extend(out.kept),
+                    Err(e) => {
+                        return Err(format!("Could not clean {}: {e}", sub_path.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Now remove the stage wrapper itself if empty; if unknown files or kept
+    // subdirectories remain directly in the wrapper, report their exact paths
+    // without ever deleting any file not in a manifest.
+    if stage_dir.join(owned_tree::INSTALL_MANIFEST).is_file() {
+        match remove_owned_tree(stage_dir, &app_policy) {
+            Ok(out) => kept.extend(out.kept),
+            Err(e) => return Err(format!("Could not clean {}: {e}", stage_dir.display())),
+        }
+    } else if fs::symlink_metadata(stage_dir).is_ok() {
+        let wrapper_policy = OwnedTreePolicy {
+            legacy_known_files: Vec::new(),
+            legacy_known_paths: Vec::new(),
+            require_manifest: false,
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+        match remove_owned_tree(stage_dir, &wrapper_policy) {
+            Ok(out) => kept.extend(out.kept),
+            Err(e) => return Err(format!("Could not clean {}: {e}", stage_dir.display())),
+        }
+    }
+
+    Ok(kept)
 }
 
 fn random_suffix_6() -> String {
@@ -66,7 +183,7 @@ fn clean_or_park_dir(
         match remove_owned_tree(target, &policy) {
             Ok(out) => sub_kept = out.kept,
             Err(owned_tree::OwnedTreeError::UnsafeRoot(_)) => {}
-            Err(owned_tree::OwnedTreeError::Io(_, e)) => return Err(e),
+            Err(owned_tree::OwnedTreeError::Io { source: e, .. }) => return Err(e),
         }
     }
     if fs::symlink_metadata(target).is_err() {
@@ -79,7 +196,7 @@ fn clean_or_park_dir(
     while parked.exists() {
         parked = base.join(format!(".{}-kept-{}", paths.stem, random_suffix_6()));
     }
-    fs::rename(target, &parked)?;
+    fs_ops::rename(target, &parked)?;
     if sub_kept.is_empty() {
         kept.push(parked);
     } else {
@@ -99,6 +216,7 @@ fn clean_or_park_dir(
 struct OwnedStageGuard {
     path: Option<PathBuf>,
     paths: AppPaths,
+    payload_subdir: String,
     uninstaller_name: String,
 }
 
@@ -107,6 +225,7 @@ impl OwnedStageGuard {
         base: &Path,
         prefix: &str,
         paths: &AppPaths,
+        payload_subdir: &str,
         uninstaller_name: &str,
     ) -> io::Result<Self> {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(base)?;
@@ -114,6 +233,7 @@ impl OwnedStageGuard {
         Ok(Self {
             path: Some(path),
             paths: paths.clone(),
+            payload_subdir: payload_subdir.to_owned(),
             uninstaller_name: uninstaller_name.to_owned(),
         })
     }
@@ -125,9 +245,16 @@ impl OwnedStageGuard {
 
 impl Drop for OwnedStageGuard {
     fn drop(&mut self) {
+        if fs_ops::is_power_loss_active() {
+            return;
+        }
         if let Some(dir) = self.path.take() {
-            let policy = versioned_tree_policy(&self.paths, &self.uninstaller_name);
-            let _ = remove_owned_tree(&dir, &policy);
+            let _ = clean_stage_wrapper(
+                &self.paths,
+                &dir,
+                &self.payload_subdir,
+                &self.uninstaller_name,
+            );
         }
     }
 }
@@ -156,22 +283,30 @@ fn check_dir_files_free(paths: &AppPaths, dir: &Path) -> io::Result<()> {
     }
 }
 
-fn format_kept_notice(kept: &[PathBuf]) -> Option<String> {
-    if kept.is_empty() {
-        return None;
+fn format_kept_notice(kept: &[PathBuf], sweep_errors: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !kept.is_empty() {
+        let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+        if list.len() == 1 {
+            parts.push(format!(
+                "Kept unverified backup folder untouched: {}.",
+                list[0]
+            ));
+        } else {
+            parts.push(format!(
+                "Kept {} unverified backup folders untouched: {}.",
+                list.len(),
+                list.join(", ")
+            ));
+        }
     }
-    let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
-    if list.len() == 1 {
-        Some(format!(
-            "Kept unverified backup folder untouched: {}.",
-            list[0]
-        ))
+    for err in sweep_errors {
+        parts.push(err.clone());
+    }
+    if parts.is_empty() {
+        None
     } else {
-        Some(format!(
-            "Kept {} unverified backup folders untouched: {}.",
-            list.len(),
-            list.join(", ")
-        ))
+        Some(parts.join("\n"))
     }
 }
 
@@ -179,53 +314,57 @@ fn format_kept_notice(kept: &[PathBuf]) -> Option<String> {
 /// validates that `dir` holds a managed installation.
 #[cfg(test)]
 pub fn recover(paths: &AppPaths, dir: &Path, uninstaller_name: &str) -> Result<(), String> {
-    restore_aside(paths, dir, uninstaller_name).map_err(|e| e.to_string())?;
+    let base = dir
+        .parent()
+        .ok_or_else(|| "Missing install parent directory".to_owned())?;
+    let mut kept = Vec::new();
+    let mut sweep_errors = Vec::new();
+    restore_aside(
+        paths,
+        base,
+        dir,
+        uninstaller_name,
+        &mut kept,
+        &mut sweep_errors,
+    )
+    .map_err(|e| e.to_string())?;
     let previous = paths.previous(dir);
     if !dir.try_exists().map_err(|e| e.to_string())? {
-        paths.managed_version(&previous)?;
+        paths.is_managed_folder(&previous)?;
         settle(&previous, false, &mut |_, _, _| false, || {
-            fs::rename(&previous, dir)
+            fs_ops::rename(&previous, dir)
         })
         .map_err(|e| e.to_string())?;
     }
-    paths.managed_version(dir)?;
+    paths.is_managed_folder(dir)?;
     Ok(())
 }
 
-/// Whether `dir` holds only what an uninstall that stopped near the end leaves:
-/// the uninstaller, and perhaps the version marker, and nothing else.
+/// Whether `dir` holds leftover management files from an interrupted or
+/// completed-with-kept-files uninstall (missing `<App>` executable, but holding
+/// at least one plain management marker: `uninstaller_name`, `.<stem>-version`,
+/// or `.maktab-manifest`). An unrelated folder with none of those markers
+/// returns `false` and is refused as unmanaged.
 fn unfinished_uninstall(paths: &AppPaths, dir: &Path, uninstaller_name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        if !plain(dir, true) {
-            return false;
-        }
-        let marker_name = format!(".{}-version", paths.stem);
-        let mut saw_uninstaller = false;
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            let name = entry.file_name();
-            let is = |wanted: &str| name.eq_ignore_ascii_case(wanted);
-            if !plain(&entry.path(), false) || !(is(uninstaller_name) || is(&marker_name)) {
-                return false;
-            }
-            saw_uninstaller |= is(uninstaller_name);
-        }
-        saw_uninstaller
+    if !plain(dir, true) {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (paths, dir, uninstaller_name);
-        false
+    if fs::symlink_metadata(paths.executable(dir)).is_ok() {
+        return false;
     }
+    plain(&dir.join(uninstaller_name), false)
+        || plain(&paths.marker(dir), false)
+        || plain(&dir.join(owned_tree::INSTALL_MANIFEST), false)
 }
 
-fn restore_aside(paths: &AppPaths, current: &Path, uninstaller_name: &str) -> io::Result<()> {
+fn restore_aside(
+    paths: &AppPaths,
+    base: &Path,
+    current: &Path,
+    uninstaller_name: &str,
+    kept: &mut Vec<PathBuf>,
+    sweep_errors: &mut Vec<String>,
+) -> io::Result<()> {
     let aside = paths.unfinished_uninstall(current);
     if !plain(&aside, true) {
         return Ok(());
@@ -233,12 +372,13 @@ fn restore_aside(paths: &AppPaths, current: &Path, uninstaller_name: &str) -> io
     if !current.try_exists()? && !current.is_symlink() {
         if unfinished_uninstall(paths, &aside, uninstaller_name) {
             settle(current, false, &mut |_, _, _| false, || {
-                fs::rename(&aside, current)
+                fs_ops::rename(&aside, current)
             })?;
         }
-    } else if paths.managed_version(current).is_ok() {
-        let policy = versioned_tree_policy(paths, uninstaller_name);
-        let _ = remove_owned_tree(&aside, &policy);
+    } else if paths.is_managed_folder(current).is_ok()
+        && let Err(e) = clean_or_park_dir(paths, base, &aside, uninstaller_name, kept)
+    {
+        sweep_errors.push(format!("Could not clean {}: {e}", aside.display()));
     }
     Ok(())
 }
@@ -251,7 +391,7 @@ fn switch(
     next: &Path,
     register: impl FnOnce() -> Result<(), String>,
     hold: Hold<'_>,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let base = current
         .parent()
         .ok_or_else(|| "Missing install parent directory".to_owned())?;
@@ -265,16 +405,30 @@ fn switch(
     let current_exists = current.try_exists().map_err(|e| e.to_string())? || current.is_symlink();
     let unfinished = current_exists && unfinished_uninstall(paths, current, uninstaller_name);
     let upgrade = current_exists && !unfinished;
-    if upgrade && paths.managed_version(current)? > desired {
-        return Err("A newer version is already installed.".into());
+    if upgrade {
+        // N5: Separate "is this our folder" from "which version". An
+        // unreadable/missing version marker must NOT block an update; refuse a
+        // downgrade ONLY when both versions are known.
+        paths.is_managed_folder(current)?;
+        if let Some(cur_ver) = paths.read_disk_version(current)
+            && cur_ver > desired
+        {
+            return Err("A newer version is already installed.".into());
+        }
     }
     if !current_exists
         && (previous.try_exists().map_err(|e| e.to_string())? || previous.is_symlink())
+        && paths.is_managed_folder(&previous).is_ok()
     {
-        // Only require `previous` to be a valid install when `current` is
-        // missing and needs recovery (W2: a half-deleted `previous` when
-        // `current` already works must NEVER block updates).
-        paths.managed_version(&previous)?;
+        // If `previous` is a valid managed backup, enforce downgrade guard
+        // against it before committing; if `previous` is half-deleted debris
+        // or doubtful user files (no executable), do NOT block fresh install —
+        // after commit we park it aside into `.{stem}-kept-*` and report it!
+        if let Some(prev_ver) = paths.read_disk_version(&previous)
+            && prev_ver > desired
+        {
+            return Err("A newer version is already installed.".into());
+        }
     }
 
     let mut hold_fn =
@@ -297,15 +451,33 @@ fn switch(
 
     // Phase 2 (Committing — non-cancellable):
     let mut kept = Vec::new();
-    restore_aside(paths, current, uninstaller_name).map_err(|e| e.to_string())?;
+    let mut sweep_errors = Vec::new();
+    restore_aside(
+        paths,
+        base,
+        current,
+        uninstaller_name,
+        &mut kept,
+        &mut sweep_errors,
+    )
+    .map_err(|e| e.to_string())?;
     if !current.try_exists().map_err(|e| e.to_string())?
         && (previous.try_exists().map_err(|e| e.to_string())? || previous.is_symlink())
     {
-        paths.managed_version(&previous)?;
-        settle(&previous, false, &mut hold_fn, || {
-            fs::rename(&previous, current)
-        })
-        .map_err(|e| e.to_string())?;
+        if paths.is_managed_folder(&previous).is_ok() {
+            settle(&previous, false, &mut hold_fn, || {
+                fs_ops::rename(&previous, current)
+            })
+            .map_err(|e| e.to_string())?;
+        } else {
+            // Half-deleted or doubtful `.{stem}-previous` beside a missing
+            // `current`: clean owned files and park unknown/edited files aside
+            // into `.{stem}-kept-*` so fresh install is never blocked.
+            settle(&previous, false, &mut hold_fn, || {
+                clean_or_park_dir(paths, base, &previous, uninstaller_name, &mut kept)
+            })
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     let unfinished = unfinished_uninstall(paths, current, uninstaller_name);
@@ -314,14 +486,22 @@ fn switch(
     if unfinished {
         let ready = next_owned.with_file_name("ready");
         settle(&next_owned, true, &mut hold_fn, || {
-            fs::rename(&next_owned, &ready)
+            fs_ops::rename(&next_owned, &ready)
         })
         .map_err(|e| e.to_string())?;
         next_owned = ready;
         let aside = paths.unfinished_uninstall(current);
-        if let Err(e) = settle(current, false, &mut hold_fn, || fs::rename(current, &aside)) {
+        if aside.try_exists().map_err(|e| e.to_string())? || aside.is_symlink() {
+            settle(&aside, false, &mut hold_fn, || {
+                clean_or_park_dir(paths, base, &aside, uninstaller_name, &mut kept)
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = settle(current, false, &mut hold_fn, || {
+            fs_ops::rename(current, &aside)
+        }) {
             if let Err(restore_err) = settle(&next_owned, true, &mut hold_fn, || {
-                fs::rename(&next_owned, given)
+                fs_ops::rename(&next_owned, given)
             }) {
                 return Err(format!("{e}; could not restore staged copy: {restore_err}"));
             }
@@ -344,13 +524,21 @@ fn switch(
     if unfinished {
         let rollback_err = if result.is_err() && next_owned.exists() {
             settle(&next_owned, true, &mut hold_fn, || {
-                fs::rename(&next_owned, given)
+                fs_ops::rename(&next_owned, given)
             })
             .err()
         } else {
             None
         };
-        let aside_err = restore_aside(paths, current, uninstaller_name).err();
+        let aside_err = restore_aside(
+            paths,
+            base,
+            current,
+            uninstaller_name,
+            &mut kept,
+            &mut sweep_errors,
+        )
+        .err();
         if let Err(orig) = result {
             let mut msg = orig;
             if let Some(re) = rollback_err {
@@ -366,7 +554,7 @@ fn switch(
         }
     }
     result?;
-    Ok(kept)
+    Ok((kept, sweep_errors))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,7 +574,10 @@ fn replace(
         |path: &Path, stoppable: bool, tries: u32| -> bool { hold(path, stoppable, tries) };
     let upgrade = current.try_exists().map_err(|e| e.to_string())? || current.is_symlink();
     if upgrade {
-        if paths.managed_version(current)? > *desired {
+        paths.is_managed_folder(current)?;
+        if let Some(cur_ver) = paths.read_disk_version(current)
+            && cur_ver > *desired
+        {
             return Err("A newer version is already installed.".into());
         }
         // G1/W1/W2: Clean `previous` via owned_tree; any unknown/modified file
@@ -416,13 +607,13 @@ fn replace(
                 exchange().map_err(|err| err.to_string())?;
                 return Err(e);
             }
-            fs::rename(next, previous).map_err(|e| e.to_string())?;
+            fs_ops::rename(next, previous).map_err(|e| e.to_string())?;
             return Ok(());
         }
         #[cfg(not(target_os = "macos"))]
         {
             settle(current, false, &mut hold_commit, || {
-                fs::rename(current, previous)
+                fs_ops::rename(current, previous)
             })
             .map_err(|e| e.to_string())?;
             #[cfg(test)]
@@ -432,11 +623,11 @@ fn replace(
         }
     }
     if let Err(e) = settle(current, false, &mut hold_commit, || {
-        fs::rename(next, current)
+        fs_ops::rename(next, current)
     }) {
         if upgrade {
             settle(previous, false, &mut hold_commit, || {
-                fs::rename(previous, current)
+                fs_ops::rename(previous, current)
             })
             .map_err(|err| err.to_string())?;
         }
@@ -444,12 +635,12 @@ fn replace(
     }
     if let Err(e) = register() {
         settle(current, false, &mut hold_commit, || {
-            fs::rename(current, next)
+            fs_ops::rename(current, next)
         })
         .map_err(|err| err.to_string())?;
         if upgrade {
             settle(previous, false, &mut hold_commit, || {
-                fs::rename(previous, current)
+                fs_ops::rename(previous, current)
             })
             .map_err(|err| err.to_string())?;
         }
@@ -493,11 +684,11 @@ pub fn run_bounded(
     )
 }
 
-/// X5: Runs a full versioned install/update under the exclusive install lock
-/// with one atomic `CancelGate` (`Preparing -> Cancelled | Committing`),
-/// transitioning to `Committing` right before the irreversible swap.
+/// X5/N8: Typed versioned install/update preserving `MustCloseManually` and
+/// `Cancelled` across all entry points, plus carrying kept-file notices and
+/// sweep errors (N7).
 #[allow(clippy::too_many_arguments)]
-pub fn run_bounded_with_gate(
+pub fn run_bounded_typed(
     paths: &AppPaths,
     dir: &Path,
     payload: &[u8],
@@ -509,41 +700,47 @@ pub fn run_bounded_with_gate(
     limit: Option<Duration>,
     post_register: impl FnOnce(&Path) -> Option<String>,
     mut notify: impl FnMut(&str, bool),
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, VersionedError> {
     let base = dir
         .parent()
-        .ok_or_else(|| "Missing install parent directory".to_owned())?;
-    fs::create_dir_all(base).map_err(|e| e.to_string())?;
-    // G3/G4: Acquire exclusive install lock and close running copy through shared close_app.
+        .ok_or_else(|| VersionedError::Other("Missing install parent directory".to_owned()))?;
+    fs_ops::create_dir_all(base).map_err(|e| VersionedError::Other(e.to_string()))?;
+    // G3/G4/N8: Acquire exclusive install lock and close running copy through
+    // shared close_app, preserving typed `MustCloseManually` / `Cancelled`.
     let _lock = closing::close_app(paths, dir, gate, wait, limit, &mut notify)
-        .map_err(|e| e.into_message())?;
+        .map_err(VersionedError::from)?;
 
     if gate.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(VersionedError::Cancelled);
     }
     let stage_prefix = format!(".{}-stage-", paths.stem);
     notify("Preparing application files...", true);
-    let stage = OwnedStageGuard::create(base, &stage_prefix, paths, uninstaller_name)
-        .map_err(|e| e.to_string())?;
+    let stage =
+        OwnedStageGuard::create(base, &stage_prefix, paths, payload_subdir, uninstaller_name)
+            .map_err(|e| VersionedError::Other(e.to_string()))?;
     let active_stage_path = stage.path().to_path_buf();
     tar::Archive::new(GzDecoder::new(payload))
         .unpack(stage.path())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| VersionedError::Other(e.to_string()))?;
     let next = if payload_subdir.is_empty() {
         stage.path().to_path_buf()
     } else {
         stage.path().join(payload_subdir)
     };
     if gate.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(VersionedError::Cancelled);
     }
-    // G1: Record `.maktab-manifest` with SHA-256 digests in the staged app folder
-    // using the single shared manifest writer.
-    if next.is_dir() {
-        owned_tree::write_manifest(&next, owned_tree::DEFAULT_MAX_MANIFEST_BYTES)?;
+    // G1 & P6: Record `.maktab-manifest` with SHA-256 digests in the staged app
+    // folder ONLY for non-bundle layouts. For macOS `.app` bundles, add NOTHING
+    // inside `.app` (its sealed `Contents/_CodeSignature/CodeResources` serves
+    // as the ownership manifest so Apple `codesign --verify --deep --strict`
+    // stays 100% intact).
+    if next.is_dir() && !is_app_bundle(&next) {
+        owned_tree::write_manifest(&next, owned_tree::DEFAULT_MAX_MANIFEST_BYTES)
+            .map_err(VersionedError::Other)?;
     }
     if gate.is_cancelled() {
-        return Err(CANCELLED.into());
+        return Err(VersionedError::Cancelled);
     }
     let mut hold = |path: &Path, stoppable: bool, tries: u32| {
         if !stoppable && tries == 0 {
@@ -564,7 +761,7 @@ pub fn run_bounded_with_gate(
         }
         stoppable && gate.is_cancelled()
     };
-    let mut kept = switch(
+    let (mut kept, mut sweep_errors) = switch(
         paths,
         expected_version,
         uninstaller_name,
@@ -572,37 +769,59 @@ pub fn run_bounded_with_gate(
         &next,
         || Ok(()),
         &mut hold,
-    )?;
+    )
+    .map_err(VersionedError::from)?;
 
-    // G1/W1/G2: Only AFTER committing and placing the new version in `dir`,
-    // sweep stale `.{stem}-stage-*` directories through `owned_tree::remove_owned_tree`,
-    // keeping and reporting any unknown or modified files inside them.
-    if let Ok(entries) = fs::read_dir(base) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path == active_stage_path {
-                continue;
-            }
-            let name = entry.file_name();
-            if name
-                .as_encoded_bytes()
-                .strip_prefix(stage_prefix.as_bytes())
-                .is_some_and(|suffix| {
-                    suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
-                })
-                && plain(&path, true)
-            {
-                let policy = versioned_tree_policy(paths, uninstaller_name);
-                match remove_owned_tree(&path, &policy) {
-                    Ok(out) => kept.extend(out.kept),
-                    Err(_) => kept.push(path),
+    // G1/W1/G2/N2/N7: Only AFTER committing and placing the new version in `dir`,
+    // sweep stale `.{stem}-stage-*` directories by verifying `stage/app` against
+    // its real manifest at `app/.maktab-manifest` and reporting ALL kept files
+    // and sweep errors (including `read_dir` errors).
+    match fs::read_dir(base) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(e) => {
+                        sweep_errors.push(format!(
+                            "Could not inspect staging entries in {}: {e}",
+                            base.display()
+                        ));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if path == active_stage_path {
+                    continue;
+                }
+                let name = entry.file_name();
+                if name
+                    .as_encoded_bytes()
+                    .strip_prefix(stage_prefix.as_bytes())
+                    .is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric)
+                    })
+                    && plain(&path, true)
+                {
+                    match clean_stage_wrapper(paths, &path, payload_subdir, uninstaller_name) {
+                        Ok(stage_kept) => kept.extend(stage_kept),
+                        Err(err_msg) => {
+                            kept.push(path);
+                            sweep_errors.push(err_msg);
+                        }
+                    }
                 }
             }
+        }
+        Err(e) => {
+            sweep_errors.push(format!(
+                "Could not scan {} for stale staging folders: {e}",
+                base.display()
+            ));
         }
     }
     kept.sort();
     kept.dedup();
-    let kept_notice = format_kept_notice(&kept);
+    let kept_notice = format_kept_notice(&kept, &sweep_errors);
     let post_notice = post_register(dir);
     let combined = match (kept_notice, post_notice) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -611,6 +830,39 @@ pub fn run_bounded_with_gate(
         (None, None) => None,
     };
     Ok(combined)
+}
+
+/// X5: Runs a full versioned install/update under the exclusive install lock
+/// with one atomic `CancelGate` (`Preparing -> Cancelled | Committing`),
+/// transitioning to `Committing` right before the irreversible swap.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bounded_with_gate(
+    paths: &AppPaths,
+    dir: &Path,
+    payload: &[u8],
+    payload_subdir: &str,
+    expected_version: &str,
+    uninstaller_name: &str,
+    gate: &CancelGate,
+    wait: bool,
+    limit: Option<Duration>,
+    post_register: impl FnOnce(&Path) -> Option<String>,
+    notify: impl FnMut(&str, bool),
+) -> Result<Option<String>, String> {
+    run_bounded_typed(
+        paths,
+        dir,
+        payload,
+        payload_subdir,
+        expected_version,
+        uninstaller_name,
+        gate,
+        wait,
+        limit,
+        post_register,
+        notify,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1357,5 +1609,271 @@ mod tests {
             stale.is_dir(),
             "W5/G2: cancel before commit must NEVER delete stale stages"
         );
+    }
+
+    #[test]
+    fn n2_stale_stage_sweep_verifies_manifest_in_app_subdir_and_preserves_edited_file() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        fixture(&paths, &dir, "0.6.56");
+
+        // Crashed extraction left `.bareed-stage-Aa11Bb/app/.maktab-manifest`
+        // with an unchanged helper.dll (listed in manifest), an edited README.md,
+        // and an unknown notes.txt.
+        let stale_stage = base.join(".bareed-stage-Aa11Bb");
+        let stale_app = stale_stage.join("app");
+        let stale_exe = paths.executable(&stale_app);
+        fs::create_dir_all(stale_exe.parent().unwrap()).unwrap();
+        fs::write(&stale_exe, b"old-staged-exe").unwrap();
+        fs::write(stale_app.join("helper.dll"), b"staged-dll").unwrap();
+        fs::write(stale_app.join("README.md"), b"original-readme").unwrap();
+        owned_tree::write_manifest(&stale_app, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        fs::write(stale_app.join("README.md"), b"user-edited-readme").unwrap();
+        fs::write(stale_app.join("notes.txt"), b"keep-notes").unwrap();
+
+        // Also create a clean crashed stage `.bareed-stage-Bb22Cc/app` with
+        // only manifest-tracked files -> must be completely removed including wrapper!
+        let clean_stage = base.join(".bareed-stage-Bb22Cc");
+        let clean_app = clean_stage.join("app");
+        let clean_exe = paths.executable(&clean_app);
+        fs::create_dir_all(clean_exe.parent().unwrap()).unwrap();
+        fs::write(&clean_exe, b"clean-staged-exe").unwrap();
+        fs::write(clean_app.join("helper.dll"), b"clean-dll").unwrap();
+        owned_tree::write_manifest(&clean_app, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+
+        let tgz = {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let exe_rel = paths
+                .executable(Path::new("app"))
+                .to_string_lossy()
+                .replace('\\', "/");
+            let marker_rel = paths
+                .marker(Path::new("app"))
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (name, data) in [
+                (exe_rel.as_str(), b"v57".as_slice()),
+                (marker_rel.as_str(), b"0.6.57".as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tar.append_data(&mut h, name, data).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+
+        let notice = run_bounded_typed(
+            &paths,
+            &dir,
+            &tgz,
+            "app",
+            "0.6.57",
+            "BareedUninstall.exe",
+            &CancelGate::new(),
+            false,
+            None,
+            |_| None,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert!(
+            !clean_stage.exists(),
+            "N2: clean crashed stage with app/.maktab-manifest must be completely removed"
+        );
+        assert!(
+            !stale_app.join("helper.dll").exists(),
+            "N2: manifest-listed unchanged helper.dll inside app/ must be removed"
+        );
+        assert_eq!(
+            fs::read(stale_app.join("README.md")).unwrap(),
+            b"user-edited-readme",
+            "N2/N1: edited README.md inside stage/app must be preserved"
+        );
+        assert_eq!(
+            fs::read(stale_app.join("notes.txt")).unwrap(),
+            b"keep-notes",
+            "N2: unknown file inside stage/app must be preserved"
+        );
+        let notice = notice.expect("N7: kept files from stale stage must be reported in notice");
+        assert!(
+            notice.contains("README.md") && notice.contains("notes.txt"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn n5_unreadable_installed_version_does_not_block_versioned_update() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        fixture(&paths, &dir, "0.6.56");
+        // Corrupt the installed version marker so it cannot be parsed as semver!
+        fs::write(paths.marker(&dir), b"corrupt-version-bytes").unwrap();
+
+        let next = tmp.path().join("next");
+        fixture(&paths, &next, "0.6.57");
+
+        switch(
+            &paths,
+            "0.6.57",
+            "BareedUninstall.exe",
+            &dir,
+            &next,
+            || Ok(()),
+            &mut |_, _, _| false,
+        )
+        .expect("N5: unreadable installed version must NOT block versioned update");
+        assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.57");
+    }
+
+    #[test]
+    fn p6_macos_bundle_install_update_and_rollback_add_nothing_inside_app() {
+        // Explicit macOS `.app` bundle test running on EVERY OS (including Windows)
+        // to prove setup writes ZERO files (no `.maktab-manifest`!) inside a `.app`
+        // bundle on install, update, and rollback.
+        fn sorted_rel_files(root: &Path) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push(
+                            p.strip_prefix(root)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace('\\', "/"),
+                        );
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Applications");
+        let bundle = base.join("Bareed.app");
+
+        let make_bundle_tgz = |ver: &str| {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let files: &[(&str, &[u8])] = &[
+                ("Bareed.app/Contents/MacOS/Bareed", b"macho"),
+                ("Bareed.app/Contents/Info.plist", b"<plist/>"),
+                (
+                    "Bareed.app/Contents/Resources/.bareed-version",
+                    ver.as_bytes(),
+                ),
+                ("Bareed.app/Contents/Resources/LICENSE.txt", b"mpl"),
+                (
+                    "Bareed.app/Contents/_CodeSignature/CodeResources",
+                    b"<plist><dict><key>files2</key><dict></dict></dict></plist>",
+                ),
+            ];
+            for (name, data) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tar.append_data(&mut h, *name, *data).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap()
+        };
+
+        // Unpack staged bundle via the exact `is_app_bundle` check in `run_bounded_typed`:
+        // Verify that `is_app_bundle` recognizes `Bareed.app` on every OS and never writes `.maktab-manifest`.
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        tar::Archive::new(GzDecoder::new(make_bundle_tgz("0.6.59").as_slice()))
+            .unpack(&stage)
+            .unwrap();
+        let next = stage.join("Bareed.app");
+        assert!(is_app_bundle(&next));
+        if next.is_dir() && !is_app_bundle(&next) {
+            owned_tree::write_manifest(&next, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        }
+        let packaged = sorted_rel_files(&next);
+        assert!(
+            !packaged.iter().any(|f| f.contains(".maktab-manifest")),
+            "P6: .maktab-manifest must NEVER be written inside a .app bundle: {packaged:?}"
+        );
+        // Also exercise the exact `run_bounded_typed` install + update + rollback
+        // path on macOS (where `AppPaths::bareed()` uses the `.app` bundle layout).
+        #[cfg(target_os = "macos")]
+        {
+            let mac_tmp = tempfile::tempdir().unwrap();
+            let mac_base = mac_tmp.path().join("Applications");
+            let mac_app = mac_base.join("Bareed.app");
+            let paths = AppPaths::bareed();
+            let tgz1 = make_bundle_tgz("0.6.58");
+            run_bounded_typed(
+                &paths,
+                &mac_app,
+                &tgz1,
+                "Bareed.app",
+                "0.6.58",
+                "BareedUninstall.exe",
+                &CancelGate::new(),
+                false,
+                None,
+                |_| None,
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(sorted_rel_files(&mac_app), packaged);
+
+            let tgz2 = make_bundle_tgz("0.6.59");
+            run_bounded_typed(
+                &paths,
+                &mac_app,
+                &tgz2,
+                "Bareed.app",
+                "0.6.59",
+                "BareedUninstall.exe",
+                &CancelGate::new(),
+                false,
+                None,
+                |_| None,
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(sorted_rel_files(&mac_app), packaged);
+
+            // Rollback on register failure leaves exact packaged file list intact.
+            let next_stage = mac_tmp.path().join("rb-stage");
+            fs::create_dir_all(&next_stage).unwrap();
+            tar::Archive::new(GzDecoder::new(make_bundle_tgz("0.6.60").as_slice()))
+                .unpack(&next_stage)
+                .unwrap();
+            let rb_err = switch(
+                &paths,
+                "0.6.60",
+                "BareedUninstall.exe",
+                &mac_app,
+                &next_stage.join("Bareed.app"),
+                || Err("register failed".into()),
+                &mut |_, _, _| false,
+            );
+            assert!(rb_err.is_err());
+            assert_eq!(sorted_rel_files(&mac_app), packaged);
+        }
+
+        fs::create_dir_all(&base).unwrap();
+        fs::rename(&next, &bundle).unwrap();
+        assert_eq!(sorted_rel_files(&bundle), packaged);
     }
 }

@@ -19,7 +19,7 @@
 //!   (NEVER `fs::remove_dir_all`).
 
 use crate::update::{
-    closing,
+    closing, fs_ops,
     install_paths::{SETTLE_DELAY, SETTLE_RETRIES, plain},
 };
 use sha2::{Digest, Sha256};
@@ -95,9 +95,6 @@ impl OwnedTreePolicy {
             uninstaller_name.to_owned(),
             format!(".{}-version", paths.stem),
             ".maktab-version".to_owned(),
-            "README.md".to_owned(),
-            "LICENSE".to_owned(),
-            "THIRD-PARTY-NOTICES.txt".to_owned(),
         ];
         legacy_known_files.extend(extra_known_files.iter().cloned());
 
@@ -150,7 +147,13 @@ pub enum OwnedTreeError {
     /// The root path is a symlink, directory junction, or non-directory.
     UnsafeRoot(PathBuf),
     /// An I/O error occurred while inspecting or removing a specific owned path.
-    Io(PathBuf, io::Error),
+    /// `removed_files` reports how many files had already been removed before
+    /// the error (0 means the directory is still completely untouched).
+    Io {
+        path: PathBuf,
+        source: io::Error,
+        removed_files: usize,
+    },
 }
 
 impl std::fmt::Display for OwnedTreeError {
@@ -163,7 +166,7 @@ impl std::fmt::Display for OwnedTreeError {
                     p.display()
                 )
             }
-            OwnedTreeError::Io(p, e) => write!(f, "{}: {e}", p.display()),
+            OwnedTreeError::Io { path, source, .. } => write!(f, "{}: {source}", path.display()),
         }
     }
 }
@@ -276,6 +279,152 @@ fn normalize_manifest_rel(raw: &str) -> Option<String> {
     } else {
         Some(parts.join("/"))
     }
+}
+
+/// Standard relative path to Apple's sealed bundle resource digest file.
+const MACOS_CODE_RESOURCES_REL: &str = "Contents/_CodeSignature/CodeResources";
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn unescape_xml_text(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// P6: Reads sealed SHA-256 file hashes from a macOS `.app` bundle's
+/// `Contents/_CodeSignature/CodeResources` plist (`<key>files2</key>`).
+///
+/// Returns `Ok(None)` when `CodeResources` does not exist; returns `Err` when
+/// it exists as a symlink/non-regular file, exceeds `max_bytes`, or cannot be
+/// parsed cleanly.
+pub fn read_macos_code_resources(
+    bundle_dir: &Path,
+    max_bytes: u64,
+) -> Result<Option<BTreeMap<String, [u8; 32]>>, String> {
+    let path = bundle_dir.join(MACOS_CODE_RESOURCES_REL);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Ok(m) => m,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    let xml =
+        fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let files2_tag = "<key>files2</key>";
+    let Some(idx) = xml.find(files2_tag) else {
+        return Err(format!("{} missing <key>files2</key>", path.display()));
+    };
+    let rest = &xml[idx + files2_tag.len()..];
+    let Some(dict_start) = rest.find("<dict>") else {
+        return Err(format!("{} missing files2 <dict>", path.display()));
+    };
+    let mut pos = dict_start + "<dict>".len();
+    let bytes = rest.as_bytes();
+    let mut entries = BTreeMap::new();
+
+    // Parse top-level key/value pairs inside `<key>files2</key><dict>...</dict>`.
+    while pos < bytes.len() {
+        let slice = &rest[pos..];
+        let trimmed_off = slice.len() - slice.trim_start().len();
+        pos += trimmed_off;
+        if rest[pos..].starts_with("</dict>") {
+            break;
+        }
+        if !rest[pos..].starts_with("<key>") {
+            let Some(next_lt) = rest[pos + 1..].find('<') else {
+                break;
+            };
+            pos += 1 + next_lt;
+            continue;
+        }
+        let key_start = pos + "<key>".len();
+        let Some(key_end_rel) = rest[key_start..].find("</key>") else {
+            return Err(format!("{} has unclosed <key>", path.display()));
+        };
+        let key_raw = unescape_xml_text(&rest[key_start..key_start + key_end_rel]);
+        pos = key_start + key_end_rel + "</key>".len();
+        let ws = rest[pos..].len() - rest[pos..].trim_start().len();
+        pos += ws;
+
+        let hash_b64: Option<&str> = if rest[pos..].starts_with("<data>") {
+            let ds = pos + "<data>".len();
+            let Some(de) = rest[ds..].find("</data>") else {
+                return Err(format!("{} has unclosed <data>", path.display()));
+            };
+            pos = ds + de + "</data>".len();
+            Some(&rest[ds..ds + de])
+        } else if rest[pos..].starts_with("<dict>") {
+            // Nested entry dict: find matching `</dict>` and extract `<key>hash2</key><data>...</data>`.
+            let sub_start = pos + "<dict>".len();
+            let Some(sub_end) = rest[sub_start..].find("</dict>") else {
+                return Err(format!("{} has unclosed nested <dict>", path.display()));
+            };
+            let sub = &rest[sub_start..sub_start + sub_end];
+            pos = sub_start + sub_end + "</dict>".len();
+            sub.find("<key>hash2</key>").and_then(|h_idx| {
+                let after = &sub[h_idx + "<key>hash2</key>".len()..];
+                let ds = after.find("<data>")? + "<data>".len();
+                let de = after[ds..].find("</data>")?;
+                Some(&after[ds..ds + de])
+            })
+        } else {
+            None
+        };
+
+        if let Some(b64) = hash_b64 {
+            let decoded = decode_base64(b64)
+                .filter(|v| v.len() == 32)
+                .ok_or_else(|| {
+                    format!("{} has invalid base64 sha256 for {key_raw}", path.display())
+                })?;
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&decoded);
+            if let Some(rel) = normalize_manifest_rel(&format!("Contents/{key_raw}")) {
+                entries.insert(rel, sha);
+            }
+        }
+    }
+
+    Ok(Some(entries))
 }
 
 /// Parses `.maktab-manifest` (`maktab-manifest-v1`) inside `dir` as a map of
@@ -537,7 +686,20 @@ fn unlink_verified_regular_file(
                 "changed to link before unlink",
             ));
         }
-        fs::remove_file(path)
+        if let Some(expected) = expected_sha256 {
+            match sha256_regular_file(path) {
+                Ok(actual) if actual == expected => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "modified before unlink",
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+        fs_ops::remove_file(path)
     }) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -567,15 +729,41 @@ pub fn remove_owned_tree(
     let norm = normalize_root_path(dir);
     let root_meta = match fs::symlink_metadata(&norm) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(OwnedTreeOutcome::default()),
-        Err(e) => return Err(OwnedTreeError::Io(norm, e)),
+        Err(e) => {
+            return Err(OwnedTreeError::Io {
+                path: norm,
+                source: e,
+                removed_files: 0,
+            });
+        }
         Ok(m) => m,
     };
     if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
         return Err(OwnedTreeError::UnsafeRoot(norm));
     }
 
+    // P6: For signed macOS `.app` bundles, NEVER expect `.maktab-manifest`
+    // inside the bundle (which would break Apple codesign seal). Instead, read
+    // sealed SHA-256 hashes directly from `Contents/_CodeSignature/CodeResources`
+    // (`files2`), handling the 3 un-listed macOS seal files (`Contents/Info.plist`,
+    // `Contents/MacOS/<App>`, and `Contents/_CodeSignature/CodeResources`)
+    // explicitly, and keeping `CodeResources` intact if ANY file stays (N1).
+    let mut from_code_resources = false;
     let manifest = match read_manifest(&norm, policy.max_manifest_bytes) {
-        Ok(m) => m,
+        Ok(Some(m)) => Some(m),
+        Ok(None) => match read_macos_code_resources(&norm, policy.max_manifest_bytes) {
+            Ok(Some(cr)) => {
+                from_code_resources = true;
+                Some(cr)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                return Ok(OwnedTreeOutcome {
+                    removed_files: 0,
+                    kept: vec![norm],
+                });
+            }
+        },
         Err(_) => {
             // Corrupt/unreadable manifest: keep the whole folder untouched!
             return Ok(OwnedTreeOutcome {
@@ -586,14 +774,10 @@ pub fn remove_owned_tree(
     };
 
     if policy.require_manifest && manifest.is_none() {
-        // An empty directory with no manifest (e.g. an empty stale stage dir
-        // created right before crash) can be pruned if truly empty; otherwise
-        // keep untouched!
-        let mut entries = fs::read_dir(&norm).map_err(|e| OwnedTreeError::Io(norm.clone(), e))?;
-        if entries.next().is_none() {
-            if policy.remove_root_if_empty {
-                let _ = patient(|| fs::remove_dir(&norm));
-            }
+        // An empty directory tree (only empty plain subdirectories, zero files
+        // or links — e.g. a crashed stage dir before files were written) can
+        // be pruned cleanly; anything with files/links is kept untouched!
+        if prune_if_only_empty_dirs(&norm, policy.remove_root_if_empty, 0, policy.max_depth)? {
             return Ok(OwnedTreeOutcome::default());
         }
         return Ok(OwnedTreeOutcome {
@@ -634,6 +818,7 @@ pub fn remove_owned_tree(
         root: &norm,
         policy,
         manifest: manifest.as_ref(),
+        from_code_resources,
         legacy_abs: &legacy_abs,
         defer_abs: &defer_abs,
         visited: &mut visited,
@@ -642,24 +827,63 @@ pub fn remove_owned_tree(
 
     let root_kept_anything = clean_dir_recursive(&norm, 0, &mut ctx)?;
 
-    // Remove `.maktab-manifest` itself last once we finished scanning.
-    let manifest_path = norm.join(INSTALL_MANIFEST);
-    if manifest.is_some() && plain(&manifest_path, false) {
-        match unlink_verified_regular_file(&manifest_path, None) {
-            Ok(true) => outcome.removed_files += 1,
-            Ok(false) => outcome.kept.push(manifest_path),
-            Err((p, e)) => return Err(OwnedTreeError::Io(p, e)),
+    // N1 & P6: Keep `.maktab-manifest` (or macOS `Contents/_CodeSignature/CodeResources`)
+    // whenever ANY unknown/modified/unowned file stays behind (`!outcome.kept.is_empty()`),
+    // so a repeated cleanup run STILL sees the hashes and never deletes what
+    // run 1 kept! Remove the manifest / CodeResources ONLY when `outcome.kept.is_empty()`.
+    if manifest.is_some() && outcome.kept.is_empty() {
+        if from_code_resources {
+            let cr_path = norm.join(MACOS_CODE_RESOURCES_REL);
+            if plain(&cr_path, false) {
+                match unlink_verified_regular_file(&cr_path, None) {
+                    Ok(true) => outcome.removed_files += 1,
+                    Ok(false) => outcome.kept.push(cr_path),
+                    Err((p, e)) => {
+                        return Err(OwnedTreeError::Io {
+                            path: p,
+                            source: e,
+                            removed_files: outcome.removed_files,
+                        });
+                    }
+                }
+            }
+            // Remove now-empty `Contents/_CodeSignature` and `Contents` bottom-up.
+            for sub in ["Contents/_CodeSignature", "Contents"] {
+                let p = norm.join(sub);
+                if plain(&p, true) {
+                    let _ = patient(|| fs_ops::remove_dir(&p));
+                }
+            }
+        } else {
+            let manifest_path = norm.join(INSTALL_MANIFEST);
+            if plain(&manifest_path, false) {
+                match unlink_verified_regular_file(&manifest_path, None) {
+                    Ok(true) => outcome.removed_files += 1,
+                    Ok(false) => outcome.kept.push(manifest_path),
+                    Err((p, e)) => {
+                        return Err(OwnedTreeError::Io {
+                            path: p,
+                            source: e,
+                            removed_files: outcome.removed_files,
+                        });
+                    }
+                }
+            }
         }
     }
 
     if policy.remove_root_if_empty
-        && !root_kept_anything
+        && (!root_kept_anything || from_code_resources)
         && outcome.kept.is_empty()
-        && let Err(e) = patient(|| fs::remove_dir(&norm))
+        && let Err(e) = patient(|| fs_ops::remove_dir(&norm))
         && e.kind() != io::ErrorKind::NotFound
         && e.kind() != io::ErrorKind::DirectoryNotEmpty
     {
-        return Err(OwnedTreeError::Io(norm, e));
+        return Err(OwnedTreeError::Io {
+            path: norm,
+            source: e,
+            removed_files: outcome.removed_files,
+        });
     }
 
     outcome.kept.sort();
@@ -671,6 +895,7 @@ struct CleanCtx<'a> {
     root: &'a Path,
     policy: &'a OwnedTreePolicy,
     manifest: Option<&'a BTreeMap<String, [u8; 32]>>,
+    from_code_resources: bool,
     legacy_abs: &'a [PathBuf],
     defer_abs: &'a [PathBuf],
     visited: &'a mut usize,
@@ -686,10 +911,18 @@ fn clean_dir_recursive(
         ctx.outcome.kept.push(cur.to_owned());
         return Ok(true);
     }
-    let read = fs::read_dir(cur).map_err(|e| OwnedTreeError::Io(cur.to_owned(), e))?;
+    let read = fs::read_dir(cur).map_err(|e| OwnedTreeError::Io {
+        path: cur.to_owned(),
+        source: e,
+        removed_files: ctx.outcome.removed_files,
+    })?;
     let mut entries = Vec::new();
     for item in read {
-        let item = item.map_err(|e| OwnedTreeError::Io(cur.to_owned(), e))?;
+        let item = item.map_err(|e| OwnedTreeError::Io {
+            path: cur.to_owned(),
+            source: e,
+            removed_files: ctx.outcome.removed_files,
+        })?;
         *ctx.visited += 1;
         if *ctx.visited > ctx.policy.max_entries {
             ctx.outcome.kept.push(cur.to_owned());
@@ -722,7 +955,13 @@ fn clean_dir_recursive(
         }
         let meta = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(OwnedTreeError::Io(path, e)),
+            Err(e) => {
+                return Err(OwnedTreeError::Io {
+                    path,
+                    source: e,
+                    removed_files: ctx.outcome.removed_files,
+                });
+            }
             Ok(m) => m,
         };
         if is_symlink_or_reparse(&meta) {
@@ -740,6 +979,10 @@ fn clean_dir_recursive(
                             .to_ascii_lowercase()
                     );
                     m.keys().any(|k| k.starts_with(&prefix))
+                        || (ctx.from_code_resources
+                            && (prefix == "contents/"
+                                || prefix == "contents/macos/"
+                                || prefix == "contents/_codesignature/"))
                 } else {
                     false
                 }
@@ -756,15 +999,21 @@ fn clean_dir_recursive(
                 let sub_kept = clean_dir_recursive(&path, depth + 1, ctx)?;
                 if sub_kept {
                     kept_here = true;
-                } else if let Err(e) = patient(|| fs::remove_dir(&path))
+                } else if let Err(e) = patient(|| fs_ops::remove_dir(&path))
                     && e.kind() != io::ErrorKind::NotFound
                 {
                     if e.kind() == io::ErrorKind::DirectoryNotEmpty {
                         kept_here = true;
                     } else {
-                        return Err(OwnedTreeError::Io(path, e));
+                        return Err(OwnedTreeError::Io {
+                            path,
+                            source: e,
+                            removed_files: ctx.outcome.removed_files,
+                        });
                     }
                 }
+            } else if prune_if_only_empty_dirs(&path, true, depth + 1, ctx.policy.max_depth)? {
+                // Empty plain subdirectory with no files/links inside — pruned.
             } else {
                 ctx.outcome.kept.push(path);
                 kept_here = true;
@@ -779,16 +1028,34 @@ fn clean_dir_recursive(
         }
 
         // Plain regular file: decide ownership strictly by manifest hash (or
-        // explicit legacy pre-manifest known files/paths).
+        // macOS CodeResources seal + explicit Info.plist / MacOS/<App> / CodeResources,
+        // or explicit legacy pre-manifest known files/paths).
         if let Some(m) = ctx.manifest {
             let rel_key = path
                 .strip_prefix(ctx.root)
                 .ok()
                 .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()));
-            if let Some(key) = rel_key
-                && let Some(&expected_sha) = m.get(&key)
-            {
-                deferred_files.push((path, Some(expected_sha)));
+            if let Some(key) = rel_key {
+                if let Some(&expected_sha) = m.get(&key) {
+                    deferred_files.push((path, Some(expected_sha)));
+                } else if ctx.from_code_resources && key == "contents/_codesignature/coderesources"
+                {
+                    // Defer CodeResources itself to the end (removed ONLY if
+                    // `outcome.kept.is_empty()`, preserving N1).
+                    kept_here = true;
+                } else if ctx.from_code_resources
+                    && (key == "contents/info.plist"
+                        || (key.starts_with("contents/macos/")
+                            && ctx.legacy_abs.iter().any(|k| k == &path)))
+                {
+                    // P6: Explicitly owned macOS bundle seal files not listed
+                    // in `CodeResources` `files2`: `Contents/Info.plist` and
+                    // the app's own main executable `Contents/MacOS/<App>`.
+                    deferred_files.push((path, None));
+                } else {
+                    ctx.outcome.kept.push(path);
+                    kept_here = true;
+                }
             } else {
                 ctx.outcome.kept.push(path);
                 kept_here = true;
@@ -834,11 +1101,93 @@ fn clean_dir_recursive(
                 ctx.outcome.kept.push(path);
                 kept_here = true;
             }
-            Err((p, e)) => return Err(OwnedTreeError::Io(p, e)),
+            Err((p, e)) => {
+                return Err(OwnedTreeError::Io {
+                    path: p,
+                    source: e,
+                    removed_files: ctx.outcome.removed_files,
+                });
+            }
         }
     }
 
     Ok(kept_here)
+}
+
+/// Returns `Ok(true)` and removes `dir` bottom-up ONLY if `dir` contains zero
+/// files and zero symlinks/junctions (only empty plain subdirectories). Never
+/// deletes any file or link.
+fn prune_if_only_empty_dirs(
+    dir: &Path,
+    remove_self: bool,
+    depth: usize,
+    max_depth: usize,
+) -> Result<bool, OwnedTreeError> {
+    if depth > max_depth {
+        return Ok(false);
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(OwnedTreeError::Io {
+                path: dir.to_owned(),
+                source: e,
+                removed_files: 0,
+            });
+        }
+        Ok(m) => m,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Ok(false);
+    }
+    let entries = fs::read_dir(dir).map_err(|e| OwnedTreeError::Io {
+        path: dir.to_owned(),
+        source: e,
+        removed_files: 0,
+    })?;
+    let mut subdirs = Vec::new();
+    for item in entries {
+        let item = item.map_err(|e| OwnedTreeError::Io {
+            path: dir.to_owned(),
+            source: e,
+            removed_files: 0,
+        })?;
+        let p = item.path();
+        let m = match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(OwnedTreeError::Io {
+                    path: p,
+                    source: e,
+                    removed_files: 0,
+                });
+            }
+            Ok(m) => m,
+        };
+        if is_symlink_or_reparse(&m) || !m.is_dir() {
+            return Ok(false);
+        }
+        subdirs.push(p);
+    }
+    for sub in subdirs {
+        if !prune_if_only_empty_dirs(&sub, true, depth + 1, max_depth)? {
+            return Ok(false);
+        }
+    }
+    if remove_self
+        && let Err(e) = patient(|| fs_ops::remove_dir(dir))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+            return Ok(false);
+        }
+        return Err(OwnedTreeError::Io {
+            path: dir.to_owned(),
+            source: e,
+            removed_files: 0,
+        });
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -977,49 +1326,443 @@ mod tests {
     }
 
     #[test]
-    fn g1_no_production_remove_dir_all_in_kit_setup_or_uninstaller() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dirs = [
-            workspace_root.join("src"),
-            workspace_root.join("setup/src"),
-            workspace_root.join("uninstaller/src"),
-        ];
-        let mut violations = Vec::new();
-        for dir in dirs {
-            collect_remove_dir_all_violations(&dir, &mut violations);
-        }
-        assert!(
-            violations.is_empty(),
-            "G1: production code must never call remove_dir_all on install locations; violations:\n{}",
-            violations.join("\n")
+    fn n1_repeated_cleanup_keeps_manifest_and_never_deletes_edited_known_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Demo.exe"), b"bin").unwrap();
+        fs::write(dir.join("README.md"), b"original-readme").unwrap();
+        write_manifest(&dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+
+        // User edits README.md (a known legacy file name!).
+        fs::write(dir.join("README.md"), b"user-edited-readme").unwrap();
+
+        let policy = OwnedTreePolicy {
+            legacy_known_files: vec!["Demo.exe".into(), "README.md".into()],
+            require_manifest: false,
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+
+        // Run 1: Demo.exe is removed, edited README.md is kept, and
+        // `.maktab-manifest` MUST remain so Run 2 still knows README.md is edited.
+        let out1 = remove_owned_tree(&dir, &policy).unwrap();
+        assert!(!dir.join("Demo.exe").exists());
+        assert_eq!(
+            fs::read(dir.join("README.md")).unwrap(),
+            b"user-edited-readme"
         );
+        assert!(out1.kept.iter().any(|p| p.ends_with("README.md")));
+        assert!(
+            dir.join(INSTALL_MANIFEST).is_file(),
+            "N1: manifest must remain while any edited/unknown file stays"
+        );
+
+        // Run 2: Repeated cleanup must STILL keep the edited README.md!
+        let out2 = remove_owned_tree(&dir, &policy).unwrap();
+        assert_eq!(
+            fs::read(dir.join("README.md")).unwrap(),
+            b"user-edited-readme",
+            "N1: second cleanup must never delete an edited file that run 1 kept"
+        );
+        assert!(out2.kept.iter().any(|p| p.ends_with("README.md")));
+        assert!(dir.join(INSTALL_MANIFEST).is_file());
     }
 
-    fn collect_remove_dir_all_violations(dir: &Path, violations: &mut Vec<String>) {
+    #[test]
+    fn p6_macos_code_resources_manifest_cleans_unchanged_and_preserves_edited_and_unknown_across_repeated_runs()
+     {
+        fn encode_base64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+                let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        fn sha256_b64(data: &[u8]) -> String {
+            let mut h = Sha256::new();
+            h.update(data);
+            encode_base64(&h.finalize())
+        }
+
+        fn make_signed_bundle(dir: &Path) {
+            fs::create_dir_all(dir.join("Contents/MacOS")).unwrap();
+            fs::create_dir_all(dir.join("Contents/Resources")).unwrap();
+            fs::create_dir_all(dir.join("Contents/_CodeSignature")).unwrap();
+            fs::write(dir.join("Contents/MacOS/Bareed"), b"macho-bin").unwrap();
+            fs::write(dir.join("Contents/Info.plist"), b"<plist/>").unwrap();
+            fs::write(dir.join("Contents/Resources/.bareed-version"), b"0.6.59\n").unwrap();
+            fs::write(dir.join("Contents/Resources/LICENSE.txt"), b"mpl-2.0").unwrap();
+            let cr = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>files2</key><dict>\n\
+                   <key>Resources/.bareed-version</key><dict><key>hash2</key><data>{}</data></dict>\n\
+                   <key>Resources/LICENSE.txt</key><data>{}</data>\n\
+                 </dict>\n\
+                 </dict></plist>\n",
+                sha256_b64(b"0.6.59\n"),
+                sha256_b64(b"mpl-2.0"),
+            );
+            fs::write(dir.join("Contents/_CodeSignature/CodeResources"), cr).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = OwnedTreePolicy {
+            legacy_known_paths: vec![
+                PathBuf::from("Contents/MacOS/Bareed"),
+                PathBuf::from("Contents/Resources/.bareed-version"),
+            ],
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+
+        // 1. Clean signed bundle -> completely removed with zero `.maktab-manifest` needed!
+        let clean = tmp.path().join("Clean.app");
+        make_signed_bundle(&clean);
+        let out_clean = remove_owned_tree(&clean, &policy).unwrap();
+        assert!(out_clean.kept.is_empty(), "{:?}", out_clean.kept);
+        assert!(!clean.exists(), "P6: clean signed bundle must be removed");
+
+        // 2. Signed bundle with edited sealed file + unknown file -> BOTH kept
+        //    AND `CodeResources` stays so repeated cleanup NEVER deletes them (N1)!
+        let dirty = tmp.path().join("Dirty.app");
+        make_signed_bundle(&dirty);
+        fs::write(dirty.join("Contents/Resources/LICENSE.txt"), b"user-edited").unwrap();
+        fs::write(dirty.join("Contents/Resources/user-note.txt"), b"unknown").unwrap();
+
+        let out1 = remove_owned_tree(&dirty, &policy).unwrap();
+        assert!(!dirty.join("Contents/MacOS/Bareed").exists());
+        assert!(!dirty.join("Contents/Resources/.bareed-version").exists());
+        assert_eq!(
+            fs::read(dirty.join("Contents/Resources/LICENSE.txt")).unwrap(),
+            b"user-edited"
+        );
+        assert_eq!(
+            fs::read(dirty.join("Contents/Resources/user-note.txt")).unwrap(),
+            b"unknown"
+        );
+        assert!(
+            dirty
+                .join("Contents/_CodeSignature/CodeResources")
+                .is_file(),
+            "P6/N1: CodeResources must remain while edited/unknown files stay"
+        );
+        assert!(out1.kept.iter().any(|p| p.ends_with("LICENSE.txt")));
+        assert!(out1.kept.iter().any(|p| p.ends_with("user-note.txt")));
+
+        // Run 2: repeated cleanup still preserves edited & unknown files!
+        let out2 = remove_owned_tree(&dirty, &policy).unwrap();
+        assert_eq!(
+            fs::read(dirty.join("Contents/Resources/LICENSE.txt")).unwrap(),
+            b"user-edited"
+        );
+        assert_eq!(
+            fs::read(dirty.join("Contents/Resources/user-note.txt")).unwrap(),
+            b"unknown"
+        );
+        assert!(out2.kept.iter().any(|p| p.ends_with("LICENSE.txt")));
+        assert!(out2.kept.iter().any(|p| p.ends_with("user-note.txt")));
+    }
+
+    /// N9: Strips ONLY the exact Rust item or block attached to each
+    /// `#[cfg(test)]` attribute (tracking `{ ... }` brace depth while properly
+    /// skipping line comments, block comments, char literals, normal strings,
+    /// and raw `r#"..."#` strings), so production code appearing AFTER an inline
+    /// `#[cfg(test)]` item is STILL inspected!
+    fn strip_cfg_test_items(src: &str) -> String {
+        // First build a char-for-char "code mask" of the same byte length where
+        // comments, char literals, normal strings, and raw strings are replaced
+        // with spaces (preserving newlines).
+        let bytes = src.as_bytes();
+        let mut mask = vec![b' '; bytes.len()];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n' {
+                mask[i] = b'\n';
+                i += 1;
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut nest = 1usize;
+                while i < bytes.len() && nest > 0 {
+                    if bytes[i] == b'\n' {
+                        mask[i] = b'\n';
+                        i += 1;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        nest += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        nest -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if b == b'r'
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'#' || bytes[i + 1] == b'"')
+            {
+                let mut j = i + 1;
+                let mut hashes = 0usize;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\n' {
+                            mask[i] = b'\n';
+                            i += 1;
+                        } else if bytes[i] == b'"'
+                            && i + hashes < bytes.len()
+                            && bytes[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else {
+                    mask[i] = b;
+                    i += 1;
+                }
+            } else if b == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            mask[i] = b'\n';
+                        }
+                        i += 1;
+                    }
+                }
+            } else if b == b'\''
+                && i + 2 < bytes.len()
+                && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'')
+            {
+                // Character literal like `'}'` or `'\\'` (not a lifetime like `'a`).
+                if bytes[i + 1] == b'\\' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    }
+                } else {
+                    i += 3;
+                }
+            } else {
+                mask[i] = b;
+                i += 1;
+            }
+        }
+
+        let mask_str = String::from_utf8_lossy(&mask);
+        let raw_lines: Vec<&str> = src.lines().collect();
+        let mask_lines: Vec<&str> = mask_str.lines().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut idx = 0usize;
+        while idx < raw_lines.len() {
+            let trimmed = mask_lines.get(idx).map_or("", |l| l.trim());
+            if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(test)] ") {
+                out.push('\n');
+                idx += 1;
+                while idx < raw_lines.len()
+                    && mask_lines
+                        .get(idx)
+                        .is_some_and(|l| l.trim().starts_with("#["))
+                {
+                    out.push('\n');
+                    idx += 1;
+                }
+                let mut depth: i32 = 0;
+                let mut saw_brace = false;
+                while idx < raw_lines.len() {
+                    let code = mask_lines.get(idx).copied().unwrap_or("");
+                    out.push('\n');
+                    for ch in code.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            saw_brace = true;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    idx += 1;
+                    if saw_brace && depth <= 0 {
+                        break;
+                    }
+                    if !saw_brace && code.trim_end().ends_with(';') {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push_str(mask_lines.get(idx).copied().unwrap_or(""));
+            out.push('\n');
+            idx += 1;
+        }
+        out
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_remove_dir_all_violations(&path, violations);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let Ok(src) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                // Only inspect production code before the file's `#[cfg(test)]`
-                // module (and skip comments).
-                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
-                for (idx, line) in prod.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-                        continue;
-                    }
-                    if line.contains("remove_dir_all") {
-                        violations.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
-                    }
-                }
+            let p = entry.path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
             }
         }
+    }
+
+    #[test]
+    fn g1_n9_production_fs_mutation_guard_covers_all_code_and_allowlist() {
+        // Self-test: prove production code AFTER an inline `#[cfg(test)]` fn is
+        // NOT skipped (regression check for the old `.split("#[cfg(test)]")` bug).
+        let synthetic = concat!(
+            "#[cfg(test)]\n",
+            "fn helper_only_in_test() {\n",
+            "    let _ = fs::remove_dir_all(ok_in_test);\n",
+            "}\n",
+            "pub fn real_prod_after_test_fn() {\n",
+            "    let _ = fs::remove_dir_all(bad_in_prod);\n",
+            "}\n",
+        );
+        let stripped = strip_cfg_test_items(synthetic);
+        assert!(!stripped.contains("ok_in_test"));
+        assert!(
+            stripped.contains("bad_in_prod"),
+            "N9: production code after an inline #[cfg(test)] item must still be scanned"
+        );
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        for rel in ["src", "setup/src", "uninstaller/src"] {
+            collect_rs_files(&workspace_root.join(rel), &mut files);
+        }
+        files.sort();
+
+        // Explicit allowlist of permitted production call sites for `remove_file(`,
+        // `remove_dir(`, and `rename(` (both `fs::*`, `fs_ops::*`, and `ops.*`),
+        // expressed as `(rel_path, exact_remove_file, exact_remove_dir, exact_rename)`.
+        // Adding ANY new delete or rename anywhere in production code fails this test.
+        let allowlist: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::from([
+            ("src/update/fs_ops.rs", (1, 1, 1)),
+            ("src/update/handoff.rs", (3, 2, 6)),
+            ("src/update/install_paths.rs", (1, 0, 1)),
+            ("src/update/net.rs", (6, 0, 0)),
+            ("src/update/owned_tree.rs", (1, 4, 0)),
+            ("src/update/uninstall.rs", (2, 9, 3)),
+            ("setup/src/install.rs", (4, 6, 13)),
+            ("setup/src/main.rs", (1, 1, 0)),
+            ("setup/src/other.rs", (1, 0, 1)),
+            ("setup/src/versioned.rs", (0, 0, 13)),
+            ("setup/src/windows.rs", (1, 0, 0)),
+        ]);
+
+        let mut remove_dir_all_hits = Vec::new();
+        let mut actual_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+
+        for path in files {
+            let rel = path
+                .strip_prefix(workspace_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            // Skip files included strictly via `#[cfg(test)] mod ...;`.
+            if rel.ends_with("/tests.rs") || rel.ends_with("/fault_tests.rs") {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let prod = strip_cfg_test_items(&src);
+            let mut rf = 0usize;
+            let mut rd = 0usize;
+            let mut rn = 0usize;
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains("remove_dir_all") {
+                    remove_dir_all_hits.push(format!("{rel}:{}: {}", idx + 1, trimmed));
+                }
+                if trimmed.contains("::remove_file(") || trimmed.contains(".remove_file(") {
+                    rf += 1;
+                }
+                if trimmed.contains("::remove_dir(") || trimmed.contains(".remove_dir(") {
+                    rd += 1;
+                }
+                if trimmed.contains("::rename(") || trimmed.contains(".rename(") {
+                    rn += 1;
+                }
+            }
+            if rf > 0 || rd > 0 || rn > 0 {
+                actual_counts.insert(rel, (rf, rd, rn));
+            }
+        }
+
+        assert!(
+            remove_dir_all_hits.is_empty(),
+            "G1/N9: production code must NEVER call remove_dir_all:\n{}",
+            remove_dir_all_hits.join("\n")
+        );
+
+        let mut mismatches = Vec::new();
+        for (rel, counts) in &actual_counts {
+            match allowlist.get(rel.as_str()) {
+                Some(expected) if expected == counts => {}
+                Some(expected) => mismatches.push(format!(
+                    "{rel}: got (remove_file={}, remove_dir={}, rename={}), allowlist expects {:?}",
+                    counts.0, counts.1, counts.2, expected
+                )),
+                None => mismatches.push(format!(
+                    "{rel}: unallowlisted production fs mutations (remove_file={}, remove_dir={}, rename={})",
+                    counts.0, counts.1, counts.2
+                )),
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "N9: production fs::remove_file/remove_dir/rename allowlist mismatch:\n{}",
+            mismatches.join("\n")
+        );
     }
 }

@@ -21,6 +21,8 @@
 //! Both `--lang=ar` and `--lang=en` override the Windows UI language.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod fault_tests;
 mod install;
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(not(windows), path = "other.rs")]
@@ -802,9 +804,52 @@ fn remove_private_image(exe: &Path, temp: &Path) {
     }
 }
 
-fn worker_result(child: std::process::Child) -> Result<(), String> {
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+/// N7: Wire prefix written by `--apply-update` worker on stdout to carry
+/// kept-backup / sweep notices back to the supervisor without dropping them.
+const WORKER_NOTICE_PREFIX: &str = "MAKTAB_SETUP_NOTICE:";
+
+fn encode_worker_notice(notice: &str) -> String {
+    format!("{WORKER_NOTICE_PREFIX}{}", notice.replace('\n', "\\n"))
+}
+
+fn decode_worker_notice(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        line.strip_prefix(WORKER_NOTICE_PREFIX)
+            .map(|rest| rest.replace("\\n", "\n"))
+    })
+}
+
+/// N8: Single typed exit-code mapper used across every entry point (`--quiet`,
+/// `--quiet --relaunch`, compact `--relaunch`, supervised `--apply-update`, and
+/// interactive failure windows) so `MustCloseManually` ALWAYS exits with code 7.
+fn exit_code_for_error(err: &Error) -> ExitCode {
+    match err {
+        Error::MustCloseManually => ExitCode::from(EXIT_CLOSE_MANUALLY),
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn fail_with_error(err: &Error) -> ExitCode {
+    eprintln!("{APP} Setup failed. {err}");
+    exit_code_for_error(err)
+}
+
+fn map_versioned_error(err: versioned::VersionedError) -> Error {
+    match err {
+        versioned::VersionedError::Cancelled => Error::Cancelled,
+        versioned::VersionedError::MustCloseManually => Error::MustCloseManually,
+        versioned::VersionedError::Other(msg) => Error::Other(msg),
+    }
+}
+
+fn worker_result(child: std::process::Child) -> Result<Option<String>, Error> {
+    let output = child
+        .wait_with_output()
+        .map_err(|e| Error::Other(e.to_string()))?;
     if !output.status.success() {
+        if output.status.code() == Some(i32::from(EXIT_CLOSE_MANUALLY)) {
+            return Err(Error::MustCloseManually);
+        }
         let message = String::from_utf8_lossy(&output.stderr);
         let prefix_a = format!("{APP} Setup failed. ");
         let prefix_b = format!("{APP} setup failed. ");
@@ -812,18 +857,21 @@ fn worker_result(child: std::process::Child) -> Result<(), String> {
             .trim()
             .trim_start_matches(&prefix_a)
             .trim_start_matches(&prefix_b);
-        return Err(if message.is_empty() {
+        return Err(Error::Other(if message.is_empty() {
             "Setup stopped unexpectedly.".to_owned()
         } else {
             message.to_owned()
-        });
+        }));
     }
-    Ok(())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(decode_worker_notice(&stdout))
 }
 
-fn apply_supervised_update(dir: &Path) -> Result<(), String> {
+/// N7/N8: Carries kept-file/sweep notices AND typed close errors out of
+/// supervised `--apply-update` runs.
+fn apply_supervised_update(dir: &Path) -> Result<Option<String>, Error> {
     if is_versioned() {
-        versioned::run_bounded_with_gate(
+        versioned::run_bounded_typed(
             &app_paths(),
             dir,
             PAYLOAD,
@@ -835,18 +883,16 @@ fn apply_supervised_update(dir: &Path) -> Result<(), String> {
             Some(Duration::from_secs(90)),
             register_installed,
             |_, _| {},
-        )?;
-        Ok(())
+        )
+        .map_err(map_versioned_error)
     } else {
-        let layout = flat_layout()?;
+        let layout = flat_layout().map_err(Error::Other)?;
         let gate = CancelGate::new();
         install_flat(&layout, true, &gate, &mut |_, _| {}, || {})
-            .map(|_| ())
-            .map_err(|e| e.to_string())
     }
 }
 
-fn supervise(_dir: &Path, expected: Option<&str>) -> Result<(), String> {
+fn supervise(_dir: &Path, expected: Option<&str>) -> Result<Option<String>, Error> {
     #[cfg(target_os = "macos")]
     if expected.is_none() {
         return apply_supervised_update(_dir);
@@ -854,7 +900,7 @@ fn supervise(_dir: &Path, expected: Option<&str>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let exe = PathBuf::from("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let exe = env::current_exe().map_err(|e| Error::Other(e.to_string()))?;
     let child = with_worker_image(&exe, expected, |image| {
         Command::new(image)
             .arg("--apply-update")
@@ -862,7 +908,8 @@ fn supervise(_dir: &Path, expected: Option<&str>) -> Result<(), String> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())
-    });
+    })
+    .map_err(Error::Other);
     #[cfg(target_os = "macos")]
     remove_private_image(&exe, &env::temp_dir());
     worker_result(child?)
@@ -953,17 +1000,23 @@ fn main() -> ExitCode {
     if args.apply_update {
         let result = apply_supervised_update(&dir);
         if !supervisor_present(std::io::stdout().lock()) {
-            let reason = result.as_ref().err().map(String::as_str);
+            let err_text = result.as_ref().err().map(ToString::to_string);
             let _ = Relaunch {
                 paths: app_paths(),
                 dir,
                 armed: true,
             }
-            .launch(reason);
+            .launch(err_text.as_deref());
         }
         return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(&e),
+            Ok(notice) => {
+                if let Some(notice) = notice {
+                    println!("{}", encode_worker_notice(&notice));
+                    eprintln!("{APP} updated. {notice}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail_with_error(&e),
         };
     }
 
@@ -993,11 +1046,17 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
         Err(_) => {
             // Headless fallback: never block a supervised update if display init fails.
             let result = std::panic::catch_unwind(|| supervise(&dir, expected.as_deref()))
-                .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
-            let _ = guard.launch(result.as_ref().err().map(String::as_str));
+                .unwrap_or_else(|_| Err(Error::Other("Setup stopped unexpectedly.".into())));
+            let err_text = result.as_ref().err().map(ToString::to_string);
+            let _ = guard.launch(err_text.as_deref());
             return match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
+                Ok(notice) => {
+                    if let Some(notice) = notice {
+                        eprintln!("{APP} updated. {notice}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail_with_error(&e),
             };
         }
     };
@@ -1016,11 +1075,17 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
     platform::center_window(ui.window(), 340.0, 112.0);
     if ui.show().is_err() {
         let result = std::panic::catch_unwind(|| supervise(&dir, expected.as_deref()))
-            .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
-        let _ = guard.launch(result.as_ref().err().map(String::as_str));
+            .unwrap_or_else(|_| Err(Error::Other("Setup stopped unexpectedly.".into())));
+        let err_text = result.as_ref().err().map(ToString::to_string);
+        let _ = guard.launch(err_text.as_deref());
         return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(&e),
+            Ok(notice) => {
+                if let Some(notice) = notice {
+                    eprintln!("{APP} updated. {notice}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail_with_error(&e),
         };
     }
 
@@ -1028,9 +1093,10 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
     let target = dir.clone();
     let spawned = std::thread::Builder::new().spawn(move || {
         let result = std::panic::catch_unwind(|| supervise(&target, expected.as_deref()))
-            .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
+            .unwrap_or_else(|_| Err(Error::Other("Setup stopped unexpectedly.".into())));
+        let err_text = result.as_ref().err().map(ToString::to_string);
         let launch = guard
-            .launch(result.as_ref().err().map(String::as_str))
+            .launch(err_text.as_deref())
             .map(|out| out.installed_version);
         let _ = tx.send((result, launch));
         let _ = slint::invoke_from_event_loop(|| {
@@ -1046,22 +1112,27 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
     };
     match launch {
         Ok(relaunched_ver) => match result {
-            Ok(()) => ExitCode::SUCCESS,
-            // X7: Bareed 0.6.10–0.6.34 cannot accept `--update-failed`, so
-            // show the setup failure window rather than failing silently.
-            Err(e) if should_show_failure_window(true, Some(&relaunched_ver)) => {
-                window(args, dir, false, InitialWindow::Failed(Error::Other(e)))
+            Ok(Some(notice)) => {
+                // N7: Carry kept-file / sweep notices to the user on supervised updates too.
+                eprintln!("{APP} updated. {notice}");
+                window(args, dir, false, InitialWindow::InstalledWithNotice(notice))
             }
-            Err(e) => fail(&e),
+            Ok(None) => ExitCode::SUCCESS,
+            // X7/N8: Bareed 0.6.10–0.6.34 cannot accept `--update-failed`, so
+            // show the setup failure window rather than failing silently, while
+            // preserving typed exit codes (`EXIT_CLOSE_MANUALLY`).
+            Err(e) if should_show_failure_window(true, Some(&relaunched_ver)) => {
+                window(args, dir, false, InitialWindow::Failed(e))
+            }
+            Err(e) => fail_with_error(&e),
         },
         Err(launch_err) => {
-            let message = format!("Setup failed. {}", result.err().unwrap_or(launch_err));
-            window(
-                args,
-                dir,
-                false,
-                InitialWindow::Failed(Error::Other(message)),
-            )
+            let err = match result {
+                Err(Error::MustCloseManually) => Error::MustCloseManually,
+                Err(e) => Error::Other(format!("Setup failed. {e}")),
+                Ok(_) => Error::Other(format!("Setup failed. {launch_err}")),
+            };
+            window(args, dir, false, InitialWindow::Failed(err))
         }
     }
 }
@@ -1080,7 +1151,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
 
     let gate = CancelGate::new();
     let result: Result<Option<String>, Error> = if is_versioned() {
-        versioned::run_bounded_with_gate(
+        versioned::run_bounded_typed(
             &app_paths(),
             &dir,
             PAYLOAD,
@@ -1093,7 +1164,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
             register_installed,
             |_, _| {},
         )
-        .map_err(Error::Other)
+        .map_err(map_versioned_error)
     } else {
         match flat_layout() {
             Ok(layout) => install_flat(&layout, args.close, &gate, &mut |_, _| {}, || {}),
@@ -1131,12 +1202,14 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(Error::MustCloseManually) if !args.relaunch => {
-            eprintln!("{APP} Setup failed. {}", Error::MustCloseManually);
-            ExitCode::from(EXIT_CLOSE_MANUALLY)
+        Err(e) if args.relaunch => {
+            // N8: Show failure window on relaunch, AND preserve typed exit code
+            // (`EXIT_CLOSE_MANUALLY` = 7) when returning.
+            let code = exit_code_for_error(&e);
+            let _ = window(args, dir, false, InitialWindow::Failed(e));
+            code
         }
-        Err(e) if args.relaunch => window(args, dir, false, InitialWindow::Failed(e)),
-        Err(e) => fail(&e.to_string()),
+        Err(e) => fail_with_error(&e),
     }
 }
 
@@ -1174,15 +1247,30 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
         (res, None)
     };
 
+    let finish_relaunch =
+        |res: Result<Option<String>, Error>, relaunch_notice: Option<String>| match (
+            res,
+            relaunch_notice,
+        ) {
+            (Ok(_), None) => ExitCode::SUCCESS,
+            (Ok(_), Some(msg)) => window(
+                args,
+                dir.clone(),
+                false,
+                InitialWindow::InstalledWithNotice(msg),
+            ),
+            (Err(e), _) => {
+                let code = exit_code_for_error(&e);
+                let _ = window(args, dir.clone(), false, InitialWindow::Failed(e));
+                code
+            }
+        };
+
     // Try showing the compact "Updating <App>…" window; if headless (e.g. CI
     // without a display), run directly without delaying or failing.
     let Ok(ui) = Setup::new() else {
         let (res, relaunch_notice) = do_install();
-        return match (res, relaunch_notice) {
-            (Ok(_), None) => ExitCode::SUCCESS,
-            (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
-            (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
-        };
+        return finish_relaunch(res, relaunch_notice);
     };
     ui.set_dark(args.dark.unwrap_or_else(platform::dark));
     ui.set_rtl(args.arabic.unwrap_or_else(platform::arabic));
@@ -1199,11 +1287,7 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     platform::center_window(ui.window(), 340.0, 112.0);
     if ui.show().is_err() {
         let (res, relaunch_notice) = do_install();
-        return match (res, relaunch_notice) {
-            (Ok(_), None) => ExitCode::SUCCESS,
-            (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
-            (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
-        };
+        return finish_relaunch(res, relaunch_notice);
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1218,77 +1302,20 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     let Ok((res, relaunch_notice)) = rx.recv() else {
         return fail("Setup stopped unexpectedly.");
     };
-    match (res, relaunch_notice) {
-        (Ok(_), None) => ExitCode::SUCCESS,
-        (Ok(_), Some(msg)) => window(args, dir, false, InitialWindow::InstalledWithNotice(msg)),
-        (Err(e), _) => window(args, dir, false, InitialWindow::Failed(e)),
-    }
+    finish_relaunch(res, relaunch_notice)
 }
 
-/// A quiet uninstall reports how the removal went, so it removes in this
-/// process instead of handing over to a detached copy.
-///
-/// X4: Acquires the persistent setup lock BEFORE checking/parking the running
-/// uninstaller and holds it until after Windows unregistration finishes.
-fn remove_quietly(layout: &Layout) -> Option<ExitCode> {
-    let me = env::current_exe().ok()?;
-    if let Some(cwd) = platform::working_dir(&layout.dir()) {
-        let _ = env::set_current_dir(cwd);
-    }
-    let lock = match layout.acquire_setup_lock() {
-        Ok(lock) => lock,
-        Err(e) => return Some(fail(&e.to_string())),
-    };
-    let inside = match (me.canonicalize(), layout.dir().canonicalize()) {
-        (Ok(me), Ok(dir)) => me.starts_with(dir),
-        _ => false,
-    };
-    let checked = if inside {
-        match install::check(layout) {
-            Ok(checked) => Some(checked),
-            Err(e) => return Some(fail(&e.to_string())),
-        }
-    } else {
-        None
-    };
-    let parked = if inside {
-        let parked = platform::worker_copy(APP);
-        std::fs::rename(&me, &parked).ok()?;
-        Some((me, parked))
-    } else {
-        None
-    };
-    let gate = CancelGate::new();
-    let result = remove_flat_locked(layout, &lock, checked, &gate, &mut |_, _| {}, || {});
-    if let Some((me, parked)) = parked {
-        if result.is_err() && layout.dir().is_dir() {
-            let _ = std::fs::rename(&parked, &me);
-        }
-        if parked.exists() {
-            platform::delete_self_later(&parked);
-        }
-    }
-    Some(match result {
-        Ok(notice) => {
-            if let Some(notice) = notice {
-                eprintln!("{APP} removed. {notice}");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => fail(&e.to_string()),
-    })
-}
-
+/// N3: Flat uninstaller entry point.
+/// Both interactive AND quiet uninstall always run from a temporary worker copy
+/// outside `layout.dir()`. For `--quiet`, the parent waits synchronously on the
+/// worker so the caller receives the real exit code and stderr; inside the
+/// worker, locks are acquired, the running app is closed, `CancelGate` is
+/// committed FIRST, and ONLY THEN is `layout.uninstaller()` parked to a
+/// recoverable backup until removal succeeds.
 fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
-    if args.quiet
-        && args.worker.is_none()
-        && let Some(code) = remove_quietly(layout)
-    {
-        return code;
-    }
     let Some(parent) = args.worker else {
         let copy = platform::worker_copy(APP);
-        let started = env::current_exe()
+        let prepared = env::current_exe()
             .map_err(|e| e.to_string())
             .and_then(|me| std::fs::copy(me, &copy).map_err(|e| e.to_string()))
             .and_then(|_| {
@@ -1300,6 +1327,9 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
                 if args.quiet {
                     command.arg("--quiet");
                 }
+                if args.close {
+                    command.arg("--close");
+                }
                 match args.arabic {
                     Some(true) => command.arg("--lang=ar"),
                     Some(false) => command.arg("--lang=en"),
@@ -1308,28 +1338,55 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
                 if let Some(cwd) = cwd {
                     command.current_dir(cwd);
                 }
-                platform::spawn_detached(&mut command).map_err(|e| e.to_string())
+                Ok(command)
             });
-        return match started {
+        let mut command = match prepared {
+            Ok(cmd) => cmd,
+            Err(e) => return fail(&format!("Unable to start the uninstaller: {e}")),
+        };
+        if args.quiet {
+            return match command.status() {
+                Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+                Err(e) => fail(&format!("Unable to start the uninstaller: {e}")),
+            };
+        }
+        return match platform::spawn_detached(&mut command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => fail(&format!("Unable to start the uninstaller: {e}")),
         };
     };
-    platform::wait_for(parent, 15);
     let code = if args.quiet {
-        match layout.acquire_setup_lock().and_then(|lock| {
+        let parked_dest = platform::worker_copy(APP);
+        let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
-            remove_flat_locked(layout, &lock, None, &gate, &mut |_, _| {}, || {})
-        }) {
+            let (notice, parked) = install::remove_with_parked_exe_closing(
+                layout,
+                &lock,
+                args.close,
+                parked_dest,
+                &gate,
+                &mut |_, _| {},
+                || {},
+            )?;
+            platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)?;
+            if let Some(parked) = parked
+                && parked.exists()
+            {
+                platform::delete_self_later(&parked);
+            }
+            Ok(notice)
+        });
+        match result {
             Ok(notice) => {
                 if let Some(notice) = notice {
                     eprintln!("{APP} removed. {notice}");
                 }
                 ExitCode::SUCCESS
             }
-            Err(e) => fail(&e.to_string()),
+            Err(e) => fail_with_error(&e),
         }
     } else {
+        platform::wait_for(parent, 15);
         window(args, layout.dir(), true, InitialWindow::Ready)
     };
     if let Ok(me) = env::current_exe() {
@@ -1535,7 +1592,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                     Err(e) => Err(Error::Other(e)),
                 }
             } else if is_versioned() {
-                versioned::run_bounded_with_gate(
+                versioned::run_bounded_typed(
                     &paths_worker,
                     &target,
                     PAYLOAD,
@@ -1548,13 +1605,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                     register_installed,
                     &mut push_progress,
                 )
-                .map_err(|msg| {
-                    if msg == CANCELLED {
-                        Error::Cancelled
-                    } else {
-                        Error::Other(msg)
-                    }
-                })
+                .map_err(map_versioned_error)
             } else {
                 match flat_layout() {
                     Ok(layout) => install_flat(&layout, false, &gate_worker, &mut push_progress, || {}),
@@ -1672,9 +1723,19 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     };
     platform::center_window(ui.window(), w, h);
     if let Err(e) = ui.run() {
+        if let Ok(guard) = raw_msgs.lock()
+            && let Some(ref err) = guard.error_raw
+        {
+            return fail_with_error(err);
+        }
         return fail(&e.to_string());
     }
     if ui.get_phase() == Phase::Failed {
+        if let Ok(guard) = raw_msgs.lock()
+            && let Some(ref err) = guard.error_raw
+        {
+            return exit_code_for_error(err);
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -2988,7 +3049,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let reason = worker_result(child).unwrap_err();
+        let reason = worker_result(child).unwrap_err().to_string();
         assert_eq!(reason, "Setup stopped unexpectedly.");
         assert!(!dir.exists());
         let mut desktop = Relaunch {
@@ -3080,5 +3141,136 @@ mod tests {
                 && plural.contains(".Nosos-old-2"),
             "W11: plural Arabic notice must not stay English: {plural}"
         );
+    }
+
+    #[test]
+    fn n7_supervised_worker_notice_round_trips_through_stdout_protocol() {
+        let original =
+            "Kept unverified backup folder untouched: C:\\Programs\\.Bareed-kept-1.\nSecond line";
+        let wire = format!("noise line\n{}\n", encode_worker_notice(original));
+        assert_eq!(decode_worker_notice(&wire).as_deref(), Some(original));
+        assert_eq!(decode_worker_notice("no notice here\n"), None);
+    }
+
+    #[test]
+    fn n8_must_close_manually_preserves_exit_code_7_across_mappings() {
+        assert_eq!(
+            exit_code_for_error(&Error::MustCloseManually),
+            ExitCode::from(EXIT_CLOSE_MANUALLY)
+        );
+        assert_eq!(
+            exit_code_for_error(&Error::Other("boom".into())),
+            ExitCode::FAILURE
+        );
+        assert!(matches!(
+            map_versioned_error(versioned::VersionedError::MustCloseManually),
+            Error::MustCloseManually
+        ));
+    }
+
+    #[test]
+    fn n10_publish_app_release_script_finishes_draft_and_refuses_published() {
+        let bash = if cfg!(windows) {
+            [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                "bash",
+            ]
+            .into_iter()
+            .find(|p| *p == "bash" || Path::new(p).is_file())
+            .unwrap_or("bash")
+        } else {
+            "bash"
+        };
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = manifest_dir.join("../.github/scripts/publish_app_release.sh");
+        let temp = tempfile::tempdir().unwrap();
+        let dist = temp.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("NososSetup-0.2.0-windows-x64.exe"), b"exe").unwrap();
+        std::fs::write(dist.join("SHA256SUMS.txt"), b"abc *NososSetup\n").unwrap();
+        let notes = temp.path().join("v0.2.0.md");
+        std::fs::write(&notes, b"# Release 0.2.0\n").unwrap();
+
+        let fake_gh = temp.path().join("fake_gh.sh");
+        std::fs::write(
+            &fake_gh,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "release view")
+    if [[ "$*" == *"--json isDraft"* ]]; then
+      case "$FAKE_STATE" in
+        missing) exit 1 ;;
+        draft) echo "true" ;;
+        public) echo "false" ;;
+      esac
+    elif [[ "$*" == *"--json assets"* ]]; then
+      printf 'NososSetup-0.2.0-windows-x64.exe\nSHA256SUMS.txt\n'
+    fi
+    ;;
+  "release create"|"release edit")
+    exit 0
+    ;;
+  "release upload")
+    if [[ "${FAKE_UPLOAD_FAIL:-0}" == "1" ]]; then
+      echo "simulated upload disconnect" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let run_case = |state: &str, fail_upload: bool| {
+            let log = temp.path().join(format!("log-{state}-{fail_upload}.txt"));
+            let _ = std::fs::remove_file(&log);
+            let out = Command::new(bash)
+                .arg(&script)
+                .env("GH_BIN", &fake_gh)
+                .env("TAG", "v0.2.0")
+                .env("TITLE", "Nosos 0.2.0")
+                .env("NOTES_FILE", &notes)
+                .env("DIST_DIR", &dist)
+                .env("FAKE_STATE", state)
+                .env("FAKE_UPLOAD_FAIL", if fail_upload { "1" } else { "0" })
+                .env("FAKE_GH_LOG", &log)
+                .output()
+                .expect("run publish_app_release.sh");
+            (
+                out.status.success(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        // 1. Missing + interrupted upload -> creates draft, fails upload, NEVER publishes!
+        let (ok1, calls1, _) = run_case("missing", true);
+        assert!(!ok1);
+        assert!(calls1.contains("release create v0.2.0 --draft"));
+        assert!(!calls1.contains("release edit v0.2.0 --draft=false"));
+
+        // 2. Retry on the incomplete draft -> uploads with --clobber, verifies, publishes!
+        let (ok2, calls2, err2) = run_case("draft", false);
+        assert!(ok2, "retry on incomplete draft must succeed: {err2}");
+        assert!(!calls2.contains("release create"));
+        assert!(calls2.contains("release upload v0.2.0"));
+        assert!(calls2.contains("release edit v0.2.0 --draft=false"));
+
+        // 3. Already published -> refused without uploading or editing!
+        let (ok3, calls3, err3) = run_case("public", false);
+        assert!(!ok3);
+        assert!(err3.contains("already published"), "{err3}");
+        assert!(!calls3.contains("release upload"));
+        assert!(!calls3.contains("release edit"));
     }
 }

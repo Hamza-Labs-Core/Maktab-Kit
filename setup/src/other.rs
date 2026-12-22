@@ -61,11 +61,6 @@ fn safe_launch_working_dir_from(
     Err("no safe working directory outside the managed installation folder is available".into())
 }
 
-pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
-    let candidates = working_dir_candidates();
-    working_dir_from(&candidates, &[install_dir])
-}
-
 pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, String> {
     let candidates = working_dir_candidates();
     let inherited = std::env::current_dir().ok();

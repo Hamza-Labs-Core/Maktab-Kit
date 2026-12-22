@@ -7,11 +7,125 @@
 //! `Versioned` layouts like Bareed's `Programs\Bareed\current` and `Flat`
 //! layouts like `Programs\Nosos`) shares the exact same protections.
 
+use super::fs_ops;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// Standard flat-layout version marker file written by `maktab-setup`.
+pub const FLAT_VERSION_FILE: &str = ".maktab-version";
+
+/// Where an installed version reading came from (strong on-disk evidence vs
+/// weak registry fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VersionSource {
+    /// On-disk marker file (`.maktab-version` for flat installs,
+    /// `.<stem>-version` or macOS `Contents/Resources/.<stem>-version` for
+    /// versioned installs). Strong evidence.
+    Marker,
+    /// Windows PE `VS_FIXEDFILEINFO` embedded in the installed executable.
+    /// Strong evidence.
+    Executable,
+    /// HKCU Uninstall `DisplayVersion` registry value. Weak evidence only:
+    /// never overrides on-disk evidence and never alone confirms an install.
+    Registry,
+}
+
+/// Result of inspecting an installation directory's version (shared M2 reader).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstalledVersion {
+    /// Install directory or executable is not present as a plain file.
+    NotInstalled,
+    /// Executable exists and a version was found from `source`.
+    Known {
+        version: semver::Version,
+        source: VersionSource,
+    },
+    /// Executable exists, but neither marker, PE resource, nor registry
+    /// yielded a valid semver version.
+    Unknown,
+}
+
+impl InstalledVersion {
+    /// Returns the version only when backed by strong on-disk evidence
+    /// (`Marker` or `Executable`), ignoring weak registry entries.
+    pub fn strong_version(&self) -> Option<&semver::Version> {
+        match self {
+            InstalledVersion::Known {
+                version,
+                source: VersionSource::Marker | VersionSource::Executable,
+            } => Some(version),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a Windows PE executable's `.rsrc` section for a `VS_FIXEDFILEINFO`
+/// block (`dwSignature == 0xFEEF04BD`, `dwStrucVersion == 0x00010000`) and
+/// extracts `major.minor.patch` as a `semver::Version`.
+pub fn read_pe_file_version(exe: &Path) -> Option<semver::Version> {
+    use io::{Read, Seek};
+    let meta = fs::symlink_metadata(exe).ok()?;
+    if !plain(exe, false) || meta.len() < 64 {
+        return None;
+    }
+    let mut file = fs::File::open(exe).ok()?;
+    let mut header = [0u8; 4096];
+    let n = file.read(&mut header).ok()?;
+    if n < 64 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(header[60..64].try_into().ok()?) as usize;
+    if pe_off + 24 > n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let num_sections = u16::from_le_bytes(header[pe_off + 6..pe_off + 8].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(header[pe_off + 20..pe_off + 22].try_into().ok()?) as usize;
+    let sec_table = pe_off + 24 + opt_size;
+    for i in 0..num_sections {
+        let off = sec_table + i * 40;
+        if off + 40 > n {
+            break;
+        }
+        let name = &header[off..off + 8];
+        if name.starts_with(b".rsrc\0") || name == b".rsrc\0\0\0" {
+            let raw_size = u32::from_le_bytes(header[off + 16..off + 20].try_into().ok()?) as u64;
+            let raw_ptr = u32::from_le_bytes(header[off + 20..off + 24].try_into().ok()?) as u64;
+            if raw_size == 0 || raw_size > 16 * 1024 * 1024 || raw_ptr + raw_size > meta.len() {
+                return None;
+            }
+            file.seek(io::SeekFrom::Start(raw_ptr)).ok()?;
+            let mut rsrc = vec![0u8; raw_size as usize];
+            file.read_exact(&mut rsrc).ok()?;
+            const SIG: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00];
+            for pos in 0..rsrc.len().saturating_sub(52) {
+                if rsrc[pos..pos + 8] == SIG {
+                    let ms = u32::from_le_bytes(rsrc[pos + 8..pos + 12].try_into().ok()?);
+                    let ls = u32::from_le_bytes(rsrc[pos + 12..pos + 16].try_into().ok()?);
+                    let major = u64::from(ms >> 16);
+                    let minor = u64::from(ms & 0xFFFF);
+                    let patch = u64::from(ls >> 16);
+                    if major == 0 && minor == 0 && patch == 0 {
+                        continue;
+                    }
+                    return Some(semver::Version::new(major, minor, patch));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_marker_version(path: &Path) -> Option<semver::Version> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !plain(path, false) || meta.len() > 128 {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    semver::Version::parse(raw.trim().trim_start_matches('v')).ok()
+}
 
 /// Command-line flag passed when relaunching the app after a failed update.
 pub const UPDATE_FAILED: &str = "--update-failed";
@@ -286,7 +400,7 @@ impl AppPaths {
     /// (`owned_tree::remove_owned_tree`) so unknown/modified files are never lost.
     pub fn forget_set_aside(&self, dir: &Path) {
         let aside = self.unfinished_uninstall(dir);
-        if plain(&aside, true) && self.managed_version(dir).is_ok() {
+        if plain(&aside, true) && self.is_managed_folder(dir).is_ok() {
             let policy = super::owned_tree::OwnedTreePolicy::for_app_paths(
                 self,
                 &format!("{}Uninstall.exe", self.app_name),
@@ -351,17 +465,103 @@ impl AppPaths {
         );
         let mut reason = String::new();
         let result = opts.open(&path).ok()?.take(513).read_to_string(&mut reason);
-        let _ = fs::remove_file(path);
+        let _ = fs_ops::remove_file(&path);
         result.ok()?;
         (!reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control))
             .then_some(reason)
     }
 
+    /// N5: Checks whether `dir` is a plain, managed installation folder for
+    /// this app, separate from reading or parsing its version.
+    ///
+    /// Refuses symlinks/reparse points and folders that do not hold the app's
+    /// executable. For versioned layouts, requires at least one plain
+    /// management file (`.<stem>-version` — even if its contents are unreadable
+    /// or corrupt — or `.maktab-manifest`) so an unrelated folder is refused
+    /// while a corrupted/unreadable version marker never blocks an update.
+    pub fn is_managed_folder(&self, dir: &Path) -> Result<(), String> {
+        if !plain(dir, true) || !plain(&self.executable(dir), false) {
+            return Err("Unexpected installation directory".into());
+        }
+        let marker = self.marker(dir);
+        if fs::symlink_metadata(&marker).is_ok() && !plain(&marker, false) {
+            return Err("Unexpected installation directory".into());
+        }
+        if self.layout == InstallLayout::Versioned {
+            let has_marker = plain(&marker, false);
+            let has_manifest = plain(&dir.join(super::owned_tree::INSTALL_MANIFEST), false);
+            if !has_marker && !has_manifest {
+                return Err(format!(
+                    "Existing folder is not managed by {} Setup",
+                    self.app_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// M2: Single shared installed-version reader used by flat setup, versioned
+    /// setup, and Maktab Suite Setup.
+    ///
+    /// Precedence:
+    /// 1. On-disk marker file (`.maktab-version` for flat, `.<stem>-version` /
+    ///    macOS `Contents/Resources/.<stem>-version` for versioned) — strong.
+    /// 2. Executable PE `VS_FIXEDFILEINFO` version — strong.
+    /// 3. Registry `DisplayVersion` (if provided) — weak evidence only.
+    pub fn read_installed_version(
+        &self,
+        dir: &Path,
+        registry_version: Option<&str>,
+    ) -> InstalledVersion {
+        if !plain(dir, true) || !plain(&self.executable(dir), false) {
+            return InstalledVersion::NotInstalled;
+        }
+        if self.layout == InstallLayout::Flat
+            && let Some(ver) = read_marker_version(&dir.join(FLAT_VERSION_FILE))
+        {
+            return InstalledVersion::Known {
+                version: ver,
+                source: VersionSource::Marker,
+            };
+        }
+        if let Some(ver) = read_marker_version(&self.marker(dir)) {
+            return InstalledVersion::Known {
+                version: ver,
+                source: VersionSource::Marker,
+            };
+        }
+        if let Some(ver) = read_pe_file_version(&self.executable(dir)) {
+            return InstalledVersion::Known {
+                version: ver,
+                source: VersionSource::Executable,
+            };
+        }
+        if let Some(raw) = registry_version
+            && let Ok(ver) = semver::Version::parse(raw.trim().trim_start_matches('v'))
+        {
+            return InstalledVersion::Known {
+                version: ver,
+                source: VersionSource::Registry,
+            };
+        }
+        InstalledVersion::Unknown
+    }
+
+    /// Returns the installed version from strong on-disk evidence only (marker
+    /// file, then executable PE version). Returns `None` if missing or
+    /// unreadable.
+    pub fn read_disk_version(&self, dir: &Path) -> Option<semver::Version> {
+        self.read_installed_version(dir, None)
+            .strong_version()
+            .cloned()
+    }
+
     /// Reads and validates the installed semver version from `dir`, refusing
     /// unmanaged directories or symlink/reparse tricks.
     pub fn managed_version(&self, dir: &Path) -> Result<semver::Version, String> {
+        self.is_managed_folder(dir)?;
         let marker = self.marker(dir);
-        if !plain(dir, true) || !plain(&self.executable(dir), false) || !plain(&marker, false) {
+        if !plain(&marker, false) {
             return Err("Unexpected installation directory".into());
         }
         let value = fs::read_to_string(&marker)
@@ -407,8 +607,9 @@ impl AppPaths {
                 Ok(()) => {
                     if !dir.try_exists()? {
                         let previous = self.previous(dir);
-                        self.managed_version(&previous).map_err(io::Error::other)?;
-                        match fs::rename(&previous, dir) {
+                        self.is_managed_folder(&previous)
+                            .map_err(io::Error::other)?;
+                        match fs_ops::rename(&previous, dir) {
                             Err(e)
                                 if cfg!(windows)
                                     && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
@@ -624,6 +825,95 @@ mod tests {
             .expect("lock must be acquirable immediately after FileLock drop despite open dup fd");
         let _ = second.unlock();
         drop(dup);
+    }
+
+    #[test]
+    fn m2_shared_version_reader_precedence_and_n5_unreadable_version() {
+        // Minimal valid PE with VS_FIXEDFILEINFO version 0.1.7.0.
+        fn synthetic_pe(major: u16, minor: u16, patch: u16) -> Vec<u8> {
+            let mut pe = vec![0u8; 1024];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            pe[0x94..0x96].copy_from_slice(&0xE0u16.to_le_bytes()); // opt header size
+            let sec = 0x80 + 24 + 0xE0;
+            pe[sec..sec + 8].copy_from_slice(b".rsrc\0\0\0");
+            pe[sec + 16..sec + 20].copy_from_slice(&128u32.to_le_bytes()); // raw_size
+            pe[sec + 20..sec + 24].copy_from_slice(&512u32.to_le_bytes()); // raw_ptr
+            let rsrc = 512;
+            pe[rsrc..rsrc + 8].copy_from_slice(&[0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00]);
+            let ms = (u32::from(major) << 16) | u32::from(minor);
+            let ls = u32::from(patch) << 16;
+            pe[rsrc + 8..rsrc + 12].copy_from_slice(&ms.to_le_bytes());
+            pe[rsrc + 12..rsrc + 16].copy_from_slice(&ls.to_le_bytes());
+            pe
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Flat app (e.g. Nosos): marker (.maktab-version) > PE exe > weak registry.
+        let nosos = AppPaths::new("Nosos", InstallLayout::Flat);
+        let dir = tmp.path().join("Nosos");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            nosos.read_installed_version(&dir, Some("0.1.7")),
+            InstalledVersion::NotInstalled
+        );
+
+        let exe = nosos.executable(&dir);
+        fs::write(&exe, synthetic_pe(0, 1, 7)).unwrap();
+        // No marker -> reads PE version (strong), ignoring stale registry 0.1.0!
+        assert_eq!(
+            nosos.read_installed_version(&dir, Some("0.1.0")),
+            InstalledVersion::Known {
+                version: semver::Version::new(0, 1, 7),
+                source: VersionSource::Executable,
+            }
+        );
+
+        // Marker written by flat setup -> beats both PE version and stale registry!
+        fs::write(dir.join(FLAT_VERSION_FILE), "0.2.0\n").unwrap();
+        assert_eq!(
+            nosos.read_installed_version(&dir, Some("0.1.0")),
+            InstalledVersion::Known {
+                version: semver::Version::new(0, 2, 0),
+                source: VersionSource::Marker,
+            }
+        );
+
+        // Unreadable marker + non-PE exe -> registry is weak evidence only (strong_version == None)!
+        fs::write(dir.join(FLAT_VERSION_FILE), "corrupt!!!").unwrap();
+        fs::write(&exe, b"plain-binary").unwrap();
+        let reg_only = nosos.read_installed_version(&dir, Some("0.1.7"));
+        assert_eq!(
+            reg_only,
+            InstalledVersion::Known {
+                version: semver::Version::new(0, 1, 7),
+                source: VersionSource::Registry,
+            }
+        );
+        assert!(reg_only.strong_version().is_none());
+        assert_eq!(nosos.read_disk_version(&dir), None);
+        // N5: Folder with unreadable version marker is still recognized as our managed folder!
+        assert!(nosos.is_managed_folder(&dir).is_ok());
+
+        // Versioned app (Bareed): unreadable marker does NOT fail is_managed_folder,
+        // while missing executable DOES fail it.
+        let bareed = AppPaths::bareed();
+        let bdir = tmp.path().join("Bareed").join("current");
+        let bexe = bareed.executable(&bdir);
+        let bmarker = bareed.marker(&bdir);
+        fs::create_dir_all(bexe.parent().unwrap()).unwrap();
+        fs::create_dir_all(bmarker.parent().unwrap()).unwrap();
+        fs::write(&bexe, b"bareed").unwrap();
+        fs::write(&bmarker, "not-a-semver").unwrap();
+        assert!(bareed.is_managed_folder(&bdir).is_ok());
+        assert_eq!(bareed.read_disk_version(&bdir), None);
+
+        let unrelated = tmp.path().join("Unrelated");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("notes.txt"), b"hi").unwrap();
+        assert!(bareed.is_managed_folder(&unrelated).is_err());
     }
 
     #[cfg(windows)]

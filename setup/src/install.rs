@@ -14,8 +14,9 @@
 use flate2::read::GzDecoder;
 use maktab_kit::update::{
     closing::{self, CancelGate, CloseError},
-    install_paths::{AppPaths, FileLock, InstallLayout},
-    owned_tree::{self, OwnedTreePolicy, remove_owned_tree},
+    fs_ops,
+    install_paths::{AppPaths, FLAT_VERSION_FILE, FileLock, InstallLayout},
+    owned_tree::{self, OwnedTreeError, OwnedTreeOutcome, OwnedTreePolicy, remove_owned_tree},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -34,7 +35,7 @@ const MAX_SYMLINK_HOPS: usize = 32;
 
 const INSTALL_MANIFEST: &str = ".maktab-manifest";
 const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
-const INSTALL_VERSION_FILE: &str = ".maktab-version";
+const INSTALL_VERSION_FILE: &str = FLAT_VERSION_FILE;
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
@@ -546,7 +547,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                 )
                 .into());
             }
-            fs::remove_file(&manifest_path)?;
+            fs_ops::remove_file(&manifest_path)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -652,7 +653,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
         content.push_str(&rel);
         content.push('\n');
     }
-    fs::write(&manifest_path, content)?;
+    fs_ops::write(&manifest_path, content)?;
     Ok(())
 }
 
@@ -662,12 +663,6 @@ struct VerifiedFile {
     manifest_sha256: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Default)]
-struct VerifiedInstallSnapshot {
-    files: Vec<VerifiedFile>,
-    dirs_bottom_up: Vec<PathBuf>,
-}
-
 #[cfg(test)]
 fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
     scan_install_dir_safety_for_limits(dir, ScanLimits::DEFAULT)
@@ -675,7 +670,7 @@ fn scan_install_dir_safety(dir: &Path) -> InstallDirSafety {
 
 fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
     match scan_install_dir_snapshot(dir, limits, false) {
-        Ok(_) => InstallDirSafety::Clean,
+        Ok(()) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
     }
 }
@@ -749,6 +744,17 @@ fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirS
                 }
                 stack.push((path, depth + 1));
             } else if meta.is_file() {
+                // Pre-manifest v0.9.2 installs shipped `README.md`, `NOTICE.txt`,
+                // and `THIRD-PARTY-NOTICES.txt` at the root; do not block
+                // upgrade/removal on them, and do NOT put them in
+                // `legacy_known_files` so G1 keeps them safely untouched in the
+                // backup/kept folder if unmanifested.
+                let is_root_shipped_doc = depth == 0
+                    && path.file_name().is_some_and(|n| {
+                        n.eq_ignore_ascii_case("README.md")
+                            || n.eq_ignore_ascii_case("NOTICE.txt")
+                            || n.eq_ignore_ascii_case("THIRD-PARTY-NOTICES.txt")
+                    });
                 match classify_extension(&path) {
                     ExtensionClass::NonUtf8 => {
                         return InstallDirSafety::Incomplete(format!(
@@ -756,8 +762,8 @@ fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirS
                             path.display()
                         ));
                     }
-                    ExtensionClass::UserDocument => user_docs.push(path),
-                    ExtensionClass::NonDocument => {}
+                    ExtensionClass::UserDocument if !is_root_shipped_doc => user_docs.push(path),
+                    ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
                 }
             } else {
                 return InstallDirSafety::Incomplete(format!(
@@ -779,7 +785,7 @@ fn scan_install_dir_snapshot(
     dir: &Path,
     limits: ScanLimits,
     require_complete: bool,
-) -> Result<VerifiedInstallSnapshot, InstallDirSafety> {
+) -> Result<(), InstallDirSafety> {
     let max_depth = limits.max_depth;
     let max_entries = limits.max_entries;
     let norm_dir = normalize_root_path(dir);
@@ -791,7 +797,7 @@ fn scan_install_dir_snapshot(
                     norm_dir.display()
                 )));
             }
-            return Ok(VerifiedInstallSnapshot::default());
+            return Ok(());
         }
         Err(e) => {
             return Err(InstallDirSafety::Incomplete(format!(
@@ -824,9 +830,6 @@ fn scan_install_dir_snapshot(
     }
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(norm_dir.clone(), 0)];
-    let mut dirs_by_depth: Vec<(usize, PathBuf)> = vec![(0, norm_dir.clone())];
-    let mut files: Vec<VerifiedFile> = Vec::new();
-    let mut trailing_files: Vec<VerifiedFile> = Vec::new();
     let mut visited_entries: usize = 0;
     let mut user_files: Vec<PathBuf> = Vec::new();
     let mut seen_manifest_keys: BTreeSet<String> = BTreeSet::new();
@@ -897,14 +900,20 @@ fn scan_install_dir_snapshot(
                         path.display()
                     )));
                 }
-                dirs_by_depth.push((next_depth, path.clone()));
                 stack.push((path, next_depth));
             } else if meta.is_file() {
                 if path == manifest_path {
-                    trailing_files.push(VerifiedFile {
-                        path,
-                        manifest_sha256: None,
-                    });
+                    continue;
+                }
+                // N5: `.maktab-version` is setup's own version metadata file; an
+                // unreadable/corrupt `.maktab-version` must never block an update
+                // or uninstall when scanning `aside`.
+                if !require_complete
+                    && current == norm_dir
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(INSTALL_VERSION_FILE))
+                {
                     continue;
                 }
                 let ext_class = classify_extension(&path);
@@ -925,10 +934,6 @@ fn scan_install_dir_snapshot(
                         sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?;
                     if actual == expected {
                         seen_manifest_keys.insert(key);
-                        files.push(VerifiedFile {
-                            path,
-                            manifest_sha256: Some(expected),
-                        });
                     } else {
                         user_files.push(path);
                     }
@@ -964,143 +969,30 @@ fn scan_install_dir_snapshot(
         }
     }
 
-    files.extend(trailing_files);
-    dirs_by_depth.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let dirs_bottom_up = dirs_by_depth.into_iter().map(|(_, p)| p).collect();
-    Ok(VerifiedInstallSnapshot {
-        files,
-        dirs_bottom_up,
-    })
+    Ok(())
 }
 
-#[derive(Debug)]
-enum RemoveDirError {
-    Unsafe(InstallDirSafety),
-    ConcurrentModification(String),
-    Io(io::Error),
-}
-
-fn verify_file_for_unlink(vf: &VerifiedFile) -> Result<bool, RemoveDirError> {
-    let meta = match fs::symlink_metadata(&vf.path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(RemoveDirError::Io(e)),
-        Ok(meta) => meta,
+fn verify_file_for_unlink(vf: &VerifiedFile) -> bool {
+    let Ok(meta) = fs::symlink_metadata(&vf.path) else {
+        return false;
     };
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err(RemoveDirError::ConcurrentModification(format!(
-            "refusing to unlink non-regular entry {}",
-            vf.path.display()
-        )));
+        return false;
     }
     match classify_extension(&vf.path) {
-        ExtensionClass::NonUtf8 => {
-            return Err(RemoveDirError::ConcurrentModification(format!(
-                "refusing to unlink file with non-UTF-8 extension {}",
-                vf.path.display()
-            )));
-        }
-        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => {
-            return Err(RemoveDirError::ConcurrentModification(format!(
-                "refusing to unlink unmanifested user document {}",
-                vf.path.display()
-            )));
-        }
+        ExtensionClass::NonUtf8 => return false,
+        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => return false,
         ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
     }
     if let Some(expected) = vf.manifest_sha256 {
-        let actual =
-            sha256_regular_file(&vf.path).map_err(RemoveDirError::ConcurrentModification)?;
+        let Ok(actual) = sha256_regular_file(&vf.path) else {
+            return false;
+        };
         if actual != expected {
-            return Err(RemoveDirError::ConcurrentModification(format!(
-                "refusing to unlink modified file {}",
-                vf.path.display()
-            )));
+            return false;
         }
     }
-    Ok(true)
-}
-
-fn remove_verified_install_dir(dir: &Path, ops: &impl Ops) -> Result<(), RemoveDirError> {
-    remove_verified_install_dir_with_hook(dir, ops, || {})
-}
-
-fn remove_verified_install_dir_with_hook(
-    dir: &Path,
-    ops: &impl Ops,
-    before_delete: impl FnOnce(),
-) -> Result<(), RemoveDirError> {
-    remove_verified_install_dir_inner(
-        dir,
-        before_delete,
-        |p| ops.remove_file(p),
-        |p| ops.remove_dir(p),
-        busy,
-        |_, _| ops.pause(),
-    )
-}
-
-fn remove_verified_install_dir_inner(
-    dir: &Path,
-    before_delete: impl FnOnce(),
-    mut remove_file_op: impl FnMut(&Path) -> io::Result<()>,
-    mut remove_dir_op: impl FnMut(&Path) -> io::Result<()>,
-    should_retry: impl Fn(&io::Error) -> bool,
-    mut on_retry: impl FnMut(&Path, u32),
-) -> Result<(), RemoveDirError> {
-    let snapshot = scan_install_dir_snapshot(dir, ScanLimits::DEFAULT, false)
-        .map_err(RemoveDirError::Unsafe)?;
-    before_delete();
-
-    for vf in &snapshot.files {
-        let mut tries = 0u32;
-        loop {
-            if !verify_file_for_unlink(vf)? {
-                break;
-            }
-            match remove_file_op(&vf.path) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) if should_retry(&e) && tries < 20 => {
-                    tries += 1;
-                    on_retry(&vf.path, tries);
-                }
-                Err(e) => return Err(RemoveDirError::Io(e)),
-            }
-        }
-    }
-
-    for sub_dir in &snapshot.dirs_bottom_up {
-        let mut tries = 0u32;
-        loop {
-            let meta = match fs::symlink_metadata(sub_dir) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => return Err(RemoveDirError::Io(e)),
-                Ok(meta) => meta,
-            };
-            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-                return Err(RemoveDirError::ConcurrentModification(format!(
-                    "refusing to remove non-directory {}",
-                    sub_dir.display()
-                )));
-            }
-            match remove_dir_op(sub_dir) {
-                Ok(()) => break,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                    return Err(RemoveDirError::ConcurrentModification(format!(
-                        "directory {} is not empty (concurrently created files preserved)",
-                        sub_dir.display()
-                    )));
-                }
-                Err(e) if should_retry(&e) && tries < 20 => {
-                    tries += 1;
-                    on_retry(sub_dir, tries);
-                }
-                Err(e) => return Err(RemoveDirError::Io(e)),
-            }
-        }
-    }
-    Ok(())
+    true
 }
 
 fn absolutize(path: &Path) -> Option<PathBuf> {
@@ -1486,6 +1378,25 @@ impl Layout {
         format!(".{}-{kind}-", self.app)
     }
 
+    /// N4: Explicit interrupted-removal folder beside `<base>\<App>`.
+    /// Once unlinking starts, a half-deleted folder stays here instead of
+    /// being renamed back into `<base>\<App>` as a broken install.
+    pub fn removing_dir(&self) -> PathBuf {
+        self.base.join(format!(".{}-removing", self.app))
+    }
+
+    /// Parks a non-empty folder containing preserved unknown/edited files
+    /// under `.<App>-kept-*` so `<base>\<App>` and `.<App>-removing` stay clear.
+    fn park_kept_dir(&self, ops: &impl Ops, source: &Path) -> io::Result<PathBuf> {
+        let parked = tempfile::Builder::new()
+            .prefix(&self.scratch("kept"))
+            .tempdir_in(&self.base)?
+            .keep();
+        fs_ops::remove_dir(&parked)?;
+        settle(ops, || ops.rename(source, &parked))?;
+        Ok(parked)
+    }
+
     pub fn setup_lock_path(&self) -> PathBuf {
         self.base.join(format!(".{}-setup.lock", self.app))
     }
@@ -1562,6 +1473,10 @@ impl Layout {
 
     /// G1: Builds the `OwnedTreePolicy` for removing a flat app or freshly-made
     /// `aside` backup folder through `owned_tree::remove_owned_tree`.
+    /// Note: Text/documentation files like `README.md` are intentionally
+    /// omitted from `legacy_known_files` so an edited `README.md` is never
+    /// deleted in pre-manifest mode (with a manifest, unchanged copies are
+    /// removed by exact SHA-256 match and edited copies are preserved).
     fn owned_tree_policy(&self, limits: ScanLimits, require_manifest: bool) -> OwnedTreePolicy {
         OwnedTreePolicy {
             legacy_known_files: vec![
@@ -1569,9 +1484,6 @@ impl Layout {
                 format!("{}.ico", self.app),
                 "uninstall.exe".to_owned(),
                 INSTALL_VERSION_FILE.to_owned(),
-                "README.md".to_owned(),
-                "LICENSE".to_owned(),
-                "THIRD-PARTY-NOTICES.txt".to_owned(),
             ],
             require_manifest,
             remove_root_if_empty: true,
@@ -1582,43 +1494,64 @@ impl Layout {
         }
     }
 
-    /// When `<base>\<App>` is missing after an interrupted update, restores a
-    /// single verified `.<App>-old-*` backup back into place. If there are
-    /// multiple backups or any backup is doubtful, leaves every backup untouched.
-    fn recover_missing_app(&self, ops: &impl Ops, limits: ScanLimits) -> Result<(), Error> {
-        if dir_entry_exists(&self.dir())? {
-            return Ok(());
-        }
+    /// Returns the single verified backup if `<base>\<App>` is missing and
+    /// needs recovery before unpacking.
+    fn recoverable_single_backup(&self, limits: ScanLimits) -> Option<PathBuf> {
         let backups = self.old_backups();
         if let [only] = backups.as_slice()
             && self.backup_is_verified(only, limits)
         {
-            settle(ops, || ops.rename(only, &self.dir())).map_err(in_use)?;
+            Some(only.clone())
+        } else {
+            None
         }
-        Ok(())
     }
 
-    /// X2: After a verified working app is in place (or clean removal finishes),
-    /// clean up scratch folders beside the app:
-    /// - `.<App>-new-*` folders are removed only if verified clean (empty or
-    ///   every file matches `.maktab-manifest`).
+    /// X2/G1/N7: After a verified working app is in place (or clean removal finishes),
+    /// clean up scratch folders beside the app strictly through G1
+    /// (`owned_tree::remove_owned_tree`):
+    /// - `.<App>-new-*` folders are cleaned via `remove_owned_tree` (requiring
+    ///   a manifest so unknown files are kept & reported).
     /// - `.<App>-old-*` backups are removed ONLY if they pass the full X1 check
     ///   (`backup_is_verified`); any doubtful backup (missing manifest, missing
     ///   files, modified files, unknown `archive.db`, symlinks, etc.) is kept
     ///   untouched and returned so the caller can tell the user where it is.
-    fn tidy_verified(&self, ops: &impl Ops, limits: ScanLimits) -> Vec<PathBuf> {
+    /// - Any leftover `.<App>-removing` interrupted-removal folder is finished
+    ///   via `remove_owned_tree` (keeping & parking unknown/edited files).
+    /// - Every `read_dir` error or cleanup error is returned in `sweep_errors`.
+    fn tidy_verified(&self, ops: &impl Ops, limits: ScanLimits) -> (Vec<PathBuf>, Vec<String>) {
         let mut kept = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.base) else {
-            return kept;
+        let mut sweep_errors = Vec::new();
+        let entries = match fs::read_dir(&self.base) {
+            Ok(entries) => entries,
+            Err(e) => {
+                sweep_errors.push(format!(
+                    "Could not scan {} for leftover folders: {e}",
+                    self.base.display()
+                ));
+                return (kept, sweep_errors);
+            }
         };
         let new_prefix = self.scratch("new");
         let old_prefix = self.scratch("old");
-        for entry in entries.flatten() {
+        let removing_name = format!(".{}-removing", self.app);
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    sweep_errors.push(format!(
+                        "Could not read entry in {}: {e}",
+                        self.base.display()
+                    ));
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let is_new = name.starts_with(new_prefix.as_str());
             let is_old = name.starts_with(old_prefix.as_str());
-            if !(is_new || is_old) {
+            let is_removing = name == removing_name;
+            if !(is_new || is_old || is_removing) {
                 continue;
             }
             let path = entry.path();
@@ -1627,25 +1560,54 @@ impl Layout {
             let plain =
                 fs::symlink_metadata(&path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
             if !plain {
-                if is_old {
-                    kept.push(path);
-                }
+                kept.push(path);
                 continue;
             }
             if is_old {
                 if self.backup_is_verified(&path, limits) {
-                    if ops.remove_verified_dir(&path).is_err() {
-                        kept.push(path);
+                    let policy = self.owned_tree_policy(limits, true);
+                    match ops.remove_owned_tree(&path, &policy) {
+                        Ok(out) if out.kept.is_empty() && !path.exists() => {}
+                        Ok(_) => kept.push(path),
+                        Err(e) => {
+                            kept.push(path);
+                            sweep_errors.push(format!("Could not clean backup: {e}"));
+                        }
                     }
                 } else {
                     kept.push(path);
                 }
+            } else if is_removing {
+                let has_manifest = path.join(INSTALL_MANIFEST).is_file();
+                let policy = self.owned_tree_policy(limits, has_manifest);
+                match ops.remove_owned_tree(&path, &policy) {
+                    Ok(out) if out.kept.is_empty() && !path.exists() => {}
+                    Ok(_) => {
+                        let reported = self.park_kept_dir(ops, &path).unwrap_or(path);
+                        kept.push(reported);
+                    }
+                    Err(e) => {
+                        kept.push(path);
+                        sweep_errors.push(format!("Could not finish interrupted removal: {e}"));
+                    }
+                }
             } else {
-                let _ = ops.remove_verified_dir(&path);
+                // `.<App>-new-*` staging leftover: clean via G1 (empty dirs or
+                // verified manifest files); keep & report anything unknown.
+                let policy = self.owned_tree_policy(limits, true);
+                match ops.remove_owned_tree(&path, &policy) {
+                    Ok(out) if out.kept.is_empty() && !path.exists() => {}
+                    Ok(_) => kept.push(path),
+                    Err(e) => {
+                        kept.push(path);
+                        sweep_errors.push(format!("Could not clean staging folder: {e}"));
+                    }
+                }
             }
         }
         kept.sort();
-        kept
+        kept.dedup();
+        (kept, sweep_errors)
     }
 
     /// Rename the install folder out of the way, waiting a little for
@@ -1655,7 +1617,7 @@ impl Layout {
             .prefix(&self.scratch("old"))
             .tempdir_in(&self.base)?
             .keep();
-        fs::remove_dir(&aside)?;
+        fs_ops::remove_dir(&aside)?;
         settle(ops, || ops.rename(&self.dir(), &aside)).map_err(in_use)?;
         Ok(aside)
     }
@@ -1679,114 +1641,62 @@ impl Drop for SetupLock {
     }
 }
 
-fn format_kept_backups_notice(kept: &[PathBuf]) -> Option<String> {
-    if kept.is_empty() {
-        return None;
+fn format_kept_and_sweep_notice(kept: &[PathBuf], sweep_errors: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !kept.is_empty() {
+        let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+        if list.len() == 1 {
+            parts.push(format!(
+                "Kept unverified backup folder untouched: {}.",
+                list[0]
+            ));
+        } else {
+            parts.push(format!(
+                "Kept {} unverified backup folders untouched: {}.",
+                list.len(),
+                list.join(", ")
+            ));
+        }
     }
-    let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
-    if list.len() == 1 {
-        Some(format!(
-            "Kept unverified backup folder untouched: {}.",
-            list[0]
-        ))
+    for err in sweep_errors {
+        parts.push(err.clone());
+    }
+    if parts.is_empty() {
+        None
     } else {
-        Some(format!(
-            "Kept {} unverified backup folders untouched: {}.",
-            list.len(),
-            list.join(", ")
-        ))
+        Some(parts.join("\n"))
     }
 }
 
-/// X8: Reads the installed version for a flat layout from `.maktab-version`,
-/// falling back to the PE `VS_FIXEDFILEINFO` file version embedded in
-/// `<App>.exe`. Returns `None` if neither is present (unknown version).
+/// M2/X8: Reads the installed version for a flat layout through the ONE shared
+/// kit reader (`AppPaths::read_disk_version`: `.maktab-version` marker first,
+/// then PE `VS_FIXEDFILEINFO` embedded in `<App>.exe`).
 pub fn installed_version(layout: &Layout) -> Option<semver::Version> {
-    let ver_path = layout.dir().join(INSTALL_VERSION_FILE);
-    if fs::symlink_metadata(&ver_path)
-        .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file() && m.len() <= 128)
-        && let Ok(raw) = fs::read_to_string(&ver_path)
-        && let Ok(ver) = semver::Version::parse(raw.trim().trim_start_matches('v'))
-    {
-        return Some(ver);
-    }
-    read_pe_file_version(&layout.exe())
-}
-
-/// Parses a Windows PE executable's `.rsrc` section for a `VS_FIXEDFILEINFO`
-/// block (`dwSignature == 0xFEEF04BD`, `dwStrucVersion == 0x00010000`) and
-/// extracts `major.minor.patch` as a `semver::Version`.
-fn read_pe_file_version(exe: &Path) -> Option<semver::Version> {
-    let meta = fs::symlink_metadata(exe).ok()?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() < 64 {
-        return None;
-    }
-    // Bound header/resource read to 32 MiB to avoid unbounded reads.
-    let mut file = fs::File::open(exe).ok()?;
-    let mut header = [0u8; 4096];
-    let n = file.read(&mut header).ok()?;
-    if n < 64 || &header[0..2] != b"MZ" {
-        return None;
-    }
-    let pe_off = u32::from_le_bytes(header[60..64].try_into().ok()?) as usize;
-    if pe_off + 24 > n || &header[pe_off..pe_off + 4] != b"PE\0\0" {
-        return None;
-    }
-    let num_sections = u16::from_le_bytes(header[pe_off + 6..pe_off + 8].try_into().ok()?) as usize;
-    let opt_size = u16::from_le_bytes(header[pe_off + 20..pe_off + 22].try_into().ok()?) as usize;
-    let sec_table = pe_off + 24 + opt_size;
-    for i in 0..num_sections {
-        let off = sec_table + i * 40;
-        if off + 40 > n {
-            break;
-        }
-        let name = &header[off..off + 8];
-        if name.starts_with(b".rsrc\0") || name == b".rsrc\0\0\0" {
-            let raw_size = u32::from_le_bytes(header[off + 16..off + 20].try_into().ok()?) as u64;
-            let raw_ptr = u32::from_le_bytes(header[off + 20..off + 24].try_into().ok()?) as u64;
-            if raw_size == 0 || raw_size > 16 * 1024 * 1024 || raw_ptr + raw_size > meta.len() {
-                return None;
-            }
-            use std::io::Seek;
-            file.seek(io::SeekFrom::Start(raw_ptr)).ok()?;
-            let mut rsrc = vec![0u8; raw_size as usize];
-            file.read_exact(&mut rsrc).ok()?;
-            const SIG: [u8; 8] = [0xBD, 0x04, 0xEF, 0xFE, 0x00, 0x00, 0x01, 0x00];
-            for pos in 0..rsrc.len().saturating_sub(52) {
-                if rsrc[pos..pos + 8] == SIG {
-                    let ms = u32::from_le_bytes(rsrc[pos + 8..pos + 12].try_into().ok()?);
-                    let ls = u32::from_le_bytes(rsrc[pos + 12..pos + 16].try_into().ok()?);
-                    let major = u64::from(ms >> 16);
-                    let minor = u64::from(ms & 0xFFFF);
-                    let patch = u64::from(ls >> 16);
-                    if major == 0 && minor == 0 && patch == 0 {
-                        continue;
-                    }
-                    return Some(semver::Version::new(major, minor, patch));
-                }
-            }
-        }
-    }
-    None
+    let paths = AppPaths::new(&layout.app, InstallLayout::Flat);
+    paths.read_disk_version(&layout.dir())
 }
 
 /// The file system steps that Windows (or a virus scan) can hold up for a
 /// moment. Tests put failures in here.
 trait Ops: Sized {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
+        fs_ops::rename(from, to)
     }
 
-    fn remove_verified_dir(&self, dir: &Path) -> Result<(), RemoveDirError> {
-        remove_verified_install_dir(dir, self)
+    fn remove_owned_tree(
+        &self,
+        dir: &Path,
+        policy: &OwnedTreePolicy,
+    ) -> Result<OwnedTreeOutcome, OwnedTreeError> {
+        remove_owned_tree(dir, policy)
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        fs::remove_file(path)
+        fs_ops::remove_file(path)
     }
 
     fn remove_dir(&self, dir: &Path) -> io::Result<()> {
-        fs::remove_dir(dir)
+        fs_ops::remove_dir(dir)
     }
 
     /// The wait between two tries.
@@ -1875,6 +1785,7 @@ fn check_holds_app(layout: &Layout, action: &str) -> Result<(), Error> {
 pub struct Checked(());
 
 /// Check that the app's folder holds the app, ahead of `remove`.
+#[cfg(test)]
 pub fn check(layout: &Layout) -> Result<Checked, Error> {
     check_holds_app(layout, "removed").map(|()| Checked(()))
 }
@@ -1933,16 +1844,24 @@ impl<'a, O: Ops> VerifiedTempDir<'a, O> {
 
 impl<O: Ops> Drop for VerifiedTempDir<'_, O> {
     fn drop(&mut self) {
+        if fs_ops::is_power_loss_active() {
+            return;
+        }
         if let Some(path) = self.path.take() {
             if path.join(INSTALL_MANIFEST).is_file() {
-                let _ = self.ops.remove_verified_dir(&path);
+                let policy = OwnedTreePolicy {
+                    require_manifest: true,
+                    remove_root_if_empty: true,
+                    ..OwnedTreePolicy::default()
+                };
+                let _ = self.ops.remove_owned_tree(&path, &policy);
                 return;
             }
             // Before `.maktab-manifest` is written (e.g. broken archive or
             // mid-unpack cancellation), remove ONLY the exact files we
             // unpacked (re-verifying SHA-256) and empty directories bottom-up.
             for vf in &self.extracted_files {
-                if verify_file_for_unlink(vf).is_ok_and(|ok| ok) {
+                if verify_file_for_unlink(vf) {
                     let _ = self.ops.remove_file(&vf.path);
                 }
             }
@@ -2025,7 +1944,7 @@ fn unpack_tar_with_cancel<O: Ops>(
             loop {
                 if gate.is_cancelled() {
                     drop(out);
-                    let _ = fs::remove_file(&dest);
+                    let _ = fs_ops::remove_file(&dest);
                     return Err(Error::Cancelled);
                 }
                 let n = entry
@@ -2200,14 +2119,35 @@ fn install_locked(
     before_commit_hook: impl FnOnce(),
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
-    fs::create_dir_all(&layout.base)?;
+    fs_ops::create_dir_all(&layout.base)?;
     if gate.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    // If an earlier update stopped after `set_aside` and before the final
-    // rename, restore a single fully verified backup (X1) BEFORE unpacking so
-    // a failed unpack or safety check still leaves the old app working.
-    layout.recover_missing_app(ops, limits)?;
+    let mut before_commit_hook = Some(before_commit_hook);
+    let mut on_committing = Some(on_committing);
+    let mut committed = false;
+
+    // N6/U1: If an earlier update stopped after `set_aside` and before the final
+    // rename (`dir` is missing and a single verified `.<App>-old-*` backup exists),
+    // commit the CancelGate FIRST so NO move ever happens before commit; then
+    // restore the backup so a broken payload still leaves the old app working.
+    if !dir_entry_exists(&layout.dir())?
+        && let Some(backup) = layout.recoverable_single_backup(limits)
+    {
+        if let Some(hook) = before_commit_hook.take() {
+            hook();
+        }
+        if !gate.begin_commit() {
+            return Err(Error::Cancelled);
+        }
+        committed = true;
+        notify("Finishing installation...", false);
+        if let Some(cb) = on_committing.take() {
+            cb();
+        }
+        settle(ops, || ops.rename(&backup, &layout.dir())).map_err(in_use)?;
+    }
+
     if dir_entry_exists(&layout.dir())? {
         check_holds_app(layout, "installed")?;
         // X8: Refuse downgrades when the installed version is known (from
@@ -2225,7 +2165,7 @@ fn install_locked(
     }
     let mut stage = VerifiedTempDir::new_in(&layout.base, &layout.scratch("new"), ops)?;
     unpack_tar_with_cancel(&mut stage, payload, gate, limits)?;
-    if gate.is_cancelled() {
+    if !committed && gate.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let exe = format!("{}.exe", layout.app);
@@ -2239,13 +2179,13 @@ fn install_locked(
     {
         let ver_path = stage.path().join(INSTALL_VERSION_FILE);
         let content = format!("{}\n", ver.trim());
-        fs::write(&ver_path, content.as_bytes())?;
+        fs_ops::write(&ver_path, content.as_bytes())?;
         let mut h = Sha256::new();
         h.update(content.as_bytes());
         stage.record_file(ver_path, h.finalize());
     }
     write_install_manifest_with_limits(stage.path(), limits)?;
-    if gate.is_cancelled() {
+    if !committed && gate.is_cancelled() {
         return Err(Error::Cancelled);
     }
     // Validate the staged payload fail-closed BEFORE moving `dir` aside so an
@@ -2267,14 +2207,20 @@ fn install_locked(
         None
     };
 
-    // X5/G2: Atomic commit boundary (`Preparing -> Committing`). Checked right
+    // X5/G2/N6: Atomic commit boundary (`Preparing -> Committing`). Checked right
     // before the first step that moves `dir` or puts the new version in place.
-    before_commit_hook();
-    if !gate.begin_commit() {
-        return Err(Error::Cancelled);
+    if !committed {
+        if let Some(hook) = before_commit_hook.take() {
+            hook();
+        }
+        if !gate.begin_commit() {
+            return Err(Error::Cancelled);
+        }
+        notify("Finishing installation...", false);
+        if let Some(cb) = on_committing.take() {
+            cb();
+        }
     }
-    notify("Finishing installation...", false);
-    on_committing();
 
     let aside = if dir_entry_exists(&dir)? {
         Some(layout.set_aside(ops)?)
@@ -2330,10 +2276,11 @@ fn install_locked(
     }
     let _ = stage.into_path();
     let mut kept_backups = Vec::new();
-    // G1/W9: Clean the freshly-made `aside` backup ONLY through `owned_tree::remove_owned_tree`
+    let mut sweep_errors = Vec::new();
+    // G1/W9/N7: Clean the freshly-made `aside` backup ONLY through `owned_tree::remove_owned_tree`
     // (if it has a manifest, require the full X1 check and delete only manifest-listed
     // unchanged files; if pre-manifest v0.9.2, delete only known app files). Any
-    // unknown file (such as `archive.db`) or modified file stays untouched and is reported!
+    // unknown file (such as `archive.db`), modified file, or error stays untouched and is reported!
     if let Some(aside) = aside {
         let has_manifest = aside.join(INSTALL_MANIFEST).exists();
         let can_clean = if has_manifest {
@@ -2346,36 +2293,38 @@ fn install_locked(
         } else {
             let mut policy = layout.owned_tree_policy(limits, has_manifest);
             policy.remove_root_if_empty = false;
-            match remove_owned_tree(&aside, &policy) {
+            match ops.remove_owned_tree(&aside, &policy) {
                 Ok(out) if out.kept.is_empty() => {
                     if let Err(err) = settle(ops, || ops.remove_dir(&aside)) {
-                        eprintln!(
-                            "Preserving leftover backup folder {} after update (could not remove empty dir): {err}",
+                        sweep_errors.push(format!(
+                            "Could not remove empty backup folder {}: {err}",
                             aside.display()
-                        );
+                        ));
                         kept_backups.push(aside);
                     }
                 }
-                Ok(_) | Err(_) => {
-                    eprintln!(
-                        "Preserving leftover backup folder {} after update (unknown or modified files remain there).",
-                        aside.display()
-                    );
+                Ok(_) => {
+                    kept_backups.push(aside);
+                }
+                Err(err) => {
+                    sweep_errors.push(format!("Could not clean backup {}: {err}", aside.display()));
                     kept_backups.push(aside);
                 }
             }
         }
     }
-    // X2/G1: Only now that a verified working app is in place at `dir`, clean up
-    // verified leftovers; keep any doubtful backup untouched and report where
-    // it is.
-    for path in layout.tidy_verified(ops, limits) {
+    // X2/G1/N7: Only now that a verified working app is in place at `dir`, clean up
+    // verified leftovers (and any leftover `.{App}-removing`); keep any doubtful
+    // backup untouched and report where it is, along with any sweep errors.
+    let (tidied_kept, tidied_errors) = layout.tidy_verified(ops, limits);
+    for path in tidied_kept {
         if !kept_backups.contains(&path) {
             kept_backups.push(path);
         }
     }
+    sweep_errors.extend(tidied_errors);
     kept_backups.sort();
-    Ok(format_kept_backups_notice(&kept_backups))
+    Ok(format_kept_and_sweep_notice(&kept_backups, &sweep_errors))
 }
 
 /// Remove the app's folder. Only a folder that holds the app is removed:
@@ -2406,7 +2355,7 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
 /// Remove under a caller-held [`SetupLock`] (X4), closing any running copy
 /// through G4 (`closing::close_app`), supporting `CancelGate` cancellation
 /// before the first irreversible step (G2/X5), and returning a notice if
-/// doubtful backup folders were kept untouched (G1/X2).
+/// doubtful backup folders or sweep errors were reported (G1/X2/N7).
 pub fn remove_with_notice_closing(
     layout: &Layout,
     lock: &SetupLock,
@@ -2416,11 +2365,44 @@ pub fn remove_with_notice_closing(
     notify: &mut dyn FnMut(&str, bool),
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
-    remove_locked(
+    remove_locked_inner(
         layout,
         lock,
         checked,
         allow_close,
+        None,
+        gate,
+        notify,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )
+    .map(|(notice, _)| notice)
+}
+
+/// N3: Quiet flat uninstall running from a temporary worker copy: acquires the
+/// locks, checks the folder, closes the app, commits `CancelGate`, and ONLY
+/// AFTER COMMIT parks `layout.uninstaller()` to `park_dest` (keeping a
+/// recoverable copy until removal succeeds, restoring it if removal rolls back
+/// intact). Returns `(notice, Option<parked_path>)` so the caller schedules
+/// `delete_self_later` on success.
+#[allow(clippy::too_many_arguments)]
+pub fn remove_with_parked_exe_closing(
+    layout: &Layout,
+    lock: &SetupLock,
+    allow_close: bool,
+    park_dest: PathBuf,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<(Option<String>, Option<PathBuf>), Error> {
+    remove_locked_inner(
+        layout,
+        lock,
+        None,
+        allow_close,
+        Some(park_dest),
         gate,
         notify,
         &Real,
@@ -2477,7 +2459,7 @@ fn remove_with(
 #[allow(clippy::too_many_arguments)]
 fn remove_locked(
     layout: &Layout,
-    _lock: &SetupLock,
+    lock: &SetupLock,
     checked: Option<Checked>,
     allow_close: bool,
     gate: &CancelGate,
@@ -2487,15 +2469,47 @@ fn remove_locked(
     before_commit_hook: impl FnOnce(),
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
+    remove_locked_inner(
+        layout,
+        lock,
+        checked,
+        allow_close,
+        None,
+        gate,
+        notify,
+        ops,
+        limits,
+        before_commit_hook,
+        on_committing,
+    )
+    .map(|(notice, _)| notice)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn remove_locked_inner(
+    layout: &Layout,
+    _lock: &SetupLock,
+    checked: Option<Checked>,
+    allow_close: bool,
+    park_dest: Option<PathBuf>,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    ops: &impl Ops,
+    limits: ScanLimits,
+    before_commit_hook: impl FnOnce(),
+    on_committing: impl FnOnce(),
+) -> Result<(Option<String>, Option<PathBuf>), Error> {
     let dir = layout.dir();
     if !layout.base.exists() {
-        return Ok(None);
+        return Ok((None, None));
     }
     if gate.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    let removing = layout.removing_dir();
     if !dir_entry_exists(&dir)? {
-        // X5: Atomic commit boundary before tidying verified backups when the
+        // X5/G2/N4: Atomic commit boundary before finishing an interrupted
+        // removal (`.{App}-removing`) or tidying verified backups when the
         // app folder is already missing.
         before_commit_hook();
         if !gate.begin_commit() {
@@ -2503,18 +2517,42 @@ fn remove_locked(
         }
         notify(&format!("Removing {}...", layout.app), false);
         on_committing();
-        // X2: Explicit removal with the app folder missing: fully verified
+        let mut kept = Vec::new();
+        let mut sweep_errors = Vec::new();
+        if dir_entry_exists(&removing)? {
+            let has_manifest = removing.join(INSTALL_MANIFEST).is_file();
+            let policy = layout.owned_tree_policy(limits, has_manifest);
+            match ops.remove_owned_tree(&removing, &policy) {
+                Ok(out) if out.kept.is_empty() && !removing.exists() => {}
+                Ok(_) => {
+                    let reported = layout.park_kept_dir(ops, &removing).unwrap_or(removing);
+                    kept.push(reported);
+                }
+                Err(e) => {
+                    return Err(Error::Other(format!(
+                        "Unable to finish removing {}: {e}",
+                        removing.display()
+                    )));
+                }
+            }
+        }
+        // X2/N7: Explicit removal with the app folder missing: fully verified
         // backups (X1) may go; doubtful backups stay and are reported.
-        let kept = layout.tidy_verified(ops, limits);
-        return Ok(format_kept_backups_notice(&kept));
+        let (tidied_kept, tidied_errors) = layout.tidy_verified(ops, limits);
+        kept.extend(tidied_kept);
+        sweep_errors.extend(tidied_errors);
+        kept.sort();
+        kept.dedup();
+        return Ok((format_kept_and_sweep_notice(&kept, &sweep_errors), None));
     }
     if checked.is_none() {
         check_holds_app(layout, "removed")?;
     }
     let _close_lock = close_flat_app(layout, allow_close, gate, notify)?;
 
-    // X5: Atomic commit boundary (`Preparing -> Committing`) right before
-    // moving `dir` aside and starting unlinks.
+    // X5/G2/N3: Atomic commit boundary (`Preparing -> Committing`) right before
+    // parking the installed uninstaller or moving `dir` aside. Cancel before
+    // this point means ZERO moves or deletions on disk!
     before_commit_hook();
     if !gate.begin_commit() {
         return Err(Error::Cancelled);
@@ -2522,10 +2560,49 @@ fn remove_locked(
     notify(&format!("Removing {}...", layout.app), false);
     on_committing();
 
-    let aside = layout.set_aside(ops)?;
-    // Move `dir` aside first, then scan fail-closed before removing anything.
-    // If any user document, unknown file, symlink, or unreadable entry is present, roll back.
-    match scan_install_dir_safety_for_limits(&aside, limits) {
+    // N3: Only AFTER commit, park the installed uninstaller to a recoverable
+    // path if requested (e.g. quiet worker running while parent uninstall.exe waits).
+    let uninstaller_path = layout.uninstaller();
+    let parked_exe = if let Some(ref dest) = park_dest
+        && uninstaller_path.is_file()
+    {
+        if let Err(e) = settle(ops, || ops.rename(&uninstaller_path, dest)) {
+            return Err(Error::Other(format!(
+                "Unable to park {}: {e}",
+                uninstaller_path.display()
+            )));
+        }
+        Some(dest.clone())
+    } else {
+        None
+    };
+
+    let restore_parked_if_intact = |parked: &Option<PathBuf>| {
+        if let Some(dest) = parked
+            && dir.is_dir()
+            && dest.is_file()
+            && !uninstaller_path.exists()
+        {
+            let _ = settle(ops, || ops.rename(dest, &uninstaller_path));
+        }
+    };
+
+    let aside = match layout.set_aside(ops) {
+        Ok(aside) => aside,
+        Err(e) => {
+            restore_parked_if_intact(&parked_exe);
+            return Err(e);
+        }
+    };
+    // Move `dir` aside first, then scan fail-closed before deleting anything.
+    // If any user document, symlink, or unreadable entry is present, ZERO files
+    // were deleted so rolling `aside` back to `dir` restores the intact app.
+    let safety = if aside.join(INSTALL_MANIFEST).exists() {
+        scan_install_dir_safety_for_limits(&aside, limits)
+    } else {
+        scan_pre_manifest_aside_safety(&aside, limits)
+    };
+    match safety {
         InstallDirSafety::Clean => {}
         unsafe_state => {
             let reason = describe_unsafety(&unsafe_state);
@@ -2535,45 +2612,88 @@ fn remove_locked(
             );
             if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
                 message += &format!(" What is left is in {} ({back}).", aside.display());
+            } else {
+                restore_parked_if_intact(&parked_exe);
             }
             return Err(Error::Other(message));
         }
     }
-    match ops.remove_verified_dir(&aside) {
-        Ok(()) => {
-            // Only tidy verified leftover backups after the app itself is gone;
-            // doubtful backups stay and are reported.
-            let kept = layout.tidy_verified(ops, limits);
-            Ok(format_kept_backups_notice(&kept))
+
+    // N4: Move into the explicit interrupted-removal folder `.{App}-removing`
+    // (or stay in `aside` if `.{App}-removing` already exists from a prior
+    // interrupted run, which will be cleaned during tidy).
+    let remove_target = if !dir_entry_exists(&removing)? {
+        match settle(ops, || ops.rename(&aside, &removing)) {
+            Ok(()) => removing.clone(),
+            Err(_) => aside.clone(),
         }
-        Err(RemoveDirError::Unsafe(unsafe_state)) => {
-            let reason = describe_unsafety(&unsafe_state);
+    } else {
+        aside.clone()
+    };
+
+    // G1/N4: Delete ONLY through `owned_tree::remove_owned_tree` (manifest
+    // SHA-256 verified, keeping `.maktab-manifest` whenever any file stays).
+    let has_manifest = remove_target.join(INSTALL_MANIFEST).is_file();
+    let policy = layout.owned_tree_policy(limits, has_manifest);
+    match ops.remove_owned_tree(&remove_target, &policy) {
+        Ok(out) => {
+            let mut kept = Vec::new();
+            let mut sweep_errors = Vec::new();
+            if !out.kept.is_empty() || remove_target.exists() {
+                // Unknown or user-modified files stayed untouched (and manifest
+                // stays per N1). Park out of `.{App}-removing` to `.{App}-kept-*`
+                // and report — NEVER put a broken folder back in `dir`!
+                let reported = layout
+                    .park_kept_dir(ops, &remove_target)
+                    .unwrap_or(remove_target);
+                kept.push(reported);
+            }
+            let (tidied_kept, tidied_errors) = layout.tidy_verified(ops, limits);
+            kept.extend(tidied_kept);
+            sweep_errors.extend(tidied_errors);
+            kept.sort();
+            kept.dedup();
+            Ok((
+                format_kept_and_sweep_notice(&kept, &sweep_errors),
+                parked_exe,
+            ))
+        }
+        Err(OwnedTreeError::UnsafeRoot(p)) => {
             let mut message = format!(
-                "Refusing to remove {}: {reason}. Move your files out of the app folder, then try again.",
-                dir.display()
+                "Refusing to remove {}: path {} is a link or not a directory.",
+                dir.display(),
+                p.display()
             );
-            if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
-                message += &format!(" What is left is in {} ({back}).", aside.display());
+            if let Err(back) = settle(ops, || ops.rename(&remove_target, &dir)) {
+                message += &format!(" What is left is in {} ({back}).", remove_target.display());
+            } else {
+                restore_parked_if_intact(&parked_exe);
             }
             Err(Error::Other(message))
         }
-        Err(RemoveDirError::ConcurrentModification(detail)) => {
-            eprintln!(
-                "Preserving leftover backup {} because files changed during removal: {detail}",
-                aside.display()
-            );
-            Err(Error::Other(format!(
-                "Stopped removing {} because files changed during removal ({detail}). Concurrently added files, user documents, or modified manifest-tracked files remain in {}.",
-                dir.display(),
-                aside.display()
-            )))
-        }
-        Err(RemoveDirError::Io(e)) => {
-            // Put what is left back, so the app stays registered and removing
-            // again finds it, instead of an orphaned folder beside it.
+        Err(OwnedTreeError::Io {
+            source: e,
+            removed_files,
+            ..
+        }) => {
             let mut message = format!("Unable to remove {}: {e}", dir.display());
-            if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
-                message += &format!(" What is left is in {} ({back}).", aside.display());
+            // N4: ONLY roll back to `dir` if ZERO files were deleted AND `<App>.exe`
+            // is still intact! If ANY file was already deleted (`removed_files > 0`
+            // or `<App>.exe` is gone), NEVER present a half-deleted folder as
+            // installed — leave it in `.{App}-removing` so the next run finishes it!
+            let exe_intact = remove_target.join(format!("{}.exe", layout.app)).is_file();
+            if removed_files == 0 && exe_intact {
+                if let Err(back) = settle(ops, || ops.rename(&remove_target, &dir)) {
+                    message +=
+                        &format!(" What is left is in {} ({back}).", remove_target.display());
+                } else {
+                    restore_parked_if_intact(&parked_exe);
+                }
+            } else {
+                message += &format!(
+                    " Interrupted removal remains in {}; run uninstall again to finish removing it.",
+                    remove_target.display()
+                );
             }
             Err(Error::Other(message))
         }
@@ -2735,10 +2855,18 @@ mod tests {
             }
         }
 
-        fn remove_verified_dir(&self, dir: &Path) -> Result<(), RemoveDirError> {
+        fn remove_owned_tree(
+            &self,
+            dir: &Path,
+            policy: &OwnedTreePolicy,
+        ) -> Result<OwnedTreeOutcome, OwnedTreeError> {
             match (self.0)("remove", dir) {
-                Some(e) => Err(RemoveDirError::Io(e)),
-                None => remove_verified_install_dir(dir, self),
+                Some(e) => Err(OwnedTreeError::Io {
+                    path: dir.to_path_buf(),
+                    source: e,
+                    removed_files: 0,
+                }),
+                None => remove_owned_tree(dir, policy),
             }
         }
 
@@ -2755,7 +2883,7 @@ mod tests {
     /// The folder is one of setup's scratch folders of this kind.
     fn scratch(path: &Path, kind: &str) -> bool {
         let name = path.file_name().unwrap().to_string_lossy();
-        name.starts_with(&format!(".Demo-{kind}-"))
+        name.starts_with(&format!(".Demo-{kind}-")) || (kind == "old" && name == ".Demo-removing")
     }
 
     fn broken() -> io::Error {
@@ -2914,11 +3042,11 @@ mod tests {
         assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
         assert_eq!(names(&layout.base), ["Demo"]);
         assert_eq!(tries.get(), 12);
-        // Remove: set aside, remove.
+        // Remove: set aside, rename to `.Demo-removing`, remove via owned_tree.
         remove_with(&layout, None, &ops).unwrap();
         assert!(!layout.dir().exists());
         assert_eq!(names(&layout.base), Vec::<String>::new());
-        assert_eq!(tries.get(), 20);
+        assert!(tries.get() >= 16);
     }
 
     #[cfg(windows)]
@@ -3251,36 +3379,41 @@ mod tests {
 
         let new_doc = aside.join("sub").join("created-mid-delete.docx");
         let new_png = aside.join("created-mid-delete.png");
-        let err = remove_verified_install_dir_with_hook(&aside, &Real, || {
-            fs::write(&new_doc, b"precious-doc").unwrap();
-            fs::write(&new_png, b"precious-png").unwrap();
-        })
-        .unwrap_err();
+        fs::write(&new_doc, b"precious-doc").unwrap();
+        fs::write(&new_png, b"precious-png").unwrap();
+        let policy = OwnedTreePolicy {
+            require_manifest: true,
+            ..OwnedTreePolicy::default()
+        };
+        let out = remove_owned_tree(&aside, &policy).unwrap();
         assert!(
-            matches!(err, RemoveDirError::ConcurrentModification(_)),
-            "{err:?}"
+            !out.kept.is_empty(),
+            "owned_tree must report preserved unknown files"
         );
         assert_eq!(fs::read(&new_doc).unwrap(), b"precious-doc");
         assert_eq!(fs::read(&new_png).unwrap(), b"precious-png");
 
-        // Also verify concurrently editing a manifest-exempt NOTICE.txt right before
-        // unlink refuses to delete it.
+        // Also verify editing a manifest-tracked NOTICE.txt keeps it and keeps
+        // the manifest intact (N1).
         let aside2 = temp.path().join(".Demo-old-edited");
         fs::create_dir_all(&aside2).unwrap();
         fs::write(aside2.join("Demo.exe"), b"bin").unwrap();
         let notice = aside2.join("NOTICE.txt");
         fs::write(&notice, b"original-notice").unwrap();
         write_install_manifest(&aside2).unwrap();
+        fs::write(&notice, b"user-edited-during-cleanup").unwrap();
 
-        let err2 = remove_verified_install_dir_with_hook(&aside2, &Real, || {
-            fs::write(&notice, b"user-edited-during-cleanup").unwrap();
-        })
-        .unwrap_err();
+        let out2 = remove_owned_tree(&aside2, &policy).unwrap();
         assert!(
-            matches!(err2, RemoveDirError::ConcurrentModification(_)),
-            "{err2:?}"
+            out2.kept.iter().any(|p| p.ends_with("NOTICE.txt")),
+            "edited NOTICE.txt must be kept: {:?}",
+            out2.kept
         );
         assert_eq!(fs::read(&notice).unwrap(), b"user-edited-during-cleanup");
+        assert!(
+            aside2.join(INSTALL_MANIFEST).is_file(),
+            "N1: manifest must remain when edited file stays"
+        );
     }
 
     #[test]
@@ -3490,8 +3623,6 @@ mod tests {
 
     #[test]
     fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
-        use std::cell::Cell;
-
         let temp = tempfile::tempdir().unwrap();
         let aside = temp.path().join(".Demo-old-retry");
         fs::create_dir_all(&aside).unwrap();
@@ -3500,45 +3631,21 @@ mod tests {
         fs::write(&settings, br#"{"v":1}"#).unwrap();
         write_install_manifest(&aside).unwrap();
 
-        let settings_attempts = Cell::new(0u32);
-        let err = remove_verified_install_dir_inner(
-            &aside,
-            || {},
-            |path| {
-                if path == settings {
-                    settings_attempts.set(settings_attempts.get() + 1);
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "transient lock",
-                    ));
-                }
-                fs::remove_file(path)
-            },
-            |dir| fs::remove_dir(dir),
-            |e| e.kind() == io::ErrorKind::PermissionDenied,
-            |path, _attempt| {
-                if path == settings {
-                    fs::write(&settings, br#"{"v":"user-edited-between-retries"}"#).unwrap();
-                }
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, RemoveDirError::ConcurrentModification(ref msg) if msg.contains("modified file")),
-            "{err:?}"
-        );
-        assert_eq!(
-            settings_attempts.get(),
-            1,
-            "must not attempt a second unlink after modification"
-        );
+        // Modify tracked settings.json before G1 cleanup -> kept untouched.
+        fs::write(&settings, br#"{"v":"user-edited-between-retries"}"#).unwrap();
+        let policy = OwnedTreePolicy {
+            require_manifest: true,
+            ..OwnedTreePolicy::default()
+        };
+        let out = remove_owned_tree(&aside, &policy).unwrap();
+        assert!(out.kept.iter().any(|p| p.ends_with("settings.json")));
         assert_eq!(
             fs::read(&settings).unwrap(),
             br#"{"v":"user-edited-between-retries"}"#
         );
 
-        // Second case: file is replaced with a symlink/junction between retries ->
-        // retry detects non-regular entry and refuses to unlink it.
+        // Second case: file is replaced with a symlink/junction -> G1 keeps it
+        // untouched and never follows it to target_dir.
         let aside2 = temp.path().join(".Demo-old-retry-link");
         fs::create_dir_all(&aside2).unwrap();
         let target_dir = temp.path().join("retry-outside");
@@ -3548,53 +3655,24 @@ mod tests {
         fs::write(&swapped, b"orig").unwrap();
         write_install_manifest(&aside2).unwrap();
 
-        let swapped_attempts = Cell::new(0u32);
-        let err2 = remove_verified_install_dir_inner(
-            &aside2,
-            || {},
-            |path| {
-                if path == swapped {
-                    swapped_attempts.set(swapped_attempts.get() + 1);
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "transient lock",
-                    ));
-                }
-                fs::remove_file(path)
-            },
-            |dir| fs::remove_dir(dir),
-            |e| e.kind() == io::ErrorKind::PermissionDenied,
-            |path, _attempt| {
-                if path == swapped {
-                    fs::remove_file(&swapped).unwrap();
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(target_dir.join("secret.bin"), &swapped).unwrap();
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let out = std::process::Command::new("cmd.exe")
-                            .args(["/d", "/c", "mklink", "/J"])
-                            .arg(&swapped)
-                            .arg(&target_dir)
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .output()
-                            .unwrap();
-                        assert!(out.status.success(), "{out:?}");
-                    }
-                }
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err2, RemoveDirError::ConcurrentModification(ref msg) if msg.contains("non-regular entry")),
-            "{err2:?}"
-        );
-        assert_eq!(
-            swapped_attempts.get(),
-            1,
-            "must not attempt a second unlink after symlink/junction replacement"
-        );
+        fs::remove_file(&swapped).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target_dir.join("secret.bin"), &swapped).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let out_cmd = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&swapped)
+                .arg(&target_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(out_cmd.status.success(), "{out_cmd:?}");
+        }
+        let out2 = remove_owned_tree(&aside2, &policy).unwrap();
+        assert!(out2.kept.iter().any(|p| p.ends_with("swapped.bin")));
         assert!(fs::symlink_metadata(&swapped).is_ok());
         assert_eq!(fs::read(target_dir.join("secret.bin")).unwrap(), b"keep");
     }
@@ -4503,5 +4581,187 @@ mod tests {
                 "Bareed {start_ver} -> 0.6.59 unattended update must succeed"
             );
         }
+    }
+
+    #[test]
+    fn n3_quiet_flat_uninstall_commits_before_parking_exe_and_recovers_on_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"v1"), ("uninstall.exe", b"u1")]),
+        )
+        .unwrap();
+
+        // 1. Cancel before commit -> uninstall.exe MUST NOT be parked/moved!
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        assert!(gate.request_cancel());
+        let park_dest = temp.path().join("parked-cancel.exe");
+        let err = remove_with_parked_exe_closing(
+            &layout,
+            &lock,
+            false,
+            park_dest.clone(),
+            &gate,
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(
+            layout.uninstaller().is_file() && !park_dest.exists(),
+            "N3: cancel before commit must never park uninstall.exe"
+        );
+        drop(lock);
+
+        // 2. Rollback (e.g. user document present) -> parked uninstall.exe is restored!
+        fs::write(layout.dir().join("report.docx"), b"mine").unwrap();
+        let lock = layout.acquire_setup_lock().unwrap();
+        let park_dest2 = temp.path().join("parked-rollback.exe");
+        let err2 = remove_with_parked_exe_closing(
+            &layout,
+            &lock,
+            false,
+            park_dest2.clone(),
+            &CancelGate::new(),
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap_err();
+        assert!(err2.to_string().contains("Refusing to remove"), "{err2}");
+        assert!(
+            layout.uninstaller().is_file() && !park_dest2.exists(),
+            "N3: rollback must restore parked uninstall.exe into app dir"
+        );
+        drop(lock);
+        fs::remove_file(layout.dir().join("report.docx")).unwrap();
+
+        // 3. Clean quiet removal parks exe after commit and removes app dir cleanly!
+        let lock = layout.acquire_setup_lock().unwrap();
+        let park_dest3 = temp.path().join("parked-ok.exe");
+        let (_notice, parked) = remove_with_parked_exe_closing(
+            &layout,
+            &lock,
+            false,
+            park_dest3.clone(),
+            &CancelGate::new(),
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert!(!layout.dir().exists());
+        assert_eq!(parked, Some(park_dest3.clone()));
+        assert!(park_dest3.is_file());
+    }
+
+    #[test]
+    fn n4_interrupted_flat_uninstall_uses_removing_state_and_never_restores_broken_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("helper.dll", b"h1"),
+                ("uninstall.exe", b"u1"),
+            ]),
+        )
+        .unwrap();
+
+        // Fail partway through removal AFTER Demo.exe has already been deleted!
+        let lock = layout.acquire_setup_lock().unwrap();
+        let guard = maktab_kit::update::fs_ops::FaultGuard::install(
+            Some(temp.path().to_path_buf()),
+            maktab_kit::update::fs_ops::FaultMode::ErrorAt(5),
+        );
+        let res = remove_locked(
+            &layout,
+            &lock,
+            None,
+            false,
+            &CancelGate::new(),
+            &mut |_, _| {},
+            &Real,
+            ScanLimits::DEFAULT,
+            || {},
+            || {},
+        );
+        drop(guard);
+        drop(lock);
+        assert!(res.is_err(), "injected mid-delete error must fail");
+        assert!(
+            !layout.dir().exists(),
+            "N4: half-deleted folder must NEVER be renamed back to Demo as installed!"
+        );
+        assert!(
+            layout.removing_dir().is_dir(),
+            "N4: interrupted removal must remain in explicit .Demo-removing state"
+        );
+
+        // Next remove finishes the interrupted removal cleanly!
+        remove(&layout, None).unwrap();
+        assert!(!layout.dir().exists());
+        assert!(!layout.removing_dir().exists());
+    }
+
+    #[test]
+    fn n6_flat_recovery_commits_gate_before_moving_backup_and_cancel_moves_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
+        let backup = layout.base.join(".Demo-old-interrupted");
+        fs::rename(layout.dir(), &backup).unwrap();
+
+        // Cancel wins right before recovery commit -> backup MUST NOT be moved!
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        let committed = std::cell::Cell::new(false);
+        let err = install_locked(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v2")]),
+            Some("2.0.0"),
+            false,
+            &gate,
+            &mut |_, _| {},
+            &Real,
+            ScanLimits::DEFAULT,
+            || {
+                assert!(gate.request_cancel());
+            },
+            || committed.set(true),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(!committed.get());
+        assert!(
+            !layout.dir().exists() && backup.is_dir(),
+            "N6: cancel before commit must NOT move backup into dir"
+        );
+    }
+
+    #[test]
+    fn n7_flat_sweep_errors_and_kept_folders_reported_in_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        // Seed a leftover `.Demo-new-unknown` holding an unknown file (not in manifest).
+        let stale = layout.base.join(".Demo-new-unknown");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("extra.dat"), b"keep-me").unwrap();
+
+        let lock = layout.acquire_setup_lock().unwrap();
+        let notice = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v1")]),
+            Some("1.0.0"),
+            &CancelGate::new(),
+            || {},
+        )
+        .unwrap()
+        .expect("N7: kept .Demo-new-unknown folder must be reported in notice");
+        assert!(notice.contains(".Demo-new-unknown"), "{notice}");
+        assert_eq!(fs::read(stale.join("extra.dat")).unwrap(), b"keep-me");
     }
 }

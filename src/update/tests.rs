@@ -2757,10 +2757,13 @@ fn staged_update_with_verified_image_rejects_tampered_file() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let seen = staged
-        .with_verified_image(|p| Ok(p.to_path_buf()))
+    let bytes = staged
+        .with_verified_image(|p| {
+            assert!(p.exists(), "verified image path must exist while pinned");
+            Ok(fs::read(p)?)
+        })
         .expect("verified image should pass");
-    assert!(seen.exists());
+    assert_eq!(bytes, b"original-installer");
 
     // Tamper with the file after staging: re-verification must reject it.
     fs::write(&file, b"tampered-installer").unwrap();

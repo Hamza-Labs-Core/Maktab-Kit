@@ -109,14 +109,25 @@ impl Paper {
         if range == 0. {
             return [211 + max / 7; 3];
         }
-        let strength = (42. + range * 0.34).min(114.);
+        // Deep blue-grey body type needs a quiet tint. Vivid authored
+        // colours such as hyperlinks need room for channel separation.
+        if range <= 32. {
+            return rgb.map(|c| 216 + (c - min) / 3);
+        }
+        let vivid = range >= 120.;
+        let strength = if vivid {
+            135.
+        } else {
+            (42. + range * 0.34).min(114.)
+        };
         let tint = |floor: f32| {
             rgb.map(|c| {
                 (floor + (f32::from(c - min) / range) * strength.min(249. - floor)).round() as u8
             })
         };
         let mut floor = 115. + f32::from(max) * 0.11;
-        while floor < 205. && contrast(tint(floor), self.page) < 6.8 {
+        let target = if vivid { 5. } else { 6.8 };
+        while floor < 205. && contrast(tint(floor), self.page) < target {
             floor += 3.;
         }
         tint(floor)
@@ -292,6 +303,13 @@ mod tests {
                     assert_eq!(rgb[i].cmp(&rgb[j]), band[i].cmp(&band[j]));
                 }
             }
+            let body = paper.ink([31, 43, 56]);
+            let link = paper.ink([26, 69, 192]);
+            assert!(contrast(body, paper.page) >= 7.);
+            assert!(contrast(link, paper.page) >= 4.5);
+            assert!(body[2].abs_diff(body[0]) <= 10);
+            assert!(link[2] >= link[0] + 85 && link[1] > link[0]);
+            assert!(body[0].abs_diff(link[0]) >= 55);
             let headings = [
                 [20, 39, 69],
                 [113, 17, 29],

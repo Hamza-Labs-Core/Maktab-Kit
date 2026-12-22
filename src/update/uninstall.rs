@@ -671,6 +671,7 @@ fn is_known_app_entry(cfg: &AppUninstallConfig, name: &str) -> bool {
     let exe_name = format!("{}.exe", cfg.paths.app_name);
     let marker_name = format!(".{}-version", cfg.paths.stem);
     name.eq_ignore_ascii_case(&exe_name)
+        || name.eq_ignore_ascii_case(&cfg.paths.app_name)
         || name.eq_ignore_ascii_case(&marker_name)
         || name.eq_ignore_ascii_case(".maktab-manifest")
         || name.eq_ignore_ascii_case(&cfg.uninstaller_name)
@@ -678,6 +679,41 @@ fn is_known_app_entry(cfg: &AppUninstallConfig, name: &str) -> bool {
             .known_app_files
             .iter()
             .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Removes only the known nested executable (e.g. macOS `Contents/MacOS/<App>`)
+/// from a pre-manifest install directory, preserving and reporting any unknown
+/// sibling files or folders inside that subtree.
+fn remove_legacy_exe_subtree(
+    subdir: &Path,
+    exe: &Path,
+) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+    let mut kept = Vec::new();
+    for entry in fs::read_dir(subdir).map_err(|e| (subdir.to_owned(), e))? {
+        let path = entry.map_err(|e| (subdir.to_owned(), e))?.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err((path, e)),
+            Ok(m) => m,
+        };
+        if meta.file_type().is_symlink() || folder_link(&meta) {
+            kept.push(path);
+            continue;
+        }
+        if meta.is_dir() && exe.strip_prefix(&path).is_ok() {
+            let sub_kept = remove_legacy_exe_subtree(&path, exe)?;
+            if sub_kept.is_empty() {
+                let _ = patient(|| fs::remove_dir(&path));
+            } else {
+                kept.extend(sub_kept);
+            }
+        } else if path == exe {
+            remove_entry(&path).map_err(|e| (path, e))?;
+        } else {
+            kept.push(path);
+        }
+    }
+    Ok(kept)
 }
 
 /// X3: Removes only setup-created files inside `dir` (driven by
@@ -736,6 +772,16 @@ fn remove_managed_dir(
                     }
                 } else {
                     kept.push(path);
+                }
+            } else if app.strip_prefix(&path).is_ok() {
+                // Pre-manifest bundle executable (e.g. macOS `Contents/MacOS/<App>`):
+                // remove only the known executable and prune empty bundle folders,
+                // keeping and reporting any unknown file inside.
+                let sub_kept = remove_legacy_exe_subtree(&path, &app)?;
+                if sub_kept.is_empty() {
+                    let _ = patient(|| fs::remove_dir(&path));
+                } else {
+                    kept.extend(sub_kept);
                 }
             } else {
                 kept.push(path);
@@ -2230,7 +2276,11 @@ mod tests {
         let current = base.join("current");
         let cfg = AppUninstallConfig::bareed("0.6.57");
         fs::create_dir_all(&current).unwrap();
-        fs::write(cfg.paths.executable(&current), b"exe").unwrap();
+        let exe = cfg.paths.executable(&current);
+        if let Some(parent) = exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&exe, b"exe").unwrap();
         fs::write(cfg.paths.marker(&current), "0.6.57").unwrap();
         fs::write(current.join("README.md"), b"readme").unwrap();
         fs::write(current.join("archive.db"), b"user-db").unwrap();
@@ -2257,7 +2307,7 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(!current.join("Bareed.exe").exists());
+        assert!(!exe.exists());
         assert!(!current.join("README.md").exists());
         assert_eq!(
             fs::read(current.join("archive.db")).unwrap(),
@@ -2284,5 +2334,33 @@ mod tests {
             "X3: kept unknown files must be reported in done.problems: {:?}",
             done.problems
         );
+    }
+
+    #[test]
+    fn x3_recognizes_unix_and_bundle_executables_while_keeping_unknown_bundle_files() {
+        let cfg = AppUninstallConfig::bareed("0.6.57");
+        assert!(is_known_app_entry(&cfg, "Bareed"));
+        assert!(is_known_app_entry(&cfg, "Bareed.exe"));
+        assert!(!is_known_app_entry(&cfg, "archive.db"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let contents = temp.path().join("Contents");
+        let macos = contents.join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("Bareed");
+        fs::write(&exe, b"mach-o").unwrap();
+        let kept = remove_legacy_exe_subtree(&contents, &exe).unwrap();
+        assert!(kept.is_empty());
+        assert!(!exe.exists());
+        assert!(!macos.exists());
+
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(&exe, b"mach-o").unwrap();
+        let extra = contents.join("user-note.txt");
+        fs::write(&extra, b"keep").unwrap();
+        let kept = remove_legacy_exe_subtree(&contents, &exe).unwrap();
+        assert!(!exe.exists());
+        assert_eq!(kept, vec![extra.clone()]);
+        assert_eq!(fs::read(&extra).unwrap(), b"keep");
     }
 }

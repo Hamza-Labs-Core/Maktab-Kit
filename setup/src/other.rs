@@ -61,11 +61,6 @@ fn safe_launch_working_dir_from(
     Err("no safe working directory outside the managed installation folder is available".into())
 }
 
-pub fn working_dir(install_dir: &Path) -> Option<PathBuf> {
-    let candidates = working_dir_candidates();
-    working_dir_from(&candidates, &[install_dir])
-}
-
 pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, String> {
     let candidates = working_dir_candidates();
     let inherited = std::env::current_dir().ok();
@@ -76,28 +71,146 @@ pub fn arabic() -> bool {
     std::env::var("LANG").is_ok_and(|l| l.starts_with("ar"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn dark() -> bool {
+    Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "Dark")
+}
+
+#[cfg(target_os = "linux")]
+fn system_tool(name: &str, dirs: &[&Path]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if name.contains('/') {
+        return None;
+    }
+    dirs.iter().map(|dir| dir.join(name)).find(|path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe(program: &str, args: &[&str]) -> Option<String> {
+    let dirs = [Path::new("/usr/bin"), Path::new("/bin")];
+    let out = Command::new(system_tool("timeout", &dirs)?)
+        .arg("2s")
+        .arg(system_tool(program, &dirs)?)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub fn dark() -> bool {
+    if let Some(reply) = probe(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--timeout",
+            "1",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+            "--method",
+            "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance",
+            "color-scheme",
+        ],
+    ) {
+        if reply.contains("uint32 1>") {
+            return true;
+        }
+        if reply.contains("uint32 2>") {
+            return false;
+        }
+    }
+    std::env::var("GTK_THEME").is_ok_and(|s| s.to_ascii_lowercase().contains("dark"))
+        || probe(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "color-scheme"],
+        )
+        .is_some_and(|s| s.contains("prefer-dark"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn dark() -> bool {
     true
 }
 
-#[allow(dead_code)]
-pub struct Entry<'a> {
-    pub app: &'a str,
-    pub arabic: &'a str,
-    pub version: &'a str,
-    pub url: &'a str,
-    pub dir: &'a Path,
-    pub exe: &'a Path,
-    pub icon: &'a Path,
-    pub uninstaller: &'a Path,
-    pub size_kib: u64,
+pub fn center_window(_window: &slint::Window, _logical_w: f32, _logical_h: f32) {}
+
+pub fn drag_window(window: &slint::Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    window.with_winit_window(|w| {
+        let _ = w.drag_window();
+    });
 }
 
-pub fn register(_entry: &Entry) -> Result<(), String> {
-    Ok(())
-}
-
-pub fn unregister(_app: &str) -> Result<(), String> {
+#[cfg(target_os = "linux")]
+pub fn register_linux_desktop(
+    paths: &maktab_kit::update::install_paths::AppPaths,
+    dir: &Path,
+    desktop_id: &str,
+) -> Result<(), String> {
+    let folder = maktab_kit::update::install_paths::AppPaths::base("XDG_DATA_HOME")
+        .or_else(|_| {
+            maktab_kit::update::install_paths::AppPaths::base("HOME")
+                .map(|h| h.join(".local/share"))
+        })
+        .map_err(|e| e.to_string())?
+        .join("applications");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let path = dir.to_str().ok_or("Invalid installation path")?;
+    if path.contains(['\n', '\r', '"', '\x60', '$', '\\', '%']) {
+        return Err("Unsupported desktop entry path".into());
+    }
+    let base = dir.parent().ok_or("Missing install parent directory")?;
+    let scratch = tempfile::tempdir_in(base).map_err(|e| e.to_string())?;
+    let launcher = scratch.path().join("launcher");
+    let exe = paths.executable(dir);
+    if std::fs::hard_link(&exe, &launcher).is_err() {
+        std::fs::copy(&exe, &launcher).map_err(|e| e.to_string())?;
+    }
+    use maktab_kit::update::{fs_ops, owned_tree};
+    let recover = paths.recover_launcher(dir);
+    if std::fs::symlink_metadata(&recover).is_ok() {
+        fs_ops::rename(&recover, &owned_tree::collision_free_path(&recover))
+            .map_err(|e| e.to_string())?;
+    }
+    fs_ops::rename(&launcher, &recover).map_err(|e| e.to_string())?;
+    let recover_str = recover.to_str().ok_or("Invalid installation path")?;
+    let categories = if paths.stem == "bareed" {
+        "Network;Email;"
+    } else {
+        "Office;"
+    };
+    let file = tempfile::NamedTempFile::new_in(&folder).map_err(|e| e.to_string())?;
+    std::fs::write(
+        file.path(),
+        format!(
+            "[Desktop Entry]\nName={}\nType=Application\nExec=\"{recover_str}\" --launch\nIcon={path}/logo.png\nCategories={categories}\nTerminal=false\n",
+            paths.app_name
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    let desktop = folder.join(format!("{desktop_id}.desktop"));
+    if std::fs::symlink_metadata(&desktop).is_ok() {
+        if maktab_kit::update::install_paths::plain(&desktop, false)
+            && owned_tree::sha256_regular_file(&desktop).ok()
+                == Some(owned_tree::sha256_regular_file(file.path()).map_err(|e| e.to_string())?)
+        {
+            return Ok(());
+        }
+        return Err(format!("Kept existing desktop entry {}", desktop.display()));
+    }
+    file.persist_noclobber(desktop).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -112,7 +225,22 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 }
 
 pub fn delete_self_later(exe: &Path) {
-    let _ = std::fs::remove_file(exe);
+    if !maktab_kit::update::install_paths::plain(exe, false) {
+        return;
+    }
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), std::env::temp_dir().canonicalize())
+        && parent == temp
+    {
+        use maktab_kit::update::{fs_ops, owned_tree};
+        if std::env::current_exe().is_ok_and(|me| me == exe)
+            && let Ok(digest) = owned_tree::sha256_regular_file(exe)
+        {
+            let _ = fs_ops::remove_verified(exe, digest);
+        }
+    }
 }
 
 #[cfg(test)]

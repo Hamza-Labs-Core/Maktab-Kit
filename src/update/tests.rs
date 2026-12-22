@@ -636,7 +636,7 @@ fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
 }
 
 #[test]
-fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
+fn cleanup_stale_downloads_keeps_unsigned_artifacts_and_unproven_partials() {
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path();
     let old_record = serde_json::json!({
@@ -653,9 +653,9 @@ fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
     write_private(&staging.join("NososSetup-0.6.0-windows-x64.exe"), b"stale");
 
     cleanup_stale_downloads(staging, "Nosos", "windows-x64", "0.7.0");
-    assert!(!staging.join("NososSetup-partial.exe").exists());
-    assert!(!staging.join("Nosos-partial.json").exists());
-    assert!(!staging.join("NososSetup-0.6.0-windows-x64.exe").exists());
+    assert!(staging.join("NososSetup-partial.exe").exists());
+    assert!(staging.join("Nosos-partial.json").exists());
+    assert!(staging.join("NososSetup-0.6.0-windows-x64.exe").exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1159,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
     fs::write(install_dir.join("old-file.dat"), b"remove-me").unwrap();
+    handoff::write_install_manifest(&install_dir).unwrap();
 
     let archive_bytes = build_tar_gz(&[
         (
@@ -1458,24 +1459,32 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
     fs::write(clean_dir.join("helper.dll"), b"dll").unwrap();
     fs::write(clean_dir.join("LICENSE"), b"MPL-2.0").unwrap();
     fs::write(clean_dir.join("assets").join("Nosos.ico"), b"ico").unwrap();
+    handoff::write_install_manifest(&clean_dir).unwrap();
     assert_eq!(scan_install_dir_safety(&clean_dir), InstallDirSafety::Clean);
 
-    // User document files (case-insensitive, top-level & nested).
+    // Unlisted files of ANY type (documents AND .zip/.json/.db) must fail closed!
     let user_dir = temp.path().join("with-user-docs");
     fs::create_dir_all(user_dir.join("nested")).unwrap();
     fs::write(user_dir.join("Nosos.exe"), b"exe").unwrap();
+    handoff::write_install_manifest(&user_dir).unwrap();
     let pptx = user_dir.join("REPORT.PPTX");
     let docx = user_dir.join("nested").join("thesis.docx");
     let drawio = user_dir.join("nested").join("arch.drawio");
+    let zip = user_dir.join("personal.zip");
+    let json = user_dir.join("personal.json");
+    let db = user_dir.join("personal.db");
     fs::write(&pptx, b"slides").unwrap();
     fs::write(&docx, b"doc").unwrap();
     fs::write(&drawio, b"xml").unwrap();
+    fs::write(&zip, b"zip").unwrap();
+    fs::write(&json, b"{}").unwrap();
+    fs::write(&db, b"sqlite").unwrap();
     match scan_install_dir_safety(&user_dir) {
         InstallDirSafety::ContainsUserFiles(found) => {
-            assert_eq!(found.len(), 3, "{found:?}");
-            assert!(found.contains(&pptx));
-            assert!(found.contains(&docx));
-            assert!(found.contains(&drawio));
+            assert_eq!(found.len(), 6, "{found:?}");
+            for p in [&pptx, &docx, &drawio, &zip, &json, &db] {
+                assert!(found.contains(p), "missing {} in {found:?}", p.display());
+            }
         }
         other => panic!("expected ContainsUserFiles, got {other:?}"),
     }
@@ -1538,9 +1547,10 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
     // Entry cap exceeded -> Incomplete.
     let many_dir = temp.path().join("many");
     fs::create_dir_all(&many_dir).unwrap();
-    for i in 0..8 {
+    for i in 0..7 {
         fs::write(many_dir.join(format!("f{i}.bin")), b"x").unwrap();
     }
+    handoff::write_install_manifest(&many_dir).unwrap();
     assert_eq!(
         handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 8),
         InstallDirSafety::Clean
@@ -1638,7 +1648,7 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
 }
 
 #[test]
-fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
+fn install_tar_gz_atomically_updates_and_preserves_user_files() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
     fs::create_dir_all(install_dir.join("nested")).unwrap();
@@ -1671,7 +1681,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
         },
     };
 
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Nosos",
         &install_dir,
@@ -1679,14 +1689,8 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(
-        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("refusing to replace install directory")),
-        "expected UnsafePath refusal, got {err:?}"
-    );
-
-    // Original installation and user documents are rolled back and completely untouched.
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
     assert_eq!(
         fs::read(install_dir.join("report.pptx")).unwrap(),
         b"user-slides"
@@ -1704,7 +1708,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_user_files() {
 }
 
 #[test]
-fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
+fn install_tar_gz_atomically_updates_and_preserves_dir_with_symlink() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
     fs::create_dir_all(&install_dir).unwrap();
@@ -1758,7 +1762,7 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
         },
     };
 
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Nosos",
         &install_dir,
@@ -1766,13 +1770,8 @@ fn install_tar_gz_atomically_rolls_back_and_preserves_dir_with_symlink() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(
-        matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("symlink found in install directory")),
-        "expected UnsafePath symlink refusal, got {err:?}"
-    );
-
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
     assert!(fs::symlink_metadata(&link_path).is_ok());
     assert_eq!(fs::read(&outside_bin).unwrap(), b"keep-outside");
     let siblings: Vec<_> = fs::read_dir(install_dir.parent().unwrap())
@@ -1985,7 +1984,7 @@ fn image_exports_are_detected_and_trigger_rollback() {
         other => panic!("expected ContainsUserFiles for image exports, got {other:?}"),
     }
 
-    // End-to-end rollback during `install_tar_gz_atomically`.
+    // End-to-end preservation during `install_tar_gz_atomically`.
     let install_dir = temp.path().join("opt").join("Rosoom");
     fs::create_dir_all(&install_dir).unwrap();
     fs::write(
@@ -2016,7 +2015,7 @@ fn image_exports_are_detected_and_trigger_rollback() {
             filename: None,
         },
     };
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &staged,
         "Rosoom",
         &install_dir,
@@ -2024,14 +2023,13 @@ fn image_exports_are_detected_and_trigger_rollback() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("rosoom")).unwrap(), b"v0.9.0");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("rosoom")).unwrap(), b"v0.9.1");
     assert_eq!(fs::read(&exported).unwrap(), b"png-export");
 }
 
 #[test]
-fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
+fn manifest_allows_unchanged_extra_files_and_preserves_user_edits() {
     let temp = tempfile::tempdir().unwrap();
     let install_dir = temp.path().join("opt").join("Nosos");
 
@@ -2106,14 +2104,14 @@ fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
     );
 
     // 3. If the user edits NOTICE.txt, the hash no longer matches `.maktab-manifest` ->
-    //    scan reports ContainsUserFiles and update refuses + rolls back!
+    //    scan reports ContainsUserFiles and the update keeps the edited copy.
     fs::write(install_dir.join("NOTICE.txt"), b"User notes added here").unwrap();
     assert!(matches!(
         scan_install_dir_safety(&install_dir),
         InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("NOTICE.txt")]
     ));
     let v3 = make_staged("0.9.2", b"v0.9.2", b"Third-party notices v3");
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &v3,
         "Nosos",
         &install_dir,
@@ -2121,11 +2119,10 @@ fn manifest_allows_unchanged_extra_files_and_blocks_user_edits() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
     assert_eq!(
-        fs::read(install_dir.join("NOTICE.txt")).unwrap(),
+        fs::read(install_dir.join("NOTICE (kept).txt")).unwrap(),
         b"User notes added here"
     );
 
@@ -2144,6 +2141,7 @@ fn remove_verified_install_dir_preserves_concurrently_created_user_file() {
     fs::create_dir_all(aside.join("sub")).unwrap();
     fs::write(aside.join("nosos"), b"old-bin").unwrap();
     fs::write(aside.join("sub").join("data.bin"), b"old-data").unwrap();
+    handoff::write_install_manifest(&aside).unwrap();
 
     let concurrent_doc = aside.join("sub").join("concurrent.docx");
     let concurrent_png = aside.join("export.png");
@@ -2172,6 +2170,7 @@ fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failur
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
 
+    handoff::write_install_manifest(&install_dir).unwrap();
     let archive_bytes = build_tar_gz(&[(
         "Nosos-0.9.1-linux-x64/nosos",
         tar::EntryType::Regular,
@@ -2245,8 +2244,8 @@ fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failur
     )
     .unwrap_err();
     let msg = match err {
-        UpdateError::UnsafePath(msg) => msg,
-        other => panic!("expected UnsafePath, got {other:?}"),
+        UpdateError::Io(msg) => msg,
+        other => panic!("expected swap error, got {other:?}"),
     };
     assert!(msg.contains("rollback from"), "{msg}");
     assert!(msg.contains(".Nosos-old-"), "{msg}");
@@ -2342,7 +2341,7 @@ fn manifest_verifies_non_document_files_like_settings_json() {
     );
 
     // 3. If the user edits `settings.json`, the SHA-256 mismatch is caught even
-    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS -> refuses & rolls back!
+    //    though `.json` is not in USER_DOCUMENT_EXTENSIONS and the update preserves the edit.
     fs::write(
         install_dir.join("settings.json"),
         br#"{"theme":"custom-user"}"#,
@@ -2353,7 +2352,7 @@ fn manifest_verifies_non_document_files_like_settings_json() {
         InstallDirSafety::ContainsUserFiles(ref files) if files == &[install_dir.join("settings.json")]
     ));
     let v3 = make_staged("0.9.2", b"v0.9.2", br#"{"theme":"system"}"#);
-    let err = install_tar_gz_atomically(
+    install_tar_gz_atomically(
         &v3,
         "Nosos",
         &install_dir,
@@ -2361,15 +2360,18 @@ fn manifest_verifies_non_document_files_like_settings_json() {
         DEFAULT_MAX_UNPACKED_BYTES,
         None,
     )
-    .unwrap_err();
-    assert!(matches!(err, UpdateError::UnsafePath(_)), "{err:?}");
-    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.1");
+    .unwrap();
+    assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
     assert_eq!(
-        fs::read(install_dir.join("settings.json")).unwrap(),
+        fs::read(install_dir.join("settings (kept).json")).unwrap(),
         br#"{"theme":"custom-user"}"#
     );
 
-    // 4. Restoring `settings.json` to its manifest contents allows updating again.
+    assert_eq!(
+        fs::read(install_dir.join("settings.json")).unwrap(),
+        br#"{"theme":"system"}"#
+    );
+    // 4. A second update also preserves both previous edits.
     fs::write(install_dir.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
     install_tar_gz_atomically(
         &v3,
@@ -2381,6 +2383,14 @@ fn manifest_verifies_non_document_files_like_settings_json() {
     )
     .unwrap();
     assert_eq!(fs::read(install_dir.join("nosos")).unwrap(), b"v0.9.2");
+    assert_eq!(
+        fs::read(install_dir.join("settings (kept).json")).unwrap(),
+        br#"{"theme":"custom-user"}"#
+    );
+    assert_eq!(
+        fs::read(install_dir.join("settings (kept 2).json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
 }
 
 #[test]
@@ -2439,6 +2449,7 @@ fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
     fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
     let swapped = aside2.join("swapped.bin");
     fs::write(&swapped, b"orig").unwrap();
+    handoff::write_install_manifest(&aside2).unwrap();
 
     let swapped_attempts = Cell::new(0u32);
     let err2 = handoff::remove_verified_install_dir_for_retry_test(
@@ -2671,8 +2682,10 @@ fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_
 }
 
 #[test]
-fn presentation_slideshow_and_template_extensions_trigger_rollback() {
-    for ext in ["ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml"] {
+fn presentation_slideshow_and_template_files_survive_updates() {
+    for ext in [
+        "ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml", "zip", "json", "db",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let install_dir = temp.path().join("opt").join("Shara2e7");
         fs::create_dir_all(&install_dir).unwrap();
@@ -2682,6 +2695,7 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
         )
         .unwrap();
         fs::write(install_dir.join("shara2e7"), b"v0.9.1").unwrap();
+        handoff::write_install_manifest(&install_dir).unwrap();
         let deck = install_dir.join(format!("slides.{ext}"));
         fs::write(&deck, b"keep-slides").unwrap();
 
@@ -2709,7 +2723,7 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
                 filename: None,
             },
         };
-        let err = install_tar_gz_atomically(
+        install_tar_gz_atomically(
             &staged,
             "Shara2e7",
             &install_dir,
@@ -2717,12 +2731,391 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
             DEFAULT_MAX_UNPACKED_BYTES,
             None,
         )
+        .unwrap();
+        assert_eq!(fs::read(&deck).unwrap(), b"keep-slides");
+        assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.2");
+    }
+}
+
+#[test]
+fn publisher_subject_matching_is_strict() {
+    assert!(!publisher_subject_matches(
+        "CN=Different, O=Example",
+        "Example"
+    ));
+    assert!(!publisher_subject_matches("CN=Example Extra", "Example"));
+    let certum_subject = "CN=Open Source Developer Mahmoud Darwish, O=Open Source Developer, L=Jersey City, S=New Jersey, C=US";
+    assert!(publisher_subject_matches(
+        certum_subject,
+        "Open Source Developer Mahmoud Darwish"
+    ));
+    assert!(!publisher_subject_matches(
+        "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+        "Open Source Developer Mahmoud Darwish"
+    ));
+    assert!(!publisher_subject_matches(certum_subject, ""));
+    assert!(!publisher_subject_matches(certum_subject, "   "));
+    assert!(!publisher_subject_matches(
+        "CN=open source developer mahmoud darwish",
+        "Open Source Developer Mahmoud Darwish"
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn authenticode_publisher_check_rejects_unsigned_and_wrong_publisher() {
+    let temp = tempfile::tempdir().unwrap();
+    let unsigned = temp.path().join("unsigned.exe");
+    fs::write(&unsigned, b"MZnot-signed").unwrap();
+    assert!(matches!(
+        verify_authenticode_with_publisher(
+            &unsigned,
+            AuthenticodePolicy::RequireValid,
+            Some("Open Source Developer Mahmoud Darwish"),
+        ),
+        Err(UpdateError::AuthenticodeFailed(_))
+    ));
+
+    // A genuinely signed Windows binary (Microsoft-signed) must fail when
+    // checked against our Certum publisher!
+    let system_bin = Path::new(r"C:\Windows\System32\cmd.exe");
+    if system_bin.is_file() {
+        let err = verify_authenticode_with_publisher(
+            system_bin,
+            AuthenticodePolicy::RequireValid,
+            Some("Open Source Developer Mahmoud Darwish"),
+        )
         .unwrap_err();
         assert!(
-            matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("user or modified file")),
-            "{ext}: expected UnsafePath refusal, got {err:?}"
+            matches!(err, UpdateError::AuthenticodeFailed(ref msg) if msg.contains("unexpected signer subject") || msg.contains("WinVerifyTrust") || msg.contains("embedded Authenticode")),
+            "expected publisher rejection on Microsoft-signed binary, got {err:?}"
         );
-        assert_eq!(fs::read(&deck).unwrap(), b"keep-slides");
-        assert_eq!(fs::read(install_dir.join("shara2e7")).unwrap(), b"v0.9.1");
     }
+}
+
+#[test]
+fn staged_update_with_verified_image_rejects_tampered_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("AppSetup.exe");
+    fs::write(&file, b"original-installer").unwrap();
+    let staged = StagedUpdate {
+        version: "0.2.0".into(),
+        target: CURRENT_TARGET.into(),
+        path: file.clone(),
+        asset: ReleaseAsset {
+            size: b"original-installer".len() as u64,
+            sha256: sha256_hex(b"original-installer"),
+            url: None,
+            filename: None,
+        },
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bytes = staged
+        .with_verified_image(|p| {
+            assert!(p.exists(), "verified image path must exist while pinned");
+            Ok(fs::read(p)?)
+        })
+        .expect("verified image should pass");
+    assert_eq!(bytes, b"original-installer");
+
+    // Tamper with the file after staging: re-verification must reject it.
+    fs::write(&file, b"tampered-installer").unwrap();
+    assert!(matches!(
+        staged.with_verified_image(|_| Ok(())),
+        Err(UpdateError::ChecksumMismatch)
+    ));
+}
+
+#[test]
+fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("updates");
+    fs::create_dir_all(&staging).unwrap();
+
+    // Unsigned artifacts with plausible release names must survive.
+    fs::write(staging.join("NososSetup-0.1.6-windows-x64.exe"), b"old").unwrap();
+    fs::write(staging.join("Nosos-0.1.6-linux-x64.tar.gz"), b"old").unwrap();
+
+    // User files with overlapping prefixes (must be kept!), including unsigned
+    // 6-character random names like `NososSetup-backup.exe` and unsigned
+    // `NososSetup-a1b2c3.exe` (require publisher signature proof to remove!).
+    fs::write(staging.join("NososSetup-a1b2c3.exe"), b"unsigned-6").unwrap();
+    fs::write(staging.join("NososSetup-backup.exe"), b"user-backup").unwrap();
+    fs::write(staging.join("NososSetup-notes.txt"), b"notes").unwrap();
+    fs::write(staging.join("NososSetup-my-backup.exe"), b"backup").unwrap();
+    fs::write(staging.join("Nosos-notes.tar.gz"), b"notes-tar").unwrap();
+    fs::write(staging.join(".tmp-user-draft"), b"draft").unwrap();
+    // Random-looking download nested in a subfolder must NOT be deleted (direct child only!).
+    fs::create_dir_all(staging.join("subdir")).unwrap();
+    fs::write(staging.join("subdir/NososSetup-a1b2c3.exe"), b"nested").unwrap();
+
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("external.exe");
+        fs::write(&target, b"ext").unwrap();
+        std::os::unix::fs::symlink(&target, staging.join("NososSetup-0.1.5-windows-x64.exe"))
+            .unwrap();
+    }
+
+    cleanup_stale_downloads(&staging, "Nosos", "windows-x64", "0.2.0");
+
+    assert!(staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
+    assert!(staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
+    assert_eq!(
+        fs::read(staging.join("NososSetup-a1b2c3.exe")).unwrap(),
+        b"unsigned-6"
+    );
+    assert_eq!(
+        fs::read(staging.join("NososSetup-backup.exe")).unwrap(),
+        b"user-backup"
+    );
+    assert_eq!(
+        fs::read(staging.join("NososSetup-notes.txt")).unwrap(),
+        b"notes"
+    );
+    assert_eq!(
+        fs::read(staging.join("NososSetup-my-backup.exe")).unwrap(),
+        b"backup"
+    );
+    assert_eq!(
+        fs::read(staging.join("subdir/NososSetup-a1b2c3.exe")).unwrap(),
+        b"nested"
+    );
+    assert_eq!(
+        fs::read(staging.join("Nosos-notes.tar.gz")).unwrap(),
+        b"notes-tar"
+    );
+    assert_eq!(fs::read(staging.join(".tmp-user-draft")).unwrap(), b"draft");
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(staging.join("NososSetup-0.1.5-windows-x64.exe")).is_ok());
+}
+
+#[test]
+fn review_take_failure_keeps_invalid_or_oversized_user_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("Programs/Bareed/current");
+    fs::create_dir_all(&dir).unwrap();
+    let paths = crate::update::install_paths::AppPaths::bareed();
+    let failure_file = paths.failure_path(&dir);
+
+    // Oversized file (> 512 bytes) -> treated as not ours, NOT deleted!
+    fs::write(&failure_file, vec![b'a'; 600]).unwrap();
+    assert_eq!(paths.take_failure(&dir), None);
+    assert!(failure_file.is_file(), "oversized file must not be deleted");
+
+    // Control characters / binary -> NOT deleted!
+    fs::write(&failure_file, b"binary\x00data").unwrap();
+    assert_eq!(paths.take_failure(&dir), None);
+    assert!(failure_file.is_file(), "binary file must not be deleted");
+
+    // Valid failure notice written by setup -> read and consumed!
+    paths.write_failure(&dir, "Checksum mismatch").unwrap();
+    assert_eq!(
+        paths.take_failure(&dir).as_deref(),
+        Some("Checksum mismatch")
+    );
+    assert!(!failure_file.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn launch_windows_setup_pins_image_against_write_and_replace_and_refuses_tampered() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe_path = temp.path().join("NososSetup-0.2.0-windows-x64.exe");
+    // Copy a tiny signed-free/benign Windows system binary (`where.exe` / `cmd.exe`? Better:
+    // use `cmd.exe` which accepts `/c exit 0` or test pin directly via `with_verified_image`
+    // plus `launch_windows_setup` on a modified file and a non-executable payload!).
+    let sys_cmd =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\cmd.exe");
+    let bytes = fs::read(&sys_cmd).unwrap();
+    fs::write(&exe_path, &bytes).unwrap();
+    let staged = StagedUpdate {
+        version: "0.2.0".into(),
+        target: "windows-x64".into(),
+        path: exe_path.clone(),
+        asset: ReleaseAsset {
+            size: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+            url: None,
+            filename: None,
+        },
+    };
+
+    // 1. Prove that while `with_verified_image` runs (the exact pin `launch_windows_setup`
+    //    uses around Authenticode + spawn), the staged file CANNOT be opened for write,
+    //    deleted, or renamed!
+    staged
+        .with_verified_image(|pinned| {
+            assert!(
+                fs::OpenOptions::new().write(true).open(&exe_path).is_err(),
+                "staged file must not be writable while pinned"
+            );
+            assert!(
+                fs::remove_file(&exe_path).is_err(),
+                "staged file must not be deletable while pinned"
+            );
+            assert!(
+                fs::rename(&exe_path, temp.path().join("swapped.exe")).is_err(),
+                "staged file must not be replaceable while pinned"
+            );
+            assert!(pinned.is_file());
+            Ok(())
+        })
+        .unwrap();
+
+    // 2. Once `with_verified_image` returns (as `launch_windows_setup` does before waiting),
+    //    the pin is released so the staged file can be cleaned up cleanly!
+    let mut modified = bytes.clone();
+    modified[0] ^= 0xff;
+    fs::write(&exe_path, &modified).unwrap();
+
+    // 3. `launch_windows_setup` MUST refuse a file modified after staging with ChecksumMismatch
+    //    (and NEVER spawn it)!
+    let err = launch_windows_setup(
+        &staged,
+        WindowsHandoffOptions {
+            quiet: true,
+            lang: Lang::En,
+            wait_pid: None,
+            relaunch: false,
+            wait_for_exit: true,
+            authenticode: AuthenticodePolicy::Skip,
+        },
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, UpdateError::ChecksumMismatch),
+        "launch_windows_setup must refuse file modified after staging, got {err:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_tar_gz_refuses_symlink_chain_and_symlink_overwrite_while_allowing_macos_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Exact symlink chain attack: `x -> .`, `x/y -> ..`, `y/escape.txt`
+    let chain_archive = temp.path().join("chain.tar.gz");
+    let chain_bytes = build_tar_gz(&[
+        ("x", tar::EntryType::Symlink, b"", Some(".")),
+        ("x/y", tar::EntryType::Symlink, b"", Some("..")),
+        ("y/escape.txt", tar::EntryType::Regular, b"pwned", None),
+    ]);
+    fs::write(&chain_archive, chain_bytes).unwrap();
+    let dest1 = temp.path().join("dest-chain");
+    let err1 = extract_tar_gz_safely(&chain_archive, &dest1, DEFAULT_MAX_UNPACKED_BYTES, None)
+        .unwrap_err();
+    assert!(
+        matches!(err1, UpdateError::UnsafeArchive(_)),
+        "symlink chain must be refused: {err1:?}"
+    );
+    assert!(
+        !temp.path().join("escape.txt").exists(),
+        "symlink chain must NEVER write outside dest"
+    );
+
+    // 2. File entry whose own path is an earlier symlink: `link -> target.txt`, then regular `link`
+    let overwrite_archive = temp.path().join("overwrite.tar.gz");
+    let overwrite_bytes = build_tar_gz(&[
+        ("target.txt", tar::EntryType::Regular, b"original", None),
+        ("link", tar::EntryType::Symlink, b"", Some("target.txt")),
+        ("link", tar::EntryType::Regular, b"overwritten", None),
+    ]);
+    fs::write(&overwrite_archive, overwrite_bytes).unwrap();
+    let dest2 = temp.path().join("dest-overwrite");
+    let err2 = extract_tar_gz_safely(&overwrite_archive, &dest2, DEFAULT_MAX_UNPACKED_BYTES, None)
+        .unwrap_err();
+    assert!(
+        matches!(err2, UpdateError::UnsafeArchive(_)),
+        "file entry overwriting earlier symlink must be refused: {err2:?}"
+    );
+    assert_eq!(
+        fs::read(dest2.join("target.txt")).unwrap(),
+        b"original",
+        "target of earlier symlink must remain untouched"
+    );
+
+    // 3. Genuine macOS `.app` bundle with internal relative framework symlinks -> unpacks cleanly!
+    let bundle_archive = temp.path().join("macos-bundle.tar.gz");
+    let bundle_bytes = build_tar_gz(&[
+        (
+            "Bareed.app/Contents/Info.plist",
+            tar::EntryType::Regular,
+            b"<plist/>",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/MacOS/Bareed",
+            tar::EntryType::Regular,
+            b"mach-o",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Versions/A/Foo",
+            tar::EntryType::Regular,
+            b"dylib",
+            None,
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Versions/Current",
+            tar::EntryType::Symlink,
+            b"",
+            Some("A"),
+        ),
+        (
+            "Bareed.app/Contents/Frameworks/Foo.framework/Foo",
+            tar::EntryType::Symlink,
+            b"",
+            Some("Versions/Current/Foo"),
+        ),
+    ]);
+    fs::write(&bundle_archive, bundle_bytes).unwrap();
+    let dest3 = temp.path().join("dest-bundle");
+    extract_tar_gz_safely(&bundle_archive, &dest3, DEFAULT_MAX_UNPACKED_BYTES, None).unwrap();
+    assert_eq!(
+        fs::read_link(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Versions/Current"))
+            .unwrap(),
+        PathBuf::from("A")
+    );
+    assert_eq!(
+        fs::read_link(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Foo")).unwrap(),
+        PathBuf::from("Versions/Current/Foo")
+    );
+    assert_eq!(
+        fs::read(dest3.join("Bareed.app/Contents/Frameworks/Foo.framework/Foo")).unwrap(),
+        b"dylib"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn extract_tar_gz_refuses_ancestor_junction_on_windows() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside");
+    let dest = temp.path().join("dest");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(dest.join("x"))
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let archive = temp.path().join("via-junction.tar.gz");
+    let bytes = build_tar_gz(&[("x/escape.txt", tar::EntryType::Regular, b"pwned", None)]);
+    fs::write(&archive, bytes).unwrap();
+    let err = extract_tar_gz_safely(&archive, &dest, DEFAULT_MAX_UNPACKED_BYTES, None).unwrap_err();
+    assert!(
+        matches!(err, UpdateError::UnsafeArchive(_)),
+        "extract_tar_gz_safely must refuse traversing a junction ancestor: {err:?}"
+    );
+    assert!(!outside.join("escape.txt").exists());
 }

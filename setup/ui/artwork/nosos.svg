@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48">
+  <!-- Nosos editorial manuscript & pen motif (#2563eb, never flipped) -->
+  <rect x="6" y="4" width="102" height="40" rx="6" fill="#2563eb" fill-opacity="0.11" stroke="#2563eb" stroke-opacity="0.30" stroke-width="1"/>
+  <rect x="16" y="12" width="46" height="4.5" rx="2.25" fill="#2563eb" fill-opacity="0.46"/>
+  <rect x="16" y="21" width="76" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.28"/>
+  <rect x="16" y="28.5" width="64" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.22"/>
+  <rect x="16" y="36" width="40" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.18"/>
+  <path d="M118 30 L134 14 L140 20 L124 36 L114 40 Z" fill="#2563eb" fill-opacity="0.38" stroke="#2563eb" stroke-opacity="0.48" stroke-width="1"/>
+  <circle cx="124" cy="30" r="1.8" fill="#2563eb" fill-opacity="0.72"/>
+</svg>

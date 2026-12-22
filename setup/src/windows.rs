@@ -14,8 +14,9 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, POINT},
     Globalization::GetUserDefaultUILanguage,
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
     System::{
         Com::CoTaskMemFree,
         Registry::{
@@ -25,7 +26,17 @@ use windows_sys::Win32::{
         },
         Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
-    UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath},
+    UI::{
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::ReleaseCapture,
+        Shell::{
+            FOLDERID_Documents, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST,
+            SHCNF_PATHW, SHChangeNotify, SHGetKnownFolderPath,
+        },
+        WindowsAndMessaging::{
+            GetCursorPos, GetMessagePos, HTCAPTION, PostMessageW, WM_LBUTTONUP, WM_NCLBUTTONDOWN,
+        },
+    },
 };
 
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -193,9 +204,15 @@ pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, St
 }
 
 fn shortcut_path(app: &str) -> Result<PathBuf, String> {
-    Ok(known("APPDATA")?
-        .join(r"Microsoft\Windows\Start Menu\Programs")
-        .join(format!("{app}.lnk")))
+    #[cfg(any(test, feature = "test-registry"))]
+    if uninstall_parent().is_some_and(|p| p != UNINSTALL_KEY) {
+        return Ok(known("APPDATA")?
+            .join(r"Microsoft\Windows\Start Menu\Programs")
+            .join(format!("{app}.lnk")));
+    }
+    maktab_kit::update::uninstall::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)
+        .map(|folder| folder.join(format!("{app}.lnk")))
+        .ok_or_else(|| "Unable to locate the Start menu".to_owned())
 }
 
 /// The user's Windows display language is Arabic.
@@ -230,6 +247,8 @@ pub struct Entry<'a> {
     pub arabic: &'a str,
     pub version: &'a str,
     pub url: &'a str,
+    pub registry_key: &'a str,
+    pub install_location: &'a Path,
     pub dir: &'a Path,
     pub exe: &'a Path,
     pub icon: &'a Path,
@@ -237,8 +256,31 @@ pub struct Entry<'a> {
     pub size_kib: u64,
 }
 
-fn key_name(app: &str) -> String {
-    format!(r"{UNINSTALL_KEY}\HamzaLabs.{app}")
+fn uninstall_parent() -> Option<String> {
+    #[cfg(any(test, feature = "test-registry"))]
+    if let Some(root) = env::var(maktab_kit::update::uninstall::BAREED_TEST_ROOT)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env::var(maktab_kit::update::uninstall::MAKTAB_TEST_ROOT)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+    {
+        return maktab_kit::update::uninstall::test_parent(&root);
+    }
+    Some(UNINSTALL_KEY.to_owned())
+}
+
+pub fn registered_at(key: &str, dir: &Path) -> bool {
+    use maktab_kit::update::uninstall::{Value, read_registry_snapshot, same_path};
+    uninstall_parent().is_some_and(|parent| {
+        matches!(&read_registry_snapshot(&parent,key).values[1], Some(Value::Text(location)) if same_path(Path::new(location),dir,true))
+    })
+}
+
+fn key_name(registry_key: &str) -> Option<String> {
+    Some(format!(r"{}\{registry_key}", uninstall_parent()?))
 }
 
 /// Write the Start menu shortcut and the Installed apps entry. Both are
@@ -252,7 +294,14 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     };
     let description = format!("{} · {}", entry.app, entry.arabic);
     if let Err(e) = shortcut_path(entry.app).and_then(|link| {
-        std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        #[cfg(any(test, feature = "test-registry"))]
+        if uninstall_parent().is_some_and(|p| p != UNINSTALL_KEY) {
+            std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        }
+        let _pins = maktab_kit::update::fs_ops::pin_parents(&link).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(&link).is_ok() && !remove_owned_shortcut(&link, entry.exe)? {
+            return Err(format!("Kept existing shortcut {}", link.display()));
+        }
         let (exe, icon, link, dir) = (
             entry.exe.to_path_buf(),
             icon.to_path_buf(),
@@ -260,15 +309,26 @@ pub fn register(entry: &Entry) -> Result<(), String> {
             entry.dir.to_path_buf(),
         );
         // COM wants a thread whose apartment it can own for the call.
-        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link, &dir))
-            .join()
-            .map_err(|_| "The shortcut writer stopped.".to_string())?
+        std::thread::spawn(move || {
+            let parent = link.parent().ok_or("Missing shortcut parent")?;
+            let stage = tempfile::tempdir_in(parent)
+                .map_err(|e| e.to_string())?
+                .keep();
+            let staged = stage.join("shortcut.lnk");
+            shortcut::create(&exe, &icon, &description, &staged, &dir)?;
+            maktab_kit::update::fs_ops::rename(&staged, &link).map_err(|e| e.to_string())?;
+            let _ = maktab_kit::update::fs_ops::remove_dir(&stage);
+            Ok::<(), String>(())
+        })
+        .join()
+        .map_err(|_| "The shortcut writer stopped.".to_string())?
     }) {
         failed.push(format!("Start menu shortcut: {e}"));
     }
     if let Err(e) = write_entry(entry) {
         failed.push(format!("Installed apps entry: {e}"));
     }
+    refresh_icons(entry.exe, entry.app);
     if failed.is_empty() {
         Ok(())
     } else {
@@ -276,11 +336,86 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     }
 }
 
+/// Notify Windows Explorer that the executable and Start menu shortcut changed
+/// so cached taskbar/Start menu icons refresh immediately after an update.
+pub fn refresh_icons(exe: &Path, app: &str) {
+    let mut paths = vec![exe.to_path_buf()];
+    if let Ok(link) = shortcut_path(app) {
+        paths.push(link);
+    }
+    for path in paths {
+        let w = wide_path(&path);
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEITEM as i32,
+                SHCNF_PATHW | SHCNF_FLUSH,
+                w.as_ptr().cast(),
+                ptr::null(),
+            );
+        }
+    }
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST | SHCNF_FLUSH,
+            ptr::null(),
+            ptr::null(),
+        );
+    }
+}
+
+/// Centre a Slint window on the monitor currently holding the pointer.
+pub fn center_window(window: &slint::Window, logical_w: f32, logical_h: f32) {
+    unsafe {
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let (mut dpi, mut unused) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused) != 0 {
+            dpi = 96;
+        }
+        let scale = dpi as f32 / 96.0;
+        let width = (logical_w * scale).round() as i32;
+        let height = (logical_h * scale).round() as i32;
+        let work = info.rcWork;
+        let x = work.left + (work.right - work.left - width).max(0) / 2;
+        let y = work.top + (work.bottom - work.top - height).max(0) / 2;
+        window.set_position(slint::PhysicalPosition::new(x, y));
+    }
+}
+
+/// Start a native drag on a frameless window (used by Bareed's setup window).
+pub fn drag_window(window: &slint::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window_handle = window.window_handle();
+    let Ok(handle) = window_handle.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    unsafe {
+        let position = GetMessagePos() as isize;
+        PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+        ReleaseCapture();
+        PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, position);
+    }
+}
+
 fn write_entry(entry: &Entry) -> Result<(), String> {
-    let icon = if entry.icon.is_file() {
-        entry.icon
+    let Some(reg_path) = key_name(entry.registry_key) else {
+        return Ok(());
+    };
+    let display_icon = if entry.icon.is_file() {
+        entry.icon.display().to_string()
     } else {
-        entry.exe
+        format!("{},0", entry.exe.display())
     };
     let uninstall = format!("\"{}\"", entry.uninstaller.display());
     // (name, value, a path whose slashes become backslashes)
@@ -288,8 +423,12 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
         ("DisplayName", entry.app.to_string(), false),
         ("DisplayVersion", entry.version.to_string(), false),
         ("Publisher", "Hamza Labs".to_string(), false),
-        ("DisplayIcon", icon.display().to_string(), true),
-        ("InstallLocation", entry.dir.display().to_string(), true),
+        ("DisplayIcon", display_icon, true),
+        (
+            "InstallLocation",
+            entry.install_location.display().to_string(),
+            true,
+        ),
         ("UninstallString", uninstall.clone(), true),
         ("QuietUninstallString", format!("{uninstall} --quiet"), true),
         ("URLInfoAbout", entry.url.to_string(), false),
@@ -303,7 +442,7 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
             u32::try_from(entry.size_kib).unwrap_or(u32::MAX),
         ),
     ];
-    let path = wide(key_name(entry.app));
+    let path = wide(reg_path);
     let mut key: HKEY = ptr::null_mut();
     let status = unsafe {
         RegCreateKeyExW(
@@ -361,18 +500,136 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
     result
 }
 
-/// Remove the Start menu shortcut and the Installed apps entry.
-pub fn unregister(app: &str) -> Result<(), String> {
+/// Q3: Updates `UninstallString` and `QuietUninstallString` under
+/// `HKCU\...\Uninstall\<registry_key>` to point to `uninstaller` (used to
+/// switch registration to the fixed discoverable recovery uninstaller BEFORE
+/// parking/moving `<dir>\uninstall.exe`).
+pub fn switch_uninstaller(registry_key: &str, uninstaller: &Path) -> Result<(), String> {
+    let _ = maktab_kit::update::fs_ops::record_hook("switch_uninstaller", uninstaller);
+    let Some(reg_path) = key_name(registry_key) else {
+        return Ok(());
+    };
+    let uninstall = format!("\"{}\"", uninstaller.display());
+    let path = wide(reg_path);
+    let mut key: HKEY = ptr::null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            ptr::null(),
+            &mut key,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(format!("the registry refused the key (error {status})"));
+    }
+    let mut result = Ok(());
+    for (name, value) in [
+        ("UninstallString", uninstall.clone()),
+        ("QuietUninstallString", format!("{uninstall} --quiet")),
+    ] {
+        let data = wide_path(&value);
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                wide(name).as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            result = Err(format!("the registry refused {name} (error {status})"));
+        }
+    }
+    unsafe { RegCloseKey(key) };
+    result
+}
+
+/// Pre-removal ownership snapshot for flat Windows uninstallation so
+/// shortcut targets and Uninstall registry entries are verified by OS volume
+/// serial and file ID while `<dir>\<App>.exe` and `<dir>\uninstall.exe` still
+/// exist on disk.
+pub struct PreparedUnregister {
+    shortcut: Option<(PathBuf, [u8; 32])>,
+    registry: Option<(
+        String,
+        maktab_kit::update::uninstall::RegistryOwnershipSnapshot,
+    )>,
+}
+
+/// Captures verified shortcut digest and registry ownership snapshot BEFORE
+/// removing `dir`.
+pub fn prepare_unregister(app: &str, registry_key: &str, dir: &Path) -> PreparedUnregister {
+    let target_exe = dir.join(format!("{app}.exe"));
+    let shortcut = shortcut_path(app).ok().and_then(|link| {
+        maktab_kit::update::uninstall::shortcut_digest_if_opens(&link, &target_exe)
+            .map(|sha| (link, sha))
+    });
+    let registry = uninstall_parent().and_then(|parent| {
+        maktab_kit::update::uninstall::capture_owned_registry_snapshot(
+            &parent,
+            registry_key,
+            "Hamza Labs",
+            maktab_kit::update::install_paths::InstallLayout::Flat,
+            dir,
+            "uninstall.exe",
+        )
+        .map(|snap| (parent, snap))
+    });
+    PreparedUnregister { shortcut, registry }
+}
+
+/// Removes a Start menu `.lnk` file ONLY when it is a plain shortcut file
+/// pointing to `target_exe` (verified by volume serial + file ID and pinned by
+/// SHA-256 across parking before removal).
+pub(crate) fn remove_owned_shortcut(link: &Path, target_exe: &Path) -> Result<bool, String> {
+    let Some(expected_sha) =
+        maktab_kit::update::uninstall::shortcut_digest_if_opens(link, target_exe)
+    else {
+        return Ok(false);
+    };
+    match maktab_kit::update::uninstall::remove_verified_shortcut(link, expected_sha) {
+        Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::Removed(_)) => Ok(true),
+        Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::AlreadyGone)
+        | Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::Kept) => Ok(false),
+        Err((_, e)) => Err(format!("Start menu shortcut: {e}")),
+    }
+}
+
+/// Remove the Start menu shortcut (only if verified to point to this
+/// installation and unchanged since verification) and the Installed apps entry
+/// (only if verified to belong to this installation and unchanged since
+/// verification).
+pub fn unregister_prepared(
+    app: &str,
+    registry_key: &str,
+    dir: &Path,
+    prepared: Option<PreparedUnregister>,
+) -> Result<(), String> {
+    let prepared = prepared.unwrap_or_else(|| prepare_unregister(app, registry_key, dir));
     let mut failed = Vec::new();
-    if let Ok(link) = shortcut_path(app)
-        && let Err(e) = std::fs::remove_file(&link)
-        && e.kind() != std::io::ErrorKind::NotFound
+    if let Some((link, expected_sha)) = prepared.shortcut
+        && let Err((_, e)) =
+            maktab_kit::update::uninstall::remove_verified_shortcut(&link, expected_sha)
     {
         failed.push(format!("Start menu shortcut: {e}"));
     }
-    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(key_name(app)).as_ptr()) };
-    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-        failed.push(format!("Installed apps entry: error {status}"));
+    if let Some((parent, expected_snap)) = prepared.registry
+        && maktab_kit::update::uninstall::read_registry_snapshot(&parent, registry_key)
+            == expected_snap
+    {
+        let reg_path = format!(r"{parent}\{registry_key}");
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            failed.push(format!("Installed apps entry: error {status}"));
+        }
     }
     if failed.is_empty() {
         Ok(())
@@ -404,17 +661,14 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 
 /// Delete this temporary copy of the uninstaller once it has exited.
 pub fn delete_self_later(exe: &Path) {
-    // The path goes in through the environment, not the command line, so a
-    // `%` in it is never expanded by cmd; a `"` would still end the quoting.
-    if exe.as_os_str().to_string_lossy().contains('"') {
-        return;
+    use maktab_kit::update::{fs_ops, owned_tree, uninstall::same_path};
+    if let Ok(me) = env::current_exe()
+        && same_path(&me, exe, false)
+        && let Ok(digest) = owned_tree::sha256_regular_file(&me)
+        && let Err(e) = fs_ops::remove_verified(exe, digest)
+    {
+        eprintln!("Kept in-use setup worker {}: {e}", exe.display());
     }
-    let _ = Command::new("cmd.exe")
-        .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
-        .env("MAKTAB_DEL", exe)
-        .current_dir(env::temp_dir())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
 }
 
 /// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
@@ -462,6 +716,11 @@ mod shortcut {
         link: &Path,
         install_dir: &Path,
     ) -> Result<(), String> {
+        if let Ok(meta) = std::fs::symlink_metadata(link)
+            && (meta.file_type().is_symlink() || meta.is_dir())
+        {
+            return Err("Refusing to write shortcut through a symlink or directory.".into());
+        }
         unsafe {
             check(
                 CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),
@@ -704,5 +963,83 @@ mod tests {
         if let Some(dir) = live {
             assert!(!crate::install::path_is_inside_dir(&dir, &app_dir));
         }
+    }
+
+    #[test]
+    fn writes_a_start_menu_shortcut_without_powershell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("app/Bareed.exe");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        let link = tmp.path().join("Bareed.lnk");
+        let work_dir = tmp.path().to_path_buf();
+        std::thread::spawn({
+            let (target, link, work_dir) = (target.clone(), link.clone(), work_dir.clone());
+            move || shortcut::create(&target, &target, "Bareed", &link, &work_dir)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let bytes = std::fs::read(&link).unwrap();
+        // A Windows shell link starts with its 0x4C header size and carries the target path.
+        assert_eq!(&bytes[..4], &[0x4c, 0, 0, 0]);
+        let text: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let wanted: Vec<u16> = "Bareed.exe".encode_utf16().collect();
+        assert!(
+            text.windows(wanted.len()).any(|w| w == wanted.as_slice())
+                || bytes.windows(10).any(|w| w == b"Bareed.exe")
+        );
+    }
+
+    #[test]
+    fn unregister_only_deletes_owned_start_menu_shortcut_including_arabic_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let arabic_dir = tmp.path().join("مستخدم/Programs/Bareed/current");
+        let target = arabic_dir.join("Bareed.exe");
+        std::fs::create_dir_all(&arabic_dir).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+
+        // 1. Foreign shortcut text/target must NOT be deleted!
+        let foreign_link = tmp.path().join("Foreign.lnk");
+        std::fs::write(&foreign_link, b"other application").unwrap();
+        assert!(!remove_owned_shortcut(&foreign_link, &target).unwrap());
+        assert!(foreign_link.is_file());
+
+        // 2. Real COM shortcut pointing to another app must NOT be deleted!
+        let other_exe = tmp.path().join("OtherApp/Bareed.exe");
+        std::fs::create_dir_all(other_exe.parent().unwrap()).unwrap();
+        std::fs::write(&other_exe, b"y").unwrap();
+        let other_link = tmp.path().join("Other.lnk");
+        std::thread::spawn({
+            let (other_exe, other_link, work) = (
+                other_exe.clone(),
+                other_link.clone(),
+                tmp.path().to_path_buf(),
+            );
+            move || shortcut::create(&other_exe, &other_exe, "Other", &other_link, &work)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(!remove_owned_shortcut(&other_link, &target).unwrap());
+        assert!(other_link.is_file());
+
+        // 3. Real COM shortcut pointing to our Arabic-path exe IS deleted!
+        let owned_link = tmp.path().join("Bareed.lnk");
+        std::thread::spawn({
+            let (target, owned_link, work) =
+                (target.clone(), owned_link.clone(), tmp.path().to_path_buf());
+            move || shortcut::create(&target, &target, "Bareed · بريد", &owned_link, &work)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(remove_owned_shortcut(&owned_link, &target).unwrap());
+        assert!(!owned_link.exists());
     }
 }

@@ -19,7 +19,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -27,6 +27,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
       # The console helper alone, without Slint or windows-sys.
       - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
+      # The lightweight uninstaller core alone, without HTTP/TLS or Slint.
+      - run: cargo clippy -p maktab-kit --no-default-features --features uninstall --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
@@ -36,8 +38,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.4(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.4'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.5(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.5'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -58,6 +60,37 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - name: Run two-drive uninstall tests on a mounted second NTFS volume
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vhd = Join-Path $env:RUNNER_TEMP 'maktab-second-drive.vhd'
+          $letter = 'V'
+          $createScript = @"
+          create vdisk file="$vhd" maximum=64 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=MaktabTest
+          assign letter=$letter
+          "@
+          $detachScript = @"
+          select vdisk file="$vhd"
+          detach vdisk
+          "@
+          try {
+            $createScript | diskpart | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "diskpart attach failed with exit $LASTEXITCODE" }
+            $root = "${letter}:\maktab-ci"
+            New-Item -ItemType Directory -Force -Path $root | Out-Null
+            $env:MAKTAB_SECOND_DRIVE_ROOT = $root
+            cargo test -p maktab-kit --no-default-features --features uninstall --locked -- --ignored --test-threads=1 finishes_when_the_install_is_a_link_to_another_drive finishes_when_temp_is_on_another_drive
+            if ($LASTEXITCODE -ne 0) { throw "two-drive uninstall tests failed with exit $LASTEXITCODE" }
+          } finally {
+            $detachScript | diskpart | Out-Host
+            Remove-Item -Force -ErrorAction SilentlyContinue $vhd
+          }
       - run: cargo test -p maktab-kit --no-default-features --features update --locked
       - run: cargo test -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater
@@ -82,12 +115,72 @@ jobs:
           MAKTAB_LIVE_FEED_JSON="$tmp/release.json" MAKTAB_LIVE_FEED_PUB="$pub_hex" \
             cargo test -p maktab-kit --no-default-features --features update --locked workflow_sign_feed_py_output_verifies_with_rust_updater
           rm -rf "$tmp"
+      # Run maktab-setup tests under --release (with MAKTAB_SETUP_TEST_UI=1)
+      # just as downstream apps do during release packaging, so Slint release
+      # debug-info and a11y checks are caught here first.
+      - name: Run maktab-setup tests in release mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKTAB_SETUP_TEST_UI=1 cargo test -p maktab-setup --release --locked --bin maktab-setup
+          MAKTAB_SETUP_BRAND=bareed MAKTAB_SETUP_VERSION=0.6.57 MAKTAB_SETUP_TEST_UI=1 \
+            cargo test -p maktab-setup --release --locked --bin maktab-setup -- tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english --exact
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
-      # The setup window in its states, Arabic and English.
+      # The default setup window in its states, Arabic and English.
       - run: cargo test -p maktab-setup --locked -- --ignored --exact tests::screenshots
         env:
-          MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup
+          MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup/maktab
+      # Render all six suite apps' setup designs (light & dark, EN & AR, compact)
+      # and prove Bareed's setup matches its original window pixel for pixel.
+      - name: Render all six app setup designs and verify Bareed pixel parity
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          declare -A APP_VERSIONS=(
+            [bareed]="0.6.57"
+            [nosos]="0.1.7"
+            [jadawel]="0.1.8"
+            [wathaeq]="0.1.7"
+            [rosoom]="0.1.5"
+            [shara2e7]="0.1.7"
+          )
+          for brand in bareed nosos jadawel wathaeq rosoom shara2e7; do
+            ver="${APP_VERSIONS[$brand]}"
+            MAKTAB_SETUP_BRAND="$brand" \
+            MAKTAB_SETUP_VERSION="$ver" \
+              cargo test -p maktab-setup --locked --bin maktab-setup
+            MAKTAB_SETUP_BRAND="$brand" \
+            MAKTAB_SETUP_VERSION="$ver" \
+            MAKTAB_SETUP_SCREENSHOTS="$GITHUB_WORKSPACE/screenshots/setup/$brand" \
+              cargo test -p maktab-setup --locked --bin maktab-setup -- --ignored --exact tests::screenshots
+          done
+          python3 .github/scripts/compose_setup_gallery.py \
+            "$GITHUB_WORKSPACE/screenshots/setup" \
+            "$GITHUB_WORKSPACE/screenshots/setup/side-by-side"
+          # Prove Bareed's setup window matches Bareed's original packaging/setup.slint pixel for pixel.
+          mkdir -p "$GITHUB_WORKSPACE/bareed-parity/before" "$GITHUB_WORKSPACE/bareed-parity/after"
+          MAKTAB_SETUP_VERSION="0.6.57" \
+          MAKTAB_BAREED_BASELINE_DIR="$GITHUB_WORKSPACE/bareed-parity/before" \
+            cargo test -p maktab-setup --locked --test bareed_pixel_parity -- --ignored --exact render_bareed_baseline
+          for shot in \
+            install-en-dark install-en-light \
+            install-en-dark-125 install-en-dark-150 install-en-dark-200 \
+            install-en-light-125 install-en-light-150 install-en-light-200 \
+            confirm-en-dark confirm-en-light \
+            error-en-dark error-en-light \
+            notice-en-dark notice-en-light \
+            finished-en-dark finished-en-light \
+            compact-en-dark compact-en-light compact-ar-dark compact-ar-light; do
+            cp "$GITHUB_WORKSPACE/screenshots/setup/bareed/$shot.png" "$GITHUB_WORKSPACE/bareed-parity/after/$shot.png"
+          done
+          python3 .github/kit-unchanged/compare.py \
+            "$GITHUB_WORKSPACE/bareed-parity/before" \
+            "$GITHUB_WORKSPACE/bareed-parity/after" \
+            "$GITHUB_WORKSPACE/bareed-parity/report" \
+            "Bareed original setup.slint" "Maktab-Kit bareed_setup.slint"
+          cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       - if: runner.os == 'Linux'
@@ -96,6 +189,12 @@ jobs:
           name: gallery-screenshots
           path: screenshots/
           if-no-files-found: error
+      - if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bareed-setup-parity
+          path: bareed-parity/
+          if-no-files-found: ignore
 
   # The apps that use the kit's defaults must not change: the gallery, which
   # is built from the parts every app had in v0.3.0 (`Tokens`, `TitleBar`,

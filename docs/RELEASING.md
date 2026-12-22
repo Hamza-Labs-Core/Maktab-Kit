@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.4
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.5
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.4                 # the same ref as in `uses:`
+      kit-ref: v0.9.5                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -161,7 +161,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.4
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.5
   with:
     files: |
       dist/app/App.exe
@@ -202,15 +202,29 @@ folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
   unpacked beside the old one and swapped in, so a failure leaves the
   previous version in place. If the app is open, setup asks to close it.
 - The window is Arabic or English (following Windows; the globe button
-  switches), light or dark, in the kit's tokens with the app's logo and accent.
-- `--quiet` installs or uninstalls without a window; `--lang=ar|en` picks the
-  language.
+  switches), light or dark (following Windows), using one shared polished
+  layout branded by each app's own color (light/dark WCAG AA shades derived
+  automatically from `accent`), logo, domain header artwork, and bilingual
+  tagline. Built-in presets cover `bareed`, `nosos`, `jadawel`, `wathaeq`,
+  `rosoom`, `shara2e7`, and `maktab`; apps can also override individual colors,
+  artwork, taglines, font, radius, or supply a custom `.slint` window via
+  `MAKTAB_SETUP_WINDOW` / `setup-window` (compile-time checked against the
+  shared `Setup` contract; Bareed uses `setup/ui/bareed_setup.slint` to match
+  its existing window pixel for pixel).
+- `--quiet` installs or uninstalls without a window; `--quiet --close` closes
+  a running app cooperatively; `--update [<lang> <Dark|Light> <sha256:size>]`
+  runs the supervised in-app update with the compact "Updating <App>..." window
+  and relaunch guard; `--lang=ar|en` picks the language.
 - Uninstalling removes the folder, the shortcut and the entry. The user's
-  documents and the app's settings are never touched.
+  documents and the app's settings are never touched unless the user explicitly
+  opts in (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
+  `maktab_kit::update::uninstall` with zero UI-toolkit overhead).
 
 To see the window: `cargo test -p maktab-setup -- --ignored --exact tests::screenshots`
-with `MAKTAB_SETUP_SCREENSHOTS=<folder>` (and optionally the `MAKTAB_SETUP_*`
-variables in `setup/build.rs`). CI uploads them with the gallery screenshots.
+with `MAKTAB_SETUP_SCREENSHOTS=<folder>` and `MAKTAB_SETUP_BRAND=<app>` (and
+optionally any `MAKTAB_SETUP_*` variables in `setup/build.rs`). CI renders all
+six suite apps side by side in light and dark, English and Arabic, and proves
+Bareed's setup window matches its original design pixel for pixel.
 
 ## In-app self-update
 
@@ -255,7 +269,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.4", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.5", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**

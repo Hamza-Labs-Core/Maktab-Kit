@@ -141,18 +141,6 @@ pub const MAX_INSTALL_SCAN_DEPTH: usize = 16;
 /// Maximum total directory entries permitted by [`scan_install_dir_safety`].
 pub const MAX_INSTALL_SCAN_ENTRIES: usize = 8192;
 
-/// User-document and application-export file extensions (lowercase, without
-/// leading dot) that must never be silently deleted when replacing a managed
-/// installation directory (unless an unmodified entry in `.maktab-manifest`
-/// proves the file was shipped by the installer).
-const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
-    "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
-    "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
-    "vsdm", "vssx", "vstx", "vdx", "odg", "fodg", "mxfile", "xml", "svg", "drawio", "pdf", "eml",
-    "msg", "png", "jpg", "jpeg", "webp",
-];
-
 /// Result of fail-closed scanning of an installation directory before
 /// destructive replacement.
 ///
@@ -161,21 +149,14 @@ const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallDirSafety {
     /// The directory does not exist, or every entry inside it was scanned
-    /// cleanly with no symlinks/reparse points and no user-document files.
+    /// cleanly with no symlinks/reparse points and no unlisted or modified files.
     Clean,
-    /// One or more regular files with user-document extensions were found.
+    /// One or more unlisted or user-modified regular files were found.
     ContainsUserFiles(Vec<PathBuf>),
     /// The directory could not be verified clean (symlink/junction/reparse
     /// point present, I/O error, non-directory, special file, non-UTF-8
     /// extension, invalid manifest, or depth/entry limit exceeded).
     Incomplete(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtensionClass {
-    NonDocument,
-    UserDocument,
-    NonUtf8,
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -192,21 +173,8 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn classify_extension(path: &Path) -> ExtensionClass {
-    let Some(ext) = path.extension() else {
-        return ExtensionClass::NonDocument;
-    };
-    let Some(ext_str) = ext.to_str() else {
-        return ExtensionClass::NonUtf8;
-    };
-    if USER_DOCUMENT_EXTENSIONS
-        .iter()
-        .any(|candidate| ext_str.eq_ignore_ascii_case(candidate))
-    {
-        ExtensionClass::UserDocument
-    } else {
-        ExtensionClass::NonDocument
-    }
+fn has_non_utf8_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.to_str().is_none())
 }
 
 /// Normalizes a root directory path before calling `fs::symlink_metadata` so
@@ -443,7 +411,12 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                     manifest_path.display()
                 )));
             }
-            fs::remove_file(&manifest_path)?;
+            let digest = sha256_regular_file(&manifest_path)
+                .map_err(|_| UpdateError::UnsafePath(manifest_path.display().to_string()))?;
+            if !matches!(load_install_manifest(&norm_root, limits), Ok(Some(_))) {
+                return Err(UpdateError::UnsafePath(manifest_path.display().to_string()));
+            }
+            super::fs_ops::remove_verified(&manifest_path, digest)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -498,7 +471,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                 }
                 stack.push((path, next_depth));
             } else if meta.is_file() {
-                if classify_extension(&path) == ExtensionClass::NonUtf8 {
+                if has_non_utf8_extension(&path) {
                     return Err(UpdateError::UnsafeArchive(format!(
                         "file with non-UTF-8 extension in staged update: {}",
                         path.display()
@@ -545,7 +518,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
         content.push_str(&rel);
         content.push('\n');
     }
-    fs::write(&manifest_path, content)?;
+    super::fs_ops::write_streamed(&manifest_path, &mut content.as_bytes())?;
     Ok(())
 }
 
@@ -610,7 +583,7 @@ pub(crate) fn scan_install_dir_safety_with_limits(
 }
 
 fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
-    match scan_install_dir_snapshot(dir, limits) {
+    match scan_install_dir_snapshot(dir, limits, None) {
         Ok(_) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
     }
@@ -619,6 +592,7 @@ fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> Install
 fn scan_install_dir_snapshot(
     dir: &Path,
     limits: ScanLimits,
+    pre_manifest_exe: Option<&Path>,
 ) -> Result<VerifiedInstallSnapshot, InstallDirSafety> {
     let max_depth = limits.max_depth;
     let max_entries = limits.max_entries;
@@ -734,18 +708,31 @@ fn scan_install_dir_snapshot(
                         path.display()
                     )));
                 }
-                dirs_by_depth.push((next_depth, path.clone()));
+                let dir_owned = manifest.as_ref().is_none_or(|map| {
+                    let Some(rel) = path.strip_prefix(&norm_dir).ok() else {
+                        return false;
+                    };
+                    let Some(display) = manifest_rel_display(rel) else {
+                        return false;
+                    };
+                    let prefix = format!("{}/", manifest_lookup_key(&display));
+                    map.keys().any(|k| k.starts_with(&prefix))
+                });
+                if dir_owned {
+                    dirs_by_depth.push((next_depth, path.clone()));
+                }
                 stack.push((path, next_depth));
             } else if meta.is_file() {
                 if path == manifest_path {
                     manifest_file = Some(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
                         path,
-                        manifest_sha256: None,
                     });
                     continue;
                 }
-                let ext_class = classify_extension(&path);
-                if ext_class == ExtensionClass::NonUtf8 {
+                if has_non_utf8_extension(&path) {
                     return Err(InstallDirSafety::Incomplete(format!(
                         "file with non-UTF-8 extension in install directory: {}",
                         path.display()
@@ -774,18 +761,32 @@ fn scan_install_dir_snapshot(
                     } else {
                         user_files.push(path);
                     }
-                } else if ext_class == ExtensionClass::UserDocument {
-                    user_files.push(path);
-                } else {
-                    let vf = VerifiedFile {
+                } else if manifest.is_none() && is_marker && is_valid_install_marker(&path) {
+                    marker_file = Some(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
                         path,
-                        manifest_sha256: None,
-                    };
-                    if is_marker {
-                        marker_file = Some(vf);
-                    } else {
-                        files.push(vf);
-                    }
+                    });
+                } else if manifest.is_none()
+                    && let Some(rel_exe) = pre_manifest_exe
+                    && path == norm_dir.join(rel_exe)
+                    && super::install_paths::verify_signed_by_publisher(
+                        &path,
+                        super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+                    )
+                {
+                    files.push(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
+                        path,
+                    });
+                } else {
+                    // Unified rule: NEVER treat an unlisted file as removable
+                    // based on its extension. `.zip`, `.json`, `.db`, `.txt`,
+                    // `.pdf`, or any other unlisted file is kept untouched!
+                    user_files.push(path);
                 }
             } else {
                 return Err(InstallDirSafety::Incomplete(format!(
@@ -815,6 +816,36 @@ fn scan_install_dir_snapshot(
     })
 }
 
+fn is_valid_install_marker(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 || meta.len() > 256 {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let mut has_app = false;
+    let mut has_version = false;
+    for line in text.lines() {
+        if let Some(app) = line.strip_prefix("app=") {
+            if app.is_empty() {
+                return false;
+            }
+            has_app = true;
+        } else if let Some(ver) = line.strip_prefix("version=") {
+            if semver::Version::parse(ver.trim().trim_start_matches('v')).is_err() {
+                return false;
+            }
+            has_version = true;
+        } else {
+            return false;
+        }
+    }
+    has_app && has_version
+}
+
 fn verify_file_for_unlink(vf: &VerifiedFile) -> Result<bool, String> {
     let meta = match fs::symlink_metadata(&vf.path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -832,20 +863,11 @@ fn verify_file_for_unlink(vf: &VerifiedFile) -> Result<bool, String> {
             vf.path.display()
         ));
     }
-    match classify_extension(&vf.path) {
-        ExtensionClass::NonUtf8 => {
-            return Err(format!(
-                "refusing to unlink file with non-UTF-8 extension {}",
-                vf.path.display()
-            ));
-        }
-        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => {
-            return Err(format!(
-                "refusing to unlink unmanifested user document {}",
-                vf.path.display()
-            ));
-        }
-        ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
+    if has_non_utf8_extension(&vf.path) {
+        return Err(format!(
+            "refusing to unlink file with non-UTF-8 extension {}",
+            vf.path.display()
+        ));
     }
     if let Some(expected) = vf.manifest_sha256 {
         let actual = sha256_regular_file(&vf.path)?;
@@ -875,43 +897,61 @@ fn is_transient_fs_error(e: &std::io::Error) -> bool {
 ///    re-verifying directory status before each attempt, so any concurrently
 ///    created file causes `DirectoryNotEmpty` and stays intact.
 pub(crate) fn remove_verified_install_dir(dir: &Path) -> Result<(), String> {
-    remove_verified_install_dir_with_hook(dir, || {})
+    remove_verified_install_dir_with_hook_for(dir, None, || {})
 }
 
+#[cfg(test)]
 pub(crate) fn remove_verified_install_dir_with_hook(
     dir: &Path,
     before_delete: impl FnOnce(),
 ) -> Result<(), String> {
+    remove_verified_install_dir_with_hook_for(dir, None, before_delete)
+}
+
+pub(crate) fn remove_verified_install_dir_with_hook_for(
+    dir: &Path,
+    pre_manifest_exe: Option<&Path>,
+    before_delete: impl FnOnce(),
+) -> Result<(), String> {
     remove_verified_install_dir_inner(
         dir,
+        pre_manifest_exe,
         before_delete,
-        |p| fs::remove_file(p),
-        |p| fs::remove_dir(p),
+        super::fs_ops::remove_verified,
+        super::fs_ops::remove_dir,
         is_transient_fs_error,
-        |_, _| std::thread::sleep(std::time::Duration::from_millis(100)),
+        |_, _| super::fs_ops::sleep_retry(std::time::Duration::from_millis(100)),
     )
 }
 
 fn remove_verified_install_dir_inner(
     dir: &Path,
+    pre_manifest_exe: Option<&Path>,
     before_delete: impl FnOnce(),
-    mut remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    mut remove_file_op: impl FnMut(&Path, [u8; 32]) -> std::io::Result<()>,
     mut remove_dir_op: impl FnMut(&Path) -> std::io::Result<()>,
     should_retry: impl Fn(&std::io::Error) -> bool,
     mut on_retry: impl FnMut(&Path, u32),
 ) -> Result<(), String> {
-    let snapshot = scan_install_dir_snapshot(dir, ScanLimits::DEFAULT)
+    let snapshot = scan_install_dir_snapshot(dir, ScanLimits::DEFAULT, pre_manifest_exe)
         .map_err(|unsafe_state| describe_install_dir_unsafety(&unsafe_state))?;
     before_delete();
 
+    let mut removed_any = false;
     for vf in &snapshot.files {
         let mut tries = 0u32;
         loop {
             if !verify_file_for_unlink(vf)? {
                 break;
             }
-            match remove_file_op(&vf.path) {
-                Ok(()) => break,
+            match remove_file_op(
+                &vf.path,
+                vf.manifest_sha256.ok_or("Missing file ownership proof")?,
+            ) {
+                Ok(()) => {
+                    removed_any = true;
+                    break;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                 Err(e) if should_retry(&e) && tries < 20 => {
                     tries += 1;
@@ -922,6 +962,11 @@ fn remove_verified_install_dir_inner(
                 }
             }
         }
+    }
+
+    if !removed_any && !dir.join(INSTALL_MANIFEST).is_file() {
+        // Never remove empty unmanifested directories when zero files were removed.
+        return Ok(());
     }
 
     for sub_dir in &snapshot.dirs_bottom_up {
@@ -965,14 +1010,15 @@ fn remove_verified_install_dir_inner(
 #[cfg(test)]
 pub(crate) fn remove_verified_install_dir_for_retry_test(
     dir: &Path,
-    remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    mut remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
     should_retry: impl Fn(&std::io::Error) -> bool,
     on_retry: impl FnMut(&Path, u32),
 ) -> Result<(), String> {
     remove_verified_install_dir_inner(
         dir,
+        None,
         || {},
-        remove_file_op,
+        |p, _| remove_file_op(p),
         |p| fs::remove_dir(p),
         should_retry,
         on_retry,
@@ -1023,9 +1069,13 @@ impl Drop for VerifiedTempDir {
         let Some(root) = self.path.take() else {
             return;
         };
-        if let Some(sub) = self.manifest_subdir.take()
-            && remove_verified_install_dir(&sub).is_err()
-        {
+        if let Some(sub) = self.manifest_subdir.take() {
+            if remove_verified_install_dir(&sub).is_err() {
+                return;
+            }
+            // We just removed our own staged payload subdir; remove the now-empty
+            // wrapper directory cleanly (will fail harmlessly if non-empty).
+            let _ = super::fs_ops::remove_dir(&root);
             return;
         }
         let _ = remove_verified_install_dir(&root);
@@ -1391,7 +1441,7 @@ pub fn recover_interrupted_install(
         )));
     }
     if let Some(aside) = backups.pop() {
-        settle_fs(|| fs::rename(&aside, install_dir))?;
+        settle_fs(|| super::fs_ops::rename(&aside, install_dir))?;
         return Ok(true);
     }
     Ok(false)
@@ -1454,11 +1504,29 @@ pub fn build_windows_setup_args_for_options(options: WindowsHandoffOptions) -> V
     args
 }
 
+/// Checks whether an Authenticode signer X.500 subject string matches the
+/// required publisher common name exactly.
+pub fn publisher_subject_matches(subject: &str, expected_publisher: &str) -> bool {
+    super::install_paths::publisher_common_name_matches(subject, expected_publisher)
+}
+
 /// Verifies the Windows Authenticode signature of `path` using `WinVerifyTrust`
 /// according to `policy`. On non-Windows platforms this is a no-op under
 /// `VerifyIfSigned`/`Skip` and returns `AuthenticodeFailed` under
 /// `RequireValid`.
 pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<(), UpdateError> {
+    verify_authenticode_with_publisher(path, policy, None)
+}
+
+/// Verifies the Windows Authenticode signature of `path` using `WinVerifyTrust`
+/// and, when `expected_publisher` is `Some`, extracts the signer certificate
+/// subject from the embedded PKCS#7 signature and verifies it matches
+/// `expected_publisher`.
+pub fn verify_authenticode_with_publisher(
+    path: &Path,
+    policy: AuthenticodePolicy,
+    expected_publisher: Option<&str>,
+) -> Result<(), UpdateError> {
     if policy == AuthenticodePolicy::Skip {
         return Ok(());
     }
@@ -1510,6 +1578,14 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
             let _ = WinVerifyTrust(ptr::null_mut(), &mut action, (&raw mut data).cast());
         }
         if status == 0 {
+            if let Some(expected) = expected_publisher {
+                let subject = read_authenticode_signer_subject(&wide_path)?;
+                if !publisher_subject_matches(&subject, expected) {
+                    return Err(UpdateError::AuthenticodeFailed(format!(
+                        "unexpected signer subject '{subject}' (expected '{expected}')"
+                    )));
+                }
+            }
             return Ok(());
         }
         if status == TRUST_E_NOSIGNATURE && policy == AuthenticodePolicy::VerifyIfSigned {
@@ -1522,7 +1598,7 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, expected_publisher);
         if policy == AuthenticodePolicy::RequireValid {
             return Err(UpdateError::AuthenticodeFailed(
                 "Authenticode verification is only available on Windows".into(),
@@ -1532,9 +1608,277 @@ pub fn verify_authenticode(path: &Path, policy: AuthenticodePolicy) -> Result<()
     }
 }
 
-/// Re-verifies `staged` (plain regular file, exact size, exact SHA-256, and
-/// Authenticode policy) and launches the `maktab-setup` executable cleanly from
-/// `std::env::temp_dir()`.
+#[cfg(windows)]
+fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateError> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
+        CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
+        CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
+    let mut encoding = 0u32;
+    let mut content_type = 0u32;
+    let mut format_type = 0u32;
+    let mut store: *mut core::ffi::c_void = ptr::null_mut();
+    let mut msg: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: `wide_path` is NUL-terminated UTF-16; output pointers are valid locals.
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide_path.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &mut encoding,
+            &mut content_type,
+            &mut format_type,
+            &mut store,
+            &mut msg,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 || store.is_null() || msg.is_null() {
+        unsafe {
+            if !store.is_null() {
+                CertCloseStore(store, 0);
+            }
+            if !msg.is_null() {
+                CryptMsgClose(msg);
+            }
+        }
+        return Err(UpdateError::AuthenticodeFailed(
+            "unable to read embedded Authenticode certificate".into(),
+        ));
+    }
+
+    let result = (|| {
+        let mut signer_len = 0u32;
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                ptr::null_mut(),
+                &mut signer_len,
+            )
+        } == 0
+            || signer_len < size_of::<CMSG_SIGNER_INFO>() as u32
+        {
+            return Err(UpdateError::AuthenticodeFailed(
+                "missing Authenticode signer info".into(),
+            ));
+        }
+        let mut buf = vec![0u8; signer_len as usize];
+        if unsafe {
+            CryptMsgGetParam(
+                msg,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                buf.as_mut_ptr().cast(),
+                &mut signer_len,
+            )
+        } == 0
+        {
+            return Err(UpdateError::AuthenticodeFailed(
+                "unable to extract Authenticode signer info".into(),
+            ));
+        }
+        // SAFETY: `buf` was populated by `CryptMsgGetParam` with a valid
+        // `CMSG_SIGNER_INFO` header.
+        let signer = unsafe { &*(buf.as_ptr() as *const CMSG_SIGNER_INFO) };
+        let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
+        cert_info.Issuer = signer.Issuer;
+        cert_info.SerialNumber = signer.SerialNumber;
+        let cert_ctx = unsafe {
+            CertFindCertificateInStore(
+                store,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                (&raw const cert_info).cast(),
+                ptr::null(),
+            )
+        };
+        if cert_ctx.is_null() {
+            return Err(UpdateError::AuthenticodeFailed(
+                "signer certificate not found in Authenticode store".into(),
+            ));
+        }
+        let needed = unsafe {
+            CertGetNameStringW(
+                cert_ctx,
+                CERT_NAME_RDN_TYPE,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        let subject = if needed > 1 {
+            let mut name_buf = vec![0u16; needed as usize];
+            let written = unsafe {
+                CertGetNameStringW(
+                    cert_ctx,
+                    CERT_NAME_RDN_TYPE,
+                    0,
+                    ptr::null_mut(),
+                    name_buf.as_mut_ptr(),
+                    needed,
+                )
+            };
+            if written > 1 {
+                String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        unsafe { CertFreeCertificateContext(cert_ctx) };
+        if subject.is_empty() {
+            return Err(UpdateError::AuthenticodeFailed(
+                "empty Authenticode signer subject".into(),
+            ));
+        }
+        Ok(subject)
+    })();
+
+    unsafe {
+        CertCloseStore(store, 0);
+        CryptMsgClose(msg);
+    }
+    result
+}
+
+impl StagedUpdate {
+    /// Pins/seals the staged setup image against concurrent modification
+    /// (Windows `open_image` handle pinning, Linux sealed `memfd_create`, or
+    /// macOS `0700` private directory copy), re-verifies exact size and
+    /// SHA-256, and passes the verified executable path to `run`.
+    pub fn with_verified_image<T>(
+        &self,
+        run: impl FnOnce(&Path) -> Result<T, UpdateError>,
+    ) -> Result<T, UpdateError> {
+        let cache = self
+            .path
+            .parent()
+            .ok_or_else(|| UpdateError::UnsafePath("Missing update directory".into()))?;
+        if !is_plain_object(cache, true)? {
+            return Err(UpdateError::UnsafePath(cache.display().to_string()));
+        }
+        #[cfg(windows)]
+        let (_dir_pin, mut file, exe) = super::install_paths::open_image(&self.path)
+            .map_err(|e| UpdateError::UnsafePath(e.to_string()))?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let f = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&self.path)?;
+            let meta = f.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+                return Err(UpdateError::UnsafePath(self.path.display().to_string()));
+            }
+            f
+        };
+        #[cfg(target_os = "linux")]
+        let (mut file, exe) = {
+            use std::io::Seek;
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let fd = unsafe {
+                libc::memfd_create(
+                    c"MaktabSetup".as_ptr(),
+                    libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut image = unsafe { fs::File::from_raw_fd(fd) };
+            std::io::copy(
+                &mut file.take(self.asset.size.saturating_add(1)),
+                &mut image,
+            )?;
+            let seals =
+                libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            image.rewind()?;
+            let path = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
+            (image, path)
+        };
+        #[cfg(target_os = "macos")]
+        let (private, mut file, exe) = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let private = tempfile::Builder::new()
+                .prefix("MaktabSetup-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let path = private.path().join("MaktabSetup");
+            let mut copy = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(&path)?;
+            std::io::copy(&mut file.take(self.asset.size.saturating_add(1)), &mut copy)?;
+            drop(copy);
+            let f = fs::File::open(&path)?;
+            (private, f, path)
+        };
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+        let (mut file, exe) = (file, self.path.clone());
+
+        verify_file_sha256(&mut file, self.asset.size, &self.asset.sha256)?;
+        let result = run(&exe);
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            let _ = private.keep();
+        }
+        result
+    }
+}
+
+/// Launches a verified setup executable using the supervised update protocol
+/// (`--update <lang> <Dark|Light> <sha256:size>`), pinning/sealing the image
+/// and verifying Authenticode + optional publisher before spawning.
+pub fn handoff_supervised_update(
+    staged: &StagedUpdate,
+    lang: Lang,
+    dark: bool,
+    authenticode: AuthenticodePolicy,
+    expected_publisher: Option<&str>,
+    log_file: Option<&Path>,
+) -> Result<Child, UpdateError> {
+    let theme = if dark { "Dark" } else { "Light" };
+    let digest_arg = format!("{}:{}", staged.asset.sha256, staged.asset.size);
+    staged.with_verified_image(|exe| {
+        verify_authenticode_with_publisher(exe, authenticode, expected_publisher)?;
+        log_event(
+            log_file,
+            "INFO",
+            "handoff_supervised_update",
+            &format!("exe={} lang={} theme={theme}", exe.display(), lang.code()),
+        );
+        let mut cmd = Command::new(exe);
+        cmd.arg("--update")
+            .arg(lang.code())
+            .arg(theme)
+            .arg(&digest_arg)
+            .current_dir(env::temp_dir());
+        cmd.spawn()
+            .map_err(|e| UpdateError::LaunchFailed(e.to_string()))
+    })
+}
+
+/// Re-verifies `staged` while holding the image pinned open against swap or
+/// modification (`StagedUpdate::with_verified_image`), checks Authenticode and
+/// spawns the `maktab-setup` executable inside the pin, and waits (when
+/// requested) after releasing the pin so setup can clean up the staged file.
 pub fn launch_windows_setup(
     staged: &StagedUpdate,
     options: WindowsHandoffOptions,
@@ -1547,27 +1891,20 @@ pub fn launch_windows_setup(
         lang = options.lang.code()
     )
     .entered();
-    if !is_plain_object(&staged.path, false)? {
-        return Err(UpdateError::UnsafePath(staged.path.display().to_string()));
-    }
-    let mut file = fs::File::open(&staged.path)?;
-    verify_file_sha256(&mut file, staged.asset.size, &staged.asset.sha256)?;
-    drop(file);
-
-    verify_authenticode(&staged.path, options.authenticode)?;
-
     let args = build_windows_setup_args_for_options(options);
-    log_event(
-        log_file,
-        "INFO",
-        "launch_windows_setup",
-        &format!("exe={} args={args:?}", staged.path.display()),
-    );
-    let mut cmd = Command::new(&staged.path);
-    cmd.args(&args).current_dir(env::temp_dir());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| UpdateError::LaunchFailed(e.to_string()))?;
+    let mut child = staged.with_verified_image(|exe| {
+        verify_authenticode(exe, options.authenticode)?;
+        log_event(
+            log_file,
+            "INFO",
+            "launch_windows_setup",
+            &format!("exe={} args={args:?}", exe.display()),
+        );
+        let mut cmd = Command::new(exe);
+        cmd.args(&args).current_dir(env::temp_dir());
+        cmd.spawn()
+            .map_err(|e| UpdateError::LaunchFailed(e.to_string()))
+    })?;
     if options.wait_for_exit {
         let status = child
             .wait()
@@ -1663,9 +2000,82 @@ pub fn validate_tar_link_target(
     Ok(())
 }
 
+fn is_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Verifies every existing ancestor component of `rel` inside `dest_dir` via
+/// `symlink_metadata`, refusing ANY symlink or reparse point along the parent
+/// chain OR at the final path (stopping symlink chains like `x -> .`,
+/// `x/y -> ..`, `y/file` and files overwriting earlier symlinks).
+/// Creates missing plain intermediate directories (and final dir when
+/// `final_is_dir` is true) component-by-component.
+pub(crate) fn ensure_plain_extraction_path(
+    dest_dir: &Path,
+    rel: &Path,
+    final_is_dir: bool,
+) -> Result<PathBuf, UpdateError> {
+    if !is_plain_object(dest_dir, true)? {
+        return Err(UpdateError::UnsafePath(dest_dir.display().to_string()));
+    }
+    let components: Vec<_> = rel.components().collect();
+    let mut cur = dest_dir.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        let Component::Normal(part) = comp else {
+            return Err(UpdateError::UnsafeArchive(format!(
+                "invalid path component in {}",
+                rel.display()
+            )));
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || is_reparse_point_meta(&meta) {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "symlink traversal or overwrite rejected at {}",
+                        cur.display()
+                    )));
+                }
+                if !is_last || final_is_dir {
+                    if !meta.is_dir() {
+                        return Err(UpdateError::UnsafeArchive(format!(
+                            "non-directory ancestor rejected at {}",
+                            cur.display()
+                        )));
+                    }
+                } else {
+                    return Err(UpdateError::UnsafeArchive(format!(
+                        "duplicate or conflicting archive entry at {}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !is_last || final_is_dir {
+                    fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(UpdateError::Io(e.to_string())),
+        }
+    }
+    Ok(cur)
+}
+
 /// Safely unpacks a `.tar.gz` archive into `dest_dir`, rejecting `..`,
-/// absolute paths, symlinks/hardlinks escaping `dest_dir`, device/fifo
-/// entries, and archives exceeding `max_unpacked_bytes`.
+/// absolute paths, symlinks/hardlinks escaping `dest_dir`, symlink parent
+/// chains (`x -> .`, `x/y -> ..`), writes through existing symlinks,
+/// device/fifo entries, and archives exceeding `max_unpacked_bytes`.
 pub fn extract_tar_gz_safely(
     archive_path: &Path,
     dest_dir: &Path,
@@ -1701,11 +2111,10 @@ pub fn extract_tar_gz_safely(
         if rel.as_os_str().is_empty() {
             continue;
         }
-        let target_path = dest_dir.join(&rel);
         let entry_type = entry.header().entry_type();
 
         if entry_type.is_dir() {
-            fs::create_dir_all(&target_path)?;
+            let _ = ensure_plain_extraction_path(dest_dir, &rel, true)?;
             continue;
         }
         if entry_type.is_symlink() || entry_type.is_hard_link() {
@@ -1719,25 +2128,21 @@ pub fn extract_tar_gz_safely(
                     ))
                 })?;
             validate_tar_link_target(&rel, &link_name)?;
-            // Even when relative, refuse symlinks/hardlinks into another entry
-            // on platforms where unpacking links could create TOCTOU issues;
-            // only recreate relative symlinks on Unix after validation.
             if entry_type.is_hard_link() {
                 return Err(UpdateError::UnsafeArchive(format!(
                     "hard link entry rejected: {}",
                     rel.display()
                 )));
             }
+            let target_path = ensure_plain_extraction_path(dest_dir, &rel, false)?;
             #[cfg(unix)]
             {
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
                 std::os::unix::fs::symlink(&*link_name, &target_path)?;
                 continue;
             }
             #[cfg(not(unix))]
             {
+                let _ = target_path;
                 return Err(UpdateError::UnsafeArchive(format!(
                     "symlink entry unsupported on this platform: {}",
                     rel.display()
@@ -1761,18 +2166,37 @@ pub fn extract_tar_gz_safely(
             ));
         }
 
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        let target_path = ensure_plain_extraction_path(dest_dir, &rel, false)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut out = fs::File::create(&target_path)?;
+        let mut out = opts.open(&target_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                UpdateError::UnsafeArchive(format!(
+                    "refusing to overwrite existing entry at {}",
+                    target_path.display()
+                ))
+            } else {
+                UpdateError::Io(e.to_string())
+            }
+        })?;
         let remaining = max_unpacked_bytes.saturating_sub(total_written);
         let copied = std::io::copy(
             &mut (&mut entry).take(remaining.saturating_add(1)),
             &mut out,
         )?;
         if copied > remaining {
+            use sha2::{Digest, Sha256};
+            use std::io::Seek;
+            out.rewind()?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut out, &mut hash)?;
             drop(out);
-            let _ = fs::remove_file(&target_path);
+            let _ = super::fs_ops::remove_verified(&target_path, hash.finalize().into());
             return Err(UpdateError::UnsafeArchive(
                 "archive exceeded maximum unpacked size during extraction".into(),
             ));
@@ -1916,7 +2340,10 @@ fn install_tar_gz_atomically_inner(
     // marker, so an update never discards unrelated user data.
     if existing_install_dir {
         let is_empty = fs::read_dir(&norm_install_dir)?.next().is_none();
-        if !is_empty && !norm_install_dir.join(INSTALL_MARKER).is_file() {
+        if !is_empty
+            && !fs::symlink_metadata(norm_install_dir.join(INSTALL_MARKER))
+                .is_ok_and(|m| m.is_file() && !is_symlink_or_reparse(&m))
+        {
             return Err(UpdateError::Io(format!(
                 "refusing to replace unmanaged directory {} (missing {INSTALL_MARKER})",
                 norm_install_dir.display()
@@ -1945,51 +2372,27 @@ fn install_tar_gz_atomically_inner(
 
     let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
-        settle_fs(|| fs::rename(&norm_install_dir, &aside))?;
+        settle_fs(|| super::fs_ops::rename(&norm_install_dir, &aside))?;
         Some(aside)
     } else {
         None
     };
 
-    // Move `install_dir` aside first, then scan fail-closed before swapping in
-    // the update. If anything unsafe is found, roll `aside` back into place
-    // without touching its contents.
-    let aside_verified_clean = if let Some(ref aside) = backup_path {
-        match scan_install_dir_safety_for_limits(aside, limits) {
-            InstallDirSafety::Clean => true,
-            unsafe_state => {
-                let reason = describe_install_dir_unsafety(&unsafe_state);
-                let mut detail = format!(
-                    "refusing to replace install directory {}: {reason}",
-                    norm_install_dir.display()
-                );
-                let rb_res: std::io::Result<()> = if fail_rollback {
-                    Err(std::io::Error::other("injected rollback failure"))
-                } else {
-                    settle_fs(|| fs::rename(aside, &norm_install_dir))
-                };
-                if let Err(rb_err) = rb_res {
-                    detail.push_str(&format!(
-                        "; rollback from {} also failed: {rb_err}",
-                        aside.display()
-                    ));
-                }
-                drop(stage_temp);
-                log_event(log_file, "WARN", "install_dir_refused", &detail);
-                return Err(UpdateError::UnsafePath(detail));
-            }
-        }
-    } else {
-        false
-    };
+    // The scan selects the cleanup strategy. An unverified old tree is never
+    // discarded and personal files must not block installation.
+    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
+        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
+    });
 
     let stage_path = stage_temp.path().to_path_buf();
-    let swap_res = if payload_root == stage_path {
-        settle_fs(|| fs::rename(&stage_path, &norm_install_dir))
+    let swap_res = if fail_rollback {
+        Err(std::io::Error::other("injected swap failure"))
+    } else if payload_root == stage_path {
+        settle_fs(|| super::fs_ops::rename(&stage_path, &norm_install_dir))
     } else {
-        let res = settle_fs(|| fs::rename(&payload_root, &norm_install_dir));
+        let res = settle_fs(|| super::fs_ops::rename(&payload_root, &norm_install_dir));
         if res.is_ok() {
-            let _ = settle_fs(|| fs::remove_dir(&stage_path));
+            let _ = settle_fs(|| super::fs_ops::remove_dir(&stage_path));
         }
         res
     };
@@ -2000,7 +2403,11 @@ fn install_tar_gz_atomically_inner(
             norm_install_dir.display()
         );
         if let Some(aside) = &backup_path
-            && let Err(rb_err) = settle_fs(|| fs::rename(aside, &norm_install_dir))
+            && let Err(rb_err) = if fail_rollback {
+                Err(std::io::Error::other("injected rollback failure"))
+            } else {
+                settle_fs(|| super::fs_ops::rename(aside, &norm_install_dir))
+            }
         {
             detail.push_str(&format!(
                 "; rollback from {} also failed: {rb_err}",
@@ -2012,6 +2419,39 @@ fn install_tar_gz_atomically_inner(
     }
     let _ = stage_temp.into_path();
 
+    if !aside_verified_clean && let Some(aside) = &backup_path {
+        use super::owned_tree::{
+            OwnedTreePolicy, carry_over_unowned_from_backup, remove_owned_tree,
+        };
+        let policy = OwnedTreePolicy::default();
+        let carry = if super::owned_tree::read_manifest(aside, policy.max_manifest_bytes)
+            .is_ok_and(|m| m.is_some())
+        {
+            carry_over_unowned_from_backup(aside, &norm_install_dir, &policy)
+        } else {
+            super::owned_tree::carry_over_unowned_entries(aside, &norm_install_dir)
+        };
+        if !carry.renamed_collisions.is_empty() {
+            log_event(
+                log_file,
+                "INFO",
+                "personal_files_renamed",
+                &format!("{:?}", carry.renamed_collisions),
+            );
+        }
+        if !carry.left_in_old.is_empty()
+            || remove_owned_tree(aside, &policy).is_err()
+            || aside.try_exists().unwrap_or(true)
+        {
+            log_event(
+                log_file,
+                "WARN",
+                "old_install_cleanup_preserved",
+                &aside.display().to_string(),
+            );
+        }
+    }
+
     // Non-recursive verified cleanup of `aside`: unlinks only the verified
     // regular files and removes subdirectories strictly bottom-up via
     // `fs::remove_dir`. If a concurrent writer adds files or edits
@@ -2022,9 +2462,9 @@ fn install_tar_gz_atomically_inner(
     // have already been removed).
     if aside_verified_clean && let Some(aside) = backup_path {
         let cleanup_res = if let Some(cb) = before_cleanup_delete {
-            remove_verified_install_dir_with_hook(&aside, || cb(&aside))
+            remove_verified_install_dir_with_hook_for(&aside, expected_relative_exe, || cb(&aside))
         } else {
-            remove_verified_install_dir(&aside)
+            remove_verified_install_dir_with_hook_for(&aside, expected_relative_exe, || {})
         };
         if let Err(reason) = cleanup_res {
             log_event(
@@ -2112,7 +2552,7 @@ fn settle_fs(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()>
         match op() {
             Err(e) if is_transient_fs_error(&e) && tries < 20 => {
                 tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                super::fs_ops::sleep_retry(std::time::Duration::from_millis(100));
             }
             other => return other,
         }
@@ -2127,30 +2567,40 @@ mod verified_temp_dir_tests {
     fn verified_temp_dir_cleans_safe_files_and_preserves_unmanifested_user_docs_on_drop() {
         let parent = tempfile::tempdir().unwrap();
 
-        // Clean staging dir with only non-document files is removed on drop.
+        // Clean manifested staging dir is removed on drop.
         let clean_path = {
             let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
             let p = guard.path().to_path_buf();
             fs::write(p.join("app.bin"), b"bin").unwrap();
+            write_install_manifest(&p).unwrap();
             p
         };
         assert!(!clean_path.exists());
 
-        // Staging dir containing an unmanifested user document is preserved on drop
-        // (never deleted via `TempDir::drop`'s `fs::remove_dir_all`).
-        let user_doc;
-        let guarded_path = {
-            let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
-            let p = guard.path().to_path_buf();
-            user_doc = p.join("precious.docx");
-            fs::write(&user_doc, b"keep-me").unwrap();
-            p
-        };
-        assert!(guarded_path.exists());
-        assert_eq!(fs::read(&user_doc).unwrap(), b"keep-me");
-        // Clean up test fixture explicitly.
-        fs::remove_file(&user_doc).unwrap();
-        fs::remove_dir(&guarded_path).unwrap();
+        // Staging dir containing ANY unmanifested file (document OR .zip/.json/.db)
+        // is preserved on drop (never deleted via `TempDir::drop`'s `fs::remove_dir_all`).
+        for fname in [
+            "precious.docx",
+            "personal.zip",
+            "personal.json",
+            "personal.db",
+        ] {
+            let user_file;
+            let guarded_path = {
+                let guard = VerifiedTempDir::new_in(parent.path(), ".App-new-").unwrap();
+                let p = guard.path().to_path_buf();
+                user_file = p.join(fname);
+                fs::write(&user_file, b"keep-me").unwrap();
+                p
+            };
+            assert!(
+                guarded_path.exists(),
+                "must preserve staging dir holding {fname}"
+            );
+            assert_eq!(fs::read(&user_file).unwrap(), b"keep-me");
+            fs::remove_file(&user_file).unwrap();
+            fs::remove_dir(&guarded_path).unwrap();
+        }
 
         // `into_path` disarms drop so promoted directories are never removed.
         let promoted = {
@@ -2159,5 +2609,133 @@ mod verified_temp_dir_tests {
             guard.into_path()
         };
         assert_eq!(fs::read(promoted.join("app.bin")).unwrap(), b"promoted");
+    }
+
+    #[test]
+    fn handoff_fault_injection_exhaustive() {
+        use crate::update::fs_ops::{FaultGuard, FaultMode, InjectedErrorKind, PowerLossFault};
+        use flate2::{Compression, write::GzEncoder};
+
+        fn make_tgz(ver: &str) -> Vec<u8> {
+            let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            let exe = format!("demo-exe-{ver}");
+            let mut h = tar::Header::new_gnu();
+            h.set_size(exe.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            tar.append_data(&mut h, "Demo.exe", exe.as_bytes()).unwrap();
+            tar.into_inner().unwrap().finish().unwrap()
+        }
+
+        let tgz_v2 = make_tgz("2.0.0");
+        let tgz_v3 = make_tgz("3.0.0");
+
+        fn stage_tgz(dir: &Path, name: &str, ver: &str, bytes: &[u8]) -> StagedUpdate {
+            let stage_dir = dir.join("stage");
+            ensure_private_dir(&stage_dir).unwrap();
+            let path = stage_dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let sha =
+                crate::update::verify::encode_hex(&crate::update::owned_tree::sha256_bytes(bytes));
+            StagedUpdate {
+                version: ver.into(),
+                target: "linux-x64".into(),
+                path,
+                asset: ReleaseAsset {
+                    filename: Some(name.into()),
+                    url: Some(format!("https://example.invalid/{name}")),
+                    sha256: sha,
+                    size: bytes.len() as u64,
+                },
+            }
+        }
+
+        let seed = |root: &Path| {
+            let app_dir = root.join("Demo");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::write(app_dir.join("Demo.exe"), b"demo-exe-1.0.0").unwrap();
+            fs::write(app_dir.join(INSTALL_MARKER), "Demo\n").unwrap();
+            write_install_manifest(&app_dir).unwrap();
+            app_dir
+        };
+
+        // Measure total ops K for `install_tar_gz_atomically`.
+        let total_ops = {
+            let tmp = tempfile::tempdir().unwrap();
+            let app_dir = seed(tmp.path());
+            let staged = stage_tgz(tmp.path(), "v2.tgz", "2.0.0", &tgz_v2);
+            let guard = FaultGuard::install(Some(tmp.path().to_path_buf()), FaultMode::RecordOnly);
+            install_tar_gz_atomically(
+                &staged,
+                "Demo",
+                &app_dir,
+                Some(Path::new("Demo.exe")),
+                DEFAULT_MAX_UNPACKED_BYTES,
+                None,
+            )
+            .unwrap();
+            let k = guard.count();
+            drop(guard);
+            assert_eq!(
+                fs::read(app_dir.join("Demo.exe")).unwrap(),
+                b"demo-exe-2.0.0"
+            );
+            k
+        };
+        assert!(total_ops > 0);
+
+        for n in 1..=total_ops {
+            for mode in [
+                FaultMode::PowerLossAt(n),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::PersistentAccessDenied),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::SharingViolation),
+                FaultMode::ErrorKindAt(n, InjectedErrorKind::DiskFullPartialWrite),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let app_dir = seed(tmp.path());
+                let staged = stage_tgz(tmp.path(), "v2.tgz", "2.0.0", &tgz_v2);
+                let guard = FaultGuard::install(Some(tmp.path().to_path_buf()), mode);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = install_tar_gz_atomically(
+                        &staged,
+                        "Demo",
+                        &app_dir,
+                        Some(Path::new("Demo.exe")),
+                        DEFAULT_MAX_UNPACKED_BYTES,
+                        None,
+                    );
+                }));
+                if let Err(payload) = res
+                    && !payload.is::<PowerLossFault>()
+                {
+                    std::panic::resume_unwind(payload);
+                }
+                assert!(guard.fired(), "handoff {mode:?} must fire");
+                drop(guard);
+
+                // Recovery via `recover_interrupted_install` + next update to v3 must succeed!
+                let _ = recover_interrupted_install(&app_dir, "Demo");
+                let staged3 = stage_tgz(tmp.path(), "v3.tgz", "3.0.0", &tgz_v3);
+                install_tar_gz_atomically(
+                    &staged3,
+                    "Demo",
+                    &app_dir,
+                    Some(Path::new("Demo.exe")),
+                    DEFAULT_MAX_UNPACKED_BYTES,
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("handoff {mode:?} recovery failed: {e}"));
+                assert_eq!(
+                    fs::read(app_dir.join("Demo.exe")).unwrap(),
+                    b"demo-exe-3.0.0"
+                );
+            }
+        }
+        eprintln!("HANDOFF_FAULT_INJECTION_SUMMARY: ops={total_ops}");
     }
 }

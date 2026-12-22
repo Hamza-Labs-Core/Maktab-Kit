@@ -32,6 +32,7 @@
 
 pub mod handoff;
 pub mod net;
+pub mod reopen;
 pub mod schedule;
 pub mod status;
 pub mod verify;

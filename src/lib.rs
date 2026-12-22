@@ -30,6 +30,7 @@ pub mod console;
 pub mod motion;
 #[cfg(feature = "ooxml")]
 pub mod ooxml;
+pub mod paper;
 pub mod plural;
 #[cfg(feature = "slint")]
 pub mod snap;

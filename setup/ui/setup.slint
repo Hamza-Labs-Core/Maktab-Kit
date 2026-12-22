@@ -191,7 +191,9 @@ export component Setup inherits Window {
         : root.notice != "" ? root.notice
         : "";
 
-    // Layout geometry probes used by automated EN/AR non-overlap & alignment tests.
+    // Layout geometry & color probes used by automated EN/AR non-overlap, alignment, and contrast tests (W12).
+    out property <color> layout-heading-color: root.text-col;
+    out property <color> layout-tagline-color: root.muted-col;
     out property <length> layout-header-width: header-band.width;
     out property <length> layout-logo-x: header-logo.x;
     out property <length> layout-logo-width: header-logo.width;

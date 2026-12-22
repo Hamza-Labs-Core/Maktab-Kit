@@ -320,8 +320,7 @@ mod windows {
         let progress = Arc::new(Progress {
             plan: Mutex::new(std::mem::replace(plan, empty_plan)),
             arabic: ar,
-            cancel: AtomicBool::new(false),
-            can_cancel: AtomicBool::new(true),
+            gate: maktab_kit::update::closing::CancelGate::new(),
             done: AtomicBool::new(false),
             result: Mutex::new(None),
         });
@@ -417,8 +416,7 @@ mod windows {
     struct Progress {
         plan: Mutex<Plan>,
         arabic: bool,
-        cancel: AtomicBool,
-        can_cancel: AtomicBool,
+        gate: maktab_kit::update::closing::CancelGate,
         done: AtomicBool,
         result: Mutex<Option<Result<Done, String>>>,
     }
@@ -445,9 +443,9 @@ mod windows {
                 if progress.done.load(Ordering::Acquire) {
                     return S_OK;
                 }
-                if progress.can_cancel.load(Ordering::Acquire) {
-                    progress.cancel.store(true, Ordering::Release);
-                }
+                // G2/W5: Atomic Preparing -> Cancelled transition; returns false
+                // once uninstall::run_with_gate has entered Committing.
+                let _ = progress.gate.request_cancel();
                 return S_FALSE;
             }
             _ => {}
@@ -461,8 +459,7 @@ mod windows {
         let result = {
             let plan = progress.plan.lock().unwrap();
             let mut previous = String::new();
-            uninstall::run(&plan, &progress.cancel, None, |message, can_cancel| {
-                progress.can_cancel.store(can_cancel, Ordering::Release);
+            uninstall::run_with_gate(&plan, &progress.gate, None, |message, can_cancel| {
                 unsafe {
                     SendMessageW(
                         hwnd,

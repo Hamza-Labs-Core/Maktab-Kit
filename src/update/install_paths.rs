@@ -282,11 +282,25 @@ impl AppPaths {
     }
 
     /// Deletes what an earlier setup set aside after an unfinished uninstall
-    /// once the managed app is safely back in place.
+    /// once the managed app is safely back in place, routed through G1
+    /// (`owned_tree::remove_owned_tree`) so unknown/modified files are never lost.
     pub fn forget_set_aside(&self, dir: &Path) {
         let aside = self.unfinished_uninstall(dir);
         if plain(&aside, true) && self.managed_version(dir).is_ok() {
-            let _ = fs::remove_dir_all(aside);
+            let policy = super::owned_tree::OwnedTreePolicy {
+                legacy_known_files: vec![
+                    format!("{}.exe", self.app_name),
+                    self.app_name.clone(),
+                    format!("{}Uninstall.exe", self.app_name),
+                    "uninstall.exe".to_owned(),
+                    format!(".{}-version", self.stem),
+                    ".maktab-version".to_owned(),
+                ],
+                legacy_known_paths: vec![self.executable(&aside), self.marker(&aside)],
+                remove_root_if_empty: true,
+                ..super::owned_tree::OwnedTreePolicy::default()
+            };
+            let _ = super::owned_tree::remove_owned_tree(&aside, &policy);
         }
     }
 

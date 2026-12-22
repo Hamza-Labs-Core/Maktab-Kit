@@ -310,52 +310,8 @@ fn register_installed(dir: &Path) -> Option<String> {
     }
 }
 
-/// X6: Unified close routine for flat installs across `--quiet`,
-/// `--quiet --relaunch` (compact), and interactive windows.
-///
-/// If the installed app participates in the cooperative lock/quit protocol,
-/// delegates to `maktab_kit::update::closing::close_with_gate`. If the app is
-/// running WITHOUT holding a cooperative lock (e.g. a released v0.9.2 flat app)
-/// and `allow_close` was requested, returns `Error::MustCloseManually` so setup
-/// exits with `EXIT_CLOSE_MANUALLY` (7) instead of a generic failure.
-fn close_running_flat(
-    paths: &AppPaths,
-    layout: &Layout,
-    allow_close: bool,
-    gate: &CancelGate,
-    notify: &mut dyn FnMut(&str, bool),
-) -> Result<Option<maktab_kit::update::install_paths::FileLock>, Error> {
-    if !layout.dir().is_dir() {
-        return Ok(None);
-    }
-    let cooperative_lock = if paths.is_running(&layout.dir()) {
-        match maktab_kit::update::closing::close_with_gate(
-            paths,
-            &layout.dir(),
-            gate,
-            allow_close,
-            Some(Duration::from_secs(60)),
-            notify,
-        ) {
-            Ok(lock) => Some(lock),
-            Err(ref msg) if msg == CANCELLED => return Err(Error::Cancelled),
-            Err(msg) => return Err(Error::Other(msg)),
-        }
-    } else {
-        None
-    };
-    if install::running(&layout.exe()) {
-        return Err(if allow_close {
-            Error::MustCloseManually
-        } else {
-            Error::AppOpen
-        });
-    }
-    Ok(cooperative_lock)
-}
-
-/// X4/X5/X6/X8: Install for flat layout while holding the persistent setup lock
-/// across close, install, and Windows registration.
+/// X4/X5/X6/X8/G4: Install for flat layout while holding the persistent setup
+/// lock across shared `closing::close_app`, install, and Windows registration.
 fn install_flat(
     layout: &Layout,
     allow_close: bool,
@@ -364,14 +320,17 @@ fn install_flat(
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
     let lock = layout.acquire_setup_lock()?;
-    let paths = app_paths();
-    let _coop = close_running_flat(&paths, layout, allow_close, gate, notify)?;
     notify("Preparing application files...", true);
-    let kept_notice =
-        install::install_with_notice(layout, &lock, PAYLOAD, Some(VERSION), gate, || {
-            notify("Finishing installation...", false);
-            on_committing();
-        })?;
+    let kept_notice = install::install_with_notice_closing(
+        layout,
+        &lock,
+        PAYLOAD,
+        Some(VERSION),
+        allow_close,
+        gate,
+        notify,
+        on_committing,
+    )?;
     let reg_notice = register_installed(&layout.dir());
     let combined = match (kept_notice, reg_notice) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -382,8 +341,8 @@ fn install_flat(
     Ok(combined)
 }
 
-/// X4/X5: Remove flat layout app folder, shortcut, and Installed apps entry
-/// while holding `lock` until after unregistration finishes.
+/// X4/X5/G4: Remove flat layout app folder, shortcut, and Installed apps entry
+/// while holding `lock` across shared `closing::close_app` through unregistration.
 fn remove_flat_locked(
     layout: &Layout,
     lock: &install::SetupLock,
@@ -393,10 +352,15 @@ fn remove_flat_locked(
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
     notify(&format!("Removing {APP}..."), true);
-    let kept_notice = install::remove_with_notice(layout, lock, checked, gate, || {
-        notify(&format!("Removing {APP}..."), false);
-        on_committing();
-    })?;
+    let kept_notice = install::remove_with_notice_closing(
+        layout,
+        lock,
+        checked,
+        false,
+        gate,
+        notify,
+        on_committing,
+    )?;
     platform::unregister(APP, REGISTRY_KEY).map_err(Error::Other)?;
     Ok(kept_notice)
 }
@@ -437,6 +401,13 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     }
     if let Some(rest) = raw.strip_prefix("Kept unverified backup folder untouched: ") {
         return format!("تم الإبقاء على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Kept ")
+        && let Some((count, paths)) = rest.split_once(" unverified backup folders untouched: ")
+    {
+        return format!(
+            "تم الإبقاء على {count} من مجلدات النسخ الاحتياطي غير المتحقَّق منها دون تعديل: {paths}"
+        );
     }
     if let Some(rest) = raw.strip_prefix("Unable to open ")
         && let Some(err) = rest.strip_prefix(&format!("{app}: "))
@@ -1984,16 +1955,14 @@ mod tests {
             .share_mode(0)
             .open(layout.exe())
             .unwrap();
-        let paths = AppPaths::new("Nosos", InstallLayout::Flat);
         let gate = CancelGate::new();
-        let err_close =
-            close_running_flat(&paths, &layout, true, &gate, &mut |_, _| {}).unwrap_err();
+        let err_close = install::close_flat_app(&layout, true, &gate, &mut |_, _| {}).unwrap_err();
         assert!(
             matches!(err_close, Error::MustCloseManually),
-            "X6: --close on running non-cooperating v0.9.2 app must return MustCloseManually, got: {err_close}"
+            "X6/G4: --close on running non-cooperating v0.9.2 app must return MustCloseManually, got: {err_close}"
         );
         let err_no_close =
-            close_running_flat(&paths, &layout, false, &gate, &mut |_, _| {}).unwrap_err();
+            install::close_flat_app(&layout, false, &gate, &mut |_, _| {}).unwrap_err();
         assert!(matches!(err_no_close, Error::AppOpen), "{err_no_close}");
     }
 
@@ -2239,28 +2208,57 @@ mod tests {
         );
     }
 
-    /// U7 + X10: Verify actual rendered header background pixels across the
-    /// ENTIRE area behind the text (`text_x..text_x+text_w`, `text_y..text_y+text_h`)
-    /// achieve WCAG AA (>= 4.5:1) contrast with both heading and tagline text
-    /// colors in light & dark, English & Arabic.
+    /// U7 + X10 + W12: Read the REAL configured heading and tagline foreground
+    /// colors directly from the Slint component (`layout-heading-color`,
+    /// `layout-tagline-color`) and verify actual rendered header background
+    /// pixels across the ENTIRE text bounding box achieve WCAG AA (>= 4.5:1)
+    /// in light & dark, English & Arabic. Also prove that a foreground color
+    /// equal to the rendered header fails the contrast check.
     #[cfg(maktab_default_setup_window)]
     #[test]
     fn rendered_header_contrast_meets_wcag_aa_in_en_and_ar() {
+        fn check_box_contrast(
+            pixels: &[slint::Rgb8Pixel],
+            width: usize,
+            x0: usize,
+            x1: usize,
+            y0: usize,
+            y1: usize,
+            fg: theme::Rgb,
+        ) -> Result<(), (usize, usize, f64, theme::Rgb)> {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = pixels[y * width + x];
+                    let bg = theme::Rgb::new(px.r, px.g, px.b);
+                    let ratio = fg.contrast_ratio(bg);
+                    if ratio < theme::WCAG_AA_TEXT {
+                        return Err((x, y, ratio, bg));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         let (ui, win) = new_test_ui(520, 380);
         ui.set_compact(false);
         ui.set_app(APP.into());
         ui.set_app_ar(APP_AR.into());
         ui.set_version(VERSION.into());
         ui.set_hide_header_text(true);
-        let preset =
-            theme::preset_for(env!("MAKTAB_SETUP_BRAND")).unwrap_or_else(theme::default_preset);
-        let palette = theme::derive_palette(theme::Rgb::parse_hex(preset.accent_hex).unwrap());
 
-        for (dark, mode) in [(false, palette.light), (true, palette.dark)] {
+        for dark in [false, true] {
             for rtl in [false, true] {
                 ui.set_dark(dark);
                 ui.set_rtl(rtl);
                 let pixels = render_frame(&win, 520, 380, 1.0);
+                // W12: Read real configured foreground colors directly from the Slint component.
+                let heading_c = ui.get_layout_heading_color();
+                let tagline_c = ui.get_layout_tagline_color();
+                let heading_fg =
+                    theme::Rgb::new(heading_c.red(), heading_c.green(), heading_c.blue());
+                let tagline_fg =
+                    theme::Rgb::new(tagline_c.red(), tagline_c.green(), tagline_c.blue());
+
                 let x0 = (ui.get_layout_text_x().round() as usize).min(519);
                 let x1 = ((ui.get_layout_text_x() + ui.get_layout_text_width()).round() as usize)
                     .min(520);
@@ -2268,22 +2266,30 @@ mod tests {
                 let y1 = ((ui.get_layout_text_y() + ui.get_layout_text_height()).round() as usize)
                     .min(380);
                 assert!(x1 > x0 && y1 > y0, "header text area must be non-empty");
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let px = pixels[y * 520 + x];
-                        let rendered_bg = theme::Rgb::new(px.r, px.g, px.b);
-                        let text_ratio = mode.text.contrast_ratio(rendered_bg);
-                        let muted_ratio = mode.text_muted.contrast_ratio(rendered_bg);
-                        assert!(
-                            text_ratio >= theme::WCAG_AA_TEXT,
-                            "X10 dark={dark} rtl={rtl} at ({x},{y}): heading contrast {text_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
-                        );
-                        assert!(
-                            muted_ratio >= theme::WCAG_AA_TEXT,
-                            "X10 dark={dark} rtl={rtl} at ({x},{y}): tagline contrast {muted_ratio:.2} < 4.5 against rendered pixel {rendered_bg}"
-                        );
-                    }
+
+                if let Err((x, y, ratio, bg)) =
+                    check_box_contrast(&pixels, 520, x0, x1, y0, y1, heading_fg)
+                {
+                    panic!(
+                        "W12/X10 dark={dark} rtl={rtl} at ({x},{y}): heading fg {heading_fg} contrast {ratio:.2} < 4.5 against rendered pixel {bg}"
+                    );
                 }
+                if let Err((x, y, ratio, bg)) =
+                    check_box_contrast(&pixels, 520, x0, x1, y0, y1, tagline_fg)
+                {
+                    panic!(
+                        "W12/X10 dark={dark} rtl={rtl} at ({x},{y}): tagline fg {tagline_fg} contrast {ratio:.2} < 4.5 against rendered pixel {bg}"
+                    );
+                }
+
+                // W12 negative assertion: a foreground color equal to the header
+                // pixel MUST fail the contrast check.
+                let sample = pixels[y0 * 520 + x0];
+                let same_as_header = theme::Rgb::new(sample.r, sample.g, sample.b);
+                assert!(
+                    check_box_contrast(&pixels, 520, x0, x1, y0, y1, same_as_header).is_err(),
+                    "W12: foreground equal to rendered header background must fail contrast check"
+                );
             }
         }
     }
@@ -3020,5 +3026,55 @@ mod tests {
         std::fs::write(&image, b"not executable").unwrap();
         remove_private_image(&image, temp.path());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn w7_w8_release_workflow_allows_permanent_locks_and_refuses_bareed_brand() {
+        let workflow = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml"),
+        )
+        .unwrap();
+        assert!(
+            workflow.contains(".$env:APP-setup.lock")
+                && workflow.contains("$_.Name -notin $allowedLocks"),
+            "W7: release.yml leftover check must explicitly allow the permanent lock file name"
+        );
+        assert!(
+            workflow.contains("MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed'")
+                && workflow.contains("Hamza-Labs-Core/Bareed"),
+            "W8: release.yml must explicitly refuse the versioned bareed brand with a clear error"
+        );
+        assert!(
+            workflow.contains(".maktab-kit -> target/${{ job.workflow_sha }}")
+                && workflow.contains("target/${{ job.workflow_sha }}"),
+            "release.yml must isolate .maktab-kit build outputs per kit revision"
+        );
+    }
+
+    #[test]
+    fn w11_plural_and_singular_kept_backups_notices_translate_to_arabic() {
+        let singular = localize_runtime_message(
+            "Kept unverified backup folder untouched: C:\\Programs\\.Nosos-old-1.",
+            "Nosos",
+            "نصوص",
+            true,
+        );
+        assert!(
+            singular.contains("تم الإبقاء على مجلد النسخ الاحتياطي")
+                && singular.contains(".Nosos-old-1"),
+            "W11: singular Arabic notice: {singular}"
+        );
+        let plural = localize_runtime_message(
+            "Kept 2 unverified backup folders untouched: C:\\Programs\\.Nosos-old-1, C:\\Programs\\.Nosos-old-2.",
+            "Nosos",
+            "نصوص",
+            true,
+        );
+        assert!(
+            plural.contains("تم الإبقاء على 2 من مجلدات النسخ الاحتياطي")
+                && plural.contains(".Nosos-old-1")
+                && plural.contains(".Nosos-old-2"),
+            "W11: plural Arabic notice must not stay English: {plural}"
+        );
     }
 }

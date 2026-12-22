@@ -36,6 +36,7 @@ pub mod handoff;
 pub mod install_paths;
 #[cfg(feature = "update")]
 pub mod net;
+pub mod owned_tree;
 #[cfg(feature = "update")]
 pub mod schedule;
 #[cfg(feature = "update")]

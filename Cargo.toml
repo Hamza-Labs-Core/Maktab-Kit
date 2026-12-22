@@ -32,6 +32,7 @@ uninstall = [
     "dep:getrandom",
     "dep:libc",
     "dep:semver",
+    "dep:sha2",
     "dep:tempfile",
     "dep:windows-sys",
 ]

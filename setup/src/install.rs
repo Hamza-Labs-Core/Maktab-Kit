@@ -12,7 +12,11 @@
 //! `.<App>-new-*` and `.<App>-old-*` folders from an interrupted run are also
 //! scanned fail-closed and cleaned non-recursively on the next run.
 use flate2::read::GzDecoder;
-use maktab_kit::update::closing::CancelGate;
+use maktab_kit::update::{
+    closing::{self, CancelGate, CloseError},
+    install_paths::{AppPaths, FileLock, InstallLayout},
+    owned_tree::{self, OwnedTreePolicy, remove_owned_tree},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
@@ -525,10 +529,6 @@ fn load_install_manifest(
     Ok(Some(entries))
 }
 
-pub(crate) fn write_manifest_for_dir(root: &Path) -> Result<(), String> {
-    write_install_manifest_with_limits(root, ScanLimits::DEFAULT).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 fn write_install_manifest(root: &Path) -> Result<(), Error> {
     write_install_manifest_with_limits(root, ScanLimits::DEFAULT)
@@ -677,6 +677,101 @@ fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> Install
     match scan_install_dir_snapshot(dir, limits, false) {
         Ok(_) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
+    }
+}
+
+/// Fail-closed safety scan for a pre-manifest (v0.9.2) flat installation being
+/// updated: refuses symlinks/reparse points, special files, non-UTF-8
+/// extensions, depth/entry overflows, and user document files, while allowing
+/// the update to proceed so G1/W9 (`remove_owned_tree`) removes only known
+/// v0.9.2 app files and preserves any unknown non-document files (e.g. `archive.db`).
+fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
+    let norm = normalize_root_path(dir);
+    let root_meta = match fs::symlink_metadata(&norm) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return InstallDirSafety::Clean,
+        Err(e) => {
+            return InstallDirSafety::Incomplete(format!("cannot inspect {}: {e}", norm.display()));
+        }
+        Ok(m) => m,
+    };
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return InstallDirSafety::Incomplete(format!("unsafe install root {}", norm.display()));
+    }
+    let mut stack = vec![(norm, 0usize)];
+    let mut count = 0usize;
+    let mut user_docs = Vec::new();
+    while let Some((cur, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) => {
+                return InstallDirSafety::Incomplete(format!("cannot read {}: {e}", cur.display()));
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "cannot read {}: {e}",
+                        cur.display()
+                    ));
+                }
+            };
+            count += 1;
+            if count > limits.max_entries {
+                return InstallDirSafety::Incomplete(format!(
+                    "install directory exceeds maximum entry count ({})",
+                    limits.max_entries
+                ));
+            }
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    return InstallDirSafety::Incomplete(format!(
+                        "cannot inspect {}: {e}",
+                        path.display()
+                    ));
+                }
+            };
+            if is_symlink_or_reparse(&meta) {
+                return InstallDirSafety::Incomplete(format!(
+                    "symlink or junction in install directory: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                if depth + 1 > limits.max_depth {
+                    return InstallDirSafety::Incomplete(format!(
+                        "install directory exceeds maximum scan depth ({})",
+                        limits.max_depth
+                    ));
+                }
+                stack.push((path, depth + 1));
+            } else if meta.is_file() {
+                match classify_extension(&path) {
+                    ExtensionClass::NonUtf8 => {
+                        return InstallDirSafety::Incomplete(format!(
+                            "file with non-UTF-8 extension: {}",
+                            path.display()
+                        ));
+                    }
+                    ExtensionClass::UserDocument => user_docs.push(path),
+                    ExtensionClass::NonDocument => {}
+                }
+            } else {
+                return InstallDirSafety::Incomplete(format!(
+                    "unexpected non-regular entry: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if user_docs.is_empty() {
+        InstallDirSafety::Clean
+    } else {
+        user_docs.sort();
+        InstallDirSafety::ContainsUserFiles(user_docs)
     }
 }
 
@@ -1450,25 +1545,41 @@ impl Layout {
         found
     }
 
-    /// X1: Checks whether a candidate backup folder holds `<App>.exe`, has a
-    /// complete `.maktab-manifest` listing `<App>.exe`, has every manifest-listed
-    /// file present on disk with its exact recorded SHA-256, and contains zero
-    /// unmanifested files or symlinks.
+    /// X1/G1: Returns `true` iff `candidate` passes the complete manifest check
+    /// via `owned_tree::verify_complete_manifest` (requiring `<App>.exe`,
+    /// valid `.maktab-manifest`, every listed file present with exact SHA-256,
+    /// and no unknown/modified files or links).
     fn backup_is_verified(&self, candidate: &Path, limits: ScanLimits) -> bool {
         let exe_name = format!("{}.exe", self.app);
-        let exe_ok = fs::symlink_metadata(candidate.join(&exe_name))
-            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
-        if !exe_ok {
-            return false;
+        owned_tree::verify_complete_manifest(
+            candidate,
+            &[exe_name.as_str()],
+            limits.max_depth,
+            limits.max_entries,
+            limits.max_manifest_bytes,
+        )
+    }
+
+    /// G1: Builds the `OwnedTreePolicy` for removing a flat app or freshly-made
+    /// `aside` backup folder through `owned_tree::remove_owned_tree`.
+    fn owned_tree_policy(&self, limits: ScanLimits, require_manifest: bool) -> OwnedTreePolicy {
+        OwnedTreePolicy {
+            legacy_known_files: vec![
+                format!("{}.exe", self.app),
+                format!("{}.ico", self.app),
+                "uninstall.exe".to_owned(),
+                INSTALL_VERSION_FILE.to_owned(),
+                "README.md".to_owned(),
+                "LICENSE".to_owned(),
+                "THIRD-PARTY-NOTICES.txt".to_owned(),
+            ],
+            require_manifest,
+            remove_root_if_empty: true,
+            max_depth: limits.max_depth,
+            max_entries: limits.max_entries,
+            max_manifest_bytes: limits.max_manifest_bytes,
+            ..OwnedTreePolicy::default()
         }
-        let norm = normalize_root_path(candidate);
-        let Ok(Some(manifest)) = load_install_manifest(&norm, limits) else {
-            return false;
-        };
-        if !manifest.contains_key(&manifest_lookup_key(&exe_name)) {
-            return false;
-        }
-        scan_install_dir_snapshot(candidate, limits, true).is_ok()
     }
 
     /// When `<base>\<App>` is missing after an interrupted update, restores a
@@ -1689,13 +1800,29 @@ struct Real;
 
 impl Ops for Real {}
 
-/// Whether the app's executable is running: Windows refuses to open a
-/// running program for writing.
-pub fn running(exe: &Path) -> bool {
-    match fs::OpenOptions::new().write(true).open(exe) {
-        Ok(_) => false,
-        Err(e) => cfg!(windows) && busy(&e),
-    }
+/// G4/W10: Routes every flat app close check through the single shared
+/// `maktab_kit::update::closing::close_app` routine.
+pub fn close_flat_app(
+    layout: &Layout,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<FileLock, Error> {
+    let paths = AppPaths::new(&layout.app, InstallLayout::Flat);
+    closing::close_app(
+        &paths,
+        &layout.dir(),
+        gate,
+        allow_close,
+        Some(Duration::from_secs(60)),
+        notify,
+    )
+    .map_err(|err| match err {
+        CloseError::AppOpen(_) => Error::AppOpen,
+        CloseError::MustCloseManually(_) => Error::MustCloseManually,
+        CloseError::Cancelled => Error::Cancelled,
+        CloseError::TimedOut(m) | CloseError::Other(m) => Error::Other(m),
+    })
 }
 
 fn busy(e: &io::Error) -> bool {
@@ -1722,19 +1849,6 @@ fn settle(ops: &impl Ops, mut step: impl FnMut() -> io::Result<()>) -> io::Resul
 /// open.
 fn in_use(e: io::Error) -> Error {
     if busy(&e) { Error::AppOpen } else { e.into() }
-}
-
-fn wait_closed(exe: &Path, gate: &CancelGate) -> Result<(), Error> {
-    for _ in 0..12 {
-        if gate.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        if !running(exe) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    Err(Error::AppOpen)
 }
 
 /// Refuse a folder at the app's place that does not hold the app, so that
@@ -1966,7 +2080,9 @@ pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
         &lock,
         payload,
         None,
+        false,
         &gate,
+        &mut |_, _| {},
         &Real,
         ScanLimits::DEFAULT,
         || {},
@@ -1975,9 +2091,37 @@ pub fn install(layout: &Layout, payload: &[u8]) -> Result<(), Error> {
     .map(|_| ())
 }
 
-/// Install or update under a caller-held [`SetupLock`] (X4), supporting
-/// downgrade checks (X8), `CancelGate` cancellation before commit (X5), and
-/// reporting any kept doubtful backup folders (X2).
+/// Install or update under a caller-held [`SetupLock`] (X4), closing any
+/// running copy through G4 (`closing::close_app`), enforcing downgrade checks
+/// (X8), `CancelGate` cancellation before commit (G2/X5), and G1 owned-tree
+/// cleanup of backups (W9/X2).
+#[allow(clippy::too_many_arguments)]
+pub fn install_with_notice_closing(
+    layout: &Layout,
+    lock: &SetupLock,
+    payload: &[u8],
+    incoming_version: Option<&str>,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    install_locked(
+        layout,
+        lock,
+        payload,
+        incoming_version,
+        allow_close,
+        gate,
+        notify,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )
+}
+
+#[cfg(test)]
 pub fn install_with_notice(
     layout: &Layout,
     lock: &SetupLock,
@@ -1986,15 +2130,14 @@ pub fn install_with_notice(
     gate: &CancelGate,
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
-    install_locked(
+    install_with_notice_closing(
         layout,
         lock,
         payload,
         incoming_version,
+        false,
         gate,
-        &Real,
-        ScanLimits::DEFAULT,
-        || {},
+        &mut |_, _| {},
         on_committing,
     )
 }
@@ -2008,7 +2151,9 @@ fn install_with(layout: &Layout, payload: &[u8], ops: &impl Ops) -> Result<(), E
         &lock,
         payload,
         None,
+        false,
         &gate,
+        &mut |_, _| {},
         ops,
         ScanLimits::DEFAULT,
         || {},
@@ -2031,7 +2176,9 @@ fn install_with_limits(
         &lock,
         payload,
         None,
+        false,
         &gate,
+        &mut |_, _| {},
         ops,
         limits,
         || {},
@@ -2045,7 +2192,9 @@ fn install_locked(
     _lock: &SetupLock,
     payload: &[u8],
     incoming_version: Option<&str>,
+    allow_close: bool,
     gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
     ops: &impl Ops,
     limits: ScanLimits,
     before_commit_hook: impl FnOnce(),
@@ -2112,16 +2261,19 @@ fn install_locked(
         }
     }
     let dir = layout.dir();
-    if dir_entry_exists(&dir)? {
-        wait_closed(&layout.exe(), gate)?;
-    }
+    let _close_lock = if dir_entry_exists(&dir)? {
+        Some(close_flat_app(layout, allow_close, gate, notify)?)
+    } else {
+        None
+    };
 
-    // X5: Atomic commit boundary (`Preparing -> Committing`). Checked right
+    // X5/G2: Atomic commit boundary (`Preparing -> Committing`). Checked right
     // before the first step that moves `dir` or puts the new version in place.
     before_commit_hook();
     if !gate.begin_commit() {
         return Err(Error::Cancelled);
     }
+    notify("Finishing installation...", false);
     on_committing();
 
     let aside = if dir_entry_exists(&dir)? {
@@ -2131,9 +2283,18 @@ fn install_locked(
     };
     // Move `dir` aside first, then scan fail-closed before swapping in the new
     // version. If anything unsafe is found, roll `aside` back into place.
-    let aside_clean = if let Some(ref aside) = aside {
-        match scan_install_dir_safety_for_limits(aside, limits) {
-            InstallDirSafety::Clean => true,
+    // Note: Pre-manifest v0.9.2 flat installs lack `.maktab-manifest`; for them,
+    // still refuse symlinks/reparse points and user document extensions, while
+    // allowing the update to proceed and letting G1/W9 (`remove_owned_tree`)
+    // preserve any unknown non-document file (such as `archive.db`) in `aside`.
+    if let Some(ref aside) = aside {
+        let safety = if aside.join(INSTALL_MANIFEST).exists() {
+            scan_install_dir_safety_for_limits(aside, limits)
+        } else {
+            scan_pre_manifest_aside_safety(aside, limits)
+        };
+        match safety {
+            InstallDirSafety::Clean => {}
             unsafe_state => {
                 let reason = describe_unsafety(&unsafe_state);
                 let mut message = format!(
@@ -2150,9 +2311,7 @@ fn install_locked(
                 return Err(Error::Other(message));
             }
         }
-    } else {
-        false
-    };
+    }
     let stage_path = stage.path().to_path_buf();
     // The new folder is setup's own: if it stays held, the app is not why.
     if let Err(e) = settle(ops, || ops.rename(&stage_path, &dir)) {
@@ -2171,17 +2330,43 @@ fn install_locked(
     }
     let _ = stage.into_path();
     let mut kept_backups = Vec::new();
-    if aside_clean
-        && let Some(aside) = aside
-        && let Err(err) = ops.remove_verified_dir(&aside)
-    {
-        eprintln!(
-            "Preserving leftover backup folder {} after update (concurrently added files, user documents, or modified manifest-tracked files remain there): {err:?}",
-            aside.display()
-        );
-        kept_backups.push(aside);
+    // G1/W9: Clean the freshly-made `aside` backup ONLY through `owned_tree::remove_owned_tree`
+    // (if it has a manifest, require the full X1 check and delete only manifest-listed
+    // unchanged files; if pre-manifest v0.9.2, delete only known app files). Any
+    // unknown file (such as `archive.db`) or modified file stays untouched and is reported!
+    if let Some(aside) = aside {
+        let has_manifest = aside.join(INSTALL_MANIFEST).exists();
+        let can_clean = if has_manifest {
+            layout.backup_is_verified(&aside, limits)
+        } else {
+            true
+        };
+        if !can_clean {
+            kept_backups.push(aside);
+        } else {
+            let mut policy = layout.owned_tree_policy(limits, has_manifest);
+            policy.remove_root_if_empty = false;
+            match remove_owned_tree(&aside, &policy) {
+                Ok(out) if out.kept.is_empty() => {
+                    if let Err(err) = settle(ops, || ops.remove_dir(&aside)) {
+                        eprintln!(
+                            "Preserving leftover backup folder {} after update (could not remove empty dir): {err}",
+                            aside.display()
+                        );
+                        kept_backups.push(aside);
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    eprintln!(
+                        "Preserving leftover backup folder {} after update (unknown or modified files remain there).",
+                        aside.display()
+                    );
+                    kept_backups.push(aside);
+                }
+            }
+        }
     }
-    // X2: Only now that a verified working app is in place at `dir`, clean up
+    // X2/G1: Only now that a verified working app is in place at `dir`, clean up
     // verified leftovers; keep any doubtful backup untouched and report where
     // it is.
     for path in layout.tidy_verified(ops, limits) {
@@ -2207,7 +2392,9 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
         layout,
         &lock,
         checked,
+        false,
         &gate,
+        &mut |_, _| {},
         &Real,
         ScanLimits::DEFAULT,
         || {},
@@ -2216,9 +2403,34 @@ pub fn remove(layout: &Layout, checked: Option<Checked>) -> Result<(), Error> {
     .map(|_| ())
 }
 
-/// Remove under a caller-held [`SetupLock`] (X4), supporting `CancelGate`
-/// cancellation before the first irreversible step (X5) and returning a notice
-/// if doubtful backup folders were kept untouched (X2).
+/// Remove under a caller-held [`SetupLock`] (X4), closing any running copy
+/// through G4 (`closing::close_app`), supporting `CancelGate` cancellation
+/// before the first irreversible step (G2/X5), and returning a notice if
+/// doubtful backup folders were kept untouched (G1/X2).
+pub fn remove_with_notice_closing(
+    layout: &Layout,
+    lock: &SetupLock,
+    checked: Option<Checked>,
+    allow_close: bool,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+    on_committing: impl FnOnce(),
+) -> Result<Option<String>, Error> {
+    remove_locked(
+        layout,
+        lock,
+        checked,
+        allow_close,
+        gate,
+        notify,
+        &Real,
+        ScanLimits::DEFAULT,
+        || {},
+        on_committing,
+    )
+}
+
+#[cfg(test)]
 pub fn remove_with_notice(
     layout: &Layout,
     lock: &SetupLock,
@@ -2226,14 +2438,13 @@ pub fn remove_with_notice(
     gate: &CancelGate,
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
-    remove_locked(
+    remove_with_notice_closing(
         layout,
         lock,
         checked,
+        false,
         gate,
-        &Real,
-        ScanLimits::DEFAULT,
-        || {},
+        &mut |_, _| {},
         on_committing,
     )
 }
@@ -2253,7 +2464,9 @@ fn remove_with(
         layout,
         &lock,
         checked,
+        false,
         &gate,
+        &mut |_, _| {},
         ops,
         ScanLimits::DEFAULT,
         || {},
@@ -2266,7 +2479,9 @@ fn remove_locked(
     layout: &Layout,
     _lock: &SetupLock,
     checked: Option<Checked>,
+    allow_close: bool,
     gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
     ops: &impl Ops,
     limits: ScanLimits,
     before_commit_hook: impl FnOnce(),
@@ -2286,6 +2501,7 @@ fn remove_locked(
         if !gate.begin_commit() {
             return Err(Error::Cancelled);
         }
+        notify(&format!("Removing {}...", layout.app), false);
         on_committing();
         // X2: Explicit removal with the app folder missing: fully verified
         // backups (X1) may go; doubtful backups stay and are reported.
@@ -2295,7 +2511,7 @@ fn remove_locked(
     if checked.is_none() {
         check_holds_app(layout, "removed")?;
     }
-    wait_closed(&layout.exe(), gate)?;
+    let _close_lock = close_flat_app(layout, allow_close, gate, notify)?;
 
     // X5: Atomic commit boundary (`Preparing -> Committing`) right before
     // moving `dir` aside and starting unlinks.
@@ -2303,6 +2519,7 @@ fn remove_locked(
     if !gate.begin_commit() {
         return Err(Error::Cancelled);
     }
+    notify(&format!("Removing {}...", layout.app), false);
     on_committing();
 
     let aside = layout.set_aside(ops)?;
@@ -2555,7 +2772,7 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n != ".Demo-setup.lock")
+            .filter(|n| n != ".Demo-setup.lock" && n != ".demo-install.lock")
             .collect();
         names.sort();
         names
@@ -3897,7 +4114,9 @@ mod tests {
             &lock,
             &payload(&[("Demo.exe", b"v2")]),
             Some("0.2.0"),
+            false,
             &gate,
+            &mut |_, _| {},
             &Real,
             ScanLimits::DEFAULT,
             || {},
@@ -3916,7 +4135,9 @@ mod tests {
             &lock,
             &payload(&[("Demo.exe", b"v2")]),
             Some("0.2.0"),
+            false,
             &gate,
+            &mut |_, _| {},
             &Real,
             ScanLimits::DEFAULT,
             || {
@@ -3939,7 +4160,9 @@ mod tests {
             &lock,
             &payload(&[("Demo.exe", b"v2")]),
             Some("0.2.0"),
+            false,
             &gate,
+            &mut |_, _| {},
             &Real,
             ScanLimits::DEFAULT,
             || {},
@@ -3959,7 +4182,9 @@ mod tests {
             &layout,
             &lock,
             None,
+            false,
             &gate,
+            &mut |_, _| {},
             &Real,
             ScanLimits::DEFAULT,
             || {
@@ -4095,5 +4320,188 @@ mod tests {
             .expect("SetupLock::drop must unlock explicitly even while a duplicate fd is open");
         drop(second);
         drop(dup);
+    }
+
+    #[test]
+    fn w9_fresh_aside_backup_preserves_unknown_archive_db_and_reports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        // Simulate a pre-manifest v0.9.2 install containing an unknown user `archive.db`.
+        fs::create_dir_all(layout.dir()).unwrap();
+        fs::write(layout.exe(), b"v092-exe").unwrap();
+        fs::write(layout.dir().join("uninstall.exe"), b"v092-uninst").unwrap();
+        fs::write(layout.dir().join("archive.db"), b"precious-db").unwrap();
+
+        let lock = layout.acquire_setup_lock().unwrap();
+        let gate = CancelGate::new();
+        let notice = install_with_notice(
+            &layout,
+            &lock,
+            &payload(&[("Demo.exe", b"v100-exe")]),
+            Some("0.1.8"),
+            &gate,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v100-exe");
+        assert!(
+            notice.as_deref().is_some_and(|n| n.contains(".Demo-old-")),
+            "W9: freshly-made aside backup with unknown archive.db must be reported: {notice:?}"
+        );
+        let kept_db = fs::read_dir(&layout.base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("archive.db"))
+            .find(|p| p.is_file());
+        assert_eq!(
+            fs::read(kept_db.expect("W9: archive.db in freshly-made aside must never be deleted"))
+                .unwrap(),
+            b"precious-db"
+        );
+    }
+
+    #[test]
+    fn unattended_update_from_every_released_suite_app_succeeds_without_version_file() {
+        // Every currently released flat suite app shipped WITHOUT `.maktab-version`:
+        // Nosos 0.1.7, Jadawel 0.1.8, Wathaeq 0.1.7, Rosoom 0.1.5, Shara2e7 0.1.7.
+        // Prove updates go through when reading PE version or when unreadable,
+        // and refuse downgrades when PE version is newer.
+        let flat_cases = [
+            ("Nosos", (0u16, 1u16, 7u16), "0.1.8", "0.1.6"),
+            ("Jadawel", (0, 1, 8), "0.1.9", "0.1.7"),
+            ("Wathaeq", (0, 1, 7), "0.1.8", "0.1.6"),
+            ("Rosoom", (0, 1, 5), "0.1.6", "0.1.4"),
+            ("Shara2e7", (0, 1, 7), "0.1.8", "0.1.6"),
+        ];
+        for (app, (maj, min, pat), next_ver, older_ver) in flat_cases {
+            let temp = tempfile::tempdir().unwrap();
+            let layout = Layout {
+                base: temp.path().to_path_buf(),
+                app: app.to_owned(),
+            };
+            let exe_name = format!("{app}.exe");
+            // Case 1: Pre-manifest released install with PE version resource, no `.maktab-version`.
+            fs::create_dir_all(layout.dir()).unwrap();
+            fs::write(layout.exe(), synthetic_pe_with_version(maj, min, pat)).unwrap();
+            fs::write(layout.dir().join("uninstall.exe"), b"old-u").unwrap();
+            assert_eq!(
+                installed_version(&layout),
+                Some(semver::Version::new(
+                    u64::from(maj),
+                    u64::from(min),
+                    u64::from(pat)
+                )),
+                "{app}: PE fallback must read released version"
+            );
+            let lock = layout.acquire_setup_lock().unwrap();
+            let gate = CancelGate::new();
+            // Downgrade must be refused via PE version!
+            let down = install_with_notice(
+                &layout,
+                &lock,
+                &payload(&[(&exe_name, b"older")]),
+                Some(older_ver),
+                &gate,
+                || {},
+            )
+            .unwrap_err();
+            assert!(
+                matches!(down, Error::Downgrade { .. }),
+                "{app}: downgrade from PE {maj}.{min}.{pat} to {older_ver} must fail, got {down}"
+            );
+            // Upgrade to next_ver must succeed!
+            gate.reset();
+            install_with_notice(
+                &layout,
+                &lock,
+                &payload(&[(&exe_name, b"upgraded")]),
+                Some(next_ver),
+                &gate,
+                || {},
+            )
+            .unwrap();
+            assert_eq!(
+                installed_version(&layout),
+                Some(semver::Version::parse(next_ver).unwrap()),
+                "{app}: unattended upgrade from {maj}.{min}.{pat} -> {next_ver} must succeed"
+            );
+
+            // Case 2: Unreadable exe (no PE version, no `.maktab-version`) -> proceeds!
+            let temp2 = tempfile::tempdir().unwrap();
+            let layout2 = Layout {
+                base: temp2.path().to_path_buf(),
+                app: app.to_owned(),
+            };
+            fs::create_dir_all(layout2.dir()).unwrap();
+            fs::write(layout2.exe(), b"unreadable-exe-bytes").unwrap();
+            assert_eq!(installed_version(&layout2), None);
+            let lock2 = layout2.acquire_setup_lock().unwrap();
+            let gate2 = CancelGate::new();
+            install_with_notice(
+                &layout2,
+                &lock2,
+                &payload(&[(&exe_name, b"upgraded-unknown")]),
+                Some(next_ver),
+                &gate2,
+                || {},
+            )
+            .unwrap();
+            assert_eq!(
+                installed_version(&layout2),
+                Some(semver::Version::parse(next_ver).unwrap()),
+                "{app}: unreadable installed version must allow update to proceed"
+            );
+        }
+
+        // Bareed 0.6.10 and 0.6.58 (versioned layout) -> 0.6.59 must both succeed!
+        let paths = AppPaths::bareed();
+        for start_ver in ["0.6.10", "0.6.58"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("Programs/Bareed/current");
+            let exe = paths.executable(&dir);
+            let marker = paths.marker(&dir);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            fs::write(&exe, start_ver).unwrap();
+            fs::write(&marker, start_ver).unwrap();
+
+            // Build tar.gz payload for 0.6.59
+            let stage = tempfile::tempdir().unwrap();
+            let app_dir = stage.path().join("app");
+            let next_exe = paths.executable(&app_dir);
+            let next_marker = paths.marker(&app_dir);
+            fs::create_dir_all(next_exe.parent().unwrap()).unwrap();
+            fs::create_dir_all(next_marker.parent().unwrap()).unwrap();
+            fs::write(&next_exe, "0.6.59").unwrap();
+            fs::write(&next_marker, "0.6.59").unwrap();
+            fs::write(app_dir.join("BareedUninstall.exe"), b"u-0.6.59").unwrap();
+            let mut tgz = Vec::new();
+            {
+                let gz = flate2::write::GzEncoder::new(&mut tgz, flate2::Compression::fast());
+                let mut tar = tar::Builder::new(gz);
+                tar.append_dir_all("app", &app_dir).unwrap();
+                tar.finish().unwrap();
+            }
+            let gate = CancelGate::new();
+            crate::versioned::run_bounded_with_gate(
+                &paths,
+                &dir,
+                &tgz,
+                "app",
+                "0.6.59",
+                "BareedUninstall.exe",
+                &gate,
+                false,
+                None,
+                |_| None,
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(
+                paths.managed_version(&dir).unwrap().to_string(),
+                "0.6.59",
+                "Bareed {start_ver} -> 0.6.59 unattended update must succeed"
+            );
+        }
     }
 }

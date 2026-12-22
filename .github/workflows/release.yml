@@ -306,10 +306,10 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.platform }}
+          key: release-${{ matrix.platform }}-${{ job.workflow_sha }}
           workspaces: |
             . -> target
-            .maktab-kit -> target
+            .maktab-kit -> target/${{ job.workflow_sha }}
       - if: runner.os == 'Linux'
         env:
           LINUX_PACKAGES: ${{ inputs.linux-packages }}
@@ -366,6 +366,9 @@ jobs:
           SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:MAKTAB_SETUP_BRAND -and $env:MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed') {
+            throw "Brand 'bareed' uses a versioned layout and releases through Hamza-Labs-Core/Bareed's own release workflow, not Maktab-Kit's flat release.yml."
+          }
           $env:MAKTAB_SETUP_VERSION = $env:VERSION
           $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
           if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
@@ -377,11 +380,12 @@ jobs:
           Copy-Item $env:MAKTAB_SETUP_ICON (Join-Path $app "$env:APP.ico")
           $env:EXTRA -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Copy-Item $_.Trim() $app }
           # Built without a payload, the setup program is the uninstaller.
+          $kitTarget = "target/${{ job.workflow_sha }}"
           Push-Location .maktab-kit
-          cargo build --release --locked -p maktab-setup
+          cargo build --release --locked --target-dir $kitTarget -p maktab-setup
           if ($LASTEXITCODE) { throw 'Building the uninstaller failed' }
           Pop-Location
-          Copy-Item .maktab-kit/target/release/maktab-setup.exe (Join-Path $app 'uninstall.exe')
+          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" (Join-Path $app 'uninstall.exe')
 
       - name: Sign the app and the uninstaller
         if: runner.os == 'Windows'
@@ -426,6 +430,9 @@ jobs:
           SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:MAKTAB_SETUP_BRAND -and $env:MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed') {
+            throw "Brand 'bareed' uses a versioned layout and releases through Hamza-Labs-Core/Bareed's own release workflow, not Maktab-Kit's flat release.yml."
+          }
           $env:MAKTAB_SETUP_VERSION = $env:VERSION
           $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
           if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
@@ -435,11 +442,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Packing the app failed' }
           tar -tzvf dist/payload.tgz
           $env:MAKTAB_SETUP_PAYLOAD = (Resolve-Path dist/payload.tgz).Path
+          $kitTarget = "target/${{ job.workflow_sha }}"
           Push-Location .maktab-kit
-          cargo build --release --locked -p maktab-setup
+          cargo build --release --locked --target-dir $kitTarget -p maktab-setup
           if ($LASTEXITCODE) { throw 'Building the setup program failed' }
           Pop-Location
-          Copy-Item .maktab-kit/target/release/maktab-setup.exe "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
 
       - name: Sign the setup program
         if: runner.os == 'Windows'
@@ -497,7 +505,8 @@ jobs:
             if ((Get-Date) -gt $deadline) { throw "Uninstall left: folder $(Test-Path $dir), shortcut $(Test-Path $link), entry $(Test-Path $key)" }
             Start-Sleep -Seconds 1
           }
-          $left = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -Force -Filter ".$env:APP-*" -ErrorAction SilentlyContinue)
+          $allowedLocks = @(".$env:APP-setup.lock", ".$($env:APP.ToLowerInvariant())-install.lock")
+          $left = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -Force -Filter ".$env:APP-*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $allowedLocks })
           if ($left) { throw "Uninstall left $($left.Name -join ', ')" }
           Start-Sleep -Seconds 5
           $copies = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter "$env:APP-uninstall-*.exe" -ErrorAction SilentlyContinue)

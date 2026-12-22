@@ -8,7 +8,7 @@
 //! If setup exits or cancels, the OS immediately drops the lock, so a stale
 //! quit file can never close a freshly launched app.
 
-use super::install_paths::{AppPaths, FileLock, SETTLE_DELAY, SETTLE_RETRIES};
+use super::install_paths::{AppPaths, FileLock, InstallLayout, SETTLE_DELAY, SETTLE_RETRIES};
 use std::{
     fs, io,
     path::Path,
@@ -139,6 +139,128 @@ pub fn settle(
     }
 }
 
+/// G4: Unified error type returned by [`close_app`] across flat setup,
+/// versioned setup, standalone uninstaller, and in-setup removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseError {
+    /// The app is running and `allow_close` was `false`.
+    AppOpen(String),
+    /// The app is running without participating in cooperative closing (for
+    /// example, a released v0.9.2 flat app) so the user must close it manually.
+    /// Maps to [`EXIT_CLOSE_MANUALLY`] (`7`).
+    MustCloseManually(String),
+    /// The user cancelled while waiting for the app to close.
+    Cancelled,
+    /// Cooperative closing did not finish before the timeout expired.
+    TimedOut(String),
+    /// Any other lock or I/O error.
+    Other(String),
+}
+
+impl CloseError {
+    /// Distinct process exit code for this close error (`7` for
+    /// [`CloseError::MustCloseManually`], `1` otherwise).
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            CloseError::MustCloseManually(_) => EXIT_CLOSE_MANUALLY,
+            _ => 1,
+        }
+    }
+
+    /// Returns the plain English message matching existing callers.
+    pub fn into_message(self) -> String {
+        match self {
+            CloseError::AppOpen(m)
+            | CloseError::MustCloseManually(m)
+            | CloseError::TimedOut(m)
+            | CloseError::Other(m) => m,
+            CloseError::Cancelled => CANCELLED.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CloseError::AppOpen(m)
+            | CloseError::MustCloseManually(m)
+            | CloseError::TimedOut(m)
+            | CloseError::Other(m) => f.write_str(m),
+            CloseError::Cancelled => f.write_str(CANCELLED),
+        }
+    }
+}
+
+impl std::error::Error for CloseError {}
+
+/// Returns `true` on Windows when `exe` is mapped or locked by a running
+/// process (used to detect legacy flat apps that do not hold the cooperative
+/// `.{stem}-install.lock`).
+pub fn is_exe_in_use(exe: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // On Windows, a running executable cannot be opened for writing,
+        // nor opened with exclusive share mode (0).
+        if !exe.is_file() {
+            return false;
+        }
+        matches!(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(exe),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        false
+    }
+}
+
+/// G4: The single shared close routine used by flat setup, versioned setup,
+/// standalone uninstaller, and in-setup removal.
+///
+/// Acquires the exclusive install lock (`paths.lock(dir)`), cooperatively
+/// asking a lock-holding app to save and close when `allow_close` is `true`.
+/// For flat layouts, if the executable is still in use by an older app that
+/// does not hold the cooperative lock (e.g. v0.9.2), returns
+/// [`CloseError::MustCloseManually`] (exit code [`EXIT_CLOSE_MANUALLY`]) when
+/// `allow_close` is `true`, or [`CloseError::AppOpen`] when `allow_close` is
+/// `false`.
+pub fn close_app(
+    paths: &AppPaths,
+    dir: &Path,
+    gate: &CancelGate,
+    allow_close: bool,
+    limit: Option<Duration>,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<FileLock, CloseError> {
+    let lock = close_inner_typed(
+        paths,
+        dir,
+        || gate.is_cancelled(),
+        allow_close,
+        limit,
+        notify,
+    )?;
+    if paths.layout == InstallLayout::Flat && is_exe_in_use(&paths.executable(dir)) {
+        drop(lock);
+        return Err(if allow_close {
+            CloseError::MustCloseManually(format!(
+                "{} cannot be closed automatically. Close it manually, then try again.",
+                paths.app_name
+            ))
+        } else {
+            CloseError::AppOpen(format!("Close {} before installing.", paths.app_name))
+        });
+    }
+    Ok(lock)
+}
+
 /// Acquires the exclusive install lock for `dir`.
 ///
 /// While `wait` is `true`, holds an exclusive lock on the app's quit-request
@@ -153,14 +275,19 @@ pub fn close(
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
 ) -> Result<FileLock, String> {
-    close_inner(
+    let gate = CancelGate::new();
+    if cancel.load(Ordering::Acquire) {
+        let _ = gate.request_cancel();
+    }
+    close_inner_typed(
         paths,
         dir,
-        || cancel.load(Ordering::Acquire),
+        || cancel.load(Ordering::Acquire) || gate.is_cancelled(),
         wait,
         limit,
         notify,
     )
+    .map_err(CloseError::into_message)
 }
 
 /// Same as [`close`], using a [`CancelGate`] as the cancellation signal.
@@ -172,19 +299,21 @@ pub fn close_with_gate(
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
 ) -> Result<FileLock, String> {
-    close_inner(paths, dir, || gate.is_cancelled(), wait, limit, notify)
+    close_app(paths, dir, gate, wait, limit, notify).map_err(CloseError::into_message)
 }
 
-fn close_inner(
+fn close_inner_typed(
     paths: &AppPaths,
     dir: &Path,
     cancelled: impl Fn() -> bool,
     wait: bool,
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
-) -> Result<FileLock, String> {
+) -> Result<FileLock, CloseError> {
     let started = Instant::now();
-    let lock = paths.lock(dir).map_err(|e| e.to_string())?;
+    let lock = paths
+        .lock(dir)
+        .map_err(|e| CloseError::Other(e.to_string()))?;
     let mut asking: Option<FileLock> = None;
     let closing_msg = format!(
         "Closing {}. If an editor is open in {}, save or cancel it.",
@@ -193,19 +322,22 @@ fn close_inner(
 
     while let Err(e) = lock.try_lock() {
         if let fs::TryLockError::Error(err) = e {
-            return Err(err.to_string());
+            return Err(CloseError::Other(err.to_string()));
         }
         if limit.is_some_and(|d| started.elapsed() >= d) {
-            return Err(format!(
+            return Err(CloseError::TimedOut(format!(
                 "Timed out waiting for {} to close.",
                 paths.app_name
-            ));
+            )));
         }
         if !wait {
-            return Err(format!("Close {} before installing.", paths.app_name));
+            return Err(CloseError::AppOpen(format!(
+                "Close {} before installing.",
+                paths.app_name
+            )));
         }
         if cancelled() {
-            return Err(CANCELLED.into());
+            return Err(CloseError::Cancelled);
         }
         if asking.is_none() {
             let request = fs::OpenOptions::new()
@@ -214,17 +346,19 @@ fn close_inner(
                 .read(true)
                 .write(true)
                 .open(paths.quit_request(dir))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| CloseError::Other(e.to_string()))?;
             match request.try_lock() {
                 Ok(()) => asking = Some(FileLock::new(request)),
                 Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(err)) => return Err(err.to_string()),
+                Err(fs::TryLockError::Error(err)) => {
+                    return Err(CloseError::Other(err.to_string()));
+                }
             }
         }
         notify(&closing_msg, true);
         for _ in 0..14 {
             if cancelled() {
-                return Err(CANCELLED.into());
+                return Err(CloseError::Cancelled);
             }
             thread::sleep(Duration::from_millis(25));
         }

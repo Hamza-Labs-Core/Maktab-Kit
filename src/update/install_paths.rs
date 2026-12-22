@@ -141,6 +141,34 @@ pub const SETTLE_DELAY: Duration = Duration::from_millis(250);
 pub const LAUNCH_WAIT: Duration =
     Duration::from_secs(90).saturating_add(SETTLE_DELAY.saturating_mul(SETTLE_RETRIES * 6));
 
+/// Operating-system path layout used to resolve per-app file names
+/// (executable, version marker, manifest) as a runtime value instead of
+/// `cfg!`, so Windows, Linux, and macOS layouts can all be tested on every OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsLayout {
+    Windows,
+    Linux,
+    Macos,
+}
+
+impl OsLayout {
+    /// The OS layout for the host platform currently compiling this crate.
+    pub const CURRENT: Self = {
+        #[cfg(windows)]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    };
+}
+
 /// Directory layout used by an application's per-user installation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InstallLayout {
@@ -280,36 +308,94 @@ impl AppPaths {
         }
     }
 
-    /// Path to the app executable inside `dir`.
-    pub fn executable(&self, dir: &Path) -> PathBuf {
-        #[cfg(windows)]
-        {
-            dir.join(format!("{}.exe", self.app_name))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            match self.layout {
+    /// Path to the app executable inside `dir` for the given OS layout.
+    pub fn executable_for(&self, dir: &Path, os: OsLayout) -> PathBuf {
+        match os {
+            OsLayout::Windows => dir.join(format!("{}.exe", self.app_name)),
+            OsLayout::Macos => match self.layout {
                 InstallLayout::Versioned => dir.join("Contents/MacOS").join(&self.app_name),
                 InstallLayout::Flat => dir.join(&self.stem),
-            }
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            match self.layout {
+            },
+            OsLayout::Linux => match self.layout {
                 InstallLayout::Versioned => dir.join(&self.app_name),
                 InstallLayout::Flat => dir.join(&self.stem),
+            },
+        }
+    }
+
+    /// Path to the app executable inside `dir` on the current OS.
+    pub fn executable(&self, dir: &Path) -> PathBuf {
+        self.executable_for(dir, OsLayout::CURRENT)
+    }
+
+    /// Path to the managed version marker file inside `dir` for the given OS layout.
+    pub fn marker_for(&self, dir: &Path, os: OsLayout) -> PathBuf {
+        match self.layout {
+            InstallLayout::Flat => dir.join(FLAT_VERSION_FILE),
+            InstallLayout::Versioned => {
+                let name = format!(".{}-version", self.stem);
+                match os {
+                    OsLayout::Macos => dir.join("Contents/Resources").join(name),
+                    OsLayout::Windows | OsLayout::Linux => dir.join(name),
+                }
             }
         }
     }
 
-    /// Path to the managed version marker file inside `dir`.
+    /// Path to the managed version marker file inside `dir` on the current OS.
     pub fn marker(&self, dir: &Path) -> PathBuf {
-        let name = format!(".{}-version", self.stem);
-        #[cfg(target_os = "macos")]
-        if self.layout == InstallLayout::Versioned {
-            return dir.join("Contents/Resources").join(name);
+        self.marker_for(dir, OsLayout::CURRENT)
+    }
+
+    /// Path to the integrity manifest inside `dir` for the given OS layout.
+    /// For macOS `.app` versioned bundles this is the signed
+    /// `Contents/_CodeSignature/CodeResources` seal; elsewhere `.maktab-manifest`.
+    pub fn manifest_for(&self, dir: &Path, os: OsLayout) -> PathBuf {
+        if self.layout == InstallLayout::Versioned && os == OsLayout::Macos {
+            dir.join("Contents/_CodeSignature/CodeResources")
+        } else {
+            dir.join(super::owned_tree::INSTALL_MANIFEST)
         }
-        dir.join(name)
+    }
+
+    /// Path to the integrity manifest inside `dir` on the current OS.
+    pub fn manifest(&self, dir: &Path) -> PathBuf {
+        self.manifest_for(dir, OsLayout::CURRENT)
+    }
+
+    /// Prefix used for sibling scratch/backup folders beside `dir`
+    /// (`kind` = `"old"`, `"new"`, `"stage"`, `"kept"`).
+    pub fn scratch_prefix(&self, kind: &str) -> String {
+        match self.layout {
+            InstallLayout::Flat => format!(".{}-{kind}-", self.app_name),
+            InstallLayout::Versioned => format!(".{}-{kind}-", self.stem),
+        }
+    }
+
+    /// Setup serialization lock file beside `dir`:
+    /// - `Flat`: `<parent>/.<App>-setup.lock`
+    /// - `Versioned`: `<parent>/.<stem>-install.lock`
+    pub fn setup_lock_path(&self, dir: &Path) -> PathBuf {
+        match self.layout {
+            InstallLayout::Flat => dir
+                .parent()
+                .unwrap_or(dir)
+                .join(format!(".{}-setup.lock", self.app_name)),
+            InstallLayout::Versioned => self.lock_path(dir),
+        }
+    }
+
+    /// Interrupted-removal sibling folder beside `dir`:
+    /// - `Flat`: `<parent>/.<App>-removing`
+    /// - `Versioned`: `<parent>/.<stem>-unfinished-uninstall`
+    pub fn removing_dir(&self, dir: &Path) -> PathBuf {
+        match self.layout {
+            InstallLayout::Flat => dir
+                .parent()
+                .unwrap_or(dir)
+                .join(format!(".{}-removing", self.app_name)),
+            InstallLayout::Versioned => self.unfinished_uninstall(dir),
+        }
     }
 
     /// Sibling directory holding lock/state files (`dir.parent()`).
@@ -472,24 +558,26 @@ impl AppPaths {
     }
 
     /// N5: Checks whether `dir` is a plain, managed installation folder for
-    /// this app, separate from reading or parsing its version.
+    /// this app under `os`, separate from reading or parsing its version.
     ///
     /// Refuses symlinks/reparse points and folders that do not hold the app's
     /// executable. For versioned layouts, requires at least one plain
     /// management file (`.<stem>-version` — even if its contents are unreadable
-    /// or corrupt — or `.maktab-manifest`) so an unrelated folder is refused
-    /// while a corrupted/unreadable version marker never blocks an update.
-    pub fn is_managed_folder(&self, dir: &Path) -> Result<(), String> {
-        if !plain(dir, true) || !plain(&self.executable(dir), false) {
+    /// or corrupt — or the integrity manifest / bundle seal) so an unrelated
+    /// folder is refused while a corrupted/unreadable version marker never
+    /// blocks an update.
+    pub fn is_managed_folder_for(&self, dir: &Path, os: OsLayout) -> Result<(), String> {
+        if !plain(dir, true) || !plain(&self.executable_for(dir, os), false) {
             return Err("Unexpected installation directory".into());
         }
-        let marker = self.marker(dir);
+        let marker = self.marker_for(dir, os);
         if fs::symlink_metadata(&marker).is_ok() && !plain(&marker, false) {
             return Err("Unexpected installation directory".into());
         }
         if self.layout == InstallLayout::Versioned {
             let has_marker = plain(&marker, false);
-            let has_manifest = plain(&dir.join(super::owned_tree::INSTALL_MANIFEST), false);
+            let has_manifest = plain(&self.manifest_for(dir, os), false)
+                || plain(&dir.join(super::owned_tree::INSTALL_MANIFEST), false);
             if !has_marker && !has_manifest {
                 return Err(format!(
                     "Existing folder is not managed by {} Setup",
@@ -500,37 +588,46 @@ impl AppPaths {
         Ok(())
     }
 
-    /// M2: Single shared installed-version reader used by flat setup, versioned
-    /// setup, and Maktab Suite Setup.
+    /// N5: Checks whether `dir` is a plain, managed installation folder on the
+    /// current OS.
+    pub fn is_managed_folder(&self, dir: &Path) -> Result<(), String> {
+        self.is_managed_folder_for(dir, OsLayout::CURRENT)
+    }
+
+    /// M2: Single shared installed-version reader parameterized by `os` so
+    /// flat setup, versioned setup, Maktab Suite Setup, and cross-OS tests
+    /// all use the exact same path and precedence logic.
     ///
     /// Precedence:
     /// 1. On-disk marker file (`.maktab-version` for flat, `.<stem>-version` /
     ///    macOS `Contents/Resources/.<stem>-version` for versioned) — strong.
     /// 2. Executable PE `VS_FIXEDFILEINFO` version — strong.
     /// 3. Registry `DisplayVersion` (if provided) — weak evidence only.
-    pub fn read_installed_version(
+    pub fn read_installed_version_for(
         &self,
         dir: &Path,
         registry_version: Option<&str>,
+        os: OsLayout,
     ) -> InstalledVersion {
-        if !plain(dir, true) || !plain(&self.executable(dir), false) {
+        let exe = self.executable_for(dir, os);
+        if !plain(dir, true) || !plain(&exe, false) {
             return InstalledVersion::NotInstalled;
         }
+        if let Some(ver) = read_marker_version(&self.marker_for(dir, os)) {
+            return InstalledVersion::Known {
+                version: ver,
+                source: VersionSource::Marker,
+            };
+        }
         if self.layout == InstallLayout::Flat
-            && let Some(ver) = read_marker_version(&dir.join(FLAT_VERSION_FILE))
+            && let Some(ver) = read_marker_version(&dir.join(format!(".{}-version", self.stem)))
         {
             return InstalledVersion::Known {
                 version: ver,
                 source: VersionSource::Marker,
             };
         }
-        if let Some(ver) = read_marker_version(&self.marker(dir)) {
-            return InstalledVersion::Known {
-                version: ver,
-                source: VersionSource::Marker,
-            };
-        }
-        if let Some(ver) = read_pe_file_version(&self.executable(dir)) {
+        if let Some(ver) = read_pe_file_version(&exe) {
             return InstalledVersion::Known {
                 version: ver,
                 source: VersionSource::Executable,
@@ -547,13 +644,27 @@ impl AppPaths {
         InstalledVersion::Unknown
     }
 
+    /// M2: Single shared installed-version reader on the current OS.
+    pub fn read_installed_version(
+        &self,
+        dir: &Path,
+        registry_version: Option<&str>,
+    ) -> InstalledVersion {
+        self.read_installed_version_for(dir, registry_version, OsLayout::CURRENT)
+    }
+
     /// Returns the installed version from strong on-disk evidence only (marker
-    /// file, then executable PE version). Returns `None` if missing or
-    /// unreadable.
-    pub fn read_disk_version(&self, dir: &Path) -> Option<semver::Version> {
-        self.read_installed_version(dir, None)
+    /// file, then executable PE version) for the given OS layout.
+    pub fn read_disk_version_for(&self, dir: &Path, os: OsLayout) -> Option<semver::Version> {
+        self.read_installed_version_for(dir, None, os)
             .strong_version()
             .cloned()
+    }
+
+    /// Returns the installed version from strong on-disk evidence only on the
+    /// current OS.
+    pub fn read_disk_version(&self, dir: &Path) -> Option<semver::Version> {
+        self.read_disk_version_for(dir, OsLayout::CURRENT)
     }
 
     /// Reads and validates the installed semver version from `dir`, refusing
@@ -914,6 +1025,108 @@ mod tests {
         fs::create_dir_all(&unrelated).unwrap();
         fs::write(unrelated.join("notes.txt"), b"hi").unwrap();
         assert!(bareed.is_managed_folder(&unrelated).is_err());
+    }
+
+    #[test]
+    fn app_paths_all_os_layouts_flat_and_versioned_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flat = AppPaths::new("Nosos", InstallLayout::Flat);
+        let versioned = AppPaths::bareed();
+
+        // Explicitly exercise Windows, Linux, and macOS layouts on EVERY host OS.
+        for os in [OsLayout::Windows, OsLayout::Linux, OsLayout::Macos] {
+            let tag = format!("{os:?}");
+            // 1. Flat layout
+            let fdir = tmp.path().join(format!("flat-{tag}")).join("Nosos");
+            let fexe = flat.executable_for(&fdir, os);
+            let fmarker = flat.marker_for(&fdir, os);
+            let fmanifest = flat.manifest_for(&fdir, os);
+            fs::create_dir_all(&fdir).unwrap();
+            assert_eq!(fmarker, fdir.join(FLAT_VERSION_FILE));
+            assert_eq!(
+                fmanifest,
+                fdir.join(super::super::owned_tree::INSTALL_MANIFEST)
+            );
+            match os {
+                OsLayout::Windows => assert_eq!(fexe, fdir.join("Nosos.exe")),
+                OsLayout::Linux | OsLayout::Macos => assert_eq!(fexe, fdir.join("nosos")),
+            }
+            assert_eq!(
+                flat.read_installed_version_for(&fdir, Some("0.1.7"), os),
+                InstalledVersion::NotInstalled
+            );
+            fs::write(&fexe, b"bin").unwrap();
+            fs::write(&fmarker, "0.2.3\n").unwrap();
+            assert!(flat.is_managed_folder_for(&fdir, os).is_ok());
+            assert_eq!(
+                flat.read_disk_version_for(&fdir, os),
+                Some(semver::Version::new(0, 2, 3))
+            );
+            assert_eq!(
+                flat.setup_lock_path(&fdir),
+                fdir.parent().unwrap().join(".Nosos-setup.lock")
+            );
+            assert_eq!(
+                flat.removing_dir(&fdir),
+                fdir.parent().unwrap().join(".Nosos-removing")
+            );
+            assert_eq!(flat.scratch_prefix("old"), ".Nosos-old-");
+            assert_eq!(flat.scratch_prefix("new"), ".Nosos-new-");
+
+            // 2. Versioned layout (Bareed)
+            let vdir = tmp.path().join(format!("ver-{tag}")).join(match os {
+                OsLayout::Macos => "Bareed.app",
+                OsLayout::Windows | OsLayout::Linux => "current",
+            });
+            let vexe = versioned.executable_for(&vdir, os);
+            let vmarker = versioned.marker_for(&vdir, os);
+            let vmanifest = versioned.manifest_for(&vdir, os);
+            fs::create_dir_all(vexe.parent().unwrap()).unwrap();
+            fs::create_dir_all(vmarker.parent().unwrap()).unwrap();
+            match os {
+                OsLayout::Windows => {
+                    assert_eq!(vexe, vdir.join("Bareed.exe"));
+                    assert_eq!(vmarker, vdir.join(".bareed-version"));
+                    assert_eq!(
+                        vmanifest,
+                        vdir.join(super::super::owned_tree::INSTALL_MANIFEST)
+                    );
+                }
+                OsLayout::Linux => {
+                    assert_eq!(vexe, vdir.join("Bareed"));
+                    assert_eq!(vmarker, vdir.join(".bareed-version"));
+                    assert_eq!(
+                        vmanifest,
+                        vdir.join(super::super::owned_tree::INSTALL_MANIFEST)
+                    );
+                }
+                OsLayout::Macos => {
+                    assert_eq!(vexe, vdir.join("Contents/MacOS/Bareed"));
+                    assert_eq!(vmarker, vdir.join("Contents/Resources/.bareed-version"));
+                    assert_eq!(
+                        vmanifest,
+                        vdir.join("Contents/_CodeSignature/CodeResources")
+                    );
+                }
+            }
+            fs::write(&vexe, b"bin").unwrap();
+            fs::write(&vmarker, "0.6.59\n").unwrap();
+            assert!(versioned.is_managed_folder_for(&vdir, os).is_ok());
+            assert_eq!(
+                versioned.read_disk_version_for(&vdir, os),
+                Some(semver::Version::new(0, 6, 59))
+            );
+            // Unreadable version marker must STILL count as managed (N5).
+            fs::write(&vmarker, "corrupt!!!").unwrap();
+            assert!(versioned.is_managed_folder_for(&vdir, os).is_ok());
+            assert_eq!(versioned.read_disk_version_for(&vdir, os), None);
+            assert_eq!(versioned.setup_lock_path(&vdir), versioned.lock_path(&vdir));
+            assert_eq!(
+                versioned.removing_dir(&vdir),
+                versioned.unfinished_uninstall(&vdir)
+            );
+            assert_eq!(versioned.scratch_prefix("stage"), ".bareed-stage-");
+        }
     }
 
     #[cfg(windows)]

@@ -81,10 +81,12 @@ pub struct OwnedTreePolicy {
 
 impl OwnedTreePolicy {
     /// Builds the shared relative-path pre-manifest policy for an app's
-    /// install, backup, unfinished-uninstall, or stage folder across Windows,
-    /// Linux, and macOS bundle layouts.
-    pub fn for_app_paths(
+    /// install, backup, unfinished-uninstall, or stage folder on an explicit
+    /// `os` layout (so Windows, Linux, and macOS policies are all testable on
+    /// every OS).
+    pub fn for_app_paths_on(
         paths: &crate::update::install_paths::AppPaths,
+        os: crate::update::install_paths::OsLayout,
         uninstaller_name: &str,
         extra_known_files: &[String],
         include_stage_app: bool,
@@ -92,14 +94,15 @@ impl OwnedTreePolicy {
         let mut legacy_known_files = vec![
             format!("{}.exe", paths.app_name),
             paths.app_name.clone(),
+            paths.stem.clone(),
             uninstaller_name.to_owned(),
             format!(".{}-version", paths.stem),
-            ".maktab-version".to_owned(),
+            crate::update::install_paths::FLAT_VERSION_FILE.to_owned(),
         ];
         legacy_known_files.extend(extra_known_files.iter().cloned());
 
-        let rel_exe = paths.executable(Path::new(""));
-        let rel_marker = paths.marker(Path::new(""));
+        let rel_exe = paths.executable_for(Path::new(""), os);
+        let rel_marker = paths.marker_for(Path::new(""), os);
         let mut legacy_known_paths = vec![rel_exe.clone(), rel_marker.clone()];
         if include_stage_app {
             legacy_known_paths.push(Path::new("app").join(&rel_exe));
@@ -112,6 +115,22 @@ impl OwnedTreePolicy {
             defer_last_paths: vec![rel_exe, rel_marker],
             ..Self::default()
         }
+    }
+
+    /// Builds the shared relative-path pre-manifest policy for the current OS.
+    pub fn for_app_paths(
+        paths: &crate::update::install_paths::AppPaths,
+        uninstaller_name: &str,
+        extra_known_files: &[String],
+        include_stage_app: bool,
+    ) -> Self {
+        Self::for_app_paths_on(
+            paths,
+            crate::update::install_paths::OsLayout::CURRENT,
+            uninstaller_name,
+            extra_known_files,
+            include_stage_app,
+        )
     }
 }
 

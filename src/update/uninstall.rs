@@ -374,15 +374,24 @@ pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
                         || is_stage
                 }
                 InstallLayout::Flat => {
-                    let old_prefix = format!(".{}-old-", cfg.paths.app_name);
-                    let stage_prefix = format!(".{}-stage-", cfg.paths.app_name);
+                    let old_prefix = cfg.paths.scratch_prefix("old");
+                    let new_prefix = cfg.paths.scratch_prefix("new");
+                    let stage_prefix = cfg.paths.scratch_prefix("stage");
+                    let removing_name = cfg
+                        .paths
+                        .removing_dir(&base.join(&cfg.paths.app_name))
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     let is_flat_scratch = |prefix: &str| {
                         name.strip_prefix(prefix).is_some_and(|suffix| {
                             !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
                         })
                     };
                     name.eq_ignore_ascii_case(&cfg.paths.app_name)
+                        || name.as_ref() == removing_name
                         || is_flat_scratch(&old_prefix)
+                        || is_flat_scratch(&new_prefix)
                         || is_flat_scratch(&stage_prefix)
                 }
             }

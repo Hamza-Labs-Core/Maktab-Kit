@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use maktab_kit::update::{
     closing::{self, CancelGate, CloseError},
     fs_ops,
-    install_paths::{AppPaths, FLAT_VERSION_FILE, FileLock, InstallLayout},
+    install_paths::{AppPaths, FLAT_VERSION_FILE, FileLock, InstallLayout, OsLayout},
     owned_tree::{self, OwnedTreeError, OwnedTreeOutcome, OwnedTreePolicy, remove_owned_tree},
 };
 use std::{
@@ -33,7 +33,7 @@ const MAX_SCAN_DEPTH: usize = 16;
 const MAX_SCAN_ENTRIES: usize = 8192;
 const MAX_SYMLINK_HOPS: usize = 32;
 
-const INSTALL_MANIFEST: &str = ".maktab-manifest";
+const INSTALL_MANIFEST: &str = owned_tree::INSTALL_MANIFEST;
 const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
 const INSTALL_VERSION_FILE: &str = FLAT_VERSION_FILE;
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -1352,12 +1352,29 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Single shared `AppPaths` descriptor backing every flat layout path.
+    pub fn app_paths(&self) -> AppPaths {
+        AppPaths::new(&self.app, InstallLayout::Flat)
+    }
+
     pub fn dir(&self) -> PathBuf {
         self.base.join(&self.app)
     }
 
     pub fn exe(&self) -> PathBuf {
-        self.dir().join(format!("{}.exe", self.app))
+        self.app_paths()
+            .executable_for(&self.dir(), OsLayout::Windows)
+    }
+
+    #[allow(dead_code)]
+    pub fn marker(&self) -> PathBuf {
+        self.app_paths().marker_for(&self.dir(), OsLayout::Windows)
+    }
+
+    #[allow(dead_code)]
+    pub fn manifest(&self) -> PathBuf {
+        self.app_paths()
+            .manifest_for(&self.dir(), OsLayout::Windows)
     }
 
     #[allow(dead_code)]
@@ -1375,14 +1392,14 @@ impl Layout {
     }
 
     fn scratch(&self, kind: &str) -> String {
-        format!(".{}-{kind}-", self.app)
+        self.app_paths().scratch_prefix(kind)
     }
 
     /// N4: Explicit interrupted-removal folder beside `<base>\<App>`.
     /// Once unlinking starts, a half-deleted folder stays here instead of
     /// being renamed back into `<base>\<App>` as a broken install.
     pub fn removing_dir(&self) -> PathBuf {
-        self.base.join(format!(".{}-removing", self.app))
+        self.app_paths().removing_dir(&self.dir())
     }
 
     /// Parks a non-empty folder containing preserved unknown/edited files
@@ -1398,7 +1415,7 @@ impl Layout {
     }
 
     pub fn setup_lock_path(&self) -> PathBuf {
-        self.base.join(format!(".{}-setup.lock", self.app))
+        self.app_paths().setup_lock_path(&self.dir())
     }
 
     /// Acquires an exclusive per-app setup lock so two setups or uninstallers
@@ -1669,11 +1686,13 @@ fn format_kept_and_sweep_notice(kept: &[PathBuf], sweep_errors: &[String]) -> Op
 }
 
 /// M2/X8: Reads the installed version for a flat layout through the ONE shared
-/// kit reader (`AppPaths::read_disk_version`: `.maktab-version` marker first,
-/// then PE `VS_FIXEDFILEINFO` embedded in `<App>.exe`).
+/// kit reader (`AppPaths::read_disk_version_for` with `OsLayout::Windows`,
+/// matching `Layout::exe()` on every OS): `.maktab-version` marker first,
+/// then PE `VS_FIXEDFILEINFO` embedded in `<App>.exe`.
 pub fn installed_version(layout: &Layout) -> Option<semver::Version> {
-    let paths = AppPaths::new(&layout.app, InstallLayout::Flat);
-    paths.read_disk_version(&layout.dir())
+    layout
+        .app_paths()
+        .read_disk_version_for(&layout.dir(), OsLayout::Windows)
 }
 
 /// The file system steps that Windows (or a virus scan) can hold up for a
@@ -4763,5 +4782,103 @@ mod tests {
         .expect("N7: kept .Demo-new-unknown folder must be reported in notice");
         assert!(notice.contains(".Demo-new-unknown"), "{notice}");
         assert_eq!(fs::read(stale.join("extra.dat")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn layout_and_app_paths_agree_across_flat_and_versioned_on_every_os() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout {
+            base: temp.path().to_path_buf(),
+            app: "Nosos".to_owned(),
+        };
+        let flat_paths = AppPaths::new("Nosos", InstallLayout::Flat);
+        assert_eq!(layout.app_paths(), flat_paths);
+
+        // 1. Flat Layout vs AppPaths (OsLayout::Windows) must agree on every path.
+        let dir = layout.dir();
+        assert_eq!(
+            layout.exe(),
+            flat_paths.executable_for(&dir, OsLayout::Windows)
+        );
+        assert_eq!(
+            layout.marker(),
+            flat_paths.marker_for(&dir, OsLayout::Windows)
+        );
+        assert_eq!(
+            layout.manifest(),
+            flat_paths.manifest_for(&dir, OsLayout::Windows)
+        );
+        assert_eq!(layout.setup_lock_path(), flat_paths.setup_lock_path(&dir));
+        assert_eq!(layout.removing_dir(), flat_paths.removing_dir(&dir));
+        for kind in ["old", "new", "kept", "stage"] {
+            assert_eq!(layout.scratch(kind), flat_paths.scratch_prefix(kind));
+        }
+
+        // Verify installed_version agrees with AppPaths::read_disk_version_for on every host OS.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(layout.exe(), synthetic_pe_with_version(0, 1, 7)).unwrap();
+        assert_eq!(
+            installed_version(&layout),
+            flat_paths.read_disk_version_for(&dir, OsLayout::Windows)
+        );
+        assert_eq!(
+            installed_version(&layout),
+            Some(semver::Version::new(0, 1, 7))
+        );
+        fs::write(layout.marker(), "0.2.4\n").unwrap();
+        assert_eq!(
+            installed_version(&layout),
+            flat_paths.read_disk_version_for(&dir, OsLayout::Windows)
+        );
+        assert_eq!(
+            installed_version(&layout),
+            Some(semver::Version::new(0, 2, 4))
+        );
+
+        // 2. Explicitly exercise Windows, Linux, and macOS layouts for BOTH
+        //    Flat and Versioned + OwnedTreePolicy::for_app_paths_on on every host OS!
+        let versioned = AppPaths::bareed();
+        for os in [OsLayout::Windows, OsLayout::Linux, OsLayout::Macos] {
+            let tag = format!("{os:?}");
+            let f_dir = temp.path().join(format!("p-flat-{tag}")).join("Nosos");
+            let f_exe = flat_paths.executable_for(&f_dir, os);
+            let f_marker = flat_paths.marker_for(&f_dir, os);
+            fs::create_dir_all(f_exe.parent().unwrap()).unwrap();
+            fs::write(&f_exe, b"exe").unwrap();
+            fs::write(&f_marker, "1.2.3\n").unwrap();
+            assert_eq!(
+                flat_paths.read_disk_version_for(&f_dir, os),
+                Some(semver::Version::new(1, 2, 3))
+            );
+            let f_pol =
+                OwnedTreePolicy::for_app_paths_on(&flat_paths, os, "uninstall.exe", &[], false);
+            let f_out = remove_owned_tree(&f_dir, &f_pol).unwrap();
+            assert!(
+                f_out.kept.is_empty() && !f_dir.exists(),
+                "flat OwnedTreePolicy({os:?}) must cleanly remove owned files: {f_out:?}"
+            );
+
+            let v_dir = temp.path().join(format!("p-ver-{tag}")).join(match os {
+                OsLayout::Macos => "Bareed.app",
+                OsLayout::Windows | OsLayout::Linux => "current",
+            });
+            let v_exe = versioned.executable_for(&v_dir, os);
+            let v_marker = versioned.marker_for(&v_dir, os);
+            fs::create_dir_all(v_exe.parent().unwrap()).unwrap();
+            fs::create_dir_all(v_marker.parent().unwrap()).unwrap();
+            fs::write(&v_exe, b"bareed").unwrap();
+            fs::write(&v_marker, "0.6.59\n").unwrap();
+            assert_eq!(
+                versioned.read_disk_version_for(&v_dir, os),
+                Some(semver::Version::new(0, 6, 59))
+            );
+            let v_pol =
+                OwnedTreePolicy::for_app_paths_on(&versioned, os, "BareedUninstall.exe", &[], true);
+            let v_out = remove_owned_tree(&v_dir, &v_pol).unwrap();
+            assert!(
+                v_out.kept.is_empty() && !v_dir.exists(),
+                "versioned OwnedTreePolicy({os:?}) must cleanly remove owned files: {v_out:?}"
+            );
+        }
     }
 }

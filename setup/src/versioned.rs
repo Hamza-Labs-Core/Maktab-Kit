@@ -675,6 +675,18 @@ fn replace(
         }
         return Err(e);
     }
+    // After swap and registration succeed (off macOS so sealed `.app` bundles
+    // are never modified after signing per P6), carry over any personal or
+    // modified files from `previous` into `current` via rename (never
+    // overwriting; name collisions get a ` (kept)` suffix beside the new file).
+    #[cfg(not(target_os = "macos"))]
+    if upgrade {
+        let policy = versioned_tree_policy(paths, uninstaller_name);
+        let carry = owned_tree::carry_over_unowned_from_backup(previous, current, &policy);
+        if !carry.left_in_old.is_empty() {
+            kept.extend(carry.left_in_old);
+        }
+    }
     Ok(())
 }
 
@@ -1202,6 +1214,7 @@ mod tests {
             fs::write(paths.executable(dir), "new").unwrap();
             fs::write(paths.marker(dir), "0.6.58").unwrap();
             fs::write(dir.join("BareedUninstall.exe"), b"new uninstaller").unwrap();
+            owned_tree::write_manifest(dir, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
         };
         if let Some(dir) = std::env::var_os(CHILD) {
             use std::os::windows::fs::OpenOptionsExt;
@@ -1326,7 +1339,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join("current");
         let stale = root.path().join(".bareed-stage-xQ8a42");
-        fs::create_dir(&stale).unwrap();
+        fs::create_dir_all(stale.join("app")).unwrap();
+        fs::write(stale.join("app/Bareed.exe"), b"old-stage").unwrap();
+        owned_tree::write_manifest(&stale.join("app"), owned_tree::DEFAULT_MAX_MANIFEST_BYTES)
+            .unwrap();
         let unrelated = root.path().join(".bareed-stage-personal-data");
         fs::create_dir(&unrelated).unwrap();
         let valid_tgz = tar_gz_payload(&paths, "0.6.58");
@@ -1446,8 +1462,9 @@ mod tests {
             "W1: kept stage file must be reported: {notice1:?}"
         );
 
-        // Update 2 (v2 -> v3): cleans `.bareed-previous` via G1, parking
-        // `archive.db` safely in `.bareed-kept-*` instead of deleting it!
+        // Update 2 (v2 -> v3): on Windows/Linux, `archive.db` carries right into
+        // `current/` across BOTH updates; on macOS (sealed `.app`), it is
+        // parked safely in `.bareed-kept-*` and reported in `notice2`.
         let notice2 = run_bounded(
             &paths,
             &dir,
@@ -1463,19 +1480,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.58");
-        assert!(
-            notice2.as_deref().is_some_and(|n| n.contains("archive.db")),
-            "W1: kept archive.db from previous must be reported: {notice2:?}"
-        );
-        let kept_archive = fs::read_dir(&base)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("archive.db"))
-            .find(|p| p.is_file());
-        assert_eq!(
-            fs::read(kept_archive.expect("W1: archive.db must survive two updates")).unwrap(),
-            b"precious-user-archive"
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = notice2;
+            assert_eq!(
+                fs::read(dir.join("archive.db")).unwrap(),
+                b"precious-user-archive",
+                "W1: archive.db must carry over right into current/ across two updates"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                notice2.as_deref().is_some_and(|n| n.contains("archive.db")),
+                "W1: kept archive.db from previous must be reported: {notice2:?}"
+            );
+            let kept_archive = fs::read_dir(&base)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path().join("archive.db"))
+                .find(|p| p.is_file());
+            assert_eq!(
+                fs::read(kept_archive.expect("W1: archive.db must survive two updates")).unwrap(),
+                b"precious-user-archive"
+            );
+        }
     }
 
     #[test]

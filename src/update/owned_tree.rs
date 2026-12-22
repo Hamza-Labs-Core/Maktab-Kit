@@ -87,6 +87,14 @@ pub struct OwnedTreePolicy {
     /// program, the version marker stays intact and the installation remains
     /// recoverable.
     pub defer_last_paths: Vec<PathBuf>,
+    /// Relative paths to our app version marker file (e.g. `.bareed-version`,
+    /// `.maktab-version`, or `Contents/Resources/.bareed-version`).
+    ///
+    /// A version marker is ALWAYS removed (even when personal files stay) ONLY
+    /// when it still matches its manifest digest OR parses as a valid single-line
+    /// semver version marker ([`is_valid_version_marker`]); an edited marker
+    /// containing arbitrary text (e.g. `"mine"`) is kept and reported.
+    pub version_marker_paths: Vec<PathBuf>,
 }
 
 impl OwnedTreePolicy {
@@ -94,10 +102,16 @@ impl OwnedTreePolicy {
     /// install, backup, unfinished-uninstall, or stage folder on an explicit
     /// `os` layout (so Windows, Linux, and macOS policies are all testable on
     /// every OS).
+    ///
+    /// Note: The uninstaller executable is intentionally NOT placed in
+    /// `legacy_known_files` (missing manifest is no proof; only the running
+    /// image or a manifest digest proves uninstaller ownership), and version
+    /// markers are tracked in [`Self::version_marker_paths`] so edited markers
+    /// are never deleted by name alone.
     pub fn for_app_paths_on(
         paths: &crate::update::install_paths::AppPaths,
         os: crate::update::install_paths::OsLayout,
-        uninstaller_name: &str,
+        _uninstaller_name: &str,
         extra_known_files: &[String],
         include_stage_app: bool,
     ) -> Self {
@@ -105,24 +119,23 @@ impl OwnedTreePolicy {
             format!("{}.exe", paths.app_name),
             paths.app_name.clone(),
             paths.stem.clone(),
-            uninstaller_name.to_owned(),
-            format!(".{}-version", paths.stem),
-            crate::update::install_paths::FLAT_VERSION_FILE.to_owned(),
         ];
         legacy_known_files.extend(extra_known_files.iter().cloned());
 
         let rel_exe = paths.executable_for(Path::new(""), os);
         let rel_marker = paths.marker_for(Path::new(""), os);
-        let mut legacy_known_paths = vec![rel_exe.clone(), rel_marker.clone()];
+        let mut legacy_known_paths = vec![rel_exe.clone()];
+        let mut version_marker_paths = vec![rel_marker.clone()];
         if include_stage_app {
             legacy_known_paths.push(Path::new("app").join(&rel_exe));
-            legacy_known_paths.push(Path::new("app").join(&rel_marker));
+            version_marker_paths.push(Path::new("app").join(&rel_marker));
         }
 
         Self {
             legacy_known_files,
             legacy_known_paths,
             defer_last_paths: vec![rel_exe, rel_marker],
+            version_marker_paths,
             ..Self::default()
         }
     }
@@ -167,12 +180,13 @@ impl Default for OwnedTreePolicy {
             legacy_known_paths: Vec::new(),
             legacy_known_hashes: Vec::new(),
             require_manifest: false,
-            prune_empty_without_manifest: true,
+            prune_empty_without_manifest: false,
             remove_root_if_empty: true,
             max_depth: DEFAULT_MAX_DEPTH,
             max_entries: DEFAULT_MAX_ENTRIES,
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             defer_last_paths: Vec::new(),
+            version_marker_paths: Vec::new(),
         }
     }
 }
@@ -537,6 +551,43 @@ pub fn read_manifest(
     Ok(Some(entries))
 }
 
+/// Returns `true` iff `path` is a plain regular file whose entire contents
+/// parse as our single-line semver version marker (`<= 64` bytes, optional
+/// leading `v`, optional trailing `\r`/`\n`, no surrounding spaces or extra
+/// lines). Arbitrary user text such as `"mine"` returns `false`.
+pub fn is_valid_version_marker(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 || meta.len() > 64 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let line = text.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.contains(['\r', '\n']) {
+        return false;
+    }
+    let ver = line.strip_prefix('v').unwrap_or(line);
+    semver::Version::parse(ver).is_ok()
+}
+
+/// Returns the expected SHA-256 digest for `rel_name` recorded in
+/// `dir/.maktab-manifest` WITHOUT reading `rel_name` itself.
+///
+/// Returns `None` if `.maktab-manifest` is missing, malformed, or does not
+/// list `rel_name` (a missing manifest is never proof of ownership).
+pub fn manifest_expected_digest(dir: &Path, rel_name: &str) -> Option<[u8; 32]> {
+    let norm = normalize_root_path(dir);
+    let manifest = read_manifest(&norm, DEFAULT_MAX_MANIFEST_BYTES).ok()??;
+    let key = normalize_manifest_rel(rel_name)?;
+    manifest.get(&key).copied()
+}
+
 /// Checks whether `rel_name` inside `dir` matches its SHA-256 entry in
 /// `dir/.maktab-manifest`.
 ///
@@ -690,6 +741,20 @@ pub fn verify_complete_manifest(
                 return false;
             }
             if m.is_dir() {
+                // Reject any unrelated subdirectory (including empty folders)
+                // that is not a parent of any manifest-listed file.
+                let Ok(rel) = path.strip_prefix(&norm) else {
+                    return false;
+                };
+                let prefix = format!(
+                    "{}/",
+                    rel.to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                );
+                if !manifest.keys().any(|k| k.starts_with(&prefix)) {
+                    return false;
+                }
                 stack.push((path, depth + 1));
             } else if m.is_file() {
                 if cur == norm && entry.file_name() == INSTALL_MANIFEST {
@@ -732,11 +797,116 @@ fn patient<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+/// Outcome of [`park_verify_and_finalize`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifiedParkRemove {
+    /// Target path was already absent (`NotFound`).
+    AlreadyGone,
+    /// Target was parked by rename, verified on the parked copy against the
+    /// expected digest / predicate, and finalized (returning any deferred path
+    /// left for post-exit cleanup).
+    Removed(Option<PathBuf>),
+    /// Target was not a plain regular file or its parked copy failed digest /
+    /// predicate verification; the file was restored to its original path
+    /// untouched so the caller keeps and reports it.
+    Kept,
+}
+
+fn park_token() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// THE single TOCTOU-safe verified file removal helper shared by `owned_tree`,
+/// `uninstall::finish`, and verified directory cleanup:
+///
+/// 1. Refuses symlinks / reparse points / non-regular files via `symlink_metadata`.
+/// 2. Atomically parks `path` out of harm's way via `park_fn` (rename).
+/// 3. Verifies the **parked** copy is a plain regular file, matches
+///    `expected_sha256` (when `Some`), and satisfies `extra_verify`.
+/// 4. If verification fails on the parked copy, atomically restores it to
+///    `path`, cleans up the parking dir via `unpark_dir`, and returns
+///    `Ok(VerifiedParkRemove::Kept)`.
+/// 5. If verification succeeds, runs `finalize(&parked)` (restoring `parked`
+///    to `path` if `finalize` fails before unlinking).
+pub fn park_verify_and_finalize(
+    path: &Path,
+    expected_sha256: Option<[u8; 32]>,
+    extra_verify: impl FnOnce(&Path) -> bool,
+    park_fn: impl FnOnce(&Path) -> io::Result<PathBuf>,
+    unpark_dir: impl FnOnce(&Path),
+    finalize: impl FnOnce(&Path) -> Result<Option<PathBuf>, (PathBuf, io::Error)>,
+) -> Result<VerifiedParkRemove, (PathBuf, io::Error)> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(VerifiedParkRemove::AlreadyGone);
+        }
+        Err(e) => return Err((path.to_owned(), e)),
+        Ok(m) => m,
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Ok(VerifiedParkRemove::Kept);
+    }
+
+    let parked = match park_fn(path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(VerifiedParkRemove::AlreadyGone);
+        }
+        Err(e) => return Err((path.to_owned(), e)),
+    };
+
+    let restore = |parked: &Path| {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir(parent);
+        }
+        if patient(|| fs_ops::rename(parked, path)).is_ok() {
+            unpark_dir(parked);
+        }
+    };
+
+    let parked_ok = match fs::symlink_metadata(&parked) {
+        Ok(m) if !is_symlink_or_reparse(&m) && m.is_file() => {
+            let sha_ok = match expected_sha256 {
+                Some(expected) => sha256_regular_file(&parked).is_ok_and(|a| a == expected),
+                None => true,
+            };
+            sha_ok && extra_verify(&parked)
+        }
+        _ => false,
+    };
+
+    if !parked_ok {
+        restore(&parked);
+        return Ok(VerifiedParkRemove::Kept);
+    }
+
+    match finalize(&parked) {
+        Ok(deferred) => Ok(VerifiedParkRemove::Removed(deferred)),
+        Err(err) => {
+            if fs::symlink_metadata(&parked).is_ok() {
+                restore(&parked);
+            }
+            Err(err)
+        }
+    }
+}
+
 fn unlink_verified_regular_file(
     path: &Path,
     expected_sha256: Option<[u8; 32]>,
+    extra_verify: impl Fn(&Path) -> bool,
 ) -> Result<bool, (PathBuf, io::Error)> {
-    // Re-verify plain regular file (and hash if manifest-tracked) right before unlinking.
+    // Non-destructive fast pre-check: if the file is readable right now and
+    // already fails verification (e.g. a user-edited file that may also be open
+    // in another app), keep it without transiently renaming it. Never swallow
+    // I/O errors such as SharingViolation so locked owned files still surface.
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err((path.to_owned(), e)),
@@ -745,45 +915,33 @@ fn unlink_verified_regular_file(
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
         return Ok(false);
     }
-    if let Some(expected) = expected_sha256 {
-        match sha256_regular_file(path) {
-            Ok(actual) if actual == expected => {}
-            Ok(_) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(e) => return Err((path.to_owned(), e)),
-        }
+    if let Some(expected) = expected_sha256
+        && let Ok(actual) = sha256_regular_file(path)
+        && actual != expected
+    {
+        return Ok(false);
     }
-    match patient(|| {
-        let m = match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-            Ok(m) => m,
-        };
-        if is_symlink_or_reparse(&m) || !m.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "changed to link before unlink",
-            ));
-        }
-        if let Some(expected) = expected_sha256 {
-            match sha256_regular_file(path) {
-                Ok(actual) if actual == expected => {}
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "modified before unlink",
-                    ));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-        fs_ops::remove_file(path)
-    }) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(false),
-        Err(e) => Err((path.to_owned(), e)),
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let park_dest = parent.join(format!(".maktab-rm-{}", park_token()));
+    match park_verify_and_finalize(
+        path,
+        expected_sha256,
+        |p| extra_verify(p),
+        |src| {
+            patient(|| fs_ops::rename(src, &park_dest))?;
+            Ok(park_dest.clone())
+        },
+        |_| {},
+        |parked| match patient(|| fs_ops::remove_file(parked)) {
+            Ok(()) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err((path.to_owned(), e)),
+        },
+    )? {
+        VerifiedParkRemove::AlreadyGone | VerifiedParkRemove::Removed(_) => Ok(true),
+        VerifiedParkRemove::Kept => Ok(false),
     }
 }
 
@@ -1043,7 +1201,7 @@ fn remove_macos_bundle_atomic(
     let mut outcome = OwnedTreeOutcome::default();
     for (key, path) in files {
         let expected_sha = cr_manifest.get(&key).copied();
-        match unlink_verified_regular_file(&path, expected_sha) {
+        match unlink_verified_regular_file(&path, expected_sha, |_| true) {
             Ok(true) => outcome.removed_files += 1,
             Ok(false) => {
                 outcome.kept.push(path);
@@ -1158,7 +1316,7 @@ pub fn clean_stage_dir(
             continue;
         }
         if name == "ready" && entry_meta.is_file() {
-            match unlink_verified_regular_file(&path, None) {
+            match unlink_verified_regular_file(&path, None, |_| true) {
                 Ok(true) => outcome.removed_files += 1,
                 Ok(false) => outcome.kept.push(path),
                 Err((p, e)) => {
@@ -1197,6 +1355,7 @@ pub fn clean_stage_dir(
     }
 
     if outcome.kept.is_empty()
+        && outcome.removed_files > 0
         && let Err(e) = patient(|| fs_ops::remove_dir(&norm))
         && e.kind() != io::ErrorKind::NotFound
         && e.kind() != io::ErrorKind::DirectoryNotEmpty
@@ -1320,6 +1479,11 @@ pub fn remove_owned_tree(
         .iter()
         .filter_map(|p| resolve_rel(p))
         .collect();
+    let version_marker_abs: Vec<PathBuf> = policy
+        .version_marker_paths
+        .iter()
+        .filter_map(|p| resolve_rel(p))
+        .collect();
 
     // Q4: Treat macOS `.app` bundles (`from_code_resources == true`) as ONE
     // atomic unit: verify EVERY file (including `Info.plist` SHA-256 and zero
@@ -1335,20 +1499,21 @@ pub fn remove_owned_tree(
         manifest: manifest.as_ref(),
         legacy_abs: &legacy_abs,
         defer_abs: &defer_abs,
+        version_marker_abs: &version_marker_abs,
         visited: &mut visited,
         outcome: &mut outcome,
     };
 
     let (root_kept_anything, _) = clean_dir_recursive(&norm, 0, &mut ctx)?;
 
-    // N1: Keep `.maktab-manifest` whenever ANY unknown/modified/unowned file
-    // stays behind (`!outcome.kept.is_empty()`), so a repeated cleanup run
-    // STILL sees the hashes and never deletes what run 1 kept! Remove the
-    // manifest once `outcome.kept.is_empty()`.
-    if manifest.is_some() && outcome.kept.is_empty() {
+    // N1: Keep `.maktab-manifest` whenever ANY file stays behind in `dir`
+    // (`!outcome.kept.is_empty()` OR `root_kept_anything`, e.g. `skip_names`
+    // holds `BareedUninstall.exe` until `finish()` verifies and removes it!),
+    // so a retry after an interrupted run still sees the recorded digests.
+    if manifest.is_some() && outcome.kept.is_empty() && !root_kept_anything {
         let manifest_path = norm.join(INSTALL_MANIFEST);
         if plain(&manifest_path, false) {
-            match unlink_verified_regular_file(&manifest_path, None) {
+            match unlink_verified_regular_file(&manifest_path, None, |_| true) {
                 Ok(true) => outcome.removed_files += 1,
                 Ok(false) => outcome.kept.push(manifest_path),
                 Err((p, e)) => {
@@ -1365,6 +1530,7 @@ pub fn remove_owned_tree(
     if policy.remove_root_if_empty
         && !root_kept_anything
         && outcome.kept.is_empty()
+        && (manifest.is_some() || outcome.removed_files > 0)
         && let Err(e) = patient(|| fs_ops::remove_dir(&norm))
         && e.kind() != io::ErrorKind::NotFound
         && e.kind() != io::ErrorKind::DirectoryNotEmpty
@@ -1387,6 +1553,7 @@ struct CleanCtx<'a> {
     manifest: Option<&'a BTreeMap<String, [u8; 32]>>,
     legacy_abs: &'a [PathBuf],
     defer_abs: &'a [PathBuf],
+    version_marker_abs: &'a [PathBuf],
     visited: &'a mut usize,
     outcome: &'a mut OwnedTreeOutcome,
 }
@@ -1423,7 +1590,7 @@ fn clean_dir_recursive(
 
     let mut kept_here = false;
     let mut removed_any = false;
-    let mut deferred_files: Vec<(PathBuf, Option<[u8; 32]>)> = Vec::new();
+    let mut deferred_files: Vec<(PathBuf, Option<[u8; 32]>, bool)> = Vec::new();
 
     for path in entries {
         let name = path
@@ -1469,15 +1636,19 @@ fn clean_dir_recursive(
                             .to_ascii_lowercase()
                     );
                     m.keys().any(|k| k.starts_with(&prefix))
+                        || ctx
+                            .version_marker_abs
+                            .iter()
+                            .any(|vm| vm.strip_prefix(&path).is_ok())
                 } else {
                     false
                 }
             } else {
                 // Pre-manifest: descend ONLY into explicit legacy known paths
-                // (e.g. `Contents/MacOS/<App>`, `Contents/Resources/.<stem>-version`)
-                // or parent folders of `legacy_known_hashes` entries. Stage
-                // wrappers (`app/`) go through `clean_stage_dir` (Q1), NEVER
-                // legacy name matching!
+                // (e.g. `Contents/MacOS/<App>`), version marker parents
+                // (`Contents/Resources/.<stem>-version`), or parent folders of
+                // `legacy_known_hashes` entries. Stage wrappers (`app/`) go
+                // through `clean_stage_dir` (Q1), NEVER legacy name matching!
                 let rel_prefix = path.strip_prefix(ctx.root).ok().map(|r| {
                     format!(
                         "{}/",
@@ -1485,6 +1656,10 @@ fn clean_dir_recursive(
                     )
                 });
                 ctx.legacy_abs.iter().any(|k| k.strip_prefix(&path).is_ok())
+                    || ctx
+                        .version_marker_abs
+                        .iter()
+                        .any(|vm| vm.strip_prefix(&path).is_ok())
                     || rel_prefix.as_ref().is_some_and(|pref| {
                         ctx.policy
                             .legacy_known_hashes
@@ -1536,8 +1711,27 @@ fn clean_dir_recursive(
         }
 
         // Plain regular file: decide ownership strictly by manifest hash (or
-        // Q2 embedded release SHA-256 hashes / non-editable binary legacy paths).
-        if let Some(m) = ctx.manifest {
+        // valid semver version marker / Q2 embedded release SHA-256 hashes /
+        // non-editable binary legacy paths).
+        let is_version_marker_path = ctx.version_marker_abs.iter().any(|vm| vm == &path);
+        if is_version_marker_path {
+            let manifest_match = ctx.manifest.and_then(|m| {
+                let key = path
+                    .strip_prefix(ctx.root)
+                    .ok()
+                    .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()))?;
+                let &expected = m.get(&key)?;
+                (sha256_regular_file(&path).ok() == Some(expected)).then_some(expected)
+            });
+            if let Some(expected_sha) = manifest_match {
+                deferred_files.push((path, Some(expected_sha), false));
+            } else if is_valid_version_marker(&path) {
+                deferred_files.push((path, None, true));
+            } else {
+                ctx.outcome.kept.push(path);
+                kept_here = true;
+            }
+        } else if let Some(m) = ctx.manifest {
             let rel_key = path
                 .strip_prefix(ctx.root)
                 .ok()
@@ -1545,7 +1739,7 @@ fn clean_dir_recursive(
             if let Some(key) = rel_key
                 && let Some(&expected_sha) = m.get(&key)
             {
-                deferred_files.push((path, Some(expected_sha)));
+                deferred_files.push((path, Some(expected_sha), false));
             } else {
                 ctx.outcome.kept.push(path);
                 kept_here = true;
@@ -1576,7 +1770,7 @@ fn clean_dir_recursive(
             });
             if let Some(res) = matching_hash {
                 match res {
-                    Ok(matched_sha) => deferred_files.push((path, Some(matched_sha))),
+                    Ok(matched_sha) => deferred_files.push((path, Some(matched_sha), false)),
                     Err(()) => {
                         ctx.outcome.kept.push(path);
                         kept_here = true;
@@ -1591,7 +1785,7 @@ fn clean_dir_recursive(
                         .any(|known| name.eq_ignore_ascii_case(known)))
                     || ctx.legacy_abs.iter().any(|k| k == &path);
                 if legacy_match {
-                    deferred_files.push((path, None));
+                    deferred_files.push((path, None, false));
                 } else {
                     ctx.outcome.kept.push(path);
                     kept_here = true;
@@ -1600,15 +1794,20 @@ fn clean_dir_recursive(
         }
     }
 
-    deferred_files.sort_by_key(|(p, _)| {
+    deferred_files.sort_by_key(|(p, _, _)| {
         ctx.defer_abs
             .iter()
             .position(|d| d == p)
             .map_or((0usize, 0usize), |idx| (1usize, idx))
     });
 
-    for (path, expected_sha) in deferred_files {
-        match unlink_verified_regular_file(&path, expected_sha) {
+    for (path, expected_sha, require_valid_marker) in deferred_files {
+        let res = if require_valid_marker {
+            unlink_verified_regular_file(&path, expected_sha, is_valid_version_marker)
+        } else {
+            unlink_verified_regular_file(&path, expected_sha, |_| true)
+        };
+        match res {
             Ok(true) => {
                 ctx.outcome.removed_files += 1;
                 removed_any = true;
@@ -1628,6 +1827,472 @@ fn clean_dir_recursive(
     }
 
     Ok((kept_here, removed_any))
+}
+
+/// Outcome of carrying unowned personal files from an old installation folder
+/// into the new version's installation folder after an update swap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarryOverOutcome {
+    /// Destination paths in `new_dir` that were moved from `old_dir`.
+    pub moved: Vec<PathBuf>,
+    /// Destination paths that collided with an existing entry in `new_dir` and
+    /// were placed beside it with a ` (kept)` / ` (kept N)` suffix.
+    pub renamed_collisions: Vec<PathBuf>,
+    /// Source paths left untouched in `old_dir` because moving them failed
+    /// (e.g. a locked file).
+    pub left_in_old: Vec<PathBuf>,
+    /// Error descriptions for any entries that could not be moved.
+    pub errors: Vec<String>,
+}
+
+/// Computes a non-colliding sibling path beside `dest` with a clear ` (kept)`
+/// or ` (kept N)` suffix (preserving any file extension for regular files).
+pub fn collision_free_path(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new(""));
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    // Split stem + extension while keeping leading dotfiles like `.env` whole.
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => (&name[..dot], Some(&name[dot..])),
+        _ => (name.as_str(), None),
+    };
+    let make = |n: usize| -> PathBuf {
+        let suffix = if n == 1 {
+            " (kept)".to_owned()
+        } else {
+            format!(" (kept {n})")
+        };
+        let candidate_name = match ext {
+            Some(e) => format!("{stem}{suffix}{e}"),
+            None => format!("{stem}{suffix}"),
+        };
+        parent.join(candidate_name)
+    };
+    for n in 1usize..=10_000 {
+        let cand = make(n);
+        if fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+    }
+    parent.join(format!("{name}-kept-{}", park_token()))
+}
+
+fn ensure_plain_dest_parent(new_root: &Path, rel_parent: &Path) -> io::Result<PathBuf> {
+    let mut cur = new_root.to_path_buf();
+    for comp in rel_parent.components() {
+        let std::path::Component::Normal(part) = comp else {
+            continue;
+        };
+        let next = cur.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if !is_symlink_or_reparse(&meta) && meta.is_dir() {
+                    cur = next;
+                } else {
+                    // Existing file or symlink at parent directory path: never
+                    // overwrite or traverse it; place the personal subtree in a
+                    // sibling `(kept)` directory beside it.
+                    let alt = collision_free_path(&next);
+                    fs::create_dir(&alt)?;
+                    cur = alt;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+                cur = next;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cur)
+}
+
+fn is_provably_owned_file(
+    old_root: &Path,
+    path: &Path,
+    manifest: Option<&BTreeMap<String, [u8; 32]>>,
+    policy: &OwnedTreePolicy,
+    legacy_abs: &[PathBuf],
+    version_marker_abs: &[PathBuf],
+) -> bool {
+    if version_marker_abs.iter().any(|vm| vm == path) {
+        if let Some(m) = manifest
+            && let Some(key) = path
+                .strip_prefix(old_root)
+                .ok()
+                .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()))
+            && let Some(&expected) = m.get(&key)
+            && sha256_regular_file(path).ok() == Some(expected)
+        {
+            return true;
+        }
+        return is_valid_version_marker(path);
+    }
+    if let Some(m) = manifest {
+        let Some(key) = path
+            .strip_prefix(old_root)
+            .ok()
+            .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()))
+        else {
+            return false;
+        };
+        return m
+            .get(&key)
+            .is_some_and(|expected| sha256_regular_file(path).ok().as_ref() == Some(expected));
+    }
+    let rel_key = path
+        .strip_prefix(old_root)
+        .ok()
+        .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()));
+    if let Some(rk) = rel_key {
+        let candidates: Vec<[u8; 32]> = policy
+            .legacy_known_hashes
+            .iter()
+            .filter(|(rel, _)| rel == &rk)
+            .map(|(_, h)| *h)
+            .collect();
+        if !candidates.is_empty() {
+            return sha256_regular_file(path).is_ok_and(|a| candidates.contains(&a));
+        }
+    }
+    let at_root = path.parent() == Some(old_root);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (at_root
+        && policy
+            .legacy_known_files
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known)))
+        || legacy_abs.iter().any(|k| k == path)
+}
+
+/// Moves every entry left inside `old_dir` (after owned files were already
+/// cleaned by [`remove_owned_tree`]) to the same relative path inside `new_dir`
+/// via rename (never overwriting; colliding names are kept beside the new file
+/// with a ` (kept)` suffix). If every entry moves cleanly, removes `old_dir`'s
+/// stale `.maktab-manifest` and empty `old_dir`; if any move fails (e.g. a
+/// locked file), leaves that entry and `old_dir` intact and reports them.
+pub fn carry_over_unowned_entries(old_dir: &Path, new_dir: &Path) -> CarryOverOutcome {
+    carry_over_unowned_entries_inner(old_dir, new_dir, None, true)
+}
+
+/// Moves ONLY entries in `old_dir` that are NOT provably owned by `policy` /
+/// `old_dir/.maktab-manifest` into `new_dir` (leaving owned old binaries intact
+/// inside `old_dir`, e.g. for versioned `.bareed-previous` rollback backups).
+pub fn carry_over_unowned_from_backup(
+    old_dir: &Path,
+    new_dir: &Path,
+    policy: &OwnedTreePolicy,
+) -> CarryOverOutcome {
+    carry_over_unowned_entries_inner(old_dir, new_dir, Some(policy), false)
+}
+
+fn carry_over_unowned_entries_inner(
+    old_dir: &Path,
+    new_dir: &Path,
+    filter_policy: Option<&OwnedTreePolicy>,
+    remove_old_dir_when_empty: bool,
+) -> CarryOverOutcome {
+    let mut outcome = CarryOverOutcome::default();
+    let old_norm = normalize_root_path(old_dir);
+    let new_norm = normalize_root_path(new_dir);
+    let old_ok =
+        fs::symlink_metadata(&old_norm).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
+    let new_ok =
+        fs::symlink_metadata(&new_norm).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir());
+    if !old_ok || !new_ok {
+        if old_norm.exists() {
+            outcome.left_in_old.push(old_norm);
+        }
+        return outcome;
+    }
+
+    let manifest = filter_policy.and_then(|p| {
+        read_manifest(&old_norm, p.max_manifest_bytes)
+            .ok()
+            .flatten()
+    });
+    let resolve_rel = |p: &Path| -> Option<PathBuf> {
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        Some(old_norm.join(p))
+    };
+    let legacy_abs: Vec<PathBuf> = filter_policy
+        .map(|p| {
+            p.legacy_known_paths
+                .iter()
+                .filter_map(|r| resolve_rel(r))
+                .collect()
+        })
+        .unwrap_or_default();
+    let version_marker_abs: Vec<PathBuf> = filter_policy
+        .map(|p| {
+            p.version_marker_paths
+                .iter()
+                .filter_map(|r| resolve_rel(r))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Collect leaf entries (files & links) and empty subdirectories to carry over.
+    let mut leaf_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut empty_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut visited_subdirs: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(old_norm.clone(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > DEFAULT_MAX_DEPTH {
+            outcome.left_in_old.push(cur);
+            continue;
+        }
+        let entries = match fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e) => {
+                outcome
+                    .errors
+                    .push(format!("Could not read {}: {e}", cur.display()));
+                outcome.left_in_old.push(cur);
+                continue;
+            }
+        };
+        let mut child_paths = Vec::new();
+        for item in entries {
+            match item {
+                Ok(e) => {
+                    visited += 1;
+                    if visited > DEFAULT_MAX_ENTRIES {
+                        outcome.left_in_old.push(cur.clone());
+                        break;
+                    }
+                    child_paths.push(e.path());
+                }
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("Could not read entry in {}: {e}", cur.display()));
+                    outcome.left_in_old.push(cur.clone());
+                }
+            }
+        }
+        child_paths.sort();
+
+        if child_paths.is_empty() && cur != old_norm {
+            let is_owned_empty_dir = manifest.as_ref().is_some_and(|m| {
+                cur.strip_prefix(&old_norm).ok().is_some_and(|rel| {
+                    let prefix = format!(
+                        "{}/",
+                        rel.to_string_lossy()
+                            .replace('\\', "/")
+                            .to_ascii_lowercase()
+                    );
+                    m.keys().any(|k| k.starts_with(&prefix))
+                })
+            });
+            if !is_owned_empty_dir && let Ok(rel) = cur.strip_prefix(&old_norm) {
+                empty_dirs.push((rel.to_path_buf(), cur));
+            }
+            continue;
+        }
+
+        for path in child_paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if cur == old_norm && name.eq_ignore_ascii_case(INSTALL_MANIFEST) {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    outcome
+                        .errors
+                        .push(format!("Could not inspect {}: {e}", path.display()));
+                    outcome.left_in_old.push(path);
+                    continue;
+                }
+                Ok(m) => m,
+            };
+            if is_symlink_or_reparse(&meta) {
+                if let Ok(rel) = path.strip_prefix(&old_norm) {
+                    leaf_moves.push((rel.to_path_buf(), path));
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                visited_subdirs.push(path.clone());
+                stack.push((path, depth + 1));
+            } else if meta.is_file() {
+                if let Some(pol) = filter_policy
+                    && is_provably_owned_file(
+                        &old_norm,
+                        &path,
+                        manifest.as_ref(),
+                        pol,
+                        &legacy_abs,
+                        &version_marker_abs,
+                    )
+                {
+                    continue;
+                }
+                if let Ok(rel) = path.strip_prefix(&old_norm) {
+                    leaf_moves.push((rel.to_path_buf(), path));
+                }
+            } else {
+                outcome.left_in_old.push(path);
+            }
+        }
+    }
+
+    // Move every personal file or link (never overwriting; suffix on collision).
+    for (rel, src) in leaf_moves {
+        let parent_dir = match rel.parent() {
+            Some(p) if !p.as_os_str().is_empty() => match ensure_plain_dest_parent(&new_norm, p) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    outcome.errors.push(format!(
+                        "Could not prepare folder for {}: {e}",
+                        src.display()
+                    ));
+                    outcome.left_in_old.push(src);
+                    continue;
+                }
+            },
+            _ => new_norm.clone(),
+        };
+        let Some(leaf_name) = rel.file_name() else {
+            outcome.left_in_old.push(src);
+            continue;
+        };
+        let desired = parent_dir.join(leaf_name);
+        let (final_dest, collided) = if fs::symlink_metadata(&desired).is_ok() {
+            (collision_free_path(&desired), true)
+        } else {
+            (desired, false)
+        };
+        match fs_ops::rename(&src, &final_dest) {
+            Ok(()) => {
+                if collided {
+                    outcome.renamed_collisions.push(final_dest.clone());
+                }
+                outcome.moved.push(final_dest);
+            }
+            Err(e) => {
+                outcome.errors.push(format!(
+                    "Could not move {} to {}: {e}",
+                    src.display(),
+                    final_dest.display()
+                ));
+                outcome.left_in_old.push(src);
+            }
+        }
+    }
+
+    // Move unrelated empty directories into `new_dir`.
+    for (rel, src_dir) in empty_dirs {
+        let parent_dir = match rel.parent() {
+            Some(p) if !p.as_os_str().is_empty() => match ensure_plain_dest_parent(&new_norm, p) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    outcome.errors.push(format!(
+                        "Could not prepare folder for {}: {e}",
+                        src_dir.display()
+                    ));
+                    outcome.left_in_old.push(src_dir);
+                    continue;
+                }
+            },
+            _ => new_norm.clone(),
+        };
+        let Some(leaf_name) = rel.file_name() else {
+            outcome.left_in_old.push(src_dir);
+            continue;
+        };
+        let desired = parent_dir.join(leaf_name);
+        match fs::symlink_metadata(&desired) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match fs_ops::rename(&src_dir, &desired) {
+                    Ok(()) => outcome.moved.push(desired),
+                    Err(e) => {
+                        outcome.errors.push(format!(
+                            "Could not move {} to {}: {e}",
+                            src_dir.display(),
+                            desired.display()
+                        ));
+                        outcome.left_in_old.push(src_dir);
+                    }
+                }
+            }
+            Ok(meta) if !is_symlink_or_reparse(&meta) && meta.is_dir() => {
+                let _ = fs_ops::remove_dir(&src_dir);
+                outcome.moved.push(desired);
+            }
+            Ok(_) => {
+                let alt = collision_free_path(&desired);
+                match fs_ops::rename(&src_dir, &alt) {
+                    Ok(()) => {
+                        outcome.renamed_collisions.push(alt.clone());
+                        outcome.moved.push(alt);
+                    }
+                    Err(e) => {
+                        outcome.errors.push(format!(
+                            "Could not move {} to {}: {e}",
+                            src_dir.display(),
+                            alt.display()
+                        ));
+                        outcome.left_in_old.push(src_dir);
+                    }
+                }
+            }
+            Err(e) => {
+                outcome
+                    .errors
+                    .push(format!("Could not inspect {}: {e}", desired.display()));
+                outcome.left_in_old.push(src_dir);
+            }
+        }
+    }
+
+    // Prune emptied subdirectories inside `old_dir` deepest-first.
+    visited_subdirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for d in visited_subdirs {
+        let _ = fs_ops::remove_dir(&d);
+    }
+
+    if remove_old_dir_when_empty && outcome.left_in_old.is_empty() {
+        let manifest_path = old_norm.join(INSTALL_MANIFEST);
+        if plain(&manifest_path, false) {
+            let _ = unlink_verified_regular_file(&manifest_path, None, |_| true);
+        }
+        if let Err(e) = patient(|| fs_ops::remove_dir(&old_norm))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            outcome.left_in_old.push(old_norm);
+            outcome
+                .errors
+                .push(format!("Could not remove old folder after carry-over: {e}"));
+        }
+    }
+
+    outcome.moved.sort();
+    outcome.renamed_collisions.sort();
+    outcome.left_in_old.sort();
+    outcome
 }
 
 /// Returns `Ok(true)` and removes `dir` bottom-up ONLY if `dir` contains zero
@@ -1746,7 +2411,7 @@ mod tests {
     }
 
     #[test]
-    fn g1_require_manifest_keeps_unmanifested_non_empty_folder_and_prunes_empty() {
+    fn g1_require_manifest_keeps_unmanifested_non_empty_and_empty_folders_by_default() {
         let tmp = tempfile::tempdir().unwrap();
         let non_empty = tmp.path().join("backup-no-manifest");
         fs::create_dir_all(&non_empty).unwrap();
@@ -1759,11 +2424,12 @@ mod tests {
         assert!(non_empty.join("Demo.exe").exists());
         assert_eq!(out.kept, vec![non_empty.clone()]);
 
+        // Empty unmanifested folder has no manifest and zero removed files -> KEPT by default!
         let empty = tmp.path().join("empty-stage");
         fs::create_dir_all(&empty).unwrap();
         let out_empty = remove_owned_tree(&empty, &policy).unwrap();
-        assert!(!empty.exists());
-        assert!(out_empty.kept.is_empty());
+        assert!(empty.is_dir());
+        assert_eq!(out_empty.kept, vec![empty.clone()]);
     }
 
     #[test]
@@ -2387,6 +3053,7 @@ mod tests {
                 ["renamex_np"].into(),
             ),
             // Atomic staging & verified handoff helpers
+            (("src/update/handoff.rs", "drop"), ["remove_dir"].into()),
             (
                 ("src/update/handoff.rs", "extract_tar_gz_safely"),
                 ["remove_file"].into(),
@@ -2402,7 +3069,7 @@ mod tests {
             (
                 (
                     "src/update/handoff.rs",
-                    "remove_verified_install_dir_with_hook",
+                    "remove_verified_install_dir_with_hook_for",
                 ),
                 ["remove_dir", "remove_file"].into(),
             ),
@@ -2435,7 +3102,14 @@ mod tests {
                 ("src/update/net.rs", "forget_partial"),
                 ["remove_file"].into(),
             ),
-            // G1 single owned-tree removal engine
+            // G1 single owned-tree removal & update carry-over engine
+            (
+                (
+                    "src/update/owned_tree.rs",
+                    "carry_over_unowned_entries_inner",
+                ),
+                ["remove_dir", "rename"].into(),
+            ),
             (
                 ("src/update/owned_tree.rs", "clean_dir_recursive"),
                 ["remove_dir"].into(),
@@ -2443,6 +3117,10 @@ mod tests {
             (
                 ("src/update/owned_tree.rs", "clean_stage_dir"),
                 ["remove_dir"].into(),
+            ),
+            (
+                ("src/update/owned_tree.rs", "park_verify_and_finalize"),
+                ["rename"].into(),
             ),
             (
                 ("src/update/owned_tree.rs", "prune_if_only_empty_dirs"),
@@ -2458,7 +3136,7 @@ mod tests {
             ),
             (
                 ("src/update/owned_tree.rs", "unlink_verified_regular_file"),
-                ["remove_file"].into(),
+                ["remove_file", "rename"].into(),
             ),
             // Uninstaller (all install trees go through owned_tree; these handle
             // parking the running uninstaller, deferred self-delete, shortcuts,
@@ -2468,7 +3146,7 @@ mod tests {
                 ["deferred_delete"].into(),
             ),
             (
-                ("src/update/uninstall.rs", "finish"),
+                ("src/update/uninstall.rs", "finish_with_verified"),
                 ["remove_dir", "remove_file", "rename"].into(),
             ),
             (
@@ -2484,16 +3162,19 @@ mod tests {
                 ["remove_dir"].into(),
             ),
             (
-                ("src/update/uninstall.rs", "remove_non_install_tree"),
-                ["remove_dir"].into(),
-            ),
-            (
-                ("src/update/uninstall.rs", "remove_profile_data"),
+                (
+                    "src/update/uninstall.rs",
+                    "remove_non_install_tree_collecting_kept",
+                ),
                 ["remove_dir"].into(),
             ),
             (
                 ("src/update/uninstall.rs", "remove_single_entry"),
                 ["remove_dir", "remove_file"].into(),
+            ),
+            (
+                ("src/update/uninstall.rs", "remove_verified_shortcut"),
+                ["remove_file", "rename"].into(),
             ),
             (
                 ("src/update/uninstall.rs", "run_once_command"),
@@ -2532,7 +3213,7 @@ mod tests {
             ),
             (
                 ("setup/src/install.rs", "remove_locked_inner"),
-                ["remove_file", "rename"].into(),
+                ["remove_dir", "remove_file", "rename"].into(),
             ),
             (("setup/src/install.rs", "rename"), ["rename"].into()),
             (
@@ -2578,10 +3259,6 @@ mod tests {
             (
                 ("setup/src/windows.rs", "delete_self_later"),
                 ["deferred_delete"].into(),
-            ),
-            (
-                ("setup/src/windows.rs", "remove_owned_shortcut"),
-                ["remove_file"].into(),
             ),
         ]);
 

@@ -37,14 +37,6 @@ const INSTALL_MANIFEST_HEADER: &str = "maktab-manifest-v1";
 const INSTALL_VERSION_FILE: &str = FLAT_VERSION_FILE;
 const MAX_INSTALL_MANIFEST_BYTES: u64 = 1024 * 1024;
 
-const USER_DOCUMENT_EXTENSIONS: &[&str] = &[
-    "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "ott", "txt", "md", "html", "htm",
-    "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "tsv", "ods", "ots", "pptx",
-    "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "pot", "odp", "otp", "vsdx", "vsd",
-    "vsdm", "vssx", "vstx", "vdx", "odg", "fodg", "mxfile", "xml", "svg", "drawio", "pdf", "eml",
-    "msg", "png", "jpg", "jpeg", "webp",
-];
-
 /// Minimal pure-Rust FIPS 180-4 SHA-256 implementation so `maktab-setup` gains
 /// zero extra Cargo dependencies.
 struct Sha256 {
@@ -269,13 +261,6 @@ enum InstallDirSafety {
     Incomplete(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtensionClass {
-    NonDocument,
-    UserDocument,
-    NonUtf8,
-}
-
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -290,21 +275,8 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn classify_extension(path: &Path) -> ExtensionClass {
-    let Some(ext) = path.extension() else {
-        return ExtensionClass::NonDocument;
-    };
-    let Some(ext_str) = ext.to_str() else {
-        return ExtensionClass::NonUtf8;
-    };
-    if USER_DOCUMENT_EXTENSIONS
-        .iter()
-        .any(|candidate| ext_str.eq_ignore_ascii_case(candidate))
-    {
-        ExtensionClass::UserDocument
-    } else {
-        ExtensionClass::NonDocument
-    }
+fn has_non_utf8_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.to_str().is_none())
 }
 
 fn normalize_root_path(dir: &Path) -> PathBuf {
@@ -601,7 +573,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                 }
                 stack.push((path, next_depth));
             } else if meta.is_file() {
-                if classify_extension(&path) == ExtensionClass::NonUtf8 {
+                if has_non_utf8_extension(&path) {
                     return Err(format!(
                         "file with non-UTF-8 extension in staged update: {}",
                         path.display()
@@ -674,11 +646,12 @@ fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> Install
     }
 }
 
-/// Fail-closed safety scan for a pre-manifest (v0.9.2) flat installation being
-/// updated: refuses symlinks/reparse points, special files, non-UTF-8
-/// extensions, depth/entry overflows, and user document files, while allowing
-/// the update to proceed so G1/W9 (`remove_owned_tree`) removes only known
-/// v0.9.2 app files and preserves any unknown non-document files (e.g. `archive.db`).
+/// Fail-closed structural safety scan for a pre-manifest (v0.9.2) flat
+/// installation being updated: refuses symlinks/reparse points, special files,
+/// non-UTF-8 extensions, and depth/entry overflows. Never uses file extensions
+/// to guess ownership — G1 (`remove_owned_tree`) removes ONLY known v0.9.2
+/// binaries and preserves every unknown file of ANY extension untouched in
+/// `aside` and reports it.
 fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
     let norm = normalize_root_path(dir);
     let root_meta = match fs::symlink_metadata(&norm) {
@@ -693,7 +666,6 @@ fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirS
     }
     let mut stack = vec![(norm, 0usize)];
     let mut count = 0usize;
-    let mut user_docs = Vec::new();
     while let Some((cur, depth)) = stack.pop() {
         let entries = match fs::read_dir(&cur) {
             Ok(rd) => rd,
@@ -743,26 +715,11 @@ fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirS
                 }
                 stack.push((path, depth + 1));
             } else if meta.is_file() {
-                // Pre-manifest v0.9.2 installs shipped `README.md`, `NOTICE.txt`,
-                // and `THIRD-PARTY-NOTICES.txt` at the root; do not block
-                // upgrade/removal on them, and do NOT put them in
-                // `legacy_known_files` so G1 keeps them safely untouched in the
-                // backup/kept folder if unmanifested.
-                let is_root_shipped_doc = depth == 0
-                    && path.file_name().is_some_and(|n| {
-                        n.eq_ignore_ascii_case("README.md")
-                            || n.eq_ignore_ascii_case("NOTICE.txt")
-                            || n.eq_ignore_ascii_case("THIRD-PARTY-NOTICES.txt")
-                    });
-                match classify_extension(&path) {
-                    ExtensionClass::NonUtf8 => {
-                        return InstallDirSafety::Incomplete(format!(
-                            "file with non-UTF-8 extension: {}",
-                            path.display()
-                        ));
-                    }
-                    ExtensionClass::UserDocument if !is_root_shipped_doc => user_docs.push(path),
-                    ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
+                if has_non_utf8_extension(&path) {
+                    return InstallDirSafety::Incomplete(format!(
+                        "file with non-UTF-8 extension: {}",
+                        path.display()
+                    ));
                 }
             } else {
                 return InstallDirSafety::Incomplete(format!(
@@ -772,12 +729,7 @@ fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirS
             }
         }
     }
-    if user_docs.is_empty() {
-        InstallDirSafety::Clean
-    } else {
-        user_docs.sort();
-        InstallDirSafety::ContainsUserFiles(user_docs)
-    }
+    InstallDirSafety::Clean
 }
 
 fn scan_install_dir_snapshot(
@@ -915,8 +867,7 @@ fn scan_install_dir_snapshot(
                 {
                     continue;
                 }
-                let ext_class = classify_extension(&path);
-                if ext_class == ExtensionClass::NonUtf8 {
+                if has_non_utf8_extension(&path) {
                     return Err(InstallDirSafety::Incomplete(format!(
                         "file with non-UTF-8 extension in install directory: {}",
                         path.display()
@@ -975,23 +926,13 @@ fn verify_file_for_unlink(vf: &VerifiedFile) -> bool {
     let Ok(meta) = fs::symlink_metadata(&vf.path) else {
         return false;
     };
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+    if is_symlink_or_reparse(&meta) || !meta.is_file() || has_non_utf8_extension(&vf.path) {
         return false;
     }
-    match classify_extension(&vf.path) {
-        ExtensionClass::NonUtf8 => return false,
-        ExtensionClass::UserDocument if vf.manifest_sha256.is_none() => return false,
-        ExtensionClass::UserDocument | ExtensionClass::NonDocument => {}
-    }
-    if let Some(expected) = vf.manifest_sha256 {
-        let Ok(actual) = sha256_regular_file(&vf.path) else {
-            return false;
-        };
-        if actual != expected {
-            return false;
-        }
-    }
-    true
+    let Some(expected) = vf.manifest_sha256 else {
+        return false;
+    };
+    sha256_regular_file(&vf.path).is_ok_and(|actual| actual == expected)
 }
 
 fn absolutize(path: &Path) -> Option<PathBuf> {
@@ -1492,18 +1433,14 @@ impl Layout {
 
     /// G1: Builds the `OwnedTreePolicy` for removing a flat app or freshly-made
     /// `aside` backup folder through `owned_tree::remove_owned_tree`.
-    /// Note: Text/documentation files like `README.md` are intentionally
-    /// omitted from `legacy_known_files` so an edited `README.md` is never
-    /// deleted in pre-manifest mode (with a manifest, unchanged copies are
-    /// removed by exact SHA-256 match and edited copies are preserved).
+    /// Note: `uninstall.exe` and documentation files are intentionally omitted
+    /// from `legacy_known_files` (missing manifest is no proof), and
+    /// `.maktab-version` is handled via `version_marker_paths` so an edited
+    /// marker is kept and reported.
     fn owned_tree_policy(&self, limits: ScanLimits, require_manifest: bool) -> OwnedTreePolicy {
         OwnedTreePolicy {
-            legacy_known_files: vec![
-                format!("{}.exe", self.app),
-                format!("{}.ico", self.app),
-                "uninstall.exe".to_owned(),
-                INSTALL_VERSION_FILE.to_owned(),
-            ],
+            legacy_known_files: vec![format!("{}.exe", self.app), format!("{}.ico", self.app)],
+            version_marker_paths: vec![PathBuf::from(INSTALL_VERSION_FILE)],
             require_manifest,
             remove_root_if_empty: true,
             max_depth: limits.max_depth,
@@ -1646,6 +1583,10 @@ impl Layout {
 pub trait RegistrationStore {
     fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String>;
     fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String>;
+    /// Snapshots shortcut digests and registry ownership BEFORE removal deletes
+    /// the installation directory and executables so 8.3/long path comparisons
+    /// resolve live file IDs while files still exist on disk.
+    fn prepare_unregister(&self) {}
     fn unregister_app(&self) -> Result<(), String>;
 }
 
@@ -2335,19 +2276,15 @@ fn install_locked_inner(
     } else {
         None
     };
-    // Move `dir` aside first, then scan fail-closed before swapping in the new
-    // version. If anything unsafe is found, roll `aside` back into place.
-    // Note: Pre-manifest v0.9.2 flat installs lack `.maktab-manifest`; for them,
-    // still refuse symlinks/reparse points and user document extensions, while
-    // allowing the update to proceed and letting G1/W9 (`remove_owned_tree`)
-    // preserve any unknown non-document file (such as `archive.db`) in `aside`.
+    // Move `dir` aside first, then validate structural safety (refusing
+    // symlinks/junctions, special files, non-UTF-8 extensions, or depth/entry
+    // overflows). Regular personal/unlisted/modified files NEVER block an
+    // update: after the swap succeeds, `carry_over_unowned_entries` moves every
+    // file that is not provably ours to the same relative place in the new
+    // version's folder (never overwriting; colliding names kept beside it with
+    // a `(kept)` suffix).
     if let Some(ref aside) = aside {
-        let safety = if aside.join(INSTALL_MANIFEST).exists() {
-            scan_install_dir_safety_for_limits(aside, limits)
-        } else {
-            scan_pre_manifest_aside_safety(aside, limits)
-        };
-        match safety {
+        match scan_pre_manifest_aside_safety(aside, limits) {
             InstallDirSafety::Clean => {}
             unsafe_state => {
                 let reason = describe_unsafety(&unsafe_state);
@@ -2389,39 +2326,42 @@ fn install_locked_inner(
     let _ = stage.into_path();
     let mut kept_backups = Vec::new();
     let mut sweep_errors = Vec::new();
-    // G1/W9/N7: Clean the freshly-made `aside` backup ONLY through `owned_tree::remove_owned_tree`
-    // (if it has a manifest, require the full X1 check and delete only manifest-listed
-    // unchanged files; if pre-manifest v0.9.2, delete only known app files). Any
-    // unknown file (such as `archive.db`), modified file, or error stays untouched and is reported!
+    // G1/W9/N7: Clean ONLY provably-owned unchanged files from `aside` via
+    // `owned_tree::remove_owned_tree`. Every remaining file/folder that wasn't
+    // provably ours is carried over into `dir` at the same relative path via
+    // `owned_tree::carry_over_unowned_entries` (rename, never overwrite, clear
+    // `(kept)` suffix on collision; if moving fails, keep it and `aside` and
+    // report them).
     if let Some(aside) = aside {
         let has_manifest = aside.join(INSTALL_MANIFEST).exists();
-        let can_clean = if has_manifest {
-            layout.backup_is_verified(&aside, limits)
-        } else {
-            true
-        };
-        if !can_clean {
-            kept_backups.push(aside);
-        } else {
-            let mut policy = layout.owned_tree_policy(limits, has_manifest);
-            policy.remove_root_if_empty = false;
-            match ops.remove_owned_tree(&aside, &policy) {
-                Ok(out) if out.kept.is_empty() => {
-                    if let Err(err) = settle(ops, || ops.remove_dir(&aside)) {
-                        sweep_errors.push(format!(
-                            "Could not remove empty backup folder {}: {err}",
-                            aside.display()
-                        ));
+        let mut policy = layout.owned_tree_policy(limits, has_manifest);
+        policy.remove_root_if_empty = false;
+        match ops.remove_owned_tree(&aside, &policy) {
+            Ok(out) if out.kept.is_empty() => {
+                if let Err(err) = settle(ops, || ops.remove_dir(&aside)) {
+                    sweep_errors.push(format!(
+                        "Could not remove empty backup folder {}: {err}",
+                        aside.display()
+                    ));
+                    kept_backups.push(aside);
+                }
+            }
+            Ok(out) => {
+                let whole_dir_unreadable =
+                    out.kept.len() == 1 && out.kept[0] == owned_tree::normalize_root_path(&aside);
+                if whole_dir_unreadable {
+                    kept_backups.push(aside);
+                } else {
+                    let carry = owned_tree::carry_over_unowned_entries(&aside, &dir);
+                    sweep_errors.extend(carry.errors);
+                    if !carry.left_in_old.is_empty() || aside.exists() {
                         kept_backups.push(aside);
                     }
                 }
-                Ok(_) => {
-                    kept_backups.push(aside);
-                }
-                Err(err) => {
-                    sweep_errors.push(format!("Could not clean backup {}: {err}", aside.display()));
-                    kept_backups.push(aside);
-                }
+            }
+            Err(err) => {
+                sweep_errors.push(format!("Could not clean backup {}: {err}", aside.display()));
+                kept_backups.push(aside);
             }
         }
     }
@@ -2584,6 +2524,7 @@ pub fn remove_with_recovery_uninstaller(
     notify: &mut dyn FnMut(&str, bool),
     on_committing: impl FnOnce(),
 ) -> Result<(Option<String>, Vec<PathBuf>), Error> {
+    reg.prepare_unregister();
     let (notice, _) = remove_locked_inner(
         layout,
         lock,
@@ -2817,29 +2758,21 @@ fn remove_locked_inner(
             return Err(e);
         }
     };
-    // Move `dir` aside first, then scan fail-closed before deleting anything.
-    // If any user document, symlink, or unreadable entry is present, ZERO files
-    // were deleted so rolling `aside` back to `dir` restores the intact app.
-    let safety = if aside.join(INSTALL_MANIFEST).exists() {
-        scan_install_dir_safety_for_limits(&aside, limits)
-    } else {
-        scan_pre_manifest_aside_safety(&aside, limits)
-    };
-    match safety {
-        InstallDirSafety::Clean => {}
-        unsafe_state => {
-            let reason = describe_unsafety(&unsafe_state);
-            let mut message = format!(
-                "Refusing to remove {}: {reason}. Move your files out of the app folder, then try again.",
-                dir.display()
-            );
-            if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
-                message += &format!(" What is left is in {} ({back}).", aside.display());
-            } else {
-                restore_parked_and_reg_if_intact(&parked_exe);
-            }
-            return Err(Error::Other(message));
+    // Refuse if the moved folder itself is a symlink/junction; never block
+    // uninstall on unlisted/modified user files inside `aside` — `remove_owned_tree`
+    // below removes our own verified files while keeping every unlisted/modified
+    // file, symlink, and unrelated empty folder intact and reporting them!
+    if fs::symlink_metadata(&aside).is_ok_and(|m| is_symlink_or_reparse(&m) || !m.is_dir()) {
+        let mut message = format!(
+            "Refusing to remove {}: symlink found in install directory.",
+            dir.display()
+        );
+        if let Err(back) = settle(ops, || ops.rename(&aside, &dir)) {
+            message += &format!(" What is left is in {} ({back}).", aside.display());
+        } else {
+            restore_parked_and_reg_if_intact(&parked_exe);
         }
+        return Err(Error::Other(message));
     }
 
     // N4 (strict): NEVER unlink any file unless the move into `.<App>-removing`
@@ -2888,21 +2821,43 @@ fn remove_locked_inner(
     let remove_target = removing.clone();
 
     // G1/N4: Delete ONLY from `.<App>-removing` through `owned_tree::remove_owned_tree`
-    // (manifest SHA-256 verified, keeping `.maktab-manifest` whenever any file stays).
+    // (manifest SHA-256 verified via `park_verify_and_finalize`, keeping any
+    // unlisted/modified file of ANY type, any symlink, any unrelated empty
+    // folder, and `.maktab-manifest` per N1).
     let has_manifest = remove_target.join(INSTALL_MANIFEST).is_file();
     let policy = layout.owned_tree_policy(limits, has_manifest);
     match ops.remove_owned_tree(&remove_target, &policy) {
         Ok(out) => {
             let mut kept = pre_kept;
             let mut sweep_errors = Vec::new();
+            // If caller (`checked`) or this run (`parked_exe`) already moved the
+            // only owned file (`uninstall.exe`) out of an otherwise empty folder,
+            // remove the now-empty `.<App>-removing` directory cleanly.
+            if out.kept.is_empty()
+                && remove_target.exists()
+                && (checked.is_some() || parked_exe.is_some())
+            {
+                let _ = settle(ops, || ops.remove_dir(&remove_target));
+            }
             if !out.kept.is_empty() || remove_target.exists() {
                 // Unknown or user-modified files stayed untouched (and manifest
                 // stays per N1). Park out of `.{App}-removing` to `.{App}-kept-*`
-                // and report — NEVER put a broken folder back in `dir`!
-                let reported = layout
+                // and list every kept path in the report — NEVER put a broken
+                // folder back in `dir`!
+                let reported_dir = layout
                     .park_kept_dir(ops, &remove_target)
-                    .unwrap_or(remove_target);
-                kept.push(reported);
+                    .unwrap_or_else(|_| remove_target.clone());
+                if out.kept.is_empty() {
+                    kept.push(reported_dir);
+                } else {
+                    for item in out.kept {
+                        let rebased = item
+                            .strip_prefix(&remove_target)
+                            .map(|rel| reported_dir.join(rel))
+                            .unwrap_or(item);
+                        kept.push(rebased);
+                    }
+                }
             }
             let (tidied_kept, tidied_errors) = layout.tidy_verified(ops, limits);
             kept.extend(tidied_kept);
@@ -3048,14 +3003,22 @@ mod tests {
     fn leftovers_of_an_interrupted_run_are_tidied() {
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
-        fs::create_dir_all(layout.base.join(".Demo-new-abc123/sub")).unwrap();
+        let new_stage = layout.base.join(".Demo-new-abc123");
+        fs::create_dir_all(new_stage.join("sub")).unwrap();
+        fs::write(new_stage.join("sub/tmp.bin"), b"staged").unwrap();
+        write_install_manifest(&new_stage).unwrap();
         let old = layout.base.join(".Demo-old-def456");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("Demo.exe"), b"old").unwrap();
         write_install_manifest(&old).unwrap();
+        // Empty unmanifested folder has no proof and must stay!
+        fs::create_dir_all(layout.base.join(".Demo-new-unmanifested")).unwrap();
         fs::create_dir_all(layout.base.join("Other")).unwrap();
         install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
-        assert_eq!(names(&layout.base), ["Demo", "Other"]);
+        assert_eq!(
+            names(&layout.base),
+            [".Demo-new-unmanifested", "Demo", "Other"]
+        );
     }
 
     #[test]
@@ -3248,10 +3211,15 @@ mod tests {
         fs::write(old.join("Demo.exe"), b"old").unwrap();
         fs::write(old.join("sub").join("helper.dat"), b"h").unwrap();
         write_install_manifest(&old).unwrap();
-        fs::create_dir_all(layout.base.join(".Demo-new-def456")).unwrap();
+        let new_verified = layout.base.join(".Demo-new-def456");
+        fs::create_dir_all(&new_verified).unwrap();
+        fs::write(new_verified.join("Demo.exe"), b"new").unwrap();
+        write_install_manifest(&new_verified).unwrap();
+        // An empty unmanifested `.Demo-new-empty` folder has no proof and must stay!
+        fs::create_dir_all(layout.base.join(".Demo-new-empty")).unwrap();
         fs::create_dir_all(layout.base.join("Other")).unwrap();
         remove(&layout, None).unwrap();
-        assert_eq!(names(&layout.base), ["Other"]);
+        assert_eq!(names(&layout.base), [".Demo-new-empty", "Other"]);
     }
 
     #[test]
@@ -3346,21 +3314,29 @@ mod tests {
         let report = layout.dir().join("sub").join("report.docx");
         fs::write(&report, b"important user file").unwrap();
 
-        // Update refuses replacement, rolls back, and preserves the user file.
-        let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "{err}");
-        assert!(err.to_string().contains("Refusing to replace"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        // Update goes through and carries the user's file to the exact same
+        // relative path in the new version's folder!
+        install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
         assert_eq!(fs::read(&report).unwrap(), b"important user file");
         assert_eq!(names(&layout.base), ["Demo"]);
 
-        // Uninstall also refuses removal, rolls back, and preserves the user file.
-        let err = remove_with(&layout, None, &Real).unwrap_err();
-        assert!(matches!(err, Error::Other(_)), "{err}");
-        assert!(err.to_string().contains("Refusing to remove"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
-        assert_eq!(fs::read(&report).unwrap(), b"important user file");
-        assert_eq!(names(&layout.base), ["Demo"]);
+        // Uninstall completes removal of our own files while preserving the
+        // user's file untouched and reporting the kept folder/file in the notice!
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("kept sub/report.docx must be listed in uninstall notice");
+        assert!(!layout.exe().exists());
+        assert!(notice.contains("sub"), "{notice}");
+        let kept_dirs: Vec<_> = names(&layout.base)
+            .into_iter()
+            .filter(|n| n.starts_with(".Demo-kept-"))
+            .collect();
+        assert_eq!(kept_dirs.len(), 1, "{kept_dirs:?}");
+        assert_eq!(
+            fs::read(layout.base.join(&kept_dirs[0]).join("sub/report.docx")).unwrap(),
+            b"important user file"
+        );
     }
 
     #[test]
@@ -3408,25 +3384,21 @@ mod tests {
         };
 
         let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("symlink found in install directory"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("symlink"), "{err}");
         assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
         assert!(fs::symlink_metadata(&link).is_ok());
         assert_eq!(fs::read(&outside_bin).unwrap(), b"keep");
         assert_eq!(names(&layout.base), ["Demo"]);
 
-        let err = remove_with(&layout, None, &Real).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("symlink found in install directory"),
-            "{err}"
-        );
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
-        assert!(fs::symlink_metadata(&link).is_ok());
-        assert_eq!(names(&layout.base), ["Demo"]);
+        // Uninstall completes removal of our own files while keeping the
+        // symlink untouched (never traversing it) and reporting it!
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("kept symlink must be reported");
+        assert!(!layout.exe().exists());
+        assert_eq!(fs::read(&outside_bin).unwrap(), b"keep");
+        let link_name = link.file_name().unwrap().to_string_lossy();
+        assert!(notice.contains(link_name.as_ref()), "{notice}");
     }
 
     #[test]
@@ -3548,18 +3520,29 @@ mod tests {
             other => panic!("expected ContainsUserFiles, got {other:?}"),
         }
 
-        let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
-        assert!(err.to_string().contains("Refusing to replace"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        // Update goes through and carries all 4 exported images into the new version's folder!
+        install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
         for p in &exports {
             assert_eq!(fs::read(p).unwrap(), b"exported-image");
         }
 
-        let err = remove_with(&layout, None, &Real).unwrap_err();
-        assert!(err.to_string().contains("Refusing to remove"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
-        for p in &exports {
-            assert_eq!(fs::read(p).unwrap(), b"exported-image");
+        // Uninstall removes our own files while preserving all 4 exported images and listing them!
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("kept images must be reported");
+        assert!(!layout.exe().exists());
+        for fname in ["diagram.png", "scan.JPG", "photo.jpeg", "page.webp"] {
+            assert!(notice.contains(fname), "{notice} missing {fname}");
+        }
+        let kept_dir = layout.base.join(
+            names(&layout.base)
+                .into_iter()
+                .find(|n| n.starts_with(".Demo-kept-"))
+                .unwrap(),
+        );
+        for fname in ["diagram.png", "scan.JPG", "photo.jpeg", "page.webp"] {
+            assert_eq!(fs::read(kept_dir.join(fname)).unwrap(), b"exported-image");
         }
     }
 
@@ -3602,27 +3585,40 @@ mod tests {
             b"License notice v2"
         );
 
-        // 3. Editing NOTICE.txt blocks BOTH update and uninstall and rolls back.
+        // 3. Editing NOTICE.txt: update goes through, carries the edited file
+        //    to `NOTICE (kept).txt` beside the new shipped `NOTICE.txt`, and
+        //    uninstall removes our own files while keeping the user's file!
         fs::write(layout.dir().join("NOTICE.txt"), b"User edited notice").unwrap();
-        let err = install(&layout, &payload(&[("Demo.exe", b"v3")])).unwrap_err();
-        assert!(err.to_string().contains("Refusing to replace"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"v3"), ("NOTICE.txt", b"License notice v3")]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v3");
         assert_eq!(
             fs::read(layout.dir().join("NOTICE.txt")).unwrap(),
+            b"License notice v3"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("NOTICE (kept).txt")).unwrap(),
             b"User edited notice"
         );
 
-        let err = remove(&layout, None).unwrap_err();
-        assert!(err.to_string().contains("Refusing to remove"), "{err}");
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("edited NOTICE (kept).txt must be reported");
+        assert!(!layout.exe().exists());
+        assert!(notice.contains("NOTICE (kept).txt"), "{notice}");
+        let kept_dir = layout.base.join(
+            names(&layout.base)
+                .into_iter()
+                .find(|n| n.starts_with(".Demo-kept-"))
+                .unwrap(),
+        );
         assert_eq!(
-            fs::read(layout.dir().join("NOTICE.txt")).unwrap(),
+            fs::read(kept_dir.join("NOTICE (kept).txt")).unwrap(),
             b"User edited notice"
         );
-
-        // 4. Restoring NOTICE.txt to the manifest contents allows uninstall cleanly.
-        fs::write(layout.dir().join("NOTICE.txt"), b"License notice v2").unwrap();
-        remove(&layout, None).unwrap();
-        assert!(!layout.dir().exists());
     }
 
     #[test]
@@ -3675,17 +3671,18 @@ mod tests {
 
     #[test]
     fn unsafe_scan_rollback_failure_reports_recovery_path_and_preserves_aside() {
-        // 1. Update rollback failure when user file triggers refusal.
+        // 1. Update rollback failure when swap fails AND putting aside back fails
+        //    reports recovery path and preserves aside + user file on disk.
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
         install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
         fs::write(layout.dir().join("report.docx"), b"keep-me").unwrap();
 
-        let ops =
-            Faulty(|step: &str, dir: &Path| (step == "rename" && scratch(dir, "old")).then(broken));
+        let ops = Faulty(|step: &str, dir: &Path| {
+            (step == "rename" && (scratch(dir, "new") || scratch(dir, "old"))).then(broken)
+        });
         let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &ops).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("Refusing to replace"), "{msg}");
         assert!(msg.contains("could not be put back"), "{msg}");
         let left = names(&layout.base);
         assert_eq!(left.len(), 1, "{left:?}");
@@ -3696,7 +3693,8 @@ mod tests {
             b"keep-me"
         );
 
-        // 2. Uninstall rollback failure when user file triggers refusal.
+        // 2. Uninstall failure when moving aside -> removing fails AND rollback fails
+        //    reports recovery path and preserves aside intact.
         let temp2 = tempfile::tempdir().unwrap();
         let layout2 = layout_at(temp2.path());
         install(&layout2, &payload(&[("Demo.exe", b"one")])).unwrap();
@@ -3706,7 +3704,7 @@ mod tests {
             Faulty(|step: &str, dir: &Path| (step == "rename" && scratch(dir, "old")).then(broken));
         let err2 = remove_with(&layout2, None, &ops2).unwrap_err();
         let msg2 = err2.to_string();
-        assert!(msg2.contains("Refusing to remove"), "{msg2}");
+        assert!(msg2.contains("What is left is in"), "{msg2}");
         let left2 = names(&layout2.base);
         assert_eq!(left2.len(), 1, "{left2:?}");
         assert!(left2[0].starts_with(".Demo-old-"), "{left2:?}");
@@ -3846,7 +3844,9 @@ mod tests {
             br#"{"theme":"dark"}"#
         );
 
-        // 3. Editing `settings.json` blocks BOTH update and uninstall and rolls back!
+        // 3. Editing `settings.json`: update goes through, carries the user's
+        //    edited file to `settings (kept).json` beside the new shipped copy,
+        //    and uninstall removes our own files while keeping the user's copy!
         fs::write(
             layout.dir().join("settings.json"),
             br#"{"theme":"user-edited"}"#,
@@ -3857,25 +3857,39 @@ mod tests {
             InstallDirSafety::ContainsUserFiles(ref files)
                 if files == &[layout.dir().join("settings.json")]
         ));
-        let err = install(&layout, &payload(&[("Demo.exe", b"v3")])).unwrap_err();
-        assert!(err.to_string().contains("Refusing to replace"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v3"),
+                ("settings.json", br#"{"theme":"system"}"#),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v3");
         assert_eq!(
             fs::read(layout.dir().join("settings.json")).unwrap(),
+            br#"{"theme":"system"}"#
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("settings (kept).json")).unwrap(),
             br#"{"theme":"user-edited"}"#
         );
 
-        let err = remove(&layout, None).unwrap_err();
-        assert!(err.to_string().contains("Refusing to remove"), "{err}");
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("edited settings (kept).json must be reported");
+        assert!(!layout.exe().exists());
+        assert!(notice.contains("settings (kept).json"), "{notice}");
+        let kept_dir = layout.base.join(
+            names(&layout.base)
+                .into_iter()
+                .find(|n| n.starts_with(".Demo-kept-"))
+                .unwrap(),
+        );
         assert_eq!(
-            fs::read(layout.dir().join("settings.json")).unwrap(),
+            fs::read(kept_dir.join("settings (kept).json")).unwrap(),
             br#"{"theme":"user-edited"}"#
         );
-
-        // 4. Restoring `settings.json` allows uninstall cleanly.
-        fs::write(layout.dir().join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
-        remove(&layout, None).unwrap();
-        assert!(!layout.dir().exists());
     }
 
     #[test]
@@ -4067,14 +4081,26 @@ mod tests {
             scan_install_dir_safety(&layout.dir()),
             InstallDirSafety::Incomplete(ref msg) if msg.contains("replaced by directory")
         ));
-        let err = install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap_err();
-        assert!(err.to_string().contains("replaced by directory"), "{err}");
-        assert_eq!(fs::read(settings.join("custom.bin")).unwrap(), b"keep-me");
+        // Update goes through and carries the user's directory over beside the
+        // new version's shipped file (never deleting `custom.bin`!).
+        install(
+            &layout,
+            &payload(&[("Demo.exe", b"two"), ("settings.json", b"{\"v\":2}")]),
+        )
+        .unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
+        assert_eq!(fs::read(&settings).unwrap(), b"{\"v\":2}");
+        assert_eq!(
+            fs::read(layout.dir().join("settings (kept).json/custom.bin")).unwrap(),
+            b"keep-me"
+        );
     }
 
     #[test]
     fn presentation_slideshow_and_template_extensions_trigger_rollback() {
-        for ext in ["ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml"] {
+        for ext in [
+            "ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml", "zip", "json", "db",
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let layout = layout(temp.path());
             install(&layout, &payload(&[("Demo.exe", b"one")])).unwrap();
@@ -4085,20 +4111,27 @@ mod tests {
                 scan_install_dir_safety(&layout.dir()),
                 InstallDirSafety::ContainsUserFiles(ref found) if found == &vec![user_file.clone()]
             ));
-            let err = install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap_err();
-            assert!(
-                err.to_string().contains("user or modified file"),
-                "{ext}: {err}"
-            );
+            // Update carries the personal file to the same path in v2!
+            install(&layout, &payload(&[("Demo.exe", b"two")])).unwrap();
             assert_eq!(fs::read(&user_file).unwrap(), b"keep-deck");
-            assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+            assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
 
-            let rm_err = remove(&layout, None).unwrap_err();
-            assert!(
-                rm_err.to_string().contains("user or modified file"),
-                "{ext}: {rm_err}"
+            // Uninstall removes our own files, keeps the personal file, and lists it!
+            let notice = remove_with(&layout, None, &Real)
+                .unwrap()
+                .expect("kept personal file must be reported");
+            assert!(!layout.exe().exists());
+            assert!(notice.contains(&format!("deck.{ext}")), "{ext}: {notice}");
+            let kept_dir = layout.base.join(
+                names(&layout.base)
+                    .into_iter()
+                    .find(|n| n.starts_with(".Demo-kept-"))
+                    .unwrap(),
             );
-            assert_eq!(fs::read(&user_file).unwrap(), b"keep-deck");
+            assert_eq!(
+                fs::read(kept_dir.join(format!("deck.{ext}"))).unwrap(),
+                b"keep-deck"
+            );
         }
     }
 
@@ -4185,14 +4218,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
         install(&layout, &payload(&[("Demo.exe", b"v1")])).unwrap();
-        // Put a user file in `Demo` so `remove` refuses and rolls back.
-        fs::write(layout.dir().join("report.docx"), b"mine").unwrap();
-        // Put a clean old backup beside it: a failed removal must NOT tidy it.
+        // Put a clean manifested old backup beside it: a failed removal must NOT tidy it.
         let backup = layout.base.join(".Demo-old-beside");
         fs::create_dir_all(&backup).unwrap();
         fs::write(backup.join("Demo.exe"), b"old").unwrap();
+        write_install_manifest(&backup).unwrap();
 
-        assert!(remove(&layout, None).is_err());
+        let fail_move =
+            Faulty(|step: &str, dir: &Path| (step == "rename" && dir == layout.dir()).then(broken));
+        assert!(remove_with(&layout, None, &fail_move).is_err());
         assert!(
             backup.join("Demo.exe").is_file(),
             "failed remove must not tidy leftovers before removing the app"
@@ -4280,16 +4314,27 @@ mod tests {
         let db = layout.dir().join("archive.db");
         fs::write(&db, b"sqlite-user-data").unwrap();
 
-        assert!(
-            install(&layout, &payload(&[("Demo.exe", b"v2")])).is_err(),
-            "X2: update must refuse to delete unmanifested archive.db"
-        );
+        // Update carries `archive.db` to the same relative place in v2!
+        install(&layout, &payload(&[("Demo.exe", b"v2")])).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
         assert_eq!(fs::read(&db).unwrap(), b"sqlite-user-data");
-        assert!(
-            remove(&layout, None).is_err(),
-            "X2: remove must refuse to delete unmanifested archive.db"
+
+        // Uninstall removes our own files while keeping `archive.db` and listing it!
+        let notice = remove_with(&layout, None, &Real)
+            .unwrap()
+            .expect("archive.db must be reported");
+        assert!(!layout.exe().exists());
+        assert!(notice.contains("archive.db"), "{notice}");
+        let kept_dir = layout.base.join(
+            names(&layout.base)
+                .into_iter()
+                .find(|n| n.starts_with(".Demo-kept-"))
+                .unwrap(),
         );
-        assert_eq!(fs::read(&db).unwrap(), b"sqlite-user-data");
+        assert_eq!(
+            fs::read(kept_dir.join("archive.db")).unwrap(),
+            b"sqlite-user-data"
+        );
     }
 
     #[test]
@@ -4669,7 +4714,7 @@ mod tests {
 
         let lock = layout.acquire_setup_lock().unwrap();
         let gate = CancelGate::new();
-        let notice = install_with_notice(
+        let _notice = install_with_notice(
             &layout,
             &lock,
             &payload(&[("Demo.exe", b"v100-exe")]),
@@ -4679,19 +4724,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(layout.exe()).unwrap(), b"v100-exe");
-        assert!(
-            notice.as_deref().is_some_and(|n| n.contains(".Demo-old-")),
-            "W9: freshly-made aside backup with unknown archive.db must be reported: {notice:?}"
-        );
-        let kept_db = fs::read_dir(&layout.base)
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("archive.db"))
-            .find(|p| p.is_file());
         assert_eq!(
-            fs::read(kept_db.expect("W9: archive.db in freshly-made aside must never be deleted"))
-                .unwrap(),
-            b"precious-db"
+            fs::read(layout.dir().join("archive.db")).unwrap(),
+            b"precious-db",
+            "W9: unknown archive.db must carry over right into the updated app folder"
         );
     }
 
@@ -4872,27 +4908,32 @@ mod tests {
         );
         drop(lock);
 
-        // 2. Rollback (e.g. user document present) -> parked uninstall.exe is restored!
-        fs::write(layout.dir().join("report.docx"), b"mine").unwrap();
+        // 2. Rollback (e.g. moving `dir` aside fails) -> parked uninstall.exe is restored!
         let lock = layout.acquire_setup_lock().unwrap();
         let park_dest2 = temp.path().join("parked-rollback.exe");
-        let err2 = remove_with_parked_exe_closing(
+        let fail_aside =
+            Faulty(|step: &str, dir: &Path| (step == "rename" && dir == layout.dir()).then(broken));
+        let err2 = remove_locked_inner(
             &layout,
             &lock,
+            None,
             false,
-            park_dest2.clone(),
+            Some(park_dest2.clone()),
+            None,
             &CancelGate::new(),
             &mut |_, _| {},
+            &fail_aside,
+            ScanLimits::DEFAULT,
+            || {},
             || {},
         )
         .unwrap_err();
-        assert!(err2.to_string().contains("Refusing to remove"), "{err2}");
+        assert!(err2.to_string().contains("injected failure"), "{err2}");
         assert!(
             layout.uninstaller().is_file() && !park_dest2.exists(),
             "N3: rollback must restore parked uninstall.exe into app dir"
         );
         drop(lock);
-        fs::remove_file(layout.dir().join("report.docx")).unwrap();
 
         // 3. Clean quiet removal parks exe after commit and removes app dir cleanly!
         let lock = layout.acquire_setup_lock().unwrap();
@@ -5348,5 +5389,441 @@ mod tests {
         assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
         assert_eq!(fs::read(layout.dir().join("helper.dll")).unwrap(), b"h1");
         assert_eq!(fs::read(layout.uninstaller()).unwrap(), b"u1");
+    }
+
+    /// Regression suite ported directly from `released_tests.txt` (all cases
+    /// that failed on released Maktab-Kit v0.9.3 / v0.9.4 for all five suite
+    /// apps: Nosos, Jadawel, Shara2e7, Rosoom, Wathaeq).
+    #[test]
+    fn released_v094_suite_keeps_all_unlisted_files_empty_dirs_scratch_shortcuts_and_registry() {
+        let _reg = maktab_kit::update::uninstall::registry::use_memory_registry();
+        for name in ["Nosos", "Jadawel", "Shara2e7", "Rosoom", "Wathaeq"] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("Programs");
+            let l = Layout {
+                base: base.clone(),
+                app: name.into(),
+            };
+
+            // 1. Uninstall: unlisted files of ANY extension (.txt, .zip, .json,
+            //    .db, .pdf), unrelated empty folders, unmanifested uninstall.exe,
+            //    and modified uninstall.exe MUST ALL be kept, while our own
+            //    files are removed and removal succeeds with kept paths listed!
+            let cases: &[(&str, bool, bool, bool)] = &[
+                // (entry_name, is_dir, write_manifest, pre_seed_in_manifest)
+                ("personal.txt", false, true, false),
+                ("personal.zip", false, true, false),
+                ("personal.json", false, true, false),
+                ("personal.db", false, true, false),
+                ("personal.pdf", false, true, false),
+                ("empty", true, true, false),
+                ("uninstall.exe", false, false, false),
+                ("uninstall.exe", false, true, true),
+            ];
+            for (idx, &(entry, is_dir, with_manifest, seed_before_manifest)) in
+                cases.iter().enumerate()
+            {
+                let sub_base = temp.path().join(format!("{name}-case-{idx}"));
+                let sub_layout = Layout {
+                    base: sub_base.clone(),
+                    app: name.into(),
+                };
+                fs::create_dir_all(sub_layout.dir()).unwrap();
+                fs::write(sub_layout.exe(), b"app-exe").unwrap();
+                let target = sub_layout.dir().join(entry);
+                if seed_before_manifest {
+                    fs::write(&target, b"original").unwrap();
+                }
+                if with_manifest {
+                    write_install_manifest(&sub_layout.dir()).unwrap();
+                }
+                if is_dir {
+                    fs::create_dir(&target).unwrap();
+                } else {
+                    fs::write(&target, b"replacement").unwrap();
+                }
+
+                // Update path: update ALWAYS goes through and carries the
+                // unlisted/modified entry to the same relative place in the
+                // new version's folder (never deleting it)!
+                if with_manifest && !is_dir {
+                    install(&sub_layout, &payload(&[(&format!("{name}.exe"), b"v2")]))
+                        .unwrap_or_else(|e| {
+                            panic!("{name} case {idx} ({entry}) update must succeed: {e}")
+                        });
+                    assert_eq!(fs::read(sub_layout.exe()).unwrap(), b"v2");
+                    assert_eq!(
+                        fs::read(&target).unwrap(),
+                        b"replacement",
+                        "{name} case {idx} ({entry}): personal file must carry over on update"
+                    );
+                }
+
+                // Uninstall path: MUST SUCCEED, remove our own exe, keep the
+                // entry untouched, and list it in the returned notice!
+                let notice = remove_with(&sub_layout, None, &Real)
+                    .unwrap_or_else(|e| {
+                        panic!("{name} case {idx} ({entry}) uninstall must complete: {e}")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("{name} case {idx} ({entry}) must report kept entry")
+                    });
+                assert!(
+                    !sub_layout.exe().exists(),
+                    "{name} case {idx}: own exe must be removed"
+                );
+                assert!(
+                    notice.contains(entry),
+                    "{name} case {idx} ({entry}): notice must list kept entry: {notice}"
+                );
+                let kept_dir = sub_base.join(
+                    names(&sub_base)
+                        .into_iter()
+                        .find(|n| n.starts_with(&format!(".{name}-kept-")))
+                        .expect("kept folder must exist"),
+                );
+                let preserved = kept_dir.join(entry);
+                if is_dir {
+                    assert!(
+                        preserved.is_dir(),
+                        "{name} case {idx}: unrelated empty folder must stay"
+                    );
+                } else {
+                    assert_eq!(
+                        fs::read(&preserved).unwrap(),
+                        b"replacement",
+                        "{name} case {idx} ({entry}): user file must be preserved"
+                    );
+                }
+            }
+
+            // 2. TOCTOU case (released_tests.txt n=8/9): file modified right
+            //    before park/unlink via `park_verify_and_finalize` is restored!
+            let toctou_dir = temp.path().join(format!("{name}-toctou"));
+            fs::create_dir_all(&toctou_dir).unwrap();
+            let u = toctou_dir.join("uninstall.exe");
+            fs::write(&u, b"original-uninst").unwrap();
+            write_install_manifest(&toctou_dir).unwrap();
+            let expected =
+                owned_tree::manifest_expected_digest(&toctou_dir, "uninstall.exe").unwrap();
+            fs::write(&u, b"replacement").unwrap();
+            let park_path = toctou_dir.join(".parked-test.tmp");
+            let res = owned_tree::park_verify_and_finalize(
+                &u,
+                Some(expected),
+                |_| true,
+                |src| {
+                    fs::rename(src, &park_path)?;
+                    Ok(park_path.clone())
+                },
+                |_| {},
+                |p| {
+                    fs::remove_file(p).map_err(|e| (p.to_path_buf(), e))?;
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            assert_eq!(res, owned_tree::VerifiedParkRemove::Kept);
+            assert_eq!(fs::read(&u).unwrap(), b"replacement");
+
+            // 3. Scratch folder containing personal.zip MUST stay untouched on tidy!
+            let scratch = base
+                .join(format!(".{name}-old-personal"))
+                .join("personal.zip");
+            fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+            fs::write(&scratch, b"personal").unwrap();
+            let (kept, _) = l.tidy_verified(&Real, ScanLimits::DEFAULT);
+            assert_eq!(fs::read(&scratch).unwrap(), b"personal");
+            assert!(
+                kept.iter().any(|p| p == scratch.parent().unwrap()),
+                "{name}: scratch folder with personal.zip must be reported in kept: {kept:?}"
+            );
+
+            // 4. Foreign Start menu shortcut targeting Other.exe with our icon -> KEPT!
+            let link = temp.path().join(format!("{name}.lnk"));
+            let mut lnk_bytes = vec![0u8; 76];
+            lnk_bytes[0..4].copy_from_slice(&76u32.to_le_bytes());
+            lnk_bytes[4..20].copy_from_slice(&[
+                0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x46,
+            ]);
+            lnk_bytes[20..24].copy_from_slice(&0x0000_00C8u32.to_le_bytes());
+            lnk_bytes[60..64].copy_from_slice(&1u32.to_le_bytes());
+            for s in ["Other.exe", &l.exe().to_string_lossy()] {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                lnk_bytes.extend_from_slice(&(units.len() as u16).to_le_bytes());
+                lnk_bytes.extend(units.into_iter().flat_map(u16::to_le_bytes));
+            }
+            lnk_bytes.extend_from_slice(&[0; 4]);
+            fs::write(&link, &lnk_bytes).unwrap();
+            assert!(
+                !maktab_kit::update::uninstall::shortcut_opens(&link, &l.exe()),
+                "{name}: foreign shortcut with our icon must not match"
+            );
+            #[cfg(windows)]
+            {
+                assert!(
+                    !crate::platform::remove_owned_shortcut(&link, &l.exe()).unwrap(),
+                    "{name}: platform::remove_owned_shortcut must keep foreign shortcut"
+                );
+                assert!(link.is_file());
+            }
+
+            // 5. Foreign registry key (other install or foreign command in dir) -> KEPT!
+            let reg_parent = format!("Software\\MaktabTest-Rel-{name}\\Uninstall");
+            maktab_kit::update::uninstall::registry::write(
+                &reg_parent,
+                &format!("HamzaLabs.{name}"),
+                &[(
+                    "UninstallString",
+                    maktab_kit::update::uninstall::Value::Text(format!(
+                        "\"{}\"",
+                        l.dir().join("OtherApp.exe").display()
+                    )),
+                )],
+            )
+            .unwrap();
+            assert!(
+                !maktab_kit::update::uninstall::registry_entry_owned(
+                    &reg_parent,
+                    &format!("HamzaLabs.{name}"),
+                    "Hamza Labs",
+                    InstallLayout::Flat,
+                    &l.dir(),
+                ),
+                "{name}: foreign UninstallString must not be treated as owned"
+            );
+        }
+    }
+
+    /// Required update carry-over coverage:
+    /// 1. Personal `.zip`, `.json`, `.db`, `.pdf`, nested folder, and empty folder
+    ///    move to the exact same relative paths in the new version's folder.
+    /// 2. Name collision with a new shipped file keeps the personal copy beside
+    ///    it with a clear ` (kept)` suffix without overwriting the new file.
+    /// 3. Two updates in a row (`v1 -> v2 -> v3`) preserve all personal files.
+    /// 4. Rollback on swap failure restores every personal file at its original path.
+    /// 5. A locked personal file that cannot be moved stays untouched in the old
+    ///    backup folder, the backup folder stays, and the update still succeeds
+    ///    with a report.
+    #[test]
+    fn update_carries_over_personal_files_collisions_locked_two_updates_and_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        install(
+            &layout,
+            &payload(&[
+                ("Demo.exe", b"v1"),
+                ("uninstall.exe", b"u1"),
+                ("README.md", b"shipped-v1"),
+            ]),
+        )
+        .unwrap();
+
+        // Seed personal .zip, .json, .db, .pdf, nested folder, empty folder, and
+        // a modified shipped file (`README.md`) that will collide with v2!
+        fs::write(layout.dir().join("archive.zip"), b"my-zip").unwrap();
+        fs::write(layout.dir().join("config.json"), b"{\"mine\":1}").unwrap();
+        fs::write(layout.dir().join("notes.db"), b"my-sqlite").unwrap();
+        fs::write(layout.dir().join("invoice.pdf"), b"%PDF-mine").unwrap();
+        fs::create_dir_all(layout.dir().join("projects/q4")).unwrap();
+        fs::write(layout.dir().join("projects/q4/plan.pdf"), b"nested-pdf").unwrap();
+        fs::create_dir_all(layout.dir().join("my-empty")).unwrap();
+        fs::write(layout.dir().join("README.md"), b"my-edited-readme").unwrap();
+
+        // 1. Rollback on swap failure restores v1 AND every personal file untouched!
+        let fail_swap =
+            Faulty(|step: &str, dir: &Path| (step == "rename" && scratch(dir, "new")).then(broken));
+        let err = install_with(
+            &layout,
+            &payload(&[("Demo.exe", b"v2"), ("README.md", b"shipped-v2")]),
+            &fail_swap,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Unable to put the new version"),
+            "{err}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v1");
+        assert_eq!(
+            fs::read(layout.dir().join("archive.zip")).unwrap(),
+            b"my-zip"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("config.json")).unwrap(),
+            b"{\"mine\":1}"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("notes.db")).unwrap(),
+            b"my-sqlite"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("invoice.pdf")).unwrap(),
+            b"%PDF-mine"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("projects/q4/plan.pdf")).unwrap(),
+            b"nested-pdf"
+        );
+        assert!(layout.dir().join("my-empty").is_dir());
+        assert_eq!(
+            fs::read(layout.dir().join("README.md")).unwrap(),
+            b"my-edited-readme"
+        );
+
+        // 2. Update 1 (v1 -> v2): goes through, carries all personal files +
+        //    nested/empty folders, and keeps colliding README.md as `README (kept).md`!
+        let lock = layout.acquire_setup_lock().unwrap();
+        let notice1 = install_locked(
+            &layout,
+            &lock,
+            &payload(&[
+                ("Demo.exe", b"v2"),
+                ("uninstall.exe", b"u2"),
+                ("README.md", b"shipped-v2"),
+            ]),
+            Some("2.0.0"),
+            false,
+            &CancelGate::new(),
+            &mut |_, _| {},
+            &Real,
+            ScanLimits::DEFAULT,
+            || {},
+            || {},
+        )
+        .unwrap();
+        assert!(
+            notice1.is_none(),
+            "clean carry-over leaves no backup: {notice1:?}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
+        assert_eq!(
+            fs::read(layout.dir().join("archive.zip")).unwrap(),
+            b"my-zip"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("config.json")).unwrap(),
+            b"{\"mine\":1}"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("notes.db")).unwrap(),
+            b"my-sqlite"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("invoice.pdf")).unwrap(),
+            b"%PDF-mine"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("projects/q4/plan.pdf")).unwrap(),
+            b"nested-pdf"
+        );
+        assert!(layout.dir().join("my-empty").is_dir());
+        assert_eq!(
+            fs::read(layout.dir().join("README.md")).unwrap(),
+            b"shipped-v2"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("README (kept).md")).unwrap(),
+            b"my-edited-readme"
+        );
+        assert_eq!(names(&layout.base), ["Demo"]);
+
+        // 3. Update 2 (v2 -> v3): two updates in a row preserve EVERYTHING!
+        let notice2 = install_locked(
+            &layout,
+            &lock,
+            &payload(&[
+                ("Demo.exe", b"v3"),
+                ("uninstall.exe", b"u3"),
+                ("README.md", b"shipped-v3"),
+            ]),
+            Some("3.0.0"),
+            false,
+            &CancelGate::new(),
+            &mut |_, _| {},
+            &Real,
+            ScanLimits::DEFAULT,
+            || {},
+            || {},
+        )
+        .unwrap();
+        assert!(
+            notice2.is_none(),
+            "second carry-over leaves no backup: {notice2:?}"
+        );
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"v3");
+        assert_eq!(
+            fs::read(layout.dir().join("archive.zip")).unwrap(),
+            b"my-zip"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("config.json")).unwrap(),
+            b"{\"mine\":1}"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("notes.db")).unwrap(),
+            b"my-sqlite"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("invoice.pdf")).unwrap(),
+            b"%PDF-mine"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("projects/q4/plan.pdf")).unwrap(),
+            b"nested-pdf"
+        );
+        assert!(layout.dir().join("my-empty").is_dir());
+        assert_eq!(
+            fs::read(layout.dir().join("README.md")).unwrap(),
+            b"shipped-v3"
+        );
+        assert_eq!(
+            fs::read(layout.dir().join("README (kept).md")).unwrap(),
+            b"my-edited-readme"
+        );
+        assert_eq!(names(&layout.base), ["Demo"]);
+        drop(lock);
+
+        // 4. Locked personal file: if moving `locked.db` fails, unlocked files
+        //    still carry over to `new_dir`, `locked.db` stays untouched in
+        //    `old_dir`, and `old_dir` is kept and reported!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let old_dir = tmp.path().join(".Demo-old-locked");
+            let new_dir = tmp.path().join("Demo");
+            fs::create_dir_all(&old_dir).unwrap();
+            fs::create_dir_all(&new_dir).unwrap();
+            fs::write(old_dir.join("locked.db"), b"held-db").unwrap();
+            fs::write(old_dir.join("unlocked.zip"), b"free-zip").unwrap();
+            fs::write(new_dir.join("Demo.exe"), b"v2").unwrap();
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(old_dir.join("locked.db"))
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            let _fault = fs_ops::FaultGuard::install(
+                Some(old_dir.join("locked.db")),
+                fs_ops::FaultMode::ErrorKindAt(1, fs_ops::InjectedErrorKind::SharingViolation),
+            );
+            let carry = owned_tree::carry_over_unowned_entries(&old_dir, &new_dir);
+            assert_eq!(fs::read(new_dir.join("unlocked.zip")).unwrap(), b"free-zip");
+            assert!(
+                carry.left_in_old.iter().any(|p| p.ends_with("locked.db")),
+                "locked.db must be reported in left_in_old: {carry:?}"
+            );
+            assert!(!carry.errors.is_empty());
+            assert!(
+                old_dir.is_dir(),
+                "old backup folder must be kept when moving a personal file fails"
+            );
+            #[cfg(windows)]
+            drop(_held);
+            assert_eq!(fs::read(old_dir.join("locked.db")).unwrap(), b"held-db");
+        }
     }
 }

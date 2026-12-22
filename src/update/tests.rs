@@ -1159,6 +1159,7 @@ fn atomic_tar_gz_install_replaces_existing_version_cleanly() {
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.7.0").unwrap();
     fs::write(install_dir.join("old-file.dat"), b"remove-me").unwrap();
+    handoff::write_install_manifest(&install_dir).unwrap();
 
     let archive_bytes = build_tar_gz(&[
         (
@@ -1458,24 +1459,32 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
     fs::write(clean_dir.join("helper.dll"), b"dll").unwrap();
     fs::write(clean_dir.join("LICENSE"), b"MPL-2.0").unwrap();
     fs::write(clean_dir.join("assets").join("Nosos.ico"), b"ico").unwrap();
+    handoff::write_install_manifest(&clean_dir).unwrap();
     assert_eq!(scan_install_dir_safety(&clean_dir), InstallDirSafety::Clean);
 
-    // User document files (case-insensitive, top-level & nested).
+    // Unlisted files of ANY type (documents AND .zip/.json/.db) must fail closed!
     let user_dir = temp.path().join("with-user-docs");
     fs::create_dir_all(user_dir.join("nested")).unwrap();
     fs::write(user_dir.join("Nosos.exe"), b"exe").unwrap();
+    handoff::write_install_manifest(&user_dir).unwrap();
     let pptx = user_dir.join("REPORT.PPTX");
     let docx = user_dir.join("nested").join("thesis.docx");
     let drawio = user_dir.join("nested").join("arch.drawio");
+    let zip = user_dir.join("personal.zip");
+    let json = user_dir.join("personal.json");
+    let db = user_dir.join("personal.db");
     fs::write(&pptx, b"slides").unwrap();
     fs::write(&docx, b"doc").unwrap();
     fs::write(&drawio, b"xml").unwrap();
+    fs::write(&zip, b"zip").unwrap();
+    fs::write(&json, b"{}").unwrap();
+    fs::write(&db, b"sqlite").unwrap();
     match scan_install_dir_safety(&user_dir) {
         InstallDirSafety::ContainsUserFiles(found) => {
-            assert_eq!(found.len(), 3, "{found:?}");
-            assert!(found.contains(&pptx));
-            assert!(found.contains(&docx));
-            assert!(found.contains(&drawio));
+            assert_eq!(found.len(), 6, "{found:?}");
+            for p in [&pptx, &docx, &drawio, &zip, &json, &db] {
+                assert!(found.contains(p), "missing {} in {found:?}", p.display());
+            }
         }
         other => panic!("expected ContainsUserFiles, got {other:?}"),
     }
@@ -1538,9 +1547,10 @@ fn scan_install_dir_safety_handles_clean_user_files_limits_and_symlinks() {
     // Entry cap exceeded -> Incomplete.
     let many_dir = temp.path().join("many");
     fs::create_dir_all(&many_dir).unwrap();
-    for i in 0..8 {
+    for i in 0..7 {
         fs::write(many_dir.join(format!("f{i}.bin")), b"x").unwrap();
     }
+    handoff::write_install_manifest(&many_dir).unwrap();
     assert_eq!(
         handoff::scan_install_dir_safety_with_limits(&many_dir, 16, 8),
         InstallDirSafety::Clean
@@ -2144,6 +2154,7 @@ fn remove_verified_install_dir_preserves_concurrently_created_user_file() {
     fs::create_dir_all(aside.join("sub")).unwrap();
     fs::write(aside.join("nosos"), b"old-bin").unwrap();
     fs::write(aside.join("sub").join("data.bin"), b"old-data").unwrap();
+    handoff::write_install_manifest(&aside).unwrap();
 
     let concurrent_doc = aside.join("sub").join("concurrent.docx");
     let concurrent_png = aside.join("export.png");
@@ -2439,6 +2450,7 @@ fn remove_verified_install_dir_revalidates_before_every_unlink_retry() {
     fs::write(target_dir.join("secret.bin"), b"keep").unwrap();
     let swapped = aside2.join("swapped.bin");
     fs::write(&swapped, b"orig").unwrap();
+    handoff::write_install_manifest(&aside2).unwrap();
 
     let swapped_attempts = Cell::new(0u32);
     let err2 = handoff::remove_verified_install_dir_for_retry_test(
@@ -2672,7 +2684,9 @@ fn manifest_listed_file_replaced_by_directory_and_wrapped_staging_drop_preserve_
 
 #[test]
 fn presentation_slideshow_and_template_extensions_trigger_rollback() {
-    for ext in ["ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml"] {
+    for ext in [
+        "ppsx", "pps", "potx", "otp", "odg", "fodg", "mxfile", "xml", "zip", "json", "db",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let install_dir = temp.path().join("opt").join("Shara2e7");
         fs::create_dir_all(&install_dir).unwrap();
@@ -2682,6 +2696,7 @@ fn presentation_slideshow_and_template_extensions_trigger_rollback() {
         )
         .unwrap();
         fs::write(install_dir.join("shara2e7"), b"v0.9.1").unwrap();
+        handoff::write_install_manifest(&install_dir).unwrap();
         let deck = install_dir.join(format!("slides.{ext}"));
         fs::write(&deck, b"keep-slides").unwrap();
 
@@ -2823,10 +2838,13 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
 
     // Real stale artifacts for Nosos (must be removed)
     fs::write(staging.join("NososSetup-0.1.6-windows-x64.exe"), b"old").unwrap();
-    fs::write(staging.join("NososSetup-a1b2c3.exe"), b"v0.6.52-temp").unwrap();
     fs::write(staging.join("Nosos-0.1.6-linux-x64.tar.gz"), b"old").unwrap();
 
-    // User files with overlapping prefixes (must be kept!)
+    // User files with overlapping prefixes (must be kept!), including unsigned
+    // 6-character random names like `NososSetup-backup.exe` and unsigned
+    // `NososSetup-a1b2c3.exe` (require publisher signature proof to remove!).
+    fs::write(staging.join("NososSetup-a1b2c3.exe"), b"unsigned-6").unwrap();
+    fs::write(staging.join("NososSetup-backup.exe"), b"user-backup").unwrap();
     fs::write(staging.join("NososSetup-notes.txt"), b"notes").unwrap();
     fs::write(staging.join("NososSetup-my-backup.exe"), b"backup").unwrap();
     fs::write(staging.join("Nosos-notes.tar.gz"), b"notes-tar").unwrap();
@@ -2846,8 +2864,15 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
     cleanup_stale_downloads(&staging, "Nosos", "windows-x64", "0.2.0");
 
     assert!(!staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
-    assert!(!staging.join("NososSetup-a1b2c3.exe").exists());
     assert!(!staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
+    assert_eq!(
+        fs::read(staging.join("NososSetup-a1b2c3.exe")).unwrap(),
+        b"unsigned-6"
+    );
+    assert_eq!(
+        fs::read(staging.join("NososSetup-backup.exe")).unwrap(),
+        b"user-backup"
+    );
     assert_eq!(
         fs::read(staging.join("NososSetup-notes.txt")).unwrap(),
         b"notes"

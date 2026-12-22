@@ -317,6 +317,18 @@ fn register_installed(dir: &Path) -> Option<String> {
 /// uninstall.
 struct LiveRegistration {
     dir: PathBuf,
+    #[cfg(windows)]
+    prepared: std::cell::RefCell<Option<platform::PreparedUnregister>>,
+}
+
+impl LiveRegistration {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            #[cfg(windows)]
+            prepared: std::cell::RefCell::new(None),
+        }
+    }
 }
 
 impl install::RegistrationStore for LiveRegistration {
@@ -361,11 +373,20 @@ impl install::RegistrationStore for LiveRegistration {
         }
     }
 
+    fn prepare_unregister(&self) {
+        #[cfg(windows)]
+        {
+            *self.prepared.borrow_mut() =
+                Some(platform::prepare_unregister(APP, REGISTRY_KEY, &self.dir));
+        }
+    }
+
     fn unregister_app(&self) -> Result<(), String> {
         let _ = maktab_kit::update::fs_ops::record_hook("unregister_app", Path::new(REGISTRY_KEY));
         #[cfg(windows)]
         {
-            platform::unregister(APP, REGISTRY_KEY, &self.dir)
+            let prepared = self.prepared.borrow_mut().take();
+            platform::unregister_prepared(APP, REGISTRY_KEY, &self.dir, prepared)
         }
         #[cfg(not(windows))]
         {
@@ -387,7 +408,7 @@ fn install_flat(
 ) -> Result<Option<String>, Error> {
     let lock = layout.acquire_setup_lock()?;
     notify("Preparing application files...", true);
-    let reg = LiveRegistration { dir: layout.dir() };
+    let reg = LiveRegistration::new(layout.dir());
     install::install_with_registration(
         layout,
         &lock,
@@ -413,7 +434,7 @@ fn remove_flat_locked(
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
     notify(&format!("Removing {APP}..."), true);
-    let reg = LiveRegistration { dir: layout.dir() };
+    let reg = LiveRegistration::new(layout.dir());
     let (kept_notice, deferred) = install::remove_with_recovery_uninstaller(
         layout,
         lock,
@@ -1442,7 +1463,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     let code = if args.quiet {
         let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
-            let reg = LiveRegistration { dir: layout.dir() };
+            let reg = LiveRegistration::new(layout.dir());
             let (notice, deferred) = install::remove_with_recovery_uninstaller(
                 layout,
                 &lock,

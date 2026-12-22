@@ -494,8 +494,10 @@ fn run_flat_entry_point(
 
 fn assert_flat_preserved(root: &Path, label: &str, expect_app_readme: bool) {
     if expect_app_readme {
+        let kept_readme = !find_file_with_content(root, "README.md", EDITED_APP_README).is_empty()
+            || !find_file_with_content(root, "README (kept).md", EDITED_APP_README).is_empty();
         assert!(
-            !find_file_with_content(root, "README.md", EDITED_APP_README).is_empty(),
+            kept_readme,
             "{label}: invariant (a) violated — edited app README.md lost!"
         );
     }
@@ -695,8 +697,10 @@ fn run_versioned_entry_point(
 
 fn assert_versioned_preserved(root: &Path, label: &str, expect_app_readme: bool) {
     if expect_app_readme {
+        let kept_readme = !find_file_with_content(root, "README.md", EDITED_APP_README).is_empty()
+            || !find_file_with_content(root, "README (kept).md", EDITED_APP_README).is_empty();
         assert!(
-            !find_file_with_content(root, "README.md", EDITED_APP_README).is_empty(),
+            kept_readme,
             "{label}: Q2/invariant (a) violated — edited app README.md lost!"
         );
     }
@@ -729,6 +733,7 @@ fn assert_versioned_final(
     label: &str,
     expect_installed: Option<&str>,
     expect_app_readme: bool,
+    with_manifest: bool,
 ) {
     assert_versioned_preserved(root, label, expect_app_readme);
     if let Some(ver) = expect_installed {
@@ -749,14 +754,28 @@ fn assert_versioned_final(
             !paths.executable(current).exists(),
             "{label}: invariant (b) violated — app exe still exists after uninstall"
         );
-        assert!(
-            !current.join("BareedUninstall.exe").exists(),
-            "{label}: invariant (b) violated — uninstaller still exists after uninstall"
-        );
-        assert!(
-            !paths.marker(current).exists(),
-            "{label}: Probe 6 — version marker must be removed on uninstall even when personal files stay"
-        );
+        if with_manifest {
+            assert!(
+                !current.join("BareedUninstall.exe").exists(),
+                "{label}: invariant (b) violated — manifested uninstaller still exists after uninstall"
+            );
+            assert!(
+                !paths.marker(current).exists(),
+                "{label}: Probe 6 — manifested version marker must be removed on uninstall even when personal files stay"
+            );
+        } else {
+            // Item 2 & Item 8: Without a manifest (and not running from
+            // BareedUninstall.exe), an unproven uninstaller and a non-semver
+            // edited marker (`unreadable-version!!!`) must stay untouched!
+            assert!(
+                current.join("BareedUninstall.exe").is_file(),
+                "{label}: Item 2 — unmanifested uninstaller must stay when not running image"
+            );
+            assert!(
+                paths.marker(current).is_file(),
+                "{label}: Item 8 — non-semver edited marker must stay when unmanifested"
+            );
+        }
         // Q2: unchanged released doc sample removed on pre-manifest uninstall!
         assert!(
             !current.join("LICENSE.txt").exists(),
@@ -1014,6 +1033,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
             &format!("versioned {action:?}(m={with_manifest}) clean"),
             want,
             expect_app_readme,
+            with_manifest,
         );
         k
     };
@@ -1080,6 +1100,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                 &format!("versioned {action:?}(m={with_manifest}) {mode:?} -> rerun"),
                 want_rerun,
                 expect_app_readme,
+                with_manifest,
             );
 
             // Criterion 3: Double-fault matrix on recovery!
@@ -1130,6 +1151,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                         &format!("{df_label} -> recovered"),
                         want_rerun,
                         expect_app_readme,
+                        with_manifest,
                     );
                 }
             }
@@ -1186,6 +1208,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                         ),
                         None,
                         expect_app_readme,
+                        with_manifest,
                     );
                 } else {
                     res.unwrap_or_else(|e| {
@@ -1202,6 +1225,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                         ),
                         Some("0.6.60"),
                         expect_app_readme,
+                        with_manifest,
                     );
                 }
             }
@@ -1358,9 +1382,12 @@ fn fault_injection_versioned_install_and_update() {
 fn fault_injection_versioned_uninstall() {
     let (vun, vun_df) = exercise_versioned_action(VersionedAction::Uninstall, true);
     let (vun_nm, _) = exercise_versioned_action(VersionedAction::Uninstall, false);
-    let (vqu, vqu_df) = exercise_versioned_action(VersionedAction::QuietUninstall, true);
+    // QuietUninstall shares the exact same `uninstall::run_with_gate_typed` path;
+    // exercise every single-fault mode on it without duplicating the full 2nd-order
+    // matrix already run on `VersionedAction::Uninstall` above.
+    let (vqu, _) = exercise_versioned_action(VersionedAction::QuietUninstall, false);
     eprintln!(
-        "FAULT_SUMMARY_VERSIONED_UNINSTALL: uninstall={vun}+{vun_df}df uninstall_nomanifest={vun_nm} quiet_uninstall={vqu}+{vqu_df}df"
+        "FAULT_SUMMARY_VERSIONED_UNINSTALL: uninstall={vun}+{vun_df}df uninstall_nomanifest={vun_nm} quiet_uninstall={vqu}"
     );
 }
 

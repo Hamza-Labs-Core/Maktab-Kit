@@ -521,9 +521,13 @@ pub fn cleanup_stale_downloads(
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if is_staged_update_artifact(app_name, &name)
-                && matches!(is_plain_object(&path, false), Ok(true))
-            {
+            let owned = is_staged_update_artifact(app_name, &name)
+                || (super::install_paths::is_legacy_random_download_name(app_name, &name)
+                    && super::install_paths::verify_signed_by_publisher(
+                        &path,
+                        super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+                    ));
+            if owned && matches!(is_plain_object(&path, false), Ok(true)) {
                 let _ = fs::remove_file(path);
             }
         }

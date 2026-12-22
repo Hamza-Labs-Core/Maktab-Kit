@@ -521,44 +521,84 @@ pub fn switch_uninstaller(registry_key: &str, uninstaller: &Path) -> Result<(), 
     result
 }
 
-/// Removes a Start menu `.lnk` file ONLY when it is a plain shortcut file
-/// pointing to `target_exe` (never deleting another app's shortcut or a
-/// symlinked `.lnk`).
-pub(crate) fn remove_owned_shortcut(link: &Path, target_exe: &Path) -> Result<bool, String> {
-    if !maktab_kit::update::uninstall::shortcut_opens(link, target_exe) {
-        return Ok(false);
-    }
-    match maktab_kit::update::fs_ops::remove_file(link) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("Start menu shortcut: {e}")),
-    }
+/// Pre-removal ownership snapshot for flat Windows uninstallation so
+/// shortcut targets and Uninstall registry entries are verified by OS volume
+/// serial and file ID while `<dir>\<App>.exe` and `<dir>\uninstall.exe` still
+/// exist on disk.
+pub struct PreparedUnregister {
+    shortcut: Option<(PathBuf, [u8; 32])>,
+    registry: Option<(
+        String,
+        maktab_kit::update::uninstall::RegistryOwnershipSnapshot,
+    )>,
 }
 
-/// Remove the Start menu shortcut (only if it points to this installation) and
-/// the Installed apps entry (only if it belongs to this installation).
-pub fn unregister(app: &str, registry_key: &str, dir: &Path) -> Result<(), String> {
-    let mut failed = Vec::new();
+/// Captures verified shortcut digest and registry ownership snapshot BEFORE
+/// removing `dir`.
+pub fn prepare_unregister(app: &str, registry_key: &str, dir: &Path) -> PreparedUnregister {
     let target_exe = dir.join(format!("{app}.exe"));
-    if let Ok(link) = shortcut_path(app)
-        && let Err(e) = remove_owned_shortcut(&link, &target_exe)
-    {
-        failed.push(e);
-    }
-    if let Some(parent) = uninstall_parent() {
-        let reg_path = format!(r"{parent}\{registry_key}");
-        let owned = maktab_kit::update::uninstall::registry_entry_owned(
+    let shortcut = shortcut_path(app).ok().and_then(|link| {
+        maktab_kit::update::uninstall::shortcut_digest_if_opens(&link, &target_exe)
+            .map(|sha| (link, sha))
+    });
+    let registry = uninstall_parent().and_then(|parent| {
+        maktab_kit::update::uninstall::capture_owned_registry_snapshot(
             &parent,
             registry_key,
             "Hamza Labs",
             maktab_kit::update::install_paths::InstallLayout::Flat,
             dir,
-        );
-        if owned {
-            let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
-            if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-                failed.push(format!("Installed apps entry: error {status}"));
-            }
+            "uninstall.exe",
+        )
+        .map(|snap| (parent, snap))
+    });
+    PreparedUnregister { shortcut, registry }
+}
+
+/// Removes a Start menu `.lnk` file ONLY when it is a plain shortcut file
+/// pointing to `target_exe` (verified by volume serial + file ID and pinned by
+/// SHA-256 across parking before removal).
+#[cfg(test)]
+pub(crate) fn remove_owned_shortcut(link: &Path, target_exe: &Path) -> Result<bool, String> {
+    let Some(expected_sha) =
+        maktab_kit::update::uninstall::shortcut_digest_if_opens(link, target_exe)
+    else {
+        return Ok(false);
+    };
+    match maktab_kit::update::uninstall::remove_verified_shortcut(link, expected_sha) {
+        Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::Removed(_)) => Ok(true),
+        Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::AlreadyGone)
+        | Ok(maktab_kit::update::owned_tree::VerifiedParkRemove::Kept) => Ok(false),
+        Err((_, e)) => Err(format!("Start menu shortcut: {e}")),
+    }
+}
+
+/// Remove the Start menu shortcut (only if verified to point to this
+/// installation and unchanged since verification) and the Installed apps entry
+/// (only if verified to belong to this installation and unchanged since
+/// verification).
+pub fn unregister_prepared(
+    app: &str,
+    registry_key: &str,
+    dir: &Path,
+    prepared: Option<PreparedUnregister>,
+) -> Result<(), String> {
+    let prepared = prepared.unwrap_or_else(|| prepare_unregister(app, registry_key, dir));
+    let mut failed = Vec::new();
+    if let Some((link, expected_sha)) = prepared.shortcut
+        && let Err((_, e)) =
+            maktab_kit::update::uninstall::remove_verified_shortcut(&link, expected_sha)
+    {
+        failed.push(format!("Start menu shortcut: {e}"));
+    }
+    if let Some((parent, expected_snap)) = prepared.registry
+        && maktab_kit::update::uninstall::read_registry_snapshot(&parent, registry_key)
+            == expected_snap
+    {
+        let reg_path = format!(r"{parent}\{registry_key}");
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            failed.push(format!("Installed apps entry: error {status}"));
         }
     }
     if failed.is_empty() {

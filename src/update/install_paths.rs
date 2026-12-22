@@ -851,20 +851,27 @@ pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
     Ok((dir, file, exe))
 }
 
+/// Official Windows Authenticode signing publisher subject token for Maktab
+/// releases (used to positively verify legacy v0.6.52 random download files
+/// before removal).
+pub const OFFICIAL_SIGNING_PUBLISHER: &str = "Open Source Developer Mahmoud Darwish";
+
 fn is_valid_artifact_version(raw: &str) -> bool {
     !raw.is_empty() && !raw.contains('+') && semver::Version::parse(raw).is_ok()
 }
 
-/// Returns `true` ONLY for exact filenames written by the updater for `app_name`:
+/// Returns `true` ONLY for unambiguous filenames written by the updater for
+/// `app_name`:
 /// - `<App>Setup-partial.exe`, `<App>Setup-partial`, `<App>Setup-partial.json`,
 ///   `<App>-partial.tar.gz`, `<App>-partial.json`
-/// - `<App>Setup-<6 ASCII letters/digits>.exe` (Bareed v0.6.52 `tempfile::Builder`
-///   random downloads directly inside the app's own `updates` folder)
 /// - `<App>Setup-<semver>-<windows-target>.exe`
 /// - `<App>Setup-<semver>-<unix-target>` or `<App>Setup-<semver>-<unix-target>.tar.gz`
 /// - `<App>-<semver>-<unix-target>.tar.gz`
 ///
-/// Never matches user files such as `BareedSetup-notes.txt` or `NososSetup-my-backup.exe`.
+/// Never matches ambiguous 6-character words such as `BareedSetup-backup.exe`
+/// or user files such as `BareedSetup-notes.txt`; legacy v0.6.52 random
+/// downloads are identified separately by [`is_legacy_random_download_name`]
+/// and MUST also pass [`verify_signed_by_publisher`].
 pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
     if file_name == format!("{app_name}Setup-partial.exe")
         || file_name == format!("{app_name}Setup-partial")
@@ -876,11 +883,6 @@ pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
     }
     if let Some(rest) = file_name.strip_prefix(&format!("{app_name}Setup-")) {
         if let Some(stem) = rest.strip_suffix(".exe") {
-            // Bareed v0.6.52 staged downloads with `tempfile::Builder::new().prefix("<App>Setup-").suffix(".exe")`
-            // which generates exactly 6 ASCII alphanumeric characters.
-            if stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                return true;
-            }
             return ["windows-x64", "windows-arm64"].iter().any(|target| {
                 stem.strip_suffix(&format!("-{target}"))
                     .is_some_and(is_valid_artifact_version)
@@ -905,6 +907,207 @@ pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
             });
     }
     false
+}
+
+/// Returns `true` for the legacy v0.6.52 `tempfile::Builder` random download
+/// filename pattern `<App>Setup-<6 ASCII letters/digits>.exe`.
+///
+/// Because ordinary 6-letter words like `backup` also match this shape, callers
+/// MUST NEVER delete a matching file on filename alone — require positive
+/// content proof via [`verify_signed_by_publisher`].
+pub fn is_legacy_random_download_name(app_name: &str, file_name: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(&format!("{app_name}Setup-")) else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".exe") else {
+        return false;
+    };
+    stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Returns `true` iff `path` is a plain regular file on Windows carrying a
+/// valid Authenticode signature (`WinVerifyTrust == 0`) whose embedded signer
+/// certificate subject contains `expected_publisher`.
+///
+/// Off Windows (where Authenticode verification is unavailable), always returns
+/// `false` so callers keep the file untouched.
+pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool {
+    let expected = expected_publisher.trim();
+    if expected.is_empty() || !plain(path, false) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+        use windows_sys::Win32::Security::Cryptography::{
+            CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+            CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
+            CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
+            CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING,
+            X509_ASN_ENCODING,
+        };
+        use windows_sys::Win32::Security::WinTrust::{
+            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+            WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
+            WTD_UI_NONE, WinVerifyTrust,
+        };
+
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: wide_path.as_ptr(),
+            hFile: ptr::null_mut(),
+            pgKnownSubject: ptr::null_mut(),
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: size_of::<WINTRUST_DATA>() as u32,
+            pPolicyCallbackData: ptr::null_mut(),
+            pSIPClientData: ptr::null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: ptr::null_mut(),
+            pwszURLReference: ptr::null_mut(),
+            dwProvFlags: 0,
+            dwUIContext: 0,
+            pSignatureSettings: ptr::null_mut(),
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status =
+            unsafe { WinVerifyTrust(ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        unsafe {
+            let _ = WinVerifyTrust(ptr::null_mut(), &mut action, (&raw mut data).cast());
+        }
+        if status != 0 {
+            return false;
+        }
+
+        let mut encoding = 0u32;
+        let mut content_type = 0u32;
+        let mut format_type = 0u32;
+        let mut store: *mut core::ffi::c_void = ptr::null_mut();
+        let mut msg: *mut core::ffi::c_void = ptr::null_mut();
+        let ok = unsafe {
+            CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                wide_path.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                &mut encoding,
+                &mut content_type,
+                &mut format_type,
+                &mut store,
+                &mut msg,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || store.is_null() || msg.is_null() {
+            unsafe {
+                if !store.is_null() {
+                    CertCloseStore(store, 0);
+                }
+                if !msg.is_null() {
+                    CryptMsgClose(msg);
+                }
+            }
+            return false;
+        }
+        let matched = (|| -> bool {
+            let mut signer_len = 0u32;
+            if unsafe {
+                CryptMsgGetParam(
+                    msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    ptr::null_mut(),
+                    &mut signer_len,
+                )
+            } == 0
+                || (signer_len as usize) < size_of::<CMSG_SIGNER_INFO>()
+            {
+                return false;
+            }
+            let mut buf = vec![0u8; signer_len as usize];
+            if unsafe {
+                CryptMsgGetParam(
+                    msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    &mut signer_len,
+                )
+            } == 0
+            {
+                return false;
+            }
+            let signer = unsafe { &*(buf.as_ptr() as *const CMSG_SIGNER_INFO) };
+            let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
+            cert_info.Issuer = signer.Issuer;
+            cert_info.SerialNumber = signer.SerialNumber;
+            let cert_ctx = unsafe {
+                CertFindCertificateInStore(
+                    store,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    CERT_FIND_SUBJECT_CERT,
+                    (&raw const cert_info).cast(),
+                    ptr::null(),
+                )
+            };
+            if cert_ctx.is_null() {
+                return false;
+            }
+            let needed = unsafe {
+                CertGetNameStringW(
+                    cert_ctx,
+                    CERT_NAME_RDN_TYPE,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            let subject = if needed > 1 {
+                let mut name_buf = vec![0u16; needed as usize];
+                let written = unsafe {
+                    CertGetNameStringW(
+                        cert_ctx,
+                        CERT_NAME_RDN_TYPE,
+                        0,
+                        ptr::null_mut(),
+                        name_buf.as_mut_ptr(),
+                        needed,
+                    )
+                };
+                if written > 1 {
+                    String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            unsafe { CertFreeCertificateContext(cert_ctx) };
+            !subject.is_empty() && subject.contains(expected)
+        })();
+        unsafe {
+            CertCloseStore(store, 0);
+            CryptMsgClose(msg);
+        }
+        matched
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1222,33 +1425,62 @@ mod tests {
 
     #[test]
     fn probe_4_is_staged_update_artifact_matches_v0652_random_downloads_only() {
-        assert!(is_staged_update_artifact(
+        // 6-character random names (including words like `backup`) are NEVER
+        // accepted on filename alone by `is_staged_update_artifact`.
+        assert!(!is_staged_update_artifact(
             "Bareed",
             "BareedSetup-a1b2c3.exe"
         ));
-        assert!(is_staged_update_artifact(
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-backup.exe"
+        ));
+        assert!(is_legacy_random_download_name(
+            "Bareed",
+            "BareedSetup-a1b2c3.exe"
+        ));
+        assert!(is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-Z9x8Y7.exe"
         ));
-        assert!(!is_staged_update_artifact(
+        assert!(!is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-notes.txt"
         ));
-        assert!(!is_staged_update_artifact(
+        assert!(!is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-12345.exe"
         ));
-        assert!(!is_staged_update_artifact(
+        assert!(!is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-1234567.exe"
         ));
-        assert!(!is_staged_update_artifact(
+        assert!(!is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-a1b2c_.exe"
         ));
-        assert!(!is_staged_update_artifact(
+        assert!(!is_legacy_random_download_name(
             "Bareed",
             "BareedSetup-my-backup.exe"
         ));
+
+        // Publisher proof rejects unsigned files (and off Windows returns false).
+        let temp = tempfile::tempdir().unwrap();
+        let unsigned = temp.path().join("BareedSetup-backup.exe");
+        fs::write(&unsigned, b"personal backup").unwrap();
+        assert!(!verify_signed_by_publisher(
+            &unsigned,
+            OFFICIAL_SIGNING_PUBLISHER
+        ));
+        #[cfg(windows)]
+        {
+            let sys_cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+            if sys_cmd.is_file() {
+                assert!(!verify_signed_by_publisher(
+                    sys_cmd,
+                    OFFICIAL_SIGNING_PUBLISHER
+                ));
+            }
+        }
     }
 }

@@ -145,12 +145,55 @@ fn read(path: &Path) -> Option<Record> {
     if !m.is_file() || linked(&m) {
         return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: file owns the handle through this call. The OS writes the
+        // entire output structure on success, which we check before reading.
+        unsafe {
+            if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0
+                || info.assume_init().nNumberOfLinks != 1
+            {
+                return None;
+            }
+        }
+    }
     let mut data = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
     if data.len() as u64 > LIMIT {
         return None;
     }
     serde_json::from_slice(&data).ok()
+}
+
+// Darwin exposes its temporary folders under /var and /tmp. Address the
+// system locations directly, without resolving links in user-controlled paths.
+#[cfg(any(test, target_os = "macos"))]
+fn system_location(path: &Path, alias: &Path, target: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(alias).ok()?;
+    Some(target.join(suffix))
+}
+
+fn record_dir(config: &super::UpdateConfig) -> PathBuf {
+    let dir = config.staging_dir.join("reopen");
+    #[cfg(target_os = "macos")]
+    for (alias, target) in [("/var", "/private/var"), ("/tmp", "/private/tmp")] {
+        if let Some(path) = system_location(&dir, Path::new(alias), Path::new(target)) {
+            return path;
+        }
+    }
+    dir
 }
 
 /// Run the installer only after publishing the current saved window.
@@ -164,13 +207,7 @@ pub fn handoff(
     let pending = window
         .map(|(path, view)| {
             let path = std::path::absolute(path)?;
-            prepare(
-                &config.staging_dir.join("reopen"),
-                &config.app_name,
-                version,
-                &path,
-                &view,
-            )
+            prepare(&record_dir(config), &config.app_name, version, &path, &view)
         })
         .transpose()
         .map_err(|_| super::UpdateError::Io("Could not save the window for restart".into()))?;
@@ -182,7 +219,7 @@ pub fn handoff(
 /// Starting with a document explicitly discards all outstanding requests.
 pub fn startup(config: &super::UpdateConfig, explicit_file: bool) -> Option<(PathBuf, String)> {
     consume(
-        &config.staging_dir.join("reopen"),
+        &record_dir(config),
         &config.app_name,
         &config.current_version,
         explicit_file,
@@ -247,6 +284,17 @@ fn consume(
 mod tests {
     use super::*;
     #[test]
+    fn system_aliases_are_lexical() {
+        let target = Path::new("/private/var");
+        let alias = Path::new("/var");
+        assert_eq!(
+            system_location(Path::new("/var/folders/a"), alias, target),
+            Some(target.join("folders/a"))
+        );
+        assert!(system_location(Path::new("/variable"), alias, target).is_none());
+    }
+
+    #[test]
     fn fake_setup() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
@@ -295,6 +343,28 @@ mod tests {
         pending.accepted();
         assert!(take(&root, "app", "2", false).is_empty());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn hard_links_do_not_open() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let doc = root.join("document");
+        let pending = prepare(&root, "app", "2", &doc, "").unwrap();
+        fs::hard_link(pending.0.as_ref().unwrap(), &doc).unwrap();
+        pending.accepted();
+        assert!(take(&root, "app", "2", false).is_empty());
+        assert!(doc.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_path_is_data() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let path = Path::new(r"\\server\share\ملف جديد.docx");
+        prepare(&root, "app", "2", path, "").unwrap().accepted();
+        assert_eq!(take(&root, "app", "2", false)[0].0, path);
     }
 
     #[test]

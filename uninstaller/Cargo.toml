@@ -12,10 +12,8 @@ publish = false
 name = "maktab-uninstall"
 path = "src/main.rs"
 
-[dependencies]
-maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
-
 [target.'cfg(windows)'.dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

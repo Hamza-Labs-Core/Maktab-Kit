@@ -566,8 +566,10 @@ fn with_worker_image<T>(
     spawn: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
     #[cfg(windows)]
-    let (_directory, mut file, pinned) =
+    let (_directory, mut file, pinned_buf) =
         maktab_kit::update::install_paths::open_image(exe).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let pinned: &Path = &pinned_buf;
     #[cfg(unix)]
     let (mut file, pinned) = (std::fs::File::open(exe).map_err(|e| e.to_string())?, exe);
     if let Some(expected) = expected
@@ -575,15 +577,16 @@ fn with_worker_image<T>(
     {
         return Err("Installer verification failed".into());
     }
-    spawn(&pinned)
+    spawn(pinned)
 }
 
 #[cfg(target_os = "macos")]
 fn remove_private_image(exe: &Path, temp: &Path) {
     let Some(dir) = exe.parent() else { return };
+    let app_setup = format!("{APP}Setup");
     let exe_ok = exe
         .file_name()
-        .is_some_and(|n| n == format!("{APP}Setup") || n == "MaktabSetup" || n == "BareedSetup");
+        .is_some_and(|n| n == app_setup.as_str() || n == "MaktabSetup" || n == "BareedSetup");
     let dir_ok = dir.file_name().is_some_and(|n| {
         let b = n.as_encoded_bytes();
         b.starts_with(format!("{APP}Setup-").as_bytes())

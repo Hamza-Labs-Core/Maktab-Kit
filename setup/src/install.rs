@@ -1705,6 +1705,7 @@ fn remove_with(layout: &Layout, checked: Option<Checked>, ops: &impl Ops) -> Res
 }
 
 /// The size of the installed folder in KiB, for Installed apps.
+#[allow(dead_code)]
 pub fn size_kib(dir: &Path) -> u64 {
     fn walk(dir: &Path) -> u64 {
         let Ok(entries) = fs::read_dir(dir) else {

@@ -2211,190 +2211,40 @@ mod tests {
 
     #[cfg(maktab_default_setup_window)]
     #[test]
-    fn layout_assertions_v1_to_v5_en_and_ar() {
+    fn poster_and_actions_clear_the_text_in_both_directions() {
         let (ui, win) = new_test_ui(520, 380);
-        ui.set_compact(false);
-        ui.set_dark(true);
-        ui.set_app("Jadawel".into());
-        ui.set_app_ar("جداول".into());
-        ui.set_version("0.1.8".into());
-        ui.set_location(r"C:\Users\Name\AppData\Local\Programs\Jadawel".into());
-
-        // --- English (LTR) ---
-        ui.set_rtl(false);
-        let _ = render_frame(&win, 520, 380, 1.0);
-
-        let header_w = ui.get_layout_header_width();
-        let text_x = ui.get_layout_text_x();
-        let text_w = ui.get_layout_text_width();
-        let text_h = ui.get_layout_text_height();
-        let text_content_h = ui.get_layout_text_content_height();
-        let ctrl_x = ui.get_layout_controls_x();
-        let ctrl_y = ui.get_layout_controls_y();
-        let ctrl_w = ui.get_layout_controls_width();
-        let ctrl_h = ui.get_layout_controls_height();
-        let art_x = ui.get_layout_artwork_x();
-        let art_y = ui.get_layout_artwork_y();
-        let art_w = ui.get_layout_artwork_width();
-        let footer_w = ui.get_layout_footer_width();
-        let note_x = ui.get_layout_footer_note_x();
-        let note_w = ui.get_layout_footer_note_width();
-        let btns_x = ui.get_layout_footer_buttons_x();
-        let btns_w = ui.get_layout_footer_buttons_width();
-        let label_bottom = ui.get_layout_card_label_bottom();
-        let path_top = ui.get_layout_card_path_top();
-
-        // V1 (LTR): footer note at start edge, Cancel/Install pinned at trailing right edge.
-        assert!(
-            note_x <= 1.0,
-            "EN footer note should be at start edge, got x={note_x}"
-        );
-        assert!(
-            (footer_w - (btns_x + btns_w)).abs() <= 1.5,
-            "EN footer buttons must be pinned to trailing edge: footer_w={footer_w}, btns_x={btns_x}, btns_w={btns_w}"
-        );
-        assert!(
-            note_x + note_w + 8.0 <= btns_x,
-            "EN footer note and buttons must not overlap: note_end={}, btns_x={btns_x}",
-            note_x + note_w
-        );
-
-        // V2 (LTR): version pill + globe pinned at fixed trailing edge, clear of artwork.
-        let ctrl_right_en = ctrl_x + ctrl_w;
-        assert!(
-            (ctrl_right_en - (header_w - 16.0)).abs() <= 1.5,
-            "EN header controls must be pinned 16px from right edge: ctrl_right={ctrl_right_en}, header_w={header_w}"
-        );
-        assert!(
-            ctrl_y + ctrl_h <= art_y,
-            "EN header controls must sit clear above artwork: ctrl_bottom={}, art_y={art_y}",
-            ctrl_y + ctrl_h
-        );
-        // Fixed trailing position does not shift when app name changes length.
-        ui.set_app("Shara2e7".into());
-        let _ = render_frame(&win, 520, 380, 1.0);
-        let ctrl_right_en_long = ui.get_layout_controls_x() + ui.get_layout_controls_width();
-        assert!(
-            (ctrl_right_en - ctrl_right_en_long).abs() <= 0.5,
-            "EN header controls trailing anchor shifted across app names: {ctrl_right_en} vs {ctrl_right_en_long}"
-        );
-
-        // V3 & V4 (LTR): artwork on right half, strictly disjoint from text box.
-        assert!(
-            art_w > 0.0 && art_x > header_w / 2.0,
-            "EN artwork should be on right half, got x={art_x}, w={art_w}"
-        );
-        assert!(
-            text_x + text_w + 8.0 <= art_x,
-            "EN header text must not overlap artwork: text_end={}, art_x={art_x}",
-            text_x + text_w
-        );
-        assert!(
-            text_x + text_w + 8.0 <= ctrl_x,
-            "EN header text must not overlap controls: text_end={}, ctrl_x={ctrl_x}",
-            text_x + text_w
-        );
-        assert!(
-            text_content_h <= text_h,
-            "EN header text must fit inside header text box: content_h={text_content_h}, box_h={text_h}"
-        );
-        // W2: English tagline must stay on a single line (no wrapping).
-        let tag_h_en = ui.get_layout_tagline_height();
-        let line_h_en = ui.get_layout_tagline_line_height();
-        assert!(
-            tag_h_en <= line_h_en * 1.4,
-            "W2: EN tagline wrapped to multiple lines: tag_h={tag_h_en} > 1.4 * single_line={line_h_en}"
-        );
-
-        // V5: tight, even gap between location label and path input box.
-        let gap = path_top - label_bottom;
-        assert!(
-            (4.0..=10.0).contains(&gap),
-            "install card label-to-path gap should be tight (4..=10px), got {gap}px"
-        );
-
-        // --- Arabic (RTL) ---
-        ui.set_rtl(true);
-        let _ = render_frame(&win, 520, 380, 1.0);
-
-        let text_x_ar = ui.get_layout_text_x();
-        let text_w_ar = ui.get_layout_text_width();
-        let text_h_ar = ui.get_layout_text_height();
-        let text_content_h_ar = ui.get_layout_text_content_height();
-        let ctrl_x_ar = ui.get_layout_controls_x();
-        let ctrl_y_ar = ui.get_layout_controls_y();
-        let ctrl_w_ar = ui.get_layout_controls_width();
-        let ctrl_h_ar = ui.get_layout_controls_height();
-        let art_x_ar = ui.get_layout_artwork_x();
-        let art_y_ar = ui.get_layout_artwork_y();
-        let art_w_ar = ui.get_layout_artwork_width();
-        let footer_w_ar = ui.get_layout_footer_width();
-        let note_x_ar = ui.get_layout_footer_note_x();
-        let note_w_ar = ui.get_layout_footer_note_width();
-        let btns_x_ar = ui.get_layout_footer_buttons_x();
-        let btns_w_ar = ui.get_layout_footer_buttons_width();
-
-        // V1 (RTL): footer note at right start edge, Cancel/Install pinned at left trailing edge.
-        assert!(
-            btns_x_ar <= 1.5,
-            "AR footer buttons must be pinned to left trailing edge, got x={btns_x_ar}"
-        );
-        assert!(
-            (footer_w_ar - (note_x_ar + note_w_ar)).abs() <= 1.5,
-            "AR footer note must be at right start edge: footer_w={footer_w_ar}, note_end={}",
-            note_x_ar + note_w_ar
-        );
-        assert!(
-            btns_x_ar + btns_w_ar + 8.0 <= note_x_ar,
-            "AR footer buttons and note must not overlap: btns_end={}, note_x={note_x_ar}",
-            btns_x_ar + btns_w_ar
-        );
-
-        // V2 (RTL): version pill + globe pinned 16px from left trailing edge, clear of artwork.
-        assert!(
-            (ctrl_x_ar - 16.0).abs() <= 1.5,
-            "AR header controls must be pinned 16px from left edge, got x={ctrl_x_ar}"
-        );
-        assert!(
-            ctrl_y_ar + ctrl_h_ar <= art_y_ar,
-            "AR header controls must sit clear above artwork: ctrl_bottom={}, art_y={art_y_ar}",
-            ctrl_y_ar + ctrl_h_ar
-        );
-
-        // V3 (RTL): artwork moves to opposite (left) half in Arabic.
-        assert!(
-            art_x_ar + art_w_ar < header_w / 2.0,
-            "AR artwork must move to left half: art_end={}, half={}",
-            art_x_ar + art_w_ar,
-            header_w / 2.0
-        );
-
-        // V4 (RTL): artwork and controls strictly clear of Arabic logo + text.
-        assert!(
-            text_x_ar + text_w_ar <= header_w,
-            "AR header text must stay inside header bounds"
-        );
-        assert!(
-            art_x_ar + art_w_ar + 8.0 <= text_x_ar,
-            "AR artwork must not overlap header text: art_end={}, text_x={text_x_ar}",
-            art_x_ar + art_w_ar
-        );
-        assert!(
-            ctrl_x_ar + ctrl_w_ar + 8.0 <= text_x_ar,
-            "AR controls must not overlap header text: ctrl_end={}, text_x={text_x_ar}",
-            ctrl_x_ar + ctrl_w_ar
-        );
-        assert!(
-            text_content_h_ar <= text_h_ar,
-            "AR header text must fit inside header text box: content_h={text_content_h_ar}, box_h={text_h_ar}"
-        );
-        // W2: Arabic tagline must stay on a single line (no wrapping).
-        let tag_h_ar = ui.get_layout_tagline_height();
-        let line_h_ar = ui.get_layout_tagline_line_height();
-        assert!(
-            tag_h_ar <= line_h_ar * 1.4,
-            "W2: AR tagline wrapped to multiple lines: tag_h={tag_h_ar} > 1.4 * single_line={line_h_ar}"
-        );
+        ui.set_app(APP.into());
+        ui.set_app_ar(APP_AR.into());
+        ui.set_version(VERSION.into());
+        for rtl in [false, true] {
+            ui.set_rtl(rtl);
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                for phase in [Phase::Ready, Phase::Busy, Phase::Done, Phase::Failed] {
+                    ui.set_phase(phase);
+                    ui.set_app_open(phase == Phase::Failed);
+                    let _ =
+                        render_frame(&win, (520.0 * scale) as u32, (380.0 * scale) as u32, scale);
+                    let text = ui.get_layout_text_x();
+                    let art = ui.get_layout_artwork_x();
+                    let close = ui.get_layout_controls_x();
+                    assert_eq!(ui.get_layout_artwork_width(), 206.0);
+                    if rtl {
+                        assert_eq!(art, 0.0);
+                        assert_eq!(close, 8.0);
+                        assert!(art + ui.get_layout_artwork_width() + 24.0 <= text);
+                    } else {
+                        assert_eq!(art + ui.get_layout_artwork_width(), 520.0);
+                        assert_eq!(close + ui.get_layout_controls_width(), 512.0);
+                        assert!(text + ui.get_layout_text_width() + 24.0 <= art);
+                    }
+                    let bottom = ui.get_layout_text_y() + ui.get_layout_text_height();
+                    assert!(
+                        bottom <= ui.get_layout_action_y(),
+                        "{phase:?} at {scale}x: text ends at {bottom}"
+                    );
+                }
+            }
+        }
     }
 
     /// U7 + X10 + W12: Read the REAL configured heading and tagline foreground
@@ -2630,17 +2480,23 @@ mod tests {
         ui.set_rtl(false);
         let _ = render_frame(&win, 520, 380, 1.0);
         assert!(
-            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "Install")
-                .next()
-                .is_some(),
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &ui,
+                &format!("Install {APP}")
+            )
+            .next()
+            .is_some(),
             "X11: English Install button must expose accessible label"
         );
         ui.set_rtl(true);
         let _ = render_frame(&win, 520, 380, 1.0);
         assert!(
-            i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, "تثبيت")
-                .next()
-                .is_some(),
+            i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &ui,
+                &format!("تثبيت {APP_AR}")
+            )
+            .next()
+            .is_some(),
             "X11: Arabic Install button must expose accessible label"
         );
     }
@@ -2998,6 +2854,76 @@ mod tests {
                         &bytes, base,
                         "W1: screenshot '{name}' rendered identically to plain install (rtl={rtl}, dark={dark})"
                     );
+                }
+            }
+        }
+
+        // Complete the single-app matrix without changing the Bareed fixtures.
+        #[cfg(maktab_default_setup_window)]
+        for (rtl, lang) in [(false, "en"), (true, "ar")] {
+            // Sample package metadata for captures without an embedded archive.
+            ui.set_package_mb(match APP {
+                "Jadawel" => 39,
+                "Rosoom" | "Wathaeq" => 37,
+                _ => 38,
+            });
+            for (dark, theme) in [(false, "light"), (true, "dark")] {
+                ui.set_rtl(rtl);
+                ui.set_dark(dark);
+                for (state, phase) in [
+                    ("install", Phase::Ready),
+                    ("update", Phase::Ready),
+                    ("confirm", Phase::Ready),
+                    ("busy", Phase::Busy),
+                    ("finishing", Phase::Busy),
+                    ("installed", Phase::Done),
+                    ("notice", Phase::Done),
+                    ("error", Phase::Failed),
+                    ("offline", Phase::Failed),
+                    ("uninstall", Phase::Ready),
+                    ("removed", Phase::Done),
+                    ("compact", Phase::Busy),
+                ] {
+                    let compact = state == "compact";
+                    ui.set_compact(compact);
+                    ui.set_uninstall(matches!(state, "uninstall" | "removed"));
+                    ui.set_updating(matches!(state, "update" | "confirm" | "compact"));
+                    ui.set_confirm(state == "confirm");
+                    ui.set_app_open(state == "error");
+                    ui.set_can_cancel(state != "finishing");
+                    ui.set_phase(phase);
+                    ui.set_progress(if state == "finishing" { 0.98 } else { 0.64 });
+                    ui.set_progress_text(
+                        match state {
+                            "busy" if rtl => "جارٍ نسخ الملفات",
+                            "busy" => "Copying files",
+                            "finishing" if rtl => "جارٍ إكمال التثبيت…",
+                            "finishing" => "Finishing setup…",
+                            _ => "",
+                        }
+                        .into(),
+                    );
+                    ui.set_detail(
+                        match state {
+                            "offline" if rtl => "تحقق من اتصالك بالإنترنت ثم أعد المحاولة.",
+                            "offline" => "Check your internet connection and try again.",
+                            _ => "",
+                        }
+                        .into(),
+                    );
+                    ui.set_notice(
+                        match state {
+                            "notice" if rtl => "تعذر إنشاء اختصار في قائمة ابدأ.",
+                            "notice" => "Could not create a Start menu shortcut.",
+                            _ => "",
+                        }
+                        .into(),
+                    );
+                    let (w, h) = if compact { (340, 112) } else { (520, 380) };
+                    for (scale, suffix) in [(1.0, ""), (1.25, "-125"), (1.5, "-150"), (2.0, "-200")]
+                    {
+                        render_scaled(&format!("{state}-{lang}-{theme}{suffix}"), w, h, scale);
+                    }
                 }
             }
         }

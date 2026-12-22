@@ -1,10 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48">
-  <!-- Nosos editorial manuscript & pen motif (#2563eb, never flipped) -->
-  <rect x="6" y="4" width="102" height="40" rx="6" fill="#2563eb" fill-opacity="0.11" stroke="#2563eb" stroke-opacity="0.30" stroke-width="1"/>
-  <rect x="16" y="12" width="46" height="4.5" rx="2.25" fill="#2563eb" fill-opacity="0.46"/>
-  <rect x="16" y="21" width="76" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.28"/>
-  <rect x="16" y="28.5" width="64" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.22"/>
-  <rect x="16" y="36" width="40" height="3.5" rx="1.75" fill="#2563eb" fill-opacity="0.18"/>
-  <path d="M118 30 L134 14 L140 20 L124 36 L114 40 Z" fill="#2563eb" fill-opacity="0.38" stroke="#2563eb" stroke-opacity="0.48" stroke-width="1"/>
-  <circle cx="124" cy="30" r="1.8" fill="#2563eb" fill-opacity="0.72"/>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="206" height="380" viewBox="0 0 206 380">
+<defs>
+<linearGradient id="bg" x2="0.4" y2="1">
+<stop stop-color="#83b6ff"/>
+<stop offset=".45" stop-color="#215ada"/>
+<stop offset="1" stop-color="#091656"/>
+</linearGradient>
+<linearGradient id="paper" x2=".3" y2="1">
+<stop stop-color="white"/>
+<stop offset="1" stop-color="#b9d5ff"/>
+</linearGradient>
+<linearGradient id="ink">
+<stop stop-color="#0c1d60"/>
+<stop offset=".32" stop-color="#3375ff"/>
+<stop offset=".62" stop-color="#1440ae"/>
+<stop offset="1" stop-color="#091746"/>
+</linearGradient>
+</defs>
+<rect width="206" height="380" fill="url(#bg)"/>
+<circle cx="166" cy="95" r="127" fill="#408bff"/>
+<g transform="rotate(-13 100 180)">
+<rect x="-18" y="85" width="190" height="257" rx="9" fill="url(#paper)"/>
+<path stroke="#abcfff" stroke-width="5" d="M0 122H139M0 140H139M0 158H93M0 186H139M0 204H113M0 222H88"/>
+<path d="M-10 284C70 266 97 222 68 227S14 319 91 276Q113 264 105 275T122 272" fill="none" stroke="#1741bf" stroke-width="3"/>
+</g>
+<g transform="translate(101 270) rotate(32)">
+<path d="M-30-78L-28-39 0 0 28-39 30-78" fill="#ffdb82"/>
+<path d="M0 0L28-39 30-78H0" fill="#f6a632"/>
+<path d="M0 0V-38" stroke="#101b55" stroke-width="2"/>
+<circle cy="-38" r="6" fill="#101b55"/>
+<rect x="-33" y="-305" width="66" height="227" rx="25" fill="url(#ink)"/>
+<rect x="-33" y="-94" width="66" height="20" fill="#0b1743"/>
+<rect x="-33" y="-90" width="66" height="6" fill="#ffe091"/>
+</g>
 </svg>

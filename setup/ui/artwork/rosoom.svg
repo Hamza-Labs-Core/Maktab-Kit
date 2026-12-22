@@ -1,26 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="148" height="48" viewBox="0 0 148 48">
-  <!-- Rosoom precision diagram node & bezier motif (#06b6d4, never flipped) -->
-  <circle cx="14" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="40" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="66" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="92" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="118" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="140" cy="10" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="14" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="40" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="66" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="92" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="118" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="140" cy="26" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="14" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="40" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="66" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="92" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="118" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <circle cx="140" cy="42" r="1.3" fill="#06b6d4" fill-opacity="0.26"/>
-  <path d="M36 16 C70 16 64 34 102 34" fill="none" stroke="#06b6d4" stroke-opacity="0.56" stroke-width="2.2" stroke-linecap="round"/>
-  <line x1="36" y1="16" x2="74" y2="16" stroke="#06b6d4" stroke-opacity="0.36" stroke-width="1.2" stroke-dasharray="3 2.5"/>
-  <circle cx="74" cy="16" r="3" fill="#06b6d4" fill-opacity="0.62"/>
-  <rect x="14" y="6" width="22" height="20" rx="5" fill="#06b6d4" fill-opacity="0.20" stroke="#06b6d4" stroke-opacity="0.58" stroke-width="1.4"/>
-  <path d="M118 20 L134 34 L118 46 L102 34 Z" fill="#06b6d4" fill-opacity="0.20" stroke="#06b6d4" stroke-opacity="0.58" stroke-width="1.4"/>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="206" height="380" viewBox="0 0 206 380">
+<defs>
+<linearGradient id="bg" x2="0.4" y2="1">
+<stop stop-color="#59dbeb"/>
+<stop offset=".45" stop-color="#006676"/>
+<stop offset="1" stop-color="#002e49"/>
+</linearGradient>
+<linearGradient id="paper" x2=".3" y2="1">
+<stop stop-color="white"/>
+<stop offset="1" stop-color="#b9fcff"/>
+</linearGradient>
+</defs>
+<rect width="206" height="380" fill="url(#bg)"/>
+<g fill="#94ffff" opacity=".53">
+<g id="dots">
+<circle cx="4" cy="3" r="1.2"/>
+<circle cx="26" cy="3" r="1.2"/>
+<circle cx="48" cy="3" r="1.2"/>
+<circle cx="70" cy="3" r="1.2"/>
+<circle cx="92" cy="3" r="1.2"/>
+<circle cx="114" cy="3" r="1.2"/>
+<circle cx="136" cy="3" r="1.2"/>
+<circle cx="158" cy="3" r="1.2"/>
+<circle cx="180" cy="3" r="1.2"/>
+<circle cx="202" cy="3" r="1.2"/>
+</g>
+<use xlink:href="#dots" y="22"/>
+<use xlink:href="#dots" y="44"/>
+<use xlink:href="#dots" y="66"/>
+<use xlink:href="#dots" y="88"/>
+<use xlink:href="#dots" y="110"/>
+<use xlink:href="#dots" y="132"/>
+<use xlink:href="#dots" y="154"/>
+<use xlink:href="#dots" y="176"/>
+<use xlink:href="#dots" y="198"/>
+<use xlink:href="#dots" y="220"/>
+<use xlink:href="#dots" y="242"/>
+<use xlink:href="#dots" y="264"/>
+<use xlink:href="#dots" y="286"/>
+<use xlink:href="#dots" y="308"/>
+<use xlink:href="#dots" y="330"/>
+<use xlink:href="#dots" y="352"/>
+<use xlink:href="#dots" y="374"/>
+</g>
+<g stroke="#d0fbff" stroke-width="4" fill="none">
+<path d="M-5 57H99V304H230M98 175H12Q-6 175-6 157M99 175H187Q204 175 204 193V253H169"/>
+</g>
+<rect x="44" y="29" width="110" height="56" rx="30" fill="#062f4a"/>
+<rect x="44" y="22" width="110" height="56" rx="30" fill="#7ef5ff"/>
+<path d="M59 50h80" stroke="#00778f" stroke-width="5" stroke-dasharray="42 6 23 9"/>
+<path d="M99 114l68 68-68 68-68-68" fill="#08577b"/>
+<path d="M99 106l68 68-68 68-68-68" fill="#ffcd59"/>
+<circle cx="99" cy="174" r="11" fill="#f59228"/>
+<rect x="25" y="281" width="148" height="61" rx="9" fill="#073454"/>
+<rect x="25" y="273" width="148" height="61" rx="9" fill="url(#paper)"/>
+<path d="M51 295h96M51 311h65" stroke="#129cbd" stroke-width="6"/>
+<path d="M86 95h26l-13 13M86 260h26l-13 13" fill="white"/>
 </svg>

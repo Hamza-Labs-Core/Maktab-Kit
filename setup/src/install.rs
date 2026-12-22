@@ -1419,7 +1419,7 @@ impl Layout {
             .truncate(false)
             .open(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(SetupLock { _file: file }),
+            Ok(()) => Ok(SetupLock { file }),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
                 "Another {} setup is already running. Finish or close it, then try again.",
                 self.app
@@ -1556,8 +1556,16 @@ impl Layout {
 ///
 /// X4: Intentionally leaves the lock file on disk when dropped so releasing
 /// the OS lock can never unlink a file another process has just locked.
+/// Explicitly unlocks in `Drop` before closing so a duplicate descriptor
+/// (e.g. a concurrently forked child before `exec`) cannot keep the lock alive.
 pub struct SetupLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 fn format_kept_backups_notice(kept: &[PathBuf]) -> Option<String> {
@@ -4070,5 +4078,22 @@ mod tests {
             installed_version(&layout),
             Some(semver::Version::new(0, 2, 0))
         );
+    }
+
+    #[test]
+    fn setup_lock_unlocks_on_drop_even_while_duplicate_descriptor_remains_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let first = layout.acquire_setup_lock().unwrap();
+        // Hold a duplicate descriptor (simulating a forked child pre-exec on Unix)
+        // across `SetupLock::drop`.
+        let dup = first.file.try_clone().unwrap();
+        drop(first);
+
+        let second = layout
+            .acquire_setup_lock()
+            .expect("SetupLock::drop must unlock explicitly even while a duplicate fd is open");
+        drop(second);
+        drop(dup);
     }
 }

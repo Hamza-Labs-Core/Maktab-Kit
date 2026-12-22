@@ -681,12 +681,12 @@ fn is_known_app_entry(cfg: &AppUninstallConfig, name: &str) -> bool {
             .any(|known| name.eq_ignore_ascii_case(known))
 }
 
-/// Removes only the known nested executable (e.g. macOS `Contents/MacOS/<App>`)
-/// from a pre-manifest install directory, preserving and reporting any unknown
-/// sibling files or folders inside that subtree.
-fn remove_legacy_exe_subtree(
+/// Removes only known nested bundle paths (e.g. macOS `Contents/MacOS/<App>`
+/// and `Contents/Resources/.<stem>-version`) from a pre-manifest install
+/// directory, preserving and reporting any unknown sibling files or folders.
+fn remove_legacy_known_paths(
     subdir: &Path,
-    exe: &Path,
+    known: &[&Path],
 ) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
     let mut kept = Vec::new();
     for entry in fs::read_dir(subdir).map_err(|e| (subdir.to_owned(), e))? {
@@ -700,14 +700,14 @@ fn remove_legacy_exe_subtree(
             kept.push(path);
             continue;
         }
-        if meta.is_dir() && exe.strip_prefix(&path).is_ok() {
-            let sub_kept = remove_legacy_exe_subtree(&path, exe)?;
+        if meta.is_dir() && known.iter().any(|k| k.strip_prefix(&path).is_ok()) {
+            let sub_kept = remove_legacy_known_paths(&path, known)?;
             if sub_kept.is_empty() {
                 let _ = patient(|| fs::remove_dir(&path));
             } else {
                 kept.extend(sub_kept);
             }
-        } else if path == exe {
+        } else if known.iter().any(|k| *k == path) {
             remove_entry(&path).map_err(|e| (path, e))?;
         } else {
             kept.push(path);
@@ -773,11 +773,11 @@ fn remove_managed_dir(
                 } else {
                     kept.push(path);
                 }
-            } else if app.strip_prefix(&path).is_ok() {
-                // Pre-manifest bundle executable (e.g. macOS `Contents/MacOS/<App>`):
-                // remove only the known executable and prune empty bundle folders,
-                // keeping and reporting any unknown file inside.
-                let sub_kept = remove_legacy_exe_subtree(&path, &app)?;
+            } else if app.strip_prefix(&path).is_ok() || marker.strip_prefix(&path).is_ok() {
+                // Pre-manifest bundle paths (e.g. macOS `Contents/MacOS/<App>`
+                // and `Contents/Resources/.<stem>-version`): remove only known
+                // bundle files and prune empty folders, keeping unknown files.
+                let sub_kept = remove_legacy_known_paths(&path, &[&app, &marker])?;
                 if sub_kept.is_empty() {
                     let _ = patient(|| fs::remove_dir(&path));
                 } else {
@@ -2281,7 +2281,11 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(&exe, b"exe").unwrap();
-        fs::write(cfg.paths.marker(&current), "0.6.57").unwrap();
+        let marker = cfg.paths.marker(&current);
+        if let Some(parent) = marker.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&marker, "0.6.57").unwrap();
         fs::write(current.join("README.md"), b"readme").unwrap();
         fs::write(current.join("archive.db"), b"user-db").unwrap();
 
@@ -2346,21 +2350,41 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let contents = temp.path().join("Contents");
         let macos = contents.join("MacOS");
+        let resources = contents.join("Resources");
         fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&resources).unwrap();
         let exe = macos.join("Bareed");
+        let marker = resources.join(".bareed-version");
         fs::write(&exe, b"mach-o").unwrap();
-        let kept = remove_legacy_exe_subtree(&contents, &exe).unwrap();
+        fs::write(&marker, "0.6.57").unwrap();
+        let kept = remove_legacy_known_paths(&contents, &[&exe, &marker]).unwrap();
         assert!(kept.is_empty());
         assert!(!exe.exists());
+        assert!(!marker.exists());
         assert!(!macos.exists());
+        assert!(!resources.exists());
 
         fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&resources).unwrap();
         fs::write(&exe, b"mach-o").unwrap();
+        fs::write(&marker, "0.6.57").unwrap();
         let extra = contents.join("user-note.txt");
+        let extra_res = resources.join("user-extra.txt");
         fs::write(&extra, b"keep").unwrap();
-        let kept = remove_legacy_exe_subtree(&contents, &exe).unwrap();
+        fs::write(&extra_res, b"keep-res").unwrap();
+        let mut kept = remove_legacy_known_paths(&contents, &[&exe, &marker]).unwrap();
+        kept.sort();
         assert!(!exe.exists());
-        assert_eq!(kept, vec![extra.clone()]);
+        assert!(!marker.exists());
+        assert!(!macos.exists(), "empty MacOS folder should be pruned");
+        assert!(
+            resources.exists(),
+            "Resources folder with unknown user file must stay"
+        );
+        let mut expected = vec![extra.clone(), extra_res.clone()];
+        expected.sort();
+        assert_eq!(kept, expected);
         assert_eq!(fs::read(&extra).unwrap(), b"keep");
+        assert_eq!(fs::read(&extra_res).unwrap(), b"keep-res");
     }
 }

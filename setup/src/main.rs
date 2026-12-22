@@ -324,7 +324,7 @@ fn close_running_flat(
     allow_close: bool,
     gate: &CancelGate,
     notify: &mut dyn FnMut(&str, bool),
-) -> Result<Option<std::fs::File>, Error> {
+) -> Result<Option<maktab_kit::update::install_paths::FileLock>, Error> {
     if !layout.dir().is_dir() {
         return Ok(None);
     }

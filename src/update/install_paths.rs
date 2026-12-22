@@ -40,6 +40,36 @@ pub enum InstallLayout {
     Versioned,
 }
 
+/// Explicit-unlock file lock guard.
+///
+/// Calls `File::unlock()` before closing the descriptor in `Drop` so that on
+/// Unix (`flock`) a duplicate descriptor held briefly by a concurrently forked
+/// child before `exec` (or via `try_clone`) can never keep the lock alive after
+/// the guard is dropped.
+#[derive(Debug)]
+pub struct FileLock(fs::File);
+
+impl FileLock {
+    /// Wraps an already-locked [`fs::File`] so it unlocks explicitly on drop.
+    pub fn new(file: fs::File) -> Self {
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for FileLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Parameterized path and lock helpers for one Maktab suite application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppPaths {
@@ -233,7 +263,7 @@ impl AppPaths {
     /// Acquires a shared lock when the current executable is running from its
     /// managed per-user installation directory. Returns `Ok(None)` when running
     /// outside the managed install (e.g. a dev build).
-    pub fn installed_lock(&self) -> io::Result<Option<fs::File>> {
+    pub fn installed_lock(&self) -> io::Result<Option<FileLock>> {
         let dest = self.destination()?;
         if env::current_exe()?.canonicalize()?
             != self.executable(&dest).canonicalize().unwrap_or_default()
@@ -248,7 +278,7 @@ impl AppPaths {
             ))
         })?;
         self.forget_set_aside(&dest);
-        Ok(Some(guard))
+        Ok(Some(FileLock::new(guard)))
     }
 
     /// Deletes what an earlier setup set aside after an unfinished uninstall
@@ -264,7 +294,14 @@ impl AppPaths {
     /// lock for `dir`.
     pub fn is_running(&self, dir: &Path) -> bool {
         dir.parent().is_some_and(|p| p.is_dir())
-            && self.lock(dir).is_ok_and(|f| f.try_lock().is_err())
+            && self.lock(dir).is_ok_and(|f| {
+                if f.try_lock().is_ok() {
+                    let _ = f.unlock();
+                    false
+                } else {
+                    true
+                }
+            })
     }
 
     /// Writes a sanitized (<=512 bytes, no control chars) failure reason next
@@ -333,7 +370,7 @@ impl AppPaths {
     /// promotes to an exclusive lock and restores `.{stem}-previous` before
     /// re-acquiring the shared lock. Never restores a backup while another
     /// installer owns the swap.
-    pub fn launch_guard(&self, dir: &Path, limit: Duration) -> io::Result<fs::File> {
+    pub fn launch_guard(&self, dir: &Path, limit: Duration) -> io::Result<FileLock> {
         let guard = self.lock(dir)?;
         let start = Instant::now();
         let wait = || {
@@ -356,7 +393,7 @@ impl AppPaths {
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
             if dir.try_exists()? {
-                return Ok(guard);
+                return Ok(FileLock::new(guard));
             }
             guard.unlock()?;
             match guard.try_lock() {
@@ -556,6 +593,30 @@ mod tests {
         assert!(!got.chars().any(char::is_control));
         assert!(got.starts_with("line1"));
         assert!(paths.take_failure(&current).is_none());
+    }
+
+    #[test]
+    fn file_lock_unlocks_on_drop_even_while_duplicate_descriptor_remains_open() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        fs::create_dir_all(&current).unwrap();
+
+        let file = paths.lock(&current).unwrap();
+        file.try_lock().unwrap();
+        let dup = file.try_clone().unwrap();
+        let guard = FileLock::new(file);
+        drop(guard);
+
+        // Even while `dup` (simulating a forked child pre-exec) stays open,
+        // `FileLock::drop` explicitly unlocked the open file description so a
+        // new handle can acquire the lock immediately.
+        let second = paths.lock(&current).unwrap();
+        second
+            .try_lock()
+            .expect("lock must be acquirable immediately after FileLock drop despite open dup fd");
+        let _ = second.unlock();
+        drop(dup);
     }
 
     #[cfg(windows)]

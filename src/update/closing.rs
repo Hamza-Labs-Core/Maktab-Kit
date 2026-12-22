@@ -8,7 +8,7 @@
 //! If setup exits or cancels, the OS immediately drops the lock, so a stale
 //! quit file can never close a freshly launched app.
 
-use super::install_paths::{AppPaths, SETTLE_DELAY, SETTLE_RETRIES};
+use super::install_paths::{AppPaths, FileLock, SETTLE_DELAY, SETTLE_RETRIES};
 use std::{
     fs, io,
     path::Path,
@@ -152,7 +152,7 @@ pub fn close(
     wait: bool,
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
-) -> Result<fs::File, String> {
+) -> Result<FileLock, String> {
     close_inner(
         paths,
         dir,
@@ -171,7 +171,7 @@ pub fn close_with_gate(
     wait: bool,
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
-) -> Result<fs::File, String> {
+) -> Result<FileLock, String> {
     close_inner(paths, dir, || gate.is_cancelled(), wait, limit, notify)
 }
 
@@ -182,10 +182,10 @@ fn close_inner(
     wait: bool,
     limit: Option<Duration>,
     notify: &mut dyn FnMut(&str, bool),
-) -> Result<fs::File, String> {
+) -> Result<FileLock, String> {
     let started = Instant::now();
     let lock = paths.lock(dir).map_err(|e| e.to_string())?;
-    let mut asking: Option<fs::File> = None;
+    let mut asking: Option<FileLock> = None;
     let closing_msg = format!(
         "Closing {}. If an editor is open in {}, save or cancel it.",
         paths.app_name, paths.app_name
@@ -216,7 +216,7 @@ fn close_inner(
                 .open(paths.quit_request(dir))
                 .map_err(|e| e.to_string())?;
             match request.try_lock() {
-                Ok(()) => asking = Some(request),
+                Ok(()) => asking = Some(FileLock::new(request)),
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(err)) => return Err(err.to_string()),
             }
@@ -230,7 +230,7 @@ fn close_inner(
         }
     }
     drop(asking);
-    Ok(lock)
+    Ok(FileLock::new(lock))
 }
 
 #[cfg(test)]

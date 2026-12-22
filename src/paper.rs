@@ -111,26 +111,29 @@ impl Paper {
         }
         // Deep blue-grey body type needs a quiet tint. Vivid authored
         // colours such as hyperlinks need room for channel separation.
-        if range <= 32. {
-            return rgb.map(|c| 216 + (c - min) / 3);
-        }
-        let vivid = range >= 120.;
-        let strength = if vivid {
-            135.
-        } else {
-            (42. + range * 0.34).min(114.)
+        let smooth = |low: f32, high: f32| {
+            let t = ((range - low) / (high - low)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
         };
+        let colour = smooth(34., 88.);
+        let vivid = smooth(94., 146.);
+        let normal = (42. + range * 0.34).min(114.);
+        let strength = normal + (135. - normal) * vivid;
         let tint = |floor: f32| {
             rgb.map(|c| {
                 (floor + (f32::from(c - min) / range) * strength.min(249. - floor)).round() as u8
             })
         };
         let mut floor = 115. + f32::from(max) * 0.11;
-        let target = if vivid { 5. } else { 6.8 };
+        let target = 6.8 - 1.8 * vivid;
         while floor < 205. && contrast(tint(floor), self.page) < target {
-            floor += 3.;
+            floor += 1.;
         }
-        tint(floor)
+        let saturated = tint(floor);
+        std::array::from_fn(|i| {
+            let quiet = 216. + f32::from(rgb[i] - min) / 3.;
+            (quiet + (f32::from(saturated[i]) - quiet) * colour).round() as u8
+        })
     }
 
     pub fn shading(self, rgb: Rgb) -> Rgb {
@@ -283,6 +286,25 @@ macro_rules! install_page_view {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn navy_saturation_changes_gradually() {
+        for paper in THEMES {
+            let first = paper.ink([26, 41, 64]);
+            let second = paper.ink([31, 41, 55]);
+            for i in 0..3 {
+                assert!(first[i].abs_diff(second[i]) <= 6);
+            }
+            assert!(first[2] - first[0] <= 16);
+            let navy = |n: u8| paper.ink([26, 26 + n * 2 / 5, 26 + n]);
+            for n in 20..=120 {
+                let (a, b) = (navy(n), navy(n + 1));
+                for i in 0..3 {
+                    assert!(a[i].abs_diff(b[i]) <= 3, "{n}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn contrast_and_authored_hues() {
         for paper in THEMES {

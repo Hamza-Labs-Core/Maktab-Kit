@@ -2166,6 +2166,7 @@ mod tests {
         let other_root = second_drive_root();
         for own in [true, false] {
             link_to_another_drive(&other_root, own);
+            link_to_another_drive_keeps_user_file(&other_root, own);
         }
     }
 
@@ -2191,7 +2192,14 @@ mod tests {
                 fs::remove_dir_all(base)
             })
             .unwrap();
+        // Register the shipped README.md in the fixture's installed manifest,
+        // matching what real setup installs write.
         fs::write(moved.join("current/README.md"), b"read me").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &moved.join("current"),
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
         junction(base, &moved);
         let running = sandbox.start_uninstaller();
         let done = sandbox.run().unwrap();
@@ -2229,6 +2237,69 @@ mod tests {
             .success()
         );
         assert!(!folder.exists() && registry::read(parent, key, &name).is_none());
+    }
+
+    #[cfg(windows)]
+    fn link_to_another_drive_keeps_user_file(build: &Path, own: bool) {
+        let other = tempfile::tempdir_in(build).unwrap();
+        let mut sandbox = Sandbox::new();
+        let documents = other.path().join("Documents");
+        if own {
+            fs::create_dir(&documents).unwrap();
+            sandbox.plan.scope.own = vec![
+                env::temp_dir(),
+                other.path().join("Apps/Bareed"),
+                documents.clone(),
+            ];
+        }
+        let base = sandbox.plan.dir.parent().unwrap();
+        let moved = other.path().join("Apps/Bareed");
+        fs::create_dir(other.path().join("Apps")).unwrap();
+        fixture(&sandbox.plan.config, &moved.join("current"));
+        fs::write(moved.join("current/README.md"), b"read me").unwrap();
+        crate::update::owned_tree::write_manifest(
+            &moved.join("current"),
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+        // Add a user-created file NOT in the manifest: must be kept through the
+        // cross-drive link and named to the user.
+        let user_file = moved.join("current/user-notes.txt");
+        fs::write(&user_file, b"keep-my-notes-across-link").unwrap();
+        fs::remove_dir_all(base).unwrap();
+        junction(base, &moved);
+
+        let running = sandbox.start_uninstaller();
+        let done = sandbox.run().unwrap();
+        assert!(!moved.join("current/Bareed.exe").exists());
+        assert!(!moved.join("current/README.md").exists());
+        assert_eq!(
+            fs::read(&user_file).unwrap(),
+            b"keep-my-notes-across-link",
+            "own={own}: user file must be kept untouched through the cross-drive link"
+        );
+        assert!(
+            done.kept.iter().any(|p| p.ends_with("user-notes.txt")),
+            "own={own}: kept user file must be reported in done.kept: {:?}",
+            done.kept
+        );
+        assert!(
+            done.problems.iter().any(|p| p.contains("user-notes.txt")),
+            "own={own}: kept user file must be named in done.problems: {:?}",
+            done.problems
+        );
+        drop(running);
+        if let Some(parked) = done.parked
+            && let Some(folder) = parked.parent()
+        {
+            let run_once = sandbox.plan.scope.run_once().unwrap();
+            let _ = cleanup_cmd(
+                &system_folder().unwrap(),
+                &[folder.to_path_buf()],
+                Some(&run_once),
+            )
+            .and_then(|mut c| c.status().ok());
+        }
     }
 
     #[cfg(windows)]

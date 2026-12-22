@@ -153,21 +153,6 @@ pub fn drag_window(window: &slint::Window) {
     });
 }
 
-#[allow(dead_code)]
-pub struct Entry<'a> {
-    pub app: &'a str,
-    pub arabic: &'a str,
-    pub version: &'a str,
-    pub url: &'a str,
-    pub registry_key: &'a str,
-    pub install_location: &'a Path,
-    pub dir: &'a Path,
-    pub exe: &'a Path,
-    pub icon: &'a Path,
-    pub uninstaller: &'a Path,
-    pub size_kib: u64,
-}
-
 #[cfg(target_os = "linux")]
 pub fn register_linux_desktop(
     paths: &maktab_kit::update::install_paths::AppPaths,
@@ -212,15 +197,6 @@ pub fn register_linux_desktop(
     .map_err(|e| e.to_string())?;
     file.persist(folder.join(format!("{desktop_id}.desktop")))
         .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[allow(dead_code)]
-pub fn register(_entry: &Entry) -> Result<(), String> {
-    Ok(())
-}
-
-pub fn unregister(_app: &str, _registry_key: &str) -> Result<(), String> {
     Ok(())
 }
 

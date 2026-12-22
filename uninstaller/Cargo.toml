@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MPL-2.0
+# Lightweight per-user Windows uninstaller using native Windows TaskDialog
+# (no Slint or HTTP/TLS dependencies so the binary stays well under 1 MiB).
+[package]
+name = "maktab-uninstall"
+version = "0.9.6"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[features]
+test-registry = ["maktab-kit/test-registry"]
+
+[[bin]]
+name = "maktab-uninstall"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0"

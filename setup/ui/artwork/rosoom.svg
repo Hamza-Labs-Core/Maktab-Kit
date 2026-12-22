@@ -1,0 +1,59 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="206" height="380" viewBox="0 0 206 380">
+<defs>
+<linearGradient id="bg" x2="0.4" y2="1">
+<stop stop-color="#59dbeb"/>
+<stop offset=".45" stop-color="#006676"/>
+<stop offset="1" stop-color="#002e49"/>
+</linearGradient>
+<linearGradient id="paper" x2=".3" y2="1">
+<stop stop-color="white"/>
+<stop offset="1" stop-color="#b9fcff"/>
+</linearGradient>
+</defs>
+<rect width="206" height="380" fill="url(#bg)"/>
+<g fill="#94ffff" opacity=".53">
+<g id="dots">
+<circle cx="4" cy="3" r="1.2"/>
+<circle cx="26" cy="3" r="1.2"/>
+<circle cx="48" cy="3" r="1.2"/>
+<circle cx="70" cy="3" r="1.2"/>
+<circle cx="92" cy="3" r="1.2"/>
+<circle cx="114" cy="3" r="1.2"/>
+<circle cx="136" cy="3" r="1.2"/>
+<circle cx="158" cy="3" r="1.2"/>
+<circle cx="180" cy="3" r="1.2"/>
+<circle cx="202" cy="3" r="1.2"/>
+</g>
+<use xlink:href="#dots" y="22"/>
+<use xlink:href="#dots" y="44"/>
+<use xlink:href="#dots" y="66"/>
+<use xlink:href="#dots" y="88"/>
+<use xlink:href="#dots" y="110"/>
+<use xlink:href="#dots" y="132"/>
+<use xlink:href="#dots" y="154"/>
+<use xlink:href="#dots" y="176"/>
+<use xlink:href="#dots" y="198"/>
+<use xlink:href="#dots" y="220"/>
+<use xlink:href="#dots" y="242"/>
+<use xlink:href="#dots" y="264"/>
+<use xlink:href="#dots" y="286"/>
+<use xlink:href="#dots" y="308"/>
+<use xlink:href="#dots" y="330"/>
+<use xlink:href="#dots" y="352"/>
+<use xlink:href="#dots" y="374"/>
+</g>
+<g stroke="#d0fbff" stroke-width="4" fill="none">
+<path d="M-5 57H99V304H230M98 175H12Q-6 175-6 157M99 175H187Q204 175 204 193V253H169"/>
+</g>
+<rect x="44" y="29" width="110" height="56" rx="30" fill="#062f4a"/>
+<rect x="44" y="22" width="110" height="56" rx="30" fill="#7ef5ff"/>
+<path d="M59 50h80" stroke="#00778f" stroke-width="5" stroke-dasharray="42 6 23 9"/>
+<path d="M99 114l68 68-68 68-68-68" fill="#08577b"/>
+<path d="M99 106l68 68-68 68-68-68" fill="#ffcd59"/>
+<circle cx="99" cy="174" r="11" fill="#f59228"/>
+<rect x="25" y="281" width="148" height="61" rx="9" fill="#073454"/>
+<rect x="25" y="273" width="148" height="61" rx="9" fill="url(#paper)"/>
+<path d="M51 295h96M51 311h65" stroke="#129cbd" stroke-width="6"/>
+<path d="M86 95h26l-13 13M86 260h26l-13 13" fill="white"/>
+</svg>

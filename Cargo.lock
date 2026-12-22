@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.4"
+version = "0.9.6"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.9.4"
+version = "0.9.6"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -2714,16 +2714,29 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.9.4"
+version = "0.9.6"
 dependencies = [
  "embed-resource",
  "flate2",
  "i-slint-backend-testing",
+ "libc",
+ "maktab-kit",
  "png 0.17.16",
+ "raw-window-handle",
+ "semver",
  "slint",
  "slint-build",
  "tar",
  "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "maktab-uninstall"
+version = "0.9.6"
+dependencies = [
+ "embed-resource",
+ "maktab-kit",
  "windows-sys 0.61.2",
 ]
 
@@ -4228,6 +4241,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

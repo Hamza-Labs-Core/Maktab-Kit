@@ -204,9 +204,15 @@ pub fn safe_launch_working_dir(install_dir: &Path) -> Result<Option<PathBuf>, St
 }
 
 fn shortcut_path(app: &str) -> Result<PathBuf, String> {
-    Ok(known("APPDATA")?
-        .join(r"Microsoft\Windows\Start Menu\Programs")
-        .join(format!("{app}.lnk")))
+    #[cfg(any(test, feature = "test-registry"))]
+    if uninstall_parent().is_some_and(|p| p != UNINSTALL_KEY) {
+        return Ok(known("APPDATA")?
+            .join(r"Microsoft\Windows\Start Menu\Programs")
+            .join(format!("{app}.lnk")));
+    }
+    maktab_kit::update::uninstall::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)
+        .map(|folder| folder.join(format!("{app}.lnk")))
+        .ok_or_else(|| "Unable to locate the Start menu".to_owned())
 }
 
 /// The user's Windows display language is Arabic.
@@ -251,6 +257,7 @@ pub struct Entry<'a> {
 }
 
 fn uninstall_parent() -> Option<String> {
+    #[cfg(any(test, feature = "test-registry"))]
     if let Some(root) = env::var(maktab_kit::update::uninstall::BAREED_TEST_ROOT)
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -263,6 +270,13 @@ fn uninstall_parent() -> Option<String> {
         return maktab_kit::update::uninstall::test_parent(&root);
     }
     Some(UNINSTALL_KEY.to_owned())
+}
+
+pub fn registered_at(key: &str, dir: &Path) -> bool {
+    use maktab_kit::update::uninstall::{Value, read_registry_snapshot, same_path};
+    uninstall_parent().is_some_and(|parent| {
+        matches!(&read_registry_snapshot(&parent,key).values[1], Some(Value::Text(location)) if same_path(Path::new(location),dir,true))
+    })
 }
 
 fn key_name(registry_key: &str) -> Option<String> {
@@ -280,7 +294,14 @@ pub fn register(entry: &Entry) -> Result<(), String> {
     };
     let description = format!("{} · {}", entry.app, entry.arabic);
     if let Err(e) = shortcut_path(entry.app).and_then(|link| {
-        std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        #[cfg(any(test, feature = "test-registry"))]
+        if uninstall_parent().is_some_and(|p| p != UNINSTALL_KEY) {
+            std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
+        }
+        let _pins = maktab_kit::update::fs_ops::pin_parents(&link).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(&link).is_ok() && !remove_owned_shortcut(&link, entry.exe)? {
+            return Err(format!("Kept existing shortcut {}", link.display()));
+        }
         let (exe, icon, link, dir) = (
             entry.exe.to_path_buf(),
             icon.to_path_buf(),
@@ -288,9 +309,19 @@ pub fn register(entry: &Entry) -> Result<(), String> {
             entry.dir.to_path_buf(),
         );
         // COM wants a thread whose apartment it can own for the call.
-        std::thread::spawn(move || shortcut::create(&exe, &icon, &description, &link, &dir))
-            .join()
-            .map_err(|_| "The shortcut writer stopped.".to_string())?
+        std::thread::spawn(move || {
+            let parent = link.parent().ok_or("Missing shortcut parent")?;
+            let stage = tempfile::tempdir_in(parent)
+                .map_err(|e| e.to_string())?
+                .keep();
+            let staged = stage.join("shortcut.lnk");
+            shortcut::create(&exe, &icon, &description, &staged, &dir)?;
+            maktab_kit::update::fs_ops::rename(&staged, &link).map_err(|e| e.to_string())?;
+            let _ = maktab_kit::update::fs_ops::remove_dir(&stage);
+            Ok::<(), String>(())
+        })
+        .join()
+        .map_err(|_| "The shortcut writer stopped.".to_string())?
     }) {
         failed.push(format!("Start menu shortcut: {e}"));
     }
@@ -558,7 +589,6 @@ pub fn prepare_unregister(app: &str, registry_key: &str, dir: &Path) -> Prepared
 /// Removes a Start menu `.lnk` file ONLY when it is a plain shortcut file
 /// pointing to `target_exe` (verified by volume serial + file ID and pinned by
 /// SHA-256 across parking before removal).
-#[cfg(test)]
 pub(crate) fn remove_owned_shortcut(link: &Path, target_exe: &Path) -> Result<bool, String> {
     let Some(expected_sha) =
         maktab_kit::update::uninstall::shortcut_digest_if_opens(link, target_exe)
@@ -631,19 +661,14 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<()> {
 
 /// Delete this temporary copy of the uninstaller once it has exited.
 pub fn delete_self_later(exe: &Path) {
-    // The path goes in through the environment, not the command line, so a
-    // `%` in it is never expanded by cmd; a `"` would still end the quoting.
-    if exe.as_os_str().to_string_lossy().contains('"') {
-        return;
+    use maktab_kit::update::{fs_ops, owned_tree, uninstall::same_path};
+    if let Ok(me) = env::current_exe()
+        && same_path(&me, exe, false)
+        && let Ok(digest) = owned_tree::sha256_regular_file(&me)
+        && let Err(e) = fs_ops::remove_verified(exe, digest)
+    {
+        eprintln!("Kept in-use setup worker {}: {e}", exe.display());
     }
-    let _ = maktab_kit::update::fs_ops::schedule_deferred_delete(exe, |target| {
-        let _ = Command::new("cmd.exe")
-            .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"%MAKTAB_DEL%\"")
-            .env("MAKTAB_DEL", target)
-            .current_dir(env::temp_dir())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
-    });
 }
 
 /// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),

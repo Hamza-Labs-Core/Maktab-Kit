@@ -546,8 +546,13 @@ impl AppPaths {
             }
             text.push(c);
         }
+        file.write_all(b"maktab-update-failure-v1\n")?;
         file.write_all(text.as_bytes())?;
-        file.persist(self.failure_path(dir)).map_err(|e| e.error)?;
+        let path = self.failure_path(dir);
+        if fs::symlink_metadata(&path).is_ok() {
+            fs_ops::rename(&path, &super::owned_tree::collision_free_path(&path))?;
+        }
+        file.persist_noclobber(path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -572,13 +577,20 @@ impl AppPaths {
             libc::O_NOFOLLOW | libc::O_NONBLOCK,
         );
         let mut reason = String::new();
-        let result = opts.open(&path).ok()?.take(513).read_to_string(&mut reason);
-        result.ok()?;
+        opts.open(&path)
+            .ok()?
+            .take(560)
+            .read_to_string(&mut reason)
+            .ok()?;
+        let digest = super::owned_tree::sha256_bytes(reason.as_bytes());
+        let reason = reason
+            .strip_prefix("maktab-update-failure-v1\n")?
+            .to_owned();
         let valid = !reason.is_empty() && reason.len() <= 512 && !reason.contains(char::is_control);
         if !valid {
             return None;
         }
-        let _ = fs_ops::remove_file(&path);
+        fs_ops::remove_verified(&path, digest).ok()?;
         Some(reason)
     }
 
@@ -603,7 +615,9 @@ impl AppPaths {
             let has_marker = plain(&marker, false);
             let has_manifest = plain(&self.manifest_for(dir, os), false)
                 || plain(&dir.join(super::owned_tree::INSTALL_MANIFEST), false);
-            if !has_marker && !has_manifest {
+            let legacy_pair =
+                self.app_name == "Bareed" && plain(&dir.join("BareedUninstall.exe"), false);
+            if !has_marker && !has_manifest && !legacy_pair {
                 return Err(format!(
                     "Existing folder is not managed by {} Setup",
                     self.app_name

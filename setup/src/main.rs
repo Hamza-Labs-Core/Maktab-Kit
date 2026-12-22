@@ -332,6 +332,14 @@ impl LiveRegistration {
 }
 
 impl install::RegistrationStore for LiveRegistration {
+    fn worker_digest(&self) -> Option<[u8; 32]> {
+        maktab_kit::update::owned_tree::sha256_regular_file(&env::current_exe().ok()?).ok()
+    }
+    #[cfg(windows)]
+    fn owns_install_dir(&self, dir: &Path) -> bool {
+        platform::registered_at(REGISTRY_KEY, dir)
+    }
+
     fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String> {
         let _ = maktab_kit::update::fs_ops::record_hook("register_app", uninstaller);
         #[cfg(windows)]
@@ -521,6 +529,14 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
 
 fn localize_error(err: &Error, app: &str, app_ar: &str, rtl: bool) -> String {
     match err {
+        Error::FileInUse(path) => {
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            if rtl {
+                format!("الملف «\u{2068}{file}\u{2069}» قيد الاستخدام. أغلقه ثم حاول مرة أخرى.")
+            } else {
+                format!("“{file}” is in use. Close it, then try again.")
+            }
+        }
         Error::AppOpen => {
             if rtl {
                 format!("«{app_ar}» مفتوح حاليًا. أغلقه ثم حاول مرة أخرى.")
@@ -880,7 +896,7 @@ fn with_worker_image<T>(
 }
 
 #[cfg(target_os = "macos")]
-fn remove_private_image(exe: &Path, temp: &Path) {
+fn remove_private_image(exe: &Path, temp: &Path, expected: &str) {
     let Some(dir) = exe.parent() else { return };
     let app_setup = format!("{APP}Setup");
     let exe_ok = exe
@@ -899,8 +915,15 @@ fn remove_private_image(exe: &Path, temp: &Path) {
     if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), temp.canonicalize())
         && parent == temp
     {
-        let _ = std::fs::remove_file(exe);
-        let _ = std::fs::remove_dir(dir);
+        use maktab_kit::update::{fs_ops, owned_tree};
+        if let Ok(digest) = owned_tree::sha256_regular_file(exe)
+            && let Some((hex, size)) = expected.split_once(':')
+            && install::encode_hex(&digest).eq_ignore_ascii_case(hex)
+            && std::fs::symlink_metadata(exe).is_ok_and(|m| Some(m.len()) == size.parse().ok())
+            && fs_ops::remove_verified(exe, digest).is_ok()
+        {
+            let _ = fs_ops::remove_dir(dir);
+        }
     }
 }
 
@@ -1011,7 +1034,7 @@ fn supervise(_dir: &Path, expected: Option<&str>) -> Result<Option<String>, Erro
     })
     .map_err(Error::Other);
     #[cfg(target_os = "macos")]
-    remove_private_image(&exe, &env::temp_dir());
+    remove_private_image(&exe, &env::temp_dir(), expected.unwrap_or_default());
     worker_result(child?)
 }
 
@@ -1019,11 +1042,9 @@ fn forward_uninstall(dir: &Path, extra: &[OsString]) -> ExitCode {
     #[cfg(windows)]
     {
         let primary = dir.join(UNINSTALLER_NAME);
-        let recovery = app_paths().recovery_uninstaller(dir);
+
         let uninstaller = if primary.is_file() {
             primary
-        } else if recovery.is_file() {
-            recovery
         } else {
             return fail(&format!("{APP} is not installed for this user."));
         };
@@ -1419,10 +1440,13 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
 /// recoverable backup until removal succeeds.
 fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
     let Some(parent) = args.worker else {
-        let copy = platform::worker_copy(APP);
+        let mut copy = platform::worker_copy(APP);
+        if std::fs::symlink_metadata(&copy).is_ok() {
+            copy = maktab_kit::update::owned_tree::collision_free_path(&copy);
+        }
         let prepared = env::current_exe()
             .map_err(|e| e.to_string())
-            .and_then(|me| std::fs::copy(me, &copy).map_err(|e| e.to_string()))
+            .and_then(|me| maktab_kit::update::fs_ops::copy(&me, &copy).map_err(|e| e.to_string()))
             .and_then(|_| {
                 let cwd = platform::safe_launch_working_dir(&layout.dir())?;
                 let mut command = Command::new(&copy);
@@ -3181,7 +3205,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn failed_worker_cleans_private_image_through_temp_alias() {
+    fn failed_worker_preserves_unverified_image_through_temp_alias() {
         let temp = tempfile::tempdir().unwrap();
         let alias = temp.path().join("alias");
         std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
@@ -3189,8 +3213,8 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let image = dir.join("BareedSetup");
         std::fs::write(&image, b"not executable").unwrap();
-        remove_private_image(&image, temp.path());
-        assert!(!dir.exists());
+        remove_private_image(&image, temp.path(), "wrong");
+        assert!(image.exists());
     }
 
     #[test]

@@ -411,7 +411,12 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                     manifest_path.display()
                 )));
             }
-            fs::remove_file(&manifest_path)?;
+            let digest = sha256_regular_file(&manifest_path)
+                .map_err(|_| UpdateError::UnsafePath(manifest_path.display().to_string()))?;
+            if !matches!(load_install_manifest(&norm_root, limits), Ok(Some(_))) {
+                return Err(UpdateError::UnsafePath(manifest_path.display().to_string()));
+            }
+            super::fs_ops::remove_verified(&manifest_path, digest)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -513,7 +518,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
         content.push_str(&rel);
         content.push('\n');
     }
-    fs::write(&manifest_path, content)?;
+    super::fs_ops::write_streamed(&manifest_path, &mut content.as_bytes())?;
     Ok(())
 }
 
@@ -720,8 +725,10 @@ fn scan_install_dir_snapshot(
             } else if meta.is_file() {
                 if path == manifest_path {
                     manifest_file = Some(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
                         path,
-                        manifest_sha256: None,
                     });
                     continue;
                 }
@@ -756,16 +763,24 @@ fn scan_install_dir_snapshot(
                     }
                 } else if manifest.is_none() && is_marker && is_valid_install_marker(&path) {
                     marker_file = Some(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
                         path,
-                        manifest_sha256: None,
                     });
                 } else if manifest.is_none()
                     && let Some(rel_exe) = pre_manifest_exe
                     && path == norm_dir.join(rel_exe)
+                    && super::install_paths::verify_signed_by_publisher(
+                        &path,
+                        super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+                    )
                 {
                     files.push(VerifiedFile {
+                        manifest_sha256: Some(
+                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
+                        ),
                         path,
-                        manifest_sha256: None,
                     });
                 } else {
                     // Unified rule: NEVER treat an unlisted file as removable
@@ -902,7 +917,7 @@ pub(crate) fn remove_verified_install_dir_with_hook_for(
         dir,
         pre_manifest_exe,
         before_delete,
-        super::fs_ops::remove_file,
+        super::fs_ops::remove_verified,
         super::fs_ops::remove_dir,
         is_transient_fs_error,
         |_, _| super::fs_ops::sleep_retry(std::time::Duration::from_millis(100)),
@@ -913,7 +928,7 @@ fn remove_verified_install_dir_inner(
     dir: &Path,
     pre_manifest_exe: Option<&Path>,
     before_delete: impl FnOnce(),
-    mut remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    mut remove_file_op: impl FnMut(&Path, [u8; 32]) -> std::io::Result<()>,
     mut remove_dir_op: impl FnMut(&Path) -> std::io::Result<()>,
     should_retry: impl Fn(&std::io::Error) -> bool,
     mut on_retry: impl FnMut(&Path, u32),
@@ -929,7 +944,10 @@ fn remove_verified_install_dir_inner(
             if !verify_file_for_unlink(vf)? {
                 break;
             }
-            match remove_file_op(&vf.path) {
+            match remove_file_op(
+                &vf.path,
+                vf.manifest_sha256.ok_or("Missing file ownership proof")?,
+            ) {
                 Ok(()) => {
                     removed_any = true;
                     break;
@@ -992,7 +1010,7 @@ fn remove_verified_install_dir_inner(
 #[cfg(test)]
 pub(crate) fn remove_verified_install_dir_for_retry_test(
     dir: &Path,
-    remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
+    mut remove_file_op: impl FnMut(&Path) -> std::io::Result<()>,
     should_retry: impl Fn(&std::io::Error) -> bool,
     on_retry: impl FnMut(&Path, u32),
 ) -> Result<(), String> {
@@ -1000,7 +1018,7 @@ pub(crate) fn remove_verified_install_dir_for_retry_test(
         dir,
         None,
         || {},
-        remove_file_op,
+        |p, _| remove_file_op(p),
         |p| fs::remove_dir(p),
         should_retry,
         on_retry,
@@ -2150,7 +2168,7 @@ pub fn extract_tar_gz_safely(
 
         let target_path = ensure_plain_extraction_path(dest_dir, &rel, false)?;
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -2172,8 +2190,13 @@ pub fn extract_tar_gz_safely(
             &mut out,
         )?;
         if copied > remaining {
+            use sha2::{Digest, Sha256};
+            use std::io::Seek;
+            out.rewind()?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut out, &mut hash)?;
             drop(out);
-            let _ = fs::remove_file(&target_path);
+            let _ = super::fs_ops::remove_verified(&target_path, hash.finalize().into());
             return Err(UpdateError::UnsafeArchive(
                 "archive exceeded maximum unpacked size during extraction".into(),
             ));

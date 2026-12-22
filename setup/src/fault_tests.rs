@@ -334,6 +334,9 @@ impl FakeRegistrationStore {
 }
 
 impl install::RegistrationStore for FakeRegistrationStore {
+    fn worker_digest(&self) -> Option<[u8; 32]> {
+        Some(owned_tree::sha256_bytes(b"demo-uninst-1.0.0"))
+    }
     fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String> {
         let _ = fs::create_dir_all(self.shortcut_file().parent().unwrap());
         fs_ops::write(&self.shortcut_file(), dir.to_string_lossy().as_bytes())

@@ -226,7 +226,7 @@ impl Sha256 {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -518,7 +518,12 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
                 )
                 .into());
             }
-            fs_ops::remove_file(&manifest_path)?;
+            let digest = sha256_regular_file(&manifest_path)
+                .map_err(|_| Error::Other("Kept unknown manifest".into()))?;
+            if !matches!(load_install_manifest(&norm_root, limits), Ok(Some(_))) {
+                return Err(Error::Other("Kept unknown manifest".into()));
+            }
+            fs_ops::remove_verified(&manifest_path, digest)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -624,7 +629,7 @@ fn write_install_manifest_with_limits(root: &Path, limits: ScanLimits) -> Result
         content.push_str(&rel);
         content.push('\n');
     }
-    fs_ops::write(&manifest_path, content)?;
+    fs_ops::write_streamed(&manifest_path, &mut content.as_bytes())?;
     Ok(())
 }
 
@@ -644,92 +649,6 @@ fn scan_install_dir_safety_for_limits(dir: &Path, limits: ScanLimits) -> Install
         Ok(()) => InstallDirSafety::Clean,
         Err(unsafe_state) => unsafe_state,
     }
-}
-
-/// Fail-closed structural safety scan for a pre-manifest (v0.9.2) flat
-/// installation being updated: refuses symlinks/reparse points, special files,
-/// non-UTF-8 extensions, and depth/entry overflows. Never uses file extensions
-/// to guess ownership — G1 (`remove_owned_tree`) removes ONLY known v0.9.2
-/// binaries and preserves every unknown file of ANY extension untouched in
-/// `aside` and reports it.
-fn scan_pre_manifest_aside_safety(dir: &Path, limits: ScanLimits) -> InstallDirSafety {
-    let norm = normalize_root_path(dir);
-    let root_meta = match fs::symlink_metadata(&norm) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return InstallDirSafety::Clean,
-        Err(e) => {
-            return InstallDirSafety::Incomplete(format!("cannot inspect {}: {e}", norm.display()));
-        }
-        Ok(m) => m,
-    };
-    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
-        return InstallDirSafety::Incomplete(format!("unsafe install root {}", norm.display()));
-    }
-    let mut stack = vec![(norm, 0usize)];
-    let mut count = 0usize;
-    while let Some((cur, depth)) = stack.pop() {
-        let entries = match fs::read_dir(&cur) {
-            Ok(rd) => rd,
-            Err(e) => {
-                return InstallDirSafety::Incomplete(format!("cannot read {}: {e}", cur.display()));
-            }
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    return InstallDirSafety::Incomplete(format!(
-                        "cannot read {}: {e}",
-                        cur.display()
-                    ));
-                }
-            };
-            count += 1;
-            if count > limits.max_entries {
-                return InstallDirSafety::Incomplete(format!(
-                    "install directory exceeds maximum entry count ({})",
-                    limits.max_entries
-                ));
-            }
-            let path = entry.path();
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) => {
-                    return InstallDirSafety::Incomplete(format!(
-                        "cannot inspect {}: {e}",
-                        path.display()
-                    ));
-                }
-            };
-            if is_symlink_or_reparse(&meta) {
-                return InstallDirSafety::Incomplete(format!(
-                    "symlink or junction in install directory: {}",
-                    path.display()
-                ));
-            }
-            if meta.is_dir() {
-                if depth + 1 > limits.max_depth {
-                    return InstallDirSafety::Incomplete(format!(
-                        "install directory exceeds maximum scan depth ({})",
-                        limits.max_depth
-                    ));
-                }
-                stack.push((path, depth + 1));
-            } else if meta.is_file() {
-                if has_non_utf8_extension(&path) {
-                    return InstallDirSafety::Incomplete(format!(
-                        "file with non-UTF-8 extension: {}",
-                        path.display()
-                    ));
-                }
-            } else {
-                return InstallDirSafety::Incomplete(format!(
-                    "unexpected non-regular entry: {}",
-                    path.display()
-                ));
-            }
-        }
-    }
-    InstallDirSafety::Clean
 }
 
 fn scan_install_dir_snapshot(
@@ -1241,6 +1160,8 @@ fn dir_entry_exists(path: &Path) -> Result<bool, Error> {
 pub enum Error {
     /// The app is running from the install folder.
     AppOpen,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    FileInUse(PathBuf),
     /// The app is running a version that does not participate in cooperative
     /// closing and must be closed manually by the user (X6).
     MustCloseManually,
@@ -1255,6 +1176,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::FileInUse(path) => write!(f, "{} is in use. Close the file and try again.", path.display()),
             Error::AppOpen => f.write_str("The app is open. Close it, then try again."),
             Error::MustCloseManually => {
                 f.write_str("The running app cannot be closed automatically. Close it manually, then try again.")
@@ -1385,7 +1307,10 @@ impl Layout {
         }
         let file = fs_ops::open_lock(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(SetupLock { file }),
+            Ok(()) => Ok(SetupLock {
+                file,
+                recovery: Default::default(),
+            }),
             Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
                 "Another {} setup is already running. Finish or close it, then try again.",
                 self.app
@@ -1581,6 +1506,14 @@ impl Layout {
 /// tests so the registered uninstall command is verified and executed directly
 /// after every simulated crash.
 pub trait RegistrationStore {
+    /// Only the running uninstaller (or a simulated worker in tests) can
+    /// vouch for a copy after the original install directory has gone.
+    fn worker_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+    fn owns_install_dir(&self, _dir: &Path) -> bool {
+        false
+    }
     fn register_app(&self, dir: &Path, uninstaller: &Path) -> Result<(), String>;
     fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String>;
     /// Snapshots shortcut digests and registry ownership BEFORE removal deletes
@@ -1590,24 +1523,81 @@ pub trait RegistrationStore {
     fn unregister_app(&self) -> Result<(), String>;
 }
 
-/// Q3: Removes any leftover `.<App>-uninstall-recovery.exe` and
-/// `.<App>-uninstall-parked.exe` once the app is either cleanly registered at
-/// `<dir>\uninstall.exe` or fully unregistered. Returns any paths still held
-/// open so the caller can schedule deferred deletion.
-pub fn reconcile_recovery_uninstaller(layout: &Layout) -> Vec<PathBuf> {
-    let mut deferred = Vec::new();
-    for path in [layout.recovery_uninstaller(), layout.parked_uninstaller()] {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if is_symlink_or_reparse(&meta) || !meta.is_file() {
-            continue;
-        }
-        if fs_ops::remove_file(&path).is_err() && path.exists() {
-            deferred.push(path);
+fn proven_uninstaller(layout: &Layout, reg: Option<&dyn RegistrationStore>) -> Option<[u8; 32]> {
+    let path = layout.uninstaller();
+    let _pins = fs_ops::pin_parents(&path).ok()?;
+    let digest = sha256_regular_file(&path).ok()?;
+    let known = owned_tree::manifest_expected_digest(&layout.dir(), path.file_name()?.to_str()?)
+        == Some(digest);
+    use maktab_kit::update::install_paths::{
+        OFFICIAL_SIGNING_PUBLISHER, verify_signed_by_publisher,
+    };
+    (known
+        || reg.and_then(|r| r.worker_digest()) == Some(digest)
+        || (verify_signed_by_publisher(&path, OFFICIAL_SIGNING_PUBLISHER)
+            && sha256_regular_file(&path).ok() == Some(digest)))
+    .then_some(digest)
+}
+
+fn stage_recovery_copy(from: &Path, to: &Path, digest: [u8; 32]) -> io::Result<()> {
+    let parent = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".maktab-recovery-")
+        .tempdir_in(parent)?
+        .keep();
+    let copy = staging.join("worker");
+    // A short write must never become an executable at the registered path.
+    let result = fs_ops::copy(from, &copy).and_then(|_| fs_ops::rename_verified(&copy, to, digest));
+    let _ = fs_ops::remove_dir(&staging);
+    result
+}
+
+fn vacant_recovery_path(path: PathBuf) -> PathBuf {
+    if fs::symlink_metadata(&path).is_ok() {
+        owned_tree::collision_free_path(&path)
+    } else {
+        path
+    }
+}
+
+fn reconcile_recovery_uninstaller(lock: &SetupLock) -> Vec<PathBuf> {
+    let mut kept = Vec::new();
+    for (path, digest) in lock.recovery.borrow_mut().drain(..) {
+        if let Err(e) = fs_ops::remove_verified(&path, digest)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            kept.push(path);
         }
     }
-    deferred
+    kept
+}
+
+fn finish_recovery(
+    layout: &Layout,
+    lock: &SetupLock,
+    reg: &dyn RegistrationStore,
+    mut notice: Option<String>,
+) -> Option<String> {
+    let mut kept = reconcile_recovery_uninstaller(lock);
+    for path in [layout.recovery_uninstaller(), layout.parked_uninstaller()] {
+        if fs::symlink_metadata(&path).is_err() || kept.contains(&path) {
+            continue;
+        }
+        if let Some(digest) = reg.worker_digest()
+            && fs_ops::remove_verified(&path, digest).is_ok()
+        {
+            continue;
+        }
+        kept.push(path);
+    }
+    for path in kept {
+        let item = format!("Kept {}", path.display());
+        notice = Some(match notice {
+            Some(prev) => format!("{prev}\n{item}"),
+            None => item,
+        });
+    }
+    notice
 }
 
 /// Held for the duration of an install or removal (including registration /
@@ -1619,6 +1609,7 @@ pub fn reconcile_recovery_uninstaller(layout: &Layout) -> Vec<PathBuf> {
 /// Explicitly unlocks in `Drop` before closing so a duplicate descriptor
 /// (e.g. a concurrently forked child before `exec`) cannot keep the lock alive.
 pub struct SetupLock {
+    recovery: std::cell::RefCell<Vec<(PathBuf, [u8; 32])>>,
     file: fs::File,
 }
 
@@ -1680,8 +1671,8 @@ trait Ops: Sized {
         remove_owned_tree(dir, policy)
     }
 
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        fs_ops::remove_file(path)
+    fn remove_file(&self, path: &Path, digest: [u8; 32]) -> io::Result<()> {
+        fs_ops::remove_verified(path, digest)
     }
 
     fn remove_dir(&self, dir: &Path) -> io::Result<()> {
@@ -1757,7 +1748,15 @@ fn check_holds_app(layout: &Layout, action: &str) -> Result<(), Error> {
     let meta = fs::symlink_metadata(&dir)?;
     if is_symlink_or_reparse(&meta)
         || !meta.is_dir()
-        || !(layout.exe().is_file() || layout.uninstaller().is_file())
+        || !(maktab_kit::update::install_paths::plain(&layout.exe(), false)
+            || maktab_kit::update::install_paths::plain(&layout.uninstaller(), false)
+            || owned_tree::read_manifest(&dir, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).is_ok_and(
+                |m| {
+                    m.is_some_and(|m| {
+                        m.contains_key(&format!("{}.exe", layout.app.to_ascii_lowercase()))
+                    })
+                },
+            ))
     {
         return Err(format!(
             "{} does not hold {}; nothing was {action}.",
@@ -1847,8 +1846,10 @@ impl<O: Ops> Drop for VerifiedTempDir<'_, O> {
             // mid-unpack cancellation), remove ONLY the exact files we
             // unpacked (re-verifying SHA-256) and empty directories bottom-up.
             for vf in &self.extracted_files {
-                if verify_file_for_unlink(vf) {
-                    let _ = self.ops.remove_file(&vf.path);
+                if let Some(digest) = vf.manifest_sha256
+                    && verify_file_for_unlink(vf)
+                {
+                    let _ = self.ops.remove_file(&vf.path, digest);
                 }
             }
             let mut dirs = std::mem::take(&mut self.extracted_dirs);
@@ -1928,13 +1929,12 @@ fn unpack_tar_with_cancel<O: Ops>(
             }
             fs_ops::write_streamed(&dest, &mut entry)
                 .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
-            if gate.is_cancelled() {
-                let _ = fs_ops::remove_file(&dest);
-                return Err(Error::Cancelled);
-            }
             let digest = sha256_regular_file(&dest)
                 .map_err(|e| Error::Other(format!("Unable to unpack the app: {e}")))?;
             stage.record_file(dest, digest);
+            if gate.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
         } else {
             return Err(format!(
                 "Unable to unpack the app: unsupported archive entry {}",
@@ -2158,7 +2158,12 @@ fn install_locked_inner(
     }
 
     if dir_entry_exists(&layout.dir())? {
-        check_holds_app(layout, "installed")?;
+        let dir = layout.dir();
+        if !(maktab_kit::update::install_paths::plain(&dir, true)
+            && reg.is_some_and(|r| r.owns_install_dir(&dir)))
+        {
+            check_holds_app(layout, "installed")?;
+        }
         // X8: Refuse downgrades when the installed version is known (from
         // `.maktab-version` or PE file version) and newer than `incoming_version`.
         if let Some(inc_str) = incoming_version
@@ -2216,6 +2221,24 @@ fn install_locked_inner(
         None
     };
 
+    #[cfg(windows)]
+    if dir_entry_exists(&dir)? {
+        // Probe DELETE access without changing anything. A sharing violation
+        // here would otherwise look like the app itself was still running.
+        use std::os::windows::fs::OpenOptionsExt;
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if fs::symlink_metadata(&path)?.is_file()
+                && let Err(e) = fs::File::options()
+                    .access_mode(0x10000)
+                    .custom_flags(0x0020_0000)
+                    .open(&path)
+                && matches!(e.raw_os_error(), Some(32 | 33))
+            {
+                return Err(Error::FileInUse(path));
+            }
+        }
+    }
     // X5/G2/N6: Atomic commit boundary (`Preparing -> Committing`). Checked right
     // before the first step that moves `dir` or puts the new version in place.
     if !committed {
@@ -2237,18 +2260,25 @@ fn install_locked_inner(
     // registered uninstall command ALWAYS points to an existing executable on
     // disk even if power is lost between `set_aside` and `rename(stage, dir)`.
     let uninstaller_path = layout.uninstaller();
-    let recovery_path = layout.recovery_uninstaller();
+    let recovery_path = vacant_recovery_path(layout.recovery_uninstaller());
     let mut switched_to_recovery = false;
     if let Some(store) = reg
         && dir_entry_exists(&dir)?
-        && uninstaller_path.is_file()
+        && let Some(digest) = proven_uninstaller(layout, reg)
     {
-        fs_ops::copy(&uninstaller_path, &recovery_path).map_err(|e| {
+        stage_recovery_copy(&uninstaller_path, &recovery_path, digest).map_err(|e| {
             Error::Other(format!(
                 "Unable to stage recovery uninstaller {}: {e}",
                 recovery_path.display()
             ))
         })?;
+        if sha256_regular_file(&recovery_path).map_err(Error::Other)? != digest {
+            return Err(Error::Other("Recovery copy changed".into()));
+        }
+        _lock
+            .recovery
+            .borrow_mut()
+            .push((recovery_path.clone(), digest));
         store
             .switch_uninstaller(&recovery_path)
             .map_err(Error::Other)?;
@@ -2261,7 +2291,7 @@ fn install_locked_inner(
             && let Some(store) = reg
             && store.switch_uninstaller(&uninstaller_path).is_ok()
         {
-            let _ = fs_ops::remove_file(&recovery_path);
+            let _ = reconcile_recovery_uninstaller(_lock);
         }
     };
 
@@ -2276,35 +2306,6 @@ fn install_locked_inner(
     } else {
         None
     };
-    // Move `dir` aside first, then validate structural safety (refusing
-    // symlinks/junctions, special files, non-UTF-8 extensions, or depth/entry
-    // overflows). Regular personal/unlisted/modified files NEVER block an
-    // update: after the swap succeeds, `carry_over_unowned_entries` moves every
-    // file that is not provably ours to the same relative place in the new
-    // version's folder (never overwriting; colliding names kept beside it with
-    // a `(kept)` suffix).
-    if let Some(ref aside) = aside {
-        match scan_pre_manifest_aside_safety(aside, limits) {
-            InstallDirSafety::Clean => {}
-            unsafe_state => {
-                let reason = describe_unsafety(&unsafe_state);
-                let mut message = format!(
-                    "Refusing to replace {}: {reason}. Move your files out of the app folder, then try again.",
-                    dir.display()
-                );
-                if let Err(back) = settle(ops, || ops.rename(aside, &dir)) {
-                    message += &format!(
-                        " The previous version could not be put back either ({back}); it is in {}.",
-                        aside.display()
-                    );
-                } else {
-                    restore_reg_after_rollback(switched_to_recovery);
-                }
-                drop(stage);
-                return Err(Error::Other(message));
-            }
-        }
-    }
     let stage_path = stage.path().to_path_buf();
     // The new folder is setup's own: if it stays held, the app is not why.
     if let Err(e) = settle(ops, || ops.rename(&stage_path, &dir)) {
@@ -2498,9 +2499,11 @@ pub fn install_with_registration(
         on_committing,
     )?;
     let reg_err = reg.register_app(&layout.dir(), &layout.uninstaller()).err();
-    if reg_err.is_none() {
-        let _ = reconcile_recovery_uninstaller(layout);
-    }
+    let kept_notice = if reg_err.is_none() {
+        finish_recovery(layout, lock, reg, kept_notice)
+    } else {
+        kept_notice
+    };
     let combined = match (kept_notice, reg_err) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
         (Some(a), None) => Some(a),
@@ -2530,7 +2533,7 @@ pub fn remove_with_recovery_uninstaller(
         lock,
         checked,
         allow_close,
-        park_exe.then(|| layout.parked_uninstaller()),
+        park_exe.then(|| vacant_recovery_path(layout.parked_uninstaller())),
         Some(reg),
         gate,
         notify,
@@ -2540,8 +2543,8 @@ pub fn remove_with_recovery_uninstaller(
         on_committing,
     )?;
     reg.unregister_app().map_err(Error::Other)?;
-    let deferred = reconcile_recovery_uninstaller(layout);
-    Ok((notice, deferred))
+    let notice = finish_recovery(layout, lock, reg, notice);
+    Ok((notice, Vec::new()))
 }
 
 #[cfg(test)]
@@ -2700,15 +2703,24 @@ fn remove_locked_inner(
     //    command ALWAYS points to an existing executable even on power loss!
     // 3. Only THEN park `<dir>\uninstall.exe` if requested.
     let uninstaller_path = layout.uninstaller();
-    let recovery_path = layout.recovery_uninstaller();
+    let recovery_path = vacant_recovery_path(layout.recovery_uninstaller());
     let mut switched_to_recovery = false;
-    if reg.is_some() && uninstaller_path.is_file() {
-        fs_ops::copy(&uninstaller_path, &recovery_path).map_err(|e| {
+    if reg.is_some()
+        && let Some(digest) = proven_uninstaller(layout, reg)
+    {
+        stage_recovery_copy(&uninstaller_path, &recovery_path, digest).map_err(|e| {
             Error::Other(format!(
                 "Unable to stage recovery uninstaller {}: {e}",
                 recovery_path.display()
             ))
         })?;
+        if sha256_regular_file(&recovery_path).map_err(Error::Other)? != digest {
+            return Err(Error::Other("Recovery copy changed".into()));
+        }
+        _lock
+            .recovery
+            .borrow_mut()
+            .push((recovery_path.clone(), digest));
         if let Some(store) = reg {
             store
                 .switch_uninstaller(&recovery_path)
@@ -2717,17 +2729,22 @@ fn remove_locked_inner(
         }
     }
     let parked_exe = if let Some(ref dest) = park_dest
+        && (reg.is_none() || switched_to_recovery)
         && uninstaller_path.is_file()
     {
         if let Err(e) = settle(ops, || ops.rename(&uninstaller_path, dest)) {
             if switched_to_recovery && let Some(store) = reg {
                 let _ = store.switch_uninstaller(&uninstaller_path);
-                let _ = fs_ops::remove_file(&recovery_path);
+                let _ = reconcile_recovery_uninstaller(_lock);
             }
             return Err(Error::Other(format!(
                 "Unable to park {}: {e}",
                 uninstaller_path.display()
             )));
+        }
+        let staged = _lock.recovery.borrow().last().cloned();
+        if let Some((_, digest)) = staged {
+            _lock.recovery.borrow_mut().push((dest.clone(), digest));
         }
         Some(dest.clone())
     } else {
@@ -2747,7 +2764,7 @@ fn remove_locked_inner(
             && let Some(store) = reg
             && store.switch_uninstaller(&uninstaller_path).is_ok()
         {
-            let _ = fs_ops::remove_file(&recovery_path);
+            let _ = reconcile_recovery_uninstaller(_lock);
         }
     };
 
@@ -3340,7 +3357,7 @@ mod tests {
     }
 
     #[test]
-    fn install_and_remove_roll_back_when_symlink_present() {
+    fn install_carries_link_and_remove_keeps_it_without_following() {
         let temp = tempfile::tempdir().unwrap();
         let layout = layout(temp.path());
         install(
@@ -3383,9 +3400,8 @@ mod tests {
             }
         };
 
-        let err = install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap_err();
-        assert!(err.to_string().contains("symlink"), "{err}");
-        assert_eq!(fs::read(layout.exe()).unwrap(), b"one");
+        install_with(&layout, &payload(&[("Demo.exe", b"two")]), &Real).unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"two");
         assert!(fs::symlink_metadata(&link).is_ok());
         assert_eq!(fs::read(&outside_bin).unwrap(), b"keep");
         assert_eq!(names(&layout.base), ["Demo"]);
@@ -5175,6 +5191,7 @@ mod tests {
                 flat_paths.read_disk_version_for(&f_dir, os),
                 Some(semver::Version::new(1, 2, 3))
             );
+            owned_tree::write_manifest(&f_dir, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
             let f_pol =
                 OwnedTreePolicy::for_app_paths_on(&flat_paths, os, "uninstall.exe", &[], false);
             let f_out = remove_owned_tree(&f_dir, &f_pol).unwrap();
@@ -5197,6 +5214,7 @@ mod tests {
                 versioned.read_disk_version_for(&v_dir, os),
                 Some(semver::Version::new(0, 6, 59))
             );
+            owned_tree::write_manifest(&v_dir, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
             let v_pol =
                 OwnedTreePolicy::for_app_paths_on(&versioned, os, "BareedUninstall.exe", &[], true);
             let v_out = remove_owned_tree(&v_dir, &v_pol).unwrap();
@@ -5295,8 +5313,7 @@ mod tests {
             .expect("Q3: must unregister after removal");
         assert!(switch_idx < unreg_idx);
 
-        // If an earlier power loss left recovery + parked uninstallers behind,
-        // the next install reconciles and removes them cleanly!
+        // Unproven siblings survive both registration and a subsequent removal.
         drop(events);
         fs::write(layout.recovery_uninstaller(), b"leftover-rec").unwrap();
         fs::write(layout.parked_uninstaller(), b"leftover-park").unwrap();
@@ -5312,12 +5329,27 @@ mod tests {
             || {},
         )
         .unwrap();
-        assert!(!layout.recovery_uninstaller().exists());
-        assert!(!layout.parked_uninstaller().exists());
+        remove_with_recovery_uninstaller(
+            &layout,
+            &lock,
+            None,
+            false,
+            true,
+            &CancelGate::new(),
+            &reg,
+            &mut |_, _| {},
+            || {},
+        )
+        .unwrap();
         assert_eq!(
-            *reg.current_uninstaller.borrow(),
-            Some(layout.uninstaller())
+            fs::read(layout.recovery_uninstaller()).unwrap(),
+            b"leftover-rec"
         );
+        assert_eq!(
+            fs::read(layout.parked_uninstaller()).unwrap(),
+            b"leftover-park"
+        );
+        assert_eq!(*reg.current_uninstaller.borrow(), None);
     }
 
     #[test]
@@ -5355,8 +5387,8 @@ mod tests {
             ) -> Result<OwnedTreeOutcome, OwnedTreeError> {
                 Real.remove_owned_tree(path, policy)
             }
-            fn remove_file(&self, path: &Path) -> io::Result<()> {
-                Real.remove_file(path)
+            fn remove_file(&self, path: &Path, digest: [u8; 32]) -> io::Result<()> {
+                Real.remove_file(path, digest)
             }
             fn remove_dir(&self, path: &Path) -> io::Result<()> {
                 Real.remove_dir(path)
@@ -5396,6 +5428,7 @@ mod tests {
     /// apps: Nosos, Jadawel, Shara2e7, Rosoom, Wathaeq).
     #[test]
     fn released_v094_suite_keeps_all_unlisted_files_empty_dirs_scratch_shortcuts_and_registry() {
+        #[cfg(windows)]
         let _reg = maktab_kit::update::uninstall::registry::use_memory_registry();
         for name in ["Nosos", "Jadawel", "Shara2e7", "Rosoom", "Wathaeq"] {
             let temp = tempfile::tempdir().unwrap();
@@ -5570,29 +5603,32 @@ mod tests {
             }
 
             // 5. Foreign registry key (other install or foreign command in dir) -> KEPT!
-            let reg_parent = format!("Software\\MaktabTest-Rel-{name}\\Uninstall");
-            maktab_kit::update::uninstall::registry::write(
-                &reg_parent,
-                &format!("HamzaLabs.{name}"),
-                &[(
-                    "UninstallString",
-                    maktab_kit::update::uninstall::Value::Text(format!(
-                        "\"{}\"",
-                        l.dir().join("OtherApp.exe").display()
-                    )),
-                )],
-            )
-            .unwrap();
-            assert!(
-                !maktab_kit::update::uninstall::registry_entry_owned(
+            #[cfg(windows)]
+            {
+                let reg_parent = format!("Software\\MaktabTest-Rel-{name}\\Uninstall");
+                maktab_kit::update::uninstall::registry::write(
                     &reg_parent,
                     &format!("HamzaLabs.{name}"),
-                    "Hamza Labs",
-                    InstallLayout::Flat,
-                    &l.dir(),
-                ),
-                "{name}: foreign UninstallString must not be treated as owned"
-            );
+                    &[(
+                        "UninstallString",
+                        maktab_kit::update::uninstall::Value::Text(format!(
+                            "\"{}\"",
+                            l.dir().join("OtherApp.exe").display()
+                        )),
+                    )],
+                )
+                .unwrap();
+                assert!(
+                    !maktab_kit::update::uninstall::registry_entry_owned(
+                        &reg_parent,
+                        &format!("HamzaLabs.{name}"),
+                        "Hamza Labs",
+                        InstallLayout::Flat,
+                        &l.dir(),
+                    ),
+                    "{name}: foreign UninstallString must not be treated as owned"
+                );
+            }
         }
     }
 
@@ -5606,6 +5642,45 @@ mod tests {
     /// 5. A locked personal file that cannot be moved stays untouched in the old
     ///    backup folder, the backup folder stays, and the update still succeeds
     ///    with a report.
+    #[test]
+    fn repair_missing_executables_and_preserve_deep_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let l = layout(t.path());
+        let old = payload(&[("Demo.exe", b"old"), ("uninstall.exe", b"u")]);
+        install(&l, &old).unwrap();
+        fs::remove_file(l.exe()).unwrap();
+        fs::remove_file(l.uninstaller()).unwrap();
+        let deep = l.dir().join("p/".repeat(19));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("mine.pdf"), b"mine").unwrap();
+        install(&l, &old).unwrap();
+        assert_eq!(fs::read(l.exe()).unwrap(), b"old");
+        assert_eq!(fs::read(deep.join("mine.pdf")).unwrap(), b"mine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_document_stops_update_before_swap_and_retry_works() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let l = layout(t.path());
+        install(&l, &payload(&[("Demo.exe", b"old")])).unwrap();
+        let doc = l.dir().join("mine.pdf");
+        fs::write(&doc, b"mine").unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&doc)
+            .unwrap();
+        let new = payload(&[("Demo.exe", b"new")]);
+        assert!(matches!(install(&l,&new), Err(Error::FileInUse(p)) if p==doc));
+        assert_eq!(fs::read(l.exe()).unwrap(), b"old");
+        drop(lock);
+        install(&l, &new).unwrap();
+        assert_eq!(fs::read(l.exe()).unwrap(), b"new");
+        assert_eq!(fs::read(doc).unwrap(), b"mine");
+    }
+
     #[test]
     fn update_carries_over_personal_files_collisions_locked_two_updates_and_rollback() {
         let temp = tempfile::tempdir().unwrap();

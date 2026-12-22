@@ -636,7 +636,7 @@ fn metered_background_download_pauses_at_cap_and_manual_click_resumes() {
 }
 
 #[test]
-fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
+fn cleanup_stale_downloads_keeps_unsigned_artifacts_and_unproven_partials() {
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path();
     let old_record = serde_json::json!({
@@ -653,9 +653,9 @@ fn cleanup_stale_downloads_removes_older_partials_and_leftovers() {
     write_private(&staging.join("NososSetup-0.6.0-windows-x64.exe"), b"stale");
 
     cleanup_stale_downloads(staging, "Nosos", "windows-x64", "0.7.0");
-    assert!(!staging.join("NososSetup-partial.exe").exists());
-    assert!(!staging.join("Nosos-partial.json").exists());
-    assert!(!staging.join("NososSetup-0.6.0-windows-x64.exe").exists());
+    assert!(staging.join("NososSetup-partial.exe").exists());
+    assert!(staging.join("Nosos-partial.json").exists());
+    assert!(staging.join("NososSetup-0.6.0-windows-x64.exe").exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -2170,6 +2170,7 @@ fn atomic_install_preserves_concurrent_file_in_aside_and_reports_rollback_failur
     .unwrap();
     fs::write(install_dir.join("nosos"), b"v0.9.0").unwrap();
 
+    handoff::write_install_manifest(&install_dir).unwrap();
     let archive_bytes = build_tar_gz(&[(
         "Nosos-0.9.1-linux-x64/nosos",
         tar::EntryType::Regular,
@@ -2835,7 +2836,7 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
     let staging = temp.path().join("updates");
     fs::create_dir_all(&staging).unwrap();
 
-    // Real stale artifacts for Nosos (must be removed)
+    // Unsigned artifacts with plausible release names must survive.
     fs::write(staging.join("NososSetup-0.1.6-windows-x64.exe"), b"old").unwrap();
     fs::write(staging.join("Nosos-0.1.6-linux-x64.tar.gz"), b"old").unwrap();
 
@@ -2862,8 +2863,8 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
 
     cleanup_stale_downloads(&staging, "Nosos", "windows-x64", "0.2.0");
 
-    assert!(!staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
-    assert!(!staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
+    assert!(staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
+    assert!(staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
     assert_eq!(
         fs::read(staging.join("NososSetup-a1b2c3.exe")).unwrap(),
         b"unsigned-6"

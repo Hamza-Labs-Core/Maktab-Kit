@@ -305,71 +305,227 @@ pub fn record_hook(kind: &'static str, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[inline]
-pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+/// Keep every Windows ancestor pinned without FILE_SHARE_DELETE while
+/// inspecting the leaf. A known folder redirected by Windows is already
+/// supplied as its actual destination by SHGetKnownFolderPath.
+pub fn pin_parents(path: &Path) -> io::Result<Vec<fs::File>> {
+    #[cfg(windows)]
+    let mut pins = Vec::new();
+    #[cfg(not(windows))]
+    let pins = Vec::new();
+    let absolute = std::path::absolute(path)?;
+    let mut dirs: Vec<_> = absolute.ancestors().skip(1).collect();
+    dirs.reverse();
+    for parent in dirs {
+        #[cfg(target_os = "macos")]
+        if parent == Path::new("/var") || parent == Path::new("/tmp") {
+            continue;
+        }
+        #[cfg(windows)]
+        let meta = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            let handle = fs::File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(parent)?;
+            let meta = handle.metadata()?;
+            pins.push(handle);
+            meta
+        };
+        #[cfg(not(windows))]
+        let meta = fs::symlink_metadata(parent)?;
+        if !meta.is_dir() || super::owned_tree::is_symlink_or_reparse(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "linked parent directory",
+            ));
+        }
+    }
+    Ok(pins)
+}
+
+fn check_digest(file: &mut fs::File, expected: [u8; 32]) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    let meta = file.metadata()?;
+    if !meta.is_file() || super::owned_tree::is_symlink_or_reparse(&meta) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+    if <[u8; 32]>::from(hash.finalize()) != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file changed"));
+    }
+    Ok(())
+}
+
+/// One mutation boundary. A move always requires a vacant destination.
+/// Digest-bearing deletes re-read the exact open object. Unhashed removals
+/// are reserved for private staging entries, empty directories and explicitly
+/// authorized data removal.
+fn mutate_entry(
+    from: &Path,
+    to: Option<&Path>,
+    expected: Option<[u8; 32]>,
+    directory: bool,
+) -> io::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
-    inject::before_op("rename", from)?;
-    // Every setup move expects a vacant destination. Enforce that in the
-    // filesystem operation, including rollback after a failed verification.
+    inject::before_op(
+        if to.is_some() {
+            "rename"
+        } else if directory {
+            "remove_dir"
+        } else {
+            "remove_file"
+        },
+        from,
+    )?;
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        fn wide(path: &Path) -> io::Result<Vec<u16>> {
-            let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-            if units.contains(&0) {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let _source = pin_parents(from)?;
+        let _destination = to.map(pin_parents).transpose()?;
+        let mut file = fs::File::options()
+            .access_mode(
+                DELETE
+                    | FILE_READ_ATTRIBUTES
+                    | if expected.is_some() {
+                        FILE_READ_DATA
+                    } else {
+                        0
+                    },
+            )
+            .share_mode(
+                FILE_SHARE_READ
+                    | FILE_SHARE_DELETE
+                    | if expected.is_some() {
+                        0
+                    } else {
+                        FILE_SHARE_WRITE
+                    },
+            )
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(from)?;
+        if let Some(digest) = expected {
+            check_digest(&mut file, digest)?;
+        }
+        let ok = if let Some(dest) = to {
+            let path = std::path::absolute(dest)?;
+            let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if units.contains(&0) || units.is_empty() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            units.push(0);
-            Ok(units)
-        }
-        let from = wide(from)?;
-        let to = wide(to)?;
-        // No REPLACE_EXISTING or COPY_ALLOWED. Both buffers are NUL terminated.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-        let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-        #[cfg(target_os = "macos")]
-        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
-        #[cfg(target_os = "linux")]
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                a.as_ptr(),
-                libc::AT_FDCWD,
-                b.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
+            let bytes = units.len() * 2;
+            let len = size_of::<FILE_RENAME_INFO>() + bytes;
+            let mut storage = vec![0usize; len.div_ceil(size_of::<usize>())];
+            let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            // SAFETY: aligned zeroed storage includes the entire UTF-16 name.
+            // Zero flags prohibit replacement. The source handle stays open.
+            unsafe {
+                (*info).FileNameLength = bytes as u32;
+                std::ptr::copy_nonoverlapping(
+                    units.as_ptr(),
+                    (&raw mut (*info).FileName).cast(),
+                    units.len(),
+                );
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileRenameInfo,
+                    info.cast(),
+                    len as u32,
+                )
+            }
+        } else {
+            let meta = file.metadata()?;
+            if !super::owned_tree::is_symlink_or_reparse(&meta) && meta.is_dir() != directory {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: this is the inspected handle and exact disposition layout.
+            unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&raw const disposition).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            }
         };
-        if rc != 0 {
+        if ok == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    Err(io::ErrorKind::Unsupported.into())
+    #[cfg(not(windows))]
+    {
+        if let Some(digest) = expected {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let mut file = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(from)?;
+            check_digest(&mut file, digest)?;
+            let a = file.metadata()?;
+            let b = fs::symlink_metadata(from)?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        let Some(to) = to else {
+            return if directory {
+                fs::remove_dir(from)
+            } else {
+                fs::remove_file(from)
+            };
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+            let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+            #[cfg(target_os = "macos")]
+            let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+            #[cfg(target_os = "linux")]
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    libc::AT_FDCWD,
+                    a.as_ptr(),
+                    libc::AT_FDCWD,
+                    b.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
-#[inline]
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    mutate_entry(from, Some(to), None, false)
+}
+
+pub fn rename_verified(from: &Path, to: &Path, digest: [u8; 32]) -> io::Result<()> {
+    mutate_entry(from, Some(to), Some(digest), false)
+}
+
+pub fn remove_verified(path: &Path, expected: [u8; 32]) -> io::Result<()> {
+    mutate_entry(path, None, Some(expected), false)
+}
+
 pub fn remove_file(path: &Path) -> io::Result<()> {
-    #[cfg(any(test, feature = "fault-injection"))]
-    inject::before_op("remove_file", path)?;
-    fs::remove_file(path)
+    mutate_entry(path, None, None, false)
 }
 
-#[inline]
 pub fn remove_dir(path: &Path) -> io::Result<()> {
-    #[cfg(any(test, feature = "fault-injection"))]
-    inject::before_op("remove_dir", path)?;
-    fs::remove_dir(path)
+    mutate_entry(path, None, None, true)
 }
 
 #[inline]
@@ -416,7 +572,7 @@ pub fn write_streamed(path: &Path, reader: &mut impl Read) -> io::Result<u64> {
         inject::PreOp::Proceed => None,
         inject::PreOp::PartialWriteThenStorageFull(err) => Some(err),
     };
-    let mut file = fs::File::create(path)?;
+    let mut file = fs::File::create_new(path)?;
     #[cfg(any(test, feature = "fault-injection"))]
     if let Some(err) = partial_err {
         let mut buf = [0u8; 64];
@@ -438,11 +594,32 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     {
         if let Ok(bytes) = fs::read(from) {
             let half = (bytes.len() / 2).max(usize::from(!bytes.is_empty()));
-            let _ = fs::write(to, &bytes[..half.min(bytes.len())]);
+            let _ = fs::File::create_new(to)
+                .and_then(|mut f| io::Write::write_all(&mut f, &bytes[..half.min(bytes.len())]));
         }
         return Err(err);
     }
-    fs::copy(from, to)
+    let _src = pin_parents(from)?;
+    let _dst = pin_parents(to)?;
+    let mut opts = fs::File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut opts,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut input = opts.open(from)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || super::owned_tree::is_symlink_or_reparse(&meta) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut output = fs::File::create_new(to)?;
+    let copied = io::copy(&mut input, &mut output)?;
+    #[cfg(unix)]
+    output.set_permissions(meta.permissions())?;
+    Ok(copied)
 }
 
 /// Creates a persisted temporary directory inside `base` with `prefix`.

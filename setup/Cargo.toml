@@ -21,6 +21,9 @@ publish = false
 name = "maktab-setup"
 path = "src/main.rs"
 
+[features]
+test-registry = ["maktab-kit/test-registry"]
+
 [dependencies]
 maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }

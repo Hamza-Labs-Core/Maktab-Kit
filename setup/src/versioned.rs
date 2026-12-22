@@ -570,6 +570,14 @@ fn switch(
         } else {
             None
         };
+        #[cfg(not(target_os = "macos"))]
+        if result.is_ok() {
+            let aside = paths.unfinished_uninstall(current);
+            let policy = versioned_tree_policy(paths, uninstaller_name);
+            let carry = owned_tree::carry_over_unowned_from_backup(&aside, current, &policy);
+            kept.extend(carry.left_in_old);
+            sweep_errors.extend(carry.errors);
+        }
         let aside_err = restore_aside(
             paths,
             base,
@@ -924,6 +932,88 @@ pub fn run_bounded_with_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn repair_unmarked_bareed_keeps_personal_files_in_current() {
+        let paths = AppPaths::bareed();
+        for missing in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let cur = t.path().join("Bareed/current");
+            let next = t.path().join("Bareed/stage/app");
+            fixture(&paths, &cur, "0.6.59");
+            fixture(&paths, &next, "0.6.60");
+            fs::remove_file(paths.marker(&cur)).unwrap();
+            if missing {
+                fs::remove_file(paths.executable(&cur)).unwrap();
+            }
+            fs::write(cur.join("BareedUninstall.exe"), "old").unwrap();
+            fs::write(cur.join("mine.pdf"), "mine").unwrap();
+            switch(
+                &paths,
+                "0.6.60",
+                "BareedUninstall.exe",
+                &cur,
+                &next,
+                || Ok(()),
+                &mut |_, _, _| false,
+            )
+            .unwrap();
+            assert_eq!(fs::read(cur.join("mine.pdf")).unwrap(), b"mine");
+            assert_eq!(fs::read(paths.executable(&cur)).unwrap(), b"0.6.60");
+        }
+    }
+
+    #[test]
+    fn legacy_aside_is_kept_and_reported_only_on_first_update() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Bareed");
+        let dir = base.join("current");
+        let aside = paths.unfinished_uninstall(&dir);
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("BareedUninstall.exe"), b"unproven").unwrap();
+        fixture(&paths, &dir, "0.6.57");
+        owned_tree::write_manifest(&dir, 1 << 20).unwrap();
+        let mut preserved = None;
+        for version in ["0.6.58", "0.6.59"] {
+            let next = base.join("stage/app");
+            fixture(&paths, &next, version);
+            owned_tree::write_manifest(&next, 1 << 20).unwrap();
+            let (kept, errors) = switch(
+                &paths,
+                version,
+                "BareedUninstall.exe",
+                &dir,
+                &next,
+                || Ok(()),
+                &mut |_, _, _| false,
+            )
+            .unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(!aside.exists());
+            assert_eq!(paths.managed_version(&dir).unwrap().to_string(), version);
+            let matches: Vec<_> = kept
+                .iter()
+                .filter(|p| p.ends_with("BareedUninstall.exe"))
+                .collect();
+            if preserved.is_none() {
+                assert_eq!(matches.len(), 1, "{kept:?}");
+                preserved = Some(matches[0].to_owned());
+            } else {
+                assert!(matches.is_empty(), "{kept:?}");
+            }
+            assert_eq!(fs::read(preserved.as_ref().unwrap()).unwrap(), b"unproven");
+            assert_eq!(
+                fs::read_dir(&base)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".bareed-kept-"))
+                    .count(),
+                1
+            );
+        }
+    }
 
     fn fixture(paths: &AppPaths, dir: &Path, ver: &str) {
         let exe = paths.executable(dir);
@@ -1593,6 +1683,7 @@ mod tests {
             fixture(&paths, &dir, "0.6.57");
             let stale = base.join(".bareed-stage-Zz99Aa");
             fixture(&paths, &stale.join("app"), "0.6.58");
+            maktab_kit::update::owned_tree::write_manifest(&stale.join("app"), 1 << 20).unwrap();
 
             run_bounded(
                 &paths,

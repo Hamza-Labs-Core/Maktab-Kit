@@ -71,17 +71,6 @@ pub fn windows_path(path: &Path) -> String {
     path.display().to_string().replace('/', "\\")
 }
 
-/// A path for the command prompt, without the `\\?\` a resolved one starts
-/// with, which some of its commands don't take.
-#[cfg(windows)]
-fn prompt_path(path: &Path) -> String {
-    let path = windows_path(path);
-    match path.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
-        _ => path,
-    }
-}
-
 /// Formats a path without the `\\?\` verbatim prefix for user messages.
 pub fn shown(path: &Path) -> String {
     let text = windows_path(path);
@@ -445,6 +434,7 @@ impl Scope {
             FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData,
             FOLDERID_Profile, FOLDERID_RoamingAppData,
         };
+        #[cfg(any(test, feature = "test-registry"))]
         if let Some(root) = env::var(BAREED_TEST_ROOT)
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -491,7 +481,7 @@ pub fn test_parent(root: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn known_folder(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
+pub fn known_folder(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
     // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 buffer
@@ -1102,6 +1092,9 @@ pub fn staged_updates_with_verifier(
     updates: &Path,
     is_signed_ours: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
+    let Ok(_parents) = fs_ops::pin_parents(updates) else {
+        return Vec::new();
+    };
     if !plain(updates, true) {
         return Vec::new();
     }
@@ -1117,10 +1110,8 @@ pub fn staged_updates_with_verifier(
             if !plain(&path, false) {
                 return false;
             }
-            if super::install_paths::is_staged_update_artifact(app_name, &name) {
-                return true;
-            }
-            super::install_paths::is_legacy_random_download_name(app_name, &name)
+            (super::install_paths::is_staged_update_artifact(app_name, &name)
+                || super::install_paths::is_legacy_random_download_name(app_name, &name))
                 && is_signed_ours(&path)
         })
         .map(|entry| entry.path())
@@ -1191,13 +1182,19 @@ impl Plan {
         let local = AppPaths::base("LOCALAPPDATA")?;
         let profile = local.join(profile_subpath);
         let worker = worker_dir(&config.worker_prefix).unwrap_or_else(env::temp_dir);
+        let scope = Scope::system();
+        let start_menu = if scope.registry.as_deref() == Some(UNINSTALL_KEY) {
+            known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)
+        } else {
+            AppPaths::base("APPDATA")
+                .ok()
+                .map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs"))
+        };
         Ok(Self {
             config,
             dir: dir.to_owned(),
-            scope: Scope::system(),
-            start_menu: AppPaths::base("APPDATA")
-                .ok()
-                .map(|a| a.join(r"Microsoft\Windows\Start Menu\Programs")),
+            scope,
+            start_menu,
             profile,
             packages: Some(local.join("Packages")),
             worker,
@@ -1480,6 +1477,7 @@ fn resolve_lnk_target_com(link: &Path) -> Option<String> {
 pub fn shortcut_digest_if_opens(link: &Path, target: &Path) -> Option<[u8; 32]> {
     use io::Read;
     use sha2::{Digest, Sha256};
+    let _parents = fs_ops::pin_parents(link).ok()?;
     if !plain(link, false) {
         return None;
     }
@@ -1673,6 +1671,9 @@ pub fn remove_verified_shortcut(
     link: &Path,
     expected_sha: [u8; 32],
 ) -> Result<super::owned_tree::VerifiedParkRemove, (PathBuf, io::Error)> {
+    let Ok(_parents) = fs_ops::pin_parents(link) else {
+        return Ok(super::owned_tree::VerifiedParkRemove::Kept);
+    };
     let parent = link.parent().ok_or_else(|| {
         (
             link.to_path_buf(),
@@ -1685,12 +1686,13 @@ pub fn remove_verified_shortcut(
         |_| true,
         |src| {
             let parked = parent.join(format!(".maktab-lnk-park-{}", random_token()));
-            patient(|| fs_ops::rename(src, &parked))?;
+            patient(|| fs_ops::rename_verified(src, &parked, expected_sha))?;
             Ok(parked)
         },
         |_| {},
         |parked| {
-            patient(|| fs_ops::remove_file(parked)).map_err(|e| (parked.to_path_buf(), e))?;
+            patient(|| fs_ops::remove_verified(parked, expected_sha))
+                .map_err(|e| (parked.to_path_buf(), e))?;
             Ok(None)
         },
     )
@@ -2084,72 +2086,79 @@ fn finish_with_verified(
     let running = dir.join(&plan.config.uninstaller_name);
     let failed = |path: &Path, e: &io::Error| plan.unfinished(&[plan.item(path, e)]);
 
-    let finalize_dir_and_registry =
-        |allow_remove_dir: bool, kept_here: bool| -> Result<(), String> {
-            let manifest_path = dir.join(super::owned_tree::INSTALL_MANIFEST);
-            let mut parked_manifest: Option<PathBuf> = None;
-            if allow_remove_dir && !kept_here && plain(&manifest_path, false) {
-                let tmp = dir
-                    .parent()
-                    .unwrap_or(dir)
-                    .join(format!(".maktab-manifest-park-{}", random_token()));
-                if patient(|| fs_ops::rename(&manifest_path, &tmp)).is_ok() {
-                    parked_manifest = Some(tmp);
-                }
+    let finalize_dir_and_registry = |allow_remove_dir: bool,
+                                     kept_here: bool|
+     -> Result<(), String> {
+        let manifest_path = dir.join(super::owned_tree::INSTALL_MANIFEST);
+        let mut parked_manifest: Option<PathBuf> = None;
+        let proof = super::owned_tree::sha256_regular_file(&manifest_path)
+            .ok()
+            .filter(|_| {
+                super::owned_tree::read_manifest(dir, super::owned_tree::DEFAULT_MAX_MANIFEST_BYTES)
+                    .is_ok_and(|m| m.is_some())
+            });
+        if allow_remove_dir && !kept_here && proof.is_some() && plain(&manifest_path, false) {
+            let tmp = dir
+                .parent()
+                .unwrap_or(dir)
+                .join(format!(".maktab-manifest-park-{}", random_token()));
+            if patient(|| fs_ops::rename(&manifest_path, &tmp)).is_ok() {
+                parked_manifest = Some(tmp);
             }
-            let restore_manifest = |pm: &Option<PathBuf>| {
-                if let Some(p) = pm {
-                    let _ = fs::create_dir(dir);
-                    let _ = patient(|| fs_ops::rename(p, &manifest_path));
-                }
-            };
-            if allow_remove_dir
-                && let Err(e) = match fs::symlink_metadata(dir) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        }
+        let restore_manifest = |pm: &Option<PathBuf>| {
+            if let Some(p) = pm {
+                let _ = fs::create_dir(dir);
+                let _ = patient(|| fs_ops::rename(p, &manifest_path));
+            }
+        };
+        if allow_remove_dir
+            && let Err(e) = match fs::symlink_metadata(dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+                Ok(_) => match patient(|| fs_ops::remove_dir(dir)) {
+                    Ok(()) => Ok(()),
+                    // X3: When unknown user files were intentionally kept in `dir`,
+                    // leave `dir` intact holding them instead of rolling back.
+                    Err(e)
+                        if kept_here
+                            && (e.kind() == io::ErrorKind::DirectoryNotEmpty
+                                || e.raw_os_error() == Some(145)) =>
+                    {
+                        Ok(())
+                    }
                     Err(e) => Err(e),
-                    Ok(_) => match patient(|| fs_ops::remove_dir(dir)) {
-                        Ok(()) => Ok(()),
-                        // X3: When unknown user files were intentionally kept in `dir`,
-                        // leave `dir` intact holding them instead of rolling back.
-                        Err(e)
-                            if kept_here
-                                && (e.kind() == io::ErrorKind::DirectoryNotEmpty
-                                    || e.raw_os_error() == Some(145)) =>
-                        {
-                            Ok(())
-                        }
-                        Err(e) => Err(e),
-                    },
-                }
-            {
-                restore_manifest(&parked_manifest);
-                return Err(failed(dir, &e));
+                },
             }
-            #[cfg(any(windows, test))]
-            if let Some(parent) = &plan.scope.registry
-                && let Some(expected_snap) = verified_registry
-                && &read_registry_snapshot(parent, &plan.config.registry_key) == expected_snap
-                && let Err(e) = registry::delete(parent, &plan.config.registry_key)
-            {
-                restore_manifest(&parked_manifest);
-                let _ = register(&plan.config, dir, &plan.scope);
-                let reason = plan.reason(&e);
-                if plan.config.paths.app_name == "Bareed" {
-                    return Err((plan.say)(
-                        "Bareed could not be taken off the list of installed apps. {0}",
-                        &reason,
-                    ));
-                }
-                return Err(format!(
-                    "{} could not be taken off the list of installed apps. {reason}",
-                    plan.config.paths.app_name
+        {
+            restore_manifest(&parked_manifest);
+            return Err(failed(dir, &e));
+        }
+        #[cfg(any(windows, test))]
+        if let Some(parent) = &plan.scope.registry
+            && let Some(expected_snap) = verified_registry
+            && &read_registry_snapshot(parent, &plan.config.registry_key) == expected_snap
+            && let Err(e) = registry::delete(parent, &plan.config.registry_key)
+        {
+            restore_manifest(&parked_manifest);
+            let _ = register(&plan.config, dir, &plan.scope);
+            let reason = plan.reason(&e);
+            if plan.config.paths.app_name == "Bareed" {
+                return Err((plan.say)(
+                    "Bareed could not be taken off the list of installed apps. {0}",
+                    &reason,
                 ));
             }
-            if let Some(p) = parked_manifest {
-                let _ = fs_ops::remove_file(&p);
-            }
-            Ok(())
-        };
+            return Err(format!(
+                "{} could not be taken off the list of installed apps. {reason}",
+                plan.config.paths.app_name
+            ));
+        }
+        if let (Some(p), Some(digest)) = (parked_manifest, proof) {
+            fs_ops::remove_verified(&p, digest).map_err(|e| failed(&p, &e))?;
+        }
+        Ok(())
+    };
 
     if let Some(expected_sha) = expected_uninstaller_sha {
         let mut finalize_err_msg: Option<String> = None;
@@ -2171,13 +2180,9 @@ fn finish_with_verified(
                     finalize_err_msg = Some(msg);
                     return Err((dir.to_owned(), io::Error::other("finish failed")));
                 }
-                let gone = fs_ops::remove_file(parked).is_ok();
+                let gone = fs_ops::remove_verified(parked, expected_sha).is_ok();
                 if gone {
                     unpark(parked, &plan.worker);
-                }
-                #[cfg(windows)]
-                if !gone && let Some(folder) = parked.parent().filter(|f| *f != plan.worker) {
-                    remove_at_sign_in(&plan.scope, folder);
                 }
                 Ok((!gone).then(|| parked.to_path_buf()))
             },
@@ -2505,10 +2510,27 @@ fn run_with_gate_inner(
     let updates = plan.profile.join("updates");
     if profile_path_has_link(plan, &updates).is_none() {
         let mut removed_any_update = false;
-        for path in staged_updates(&plan.config.paths.app_name, &updates) {
-            match remove_single_entry(&path) {
-                Ok(()) => removed_any_update = true,
-                Err(e) => done.problems.push(plan.item(&path, &e)),
+        for path in staged_updates_with_verifier(&plan.config.paths.app_name, &updates, |_| true) {
+            if plan.delete_data {
+                continue;
+            }
+            let Ok(_parents) = fs_ops::pin_parents(&path) else {
+                done.kept.push(path);
+                continue;
+            };
+            let digest = super::owned_tree::sha256_regular_file(&path).ok();
+            if let Some(digest) = digest
+                && super::install_paths::verify_signed_by_publisher(
+                    &path,
+                    super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+                )
+                && fs_ops::remove_verified(&path, digest).is_ok()
+            {
+                removed_any_update = true;
+            } else {
+                done.problems
+                    .push(format!("Kept unverified update: {}", shown(&path)));
+                done.kept.push(path);
             }
         }
         // Only remove `updates/` if we actually removed an owned file from it.
@@ -2560,6 +2582,11 @@ fn run_with_gate_inner(
     )
     .map_err(UninstallError::Other)?;
     done.parked = finished.parked;
+    if let Some(path) = &done.parked {
+        done.problems
+            .push(format!("Kept in-use uninstaller: {}", shown(path)));
+        done.kept.push(path.clone());
+    }
     if let Some(kept_uninst) = finished.kept_uninstaller {
         done.problems
             .push(format!("Kept unknown file: {}", shown(&kept_uninst)));
@@ -2606,11 +2633,18 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
     let folder = env::temp_dir().join(format!("{}{}", cfg.worker_prefix, random_token()));
     fs::create_dir(&folder)?;
     let copy = folder.join(&cfg.uninstaller_name);
-    fs::copy(&exe, &copy)?;
+    let expected = super::owned_tree::sha256_regular_file(&exe)?;
+    fs_ops::copy(&exe, &copy)?;
+    if super::owned_tree::sha256_regular_file(&copy)? != expected {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let status = std::process::Command::new(&copy)
         .args(env::args_os().skip(1))
         .current_dir(env::temp_dir())
         .status()?;
+    if fs_ops::remove_verified(&copy, expected).is_ok() {
+        let _ = fs_ops::remove_dir(&folder);
+    }
     Ok(Some(status.code().unwrap_or(1)))
 }
 
@@ -2624,15 +2658,7 @@ fn worker_dir(worker_prefix: &str) -> Option<PathBuf> {
         .then_some(folder)
 }
 
-#[cfg(windows)]
-fn delete_at_restart(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 }
-}
-
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn system_folder() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = [0u16; 260];
@@ -2645,99 +2671,11 @@ fn system_folder() -> Option<PathBuf> {
     (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
 }
 
-/// Formats the HKCU `RunOnce` cleanup command, disabling delayed expansion
-/// (`/v:off`) to match `cleanup_cmd` and enforcing Windows' 260 UTF-16
-/// code-unit limit.
+/// The original process reclaims its verified worker after the child exits.
+/// Never enqueue path-based deletions for a future logon or reboot. A locked
+/// parked image is reported to the caller and retained.
 #[cfg(windows)]
-fn run_once_command(system: &Path, folder: &Path) -> Option<String> {
-    let line = format!(
-        "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
-        windows_path(&system.join("cmd.exe")),
-        prompt_path(folder)
-    );
-    if line.contains('%') || line.encode_utf16().count() > 260 {
-        return None;
-    }
-    Some(line)
-}
-
-/// Asks Windows to remove a folder `park` made outside `%TEMP%` when this user
-/// next signs in, in case the clean-up as uninstall exits cannot.
-#[cfg(windows)]
-fn remove_at_sign_in(scope: &Scope, folder: &Path) {
-    let (Some(key), Some(system), Some(name)) =
-        (scope.run_once(), system_folder(), folder.file_name())
-    else {
-        return;
-    };
-    let Some(line) = run_once_command(&system, folder) else {
-        return;
-    };
-    let (parent, key) = key.rsplit_once('\\').unwrap();
-    let _ = registry::write(parent, key, &[(&name.to_string_lossy(), Value::Text(line))]);
-}
-
-#[cfg(windows)]
-fn cleanup_cmd(
-    system: &Path,
-    folders: &[PathBuf],
-    run_once: Option<&str>,
-) -> Option<std::process::Command> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut line = format!(
-        "\"{}\" -n 6 127.0.0.1 >nul",
-        windows_path(&system.join("ping.exe"))
-    );
-    for folder in folders {
-        let folder = prompt_path(folder);
-        line.push_str(&format!(" & rd /s /q \"{folder}\""));
-        if let (Some(key), Some((_, name))) = (run_once, folder.rsplit_once('\\')) {
-            line.push_str(&format!(
-                " & (if not exist \"{folder}\" \"{}\" delete \"HKCU\\{key}\" /v \"{name}\" /f >nul 2>nul)",
-                windows_path(&system.join("reg.exe"))
-            ));
-        }
-    }
-    if line.contains('%') {
-        return None;
-    }
-    let mut command = std::process::Command::new(system.join("cmd.exe"));
-    command
-        .raw_arg(format!("/d /q /v:off /s /c \"{line}\""))
-        .current_dir(system)
-        .creation_flags(CREATE_NO_WINDOW);
-    Some(command)
-}
-
-/// Cleans up the temporary relocated uninstaller folder (and any parked image)
-/// after the uninstaller exits. `run_once` is `Scope::run_once()`.
-#[cfg(windows)]
-pub fn leave(worker_prefix: &str, parked: Option<&Path>, run_once: Option<&str>) {
-    let mut folders: Vec<_> = worker_dir(worker_prefix).into_iter().collect();
-    if let Some(folder) = parked.and_then(Path::parent) {
-        let ours = folder
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with(worker_prefix));
-        if ours && !folders.iter().any(|f| f == folder) {
-            folders.push(folder.to_owned());
-        }
-    }
-    for folder in &folders {
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            delete_at_restart(&entry.path());
-        }
-        delete_at_restart(folder);
-    }
-    if !folders.is_empty()
-        && let Some(mut command) =
-            system_folder().and_then(|sys| cleanup_cmd(&sys, &folders, run_once))
-    {
-        let _ = fs_ops::schedule_deferred_delete(&folders[0], |_| {
-            let _ = command.spawn();
-        });
-    }
-}
+pub fn leave(_worker_prefix: &str, _parked: Option<&Path>, _run_once: Option<&str>) {}
 
 /// Returns all Windows AppContainer names matching `base_container` (exact +
 /// `<base_container>.*` per-process leftovers found under `packages`).
@@ -3177,7 +3115,10 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.problems.is_empty());
+        assert!(
+            done.kept
+                .contains(&profile.join("updates/BareedSetup-partial.exe"))
+        );
         assert!(!dir.exists());
         assert_eq!(
             (
@@ -3188,7 +3129,7 @@ mod tests {
             (true, true, true)
         );
         assert!(profile.join("vault").is_file());
-        assert!(!profile.join("updates/BareedSetup-partial.exe").exists());
+        assert!(profile.join("updates/BareedSetup-partial.exe").exists());
         assert!(profile.join("updates/release-watermark").is_file());
     }
 
@@ -3216,10 +3157,13 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.problems.is_empty());
+        assert!(
+            done.kept
+                .contains(&profile.join("updates/BareedSetup-partial.exe"))
+        );
         assert!(!dir.exists());
         assert!(profile.join("vault").is_file());
-        assert!(!profile.join("updates/BareedSetup-partial.exe").exists());
+        assert!(profile.join("updates/BareedSetup-partial.exe").exists());
         assert!(profile.join("updates/release-watermark").is_file());
     }
 
@@ -3423,49 +3367,14 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn run_once_command_disables_delayed_expansion_and_counts_utf16_units() {
-        let system = Path::new(r"C:\Windows\System32");
-        let bang = Path::new(r"C:\Users\me!here\AppData\Local\Programs\.bareed-uninstaller-1");
-        let cmd = run_once_command(system, bang).unwrap();
-        assert!(cmd.contains(" /v:off "));
-        assert!(cmd.contains("me!here"));
-
-        let prefix = r"C:\Users\";
-        let arabic = "مجلد".repeat(30);
-        let unicode_path = PathBuf::from(format!("{prefix}{arabic}"));
-        let unicode_cmd = run_once_command(system, &unicode_path)
-            .expect("UTF-16 <= 260 must be accepted even when UTF-8 bytes > 260");
-        assert!(unicode_cmd.len() > 260);
-        assert!(unicode_cmd.encode_utf16().count() <= 260);
-
-        let too_long = PathBuf::from(format!("{prefix}{}", "a".repeat(240)));
-        assert!(run_once_command(system, &too_long).is_none());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn cleanup_never_runs_a_planted_ping() {
+    fn deferred_cleanup_never_deletes_an_unknown_worker_sibling() {
         let temp = tempfile::tempdir().unwrap();
-        let planted = temp.path().join("planted");
-        fs::create_dir(&planted).unwrap();
-        let ran = temp.path().join("ran.txt");
-        fs::write(
-            planted.join("ping.bat"),
-            format!("@echo x>\"{}\"\r\n", windows_path(&ran)),
-        )
-        .unwrap();
-        let folders = [temp.path().join("one & two"), temp.path().join("three")];
-        for folder in &folders {
-            fs::create_dir(folder).unwrap();
-            fs::write(folder.join("BareedUninstall.exe"), b"x").unwrap();
-        }
-        let system = system_folder().unwrap();
-        let mut command = cleanup_cmd(&system, &folders, None).unwrap();
-        assert_eq!(command.get_current_dir(), Some(system.as_path()));
-        assert!(command.env("PATH", &planted).status().unwrap().success());
-        assert!(!ran.exists(), "the planted ping ran");
-        assert!(!folders[0].exists() && !folders[1].exists());
-        assert!(cleanup_cmd(&system, &[temp.path().join("%PATH%")], None).is_none());
+        let folder = temp.path().join("worker-1");
+        fs::create_dir(&folder).unwrap();
+        let foreign = folder.join("mine.pdf");
+        fs::write(&foreign, b"mine").unwrap();
+        leave("worker-", Some(&folder.join("app.exe")), None);
+        assert_eq!(fs::read(foreign).unwrap(), b"mine");
     }
 
     #[cfg(windows)]
@@ -3484,37 +3393,9 @@ mod tests {
         );
         let name = folder.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with(&sandbox.plan.config.worker_prefix));
-        let run_once = sandbox.plan.scope.run_once().unwrap();
-        let (key, value) = (run_once.rsplit_once('\\').unwrap(), name.as_ref());
-        let asked = || registry::read(key.0, key.1, value);
-        assert_eq!(
-            asked(),
-            Some(Value::Text(format!(
-                "\"{}\" /d /q /v:off /c rd /s /q \"{}\"",
-                windows_path(&system_folder().unwrap().join("cmd.exe")),
-                windows_path(folder)
-            )))
-        );
-        let with_reg = cleanup_cmd(
-            &system_folder().unwrap(),
-            &[folder.to_owned()],
-            Some(&run_once),
-        )
-        .unwrap();
-        let raw_args = format!("{with_reg:?}");
-        assert!(raw_args.contains("reg.exe") && raw_args.contains(&run_once));
-        // Execute cleanup_cmd WITHOUT RunOnce so tests never spawn reg.exe against real HKCU.
-        let clean = || {
-            cleanup_cmd(&system_folder().unwrap(), &[folder.to_owned()], None)
-                .unwrap()
-                .status()
-                .unwrap()
-        };
-        assert!(clean().success());
-        assert!(folder.exists() && asked().is_some());
+        assert!(done.kept.contains(&parked));
         drop(running);
-        assert!(clean().success());
-        assert!(!folder.exists());
+        assert!(parked.exists());
     }
 
     #[cfg(windows)]
@@ -3612,22 +3493,8 @@ mod tests {
         );
         assert!(sandbox.gone() && !moved.join("current").exists());
         drop(running);
-        let run_once = sandbox.plan.scope.run_once().unwrap();
-        let name = folder.file_name().unwrap().to_string_lossy().into_owned();
-        let (parent, key) = run_once.rsplit_once('\\').unwrap();
-        assert!(registry::read(parent, key, &name).is_some());
-        assert!(
-            cleanup_cmd(
-                &system_folder().unwrap(),
-                std::slice::from_ref(&folder),
-                None
-            )
-            .unwrap()
-            .status()
-            .unwrap()
-            .success()
-        );
-        assert!(!folder.exists());
+        assert!(done.kept.contains(&parked));
+        assert!(parked.exists());
     }
 
     #[cfg(windows)]
@@ -3699,11 +3566,8 @@ mod tests {
             done.problems
         );
         drop(running);
-        if let Some(parked) = done.parked
-            && let Some(folder) = parked.parent()
-        {
-            let _ = cleanup_cmd(&system_folder().unwrap(), &[folder.to_path_buf()], None)
-                .and_then(|mut c| c.status().ok());
+        if let Some(parked) = done.parked {
+            assert!(done.kept.contains(&parked));
         }
     }
 
@@ -4740,10 +4604,12 @@ mod tests {
             // Directory named like an installer artifact must NOT be selected!
             fs::create_dir(updates.join(format!("{app}Setup-0.9.9-windows-x64.exe"))).unwrap();
 
-            let found: Vec<String> = staged_updates(app, &updates)
-                .into_iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-                .collect();
+            assert!(staged_updates(app, &updates).is_empty());
+            let found: Vec<String> =
+                staged_updates_with_verifier(app, &updates, |p| fs::read(p).unwrap() == b"updater")
+                    .into_iter()
+                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
             let mut expected: Vec<String> = owned.to_vec();
             expected.sort();
             assert_eq!(found, expected, "staged_updates mismatch for {app}");
@@ -4985,13 +4851,13 @@ mod tests {
             "owned Start Menu .lnk removed"
         );
         assert!(
-            !profile
+            profile
                 .join("updates/BareedSetup-0.6.58-windows-x64.exe")
                 .exists()
         );
-        assert!(!profile.join("updates/BareedSetup-partial.exe").exists());
-        assert!(!profile.join("updates/BareedSetup-partial").exists());
-        assert!(!profile.join("updates/BareedSetup-partial.json").exists());
+        assert!(profile.join("updates/BareedSetup-partial.exe").exists());
+        assert!(profile.join("updates/BareedSetup-partial").exists());
+        assert!(profile.join("updates/BareedSetup-partial.json").exists());
         assert!(registry::read(parent, &cfg.registry_key, "DisplayName").is_none());
         assert_eq!(
             fs::read(base.join(".bareed-quit/user.txt")).unwrap(),
@@ -5270,7 +5136,7 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.problems.is_empty());
+        assert!(done.kept.contains(&legacy) && done.kept.contains(&backup));
         assert_eq!(fs::read(&legacy).unwrap(), b"unsigned-fixture");
         assert_eq!(fs::read(&backup).unwrap(), b"user-backup");
         assert_eq!(fs::read(&notes).unwrap(), b"user notes");
@@ -5281,6 +5147,28 @@ mod tests {
         // `nested` still survive!
         let selected = staged_updates_with_verifier("Bareed", &updates, |p| p == legacy);
         assert_eq!(selected, vec![legacy]);
+    }
+
+    #[test]
+    fn linked_menu_is_refused_but_direct_redirected_folder_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("app.exe");
+        fs::write(&target, b"app").unwrap();
+        let actual = tmp.path().join("Redirected");
+        let alias = tmp.path().join("menu");
+        fs::create_dir(&actual).unwrap();
+        #[cfg(windows)]
+        junction(&alias, &actual);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        let link = actual.join("App.lnk");
+        fs::write(&link, synthetic_lnk(&target, false)).unwrap();
+        let digest = shortcut_digest_if_opens(&link, &target).unwrap();
+        assert!(!shortcut_opens(&alias.join("App.lnk"), &target));
+        remove_verified_shortcut(&alias.join("App.lnk"), digest).unwrap();
+        assert!(link.is_file());
+        remove_verified_shortcut(&link, digest).unwrap();
+        assert!(!link.exists());
     }
 
     #[test]

@@ -178,8 +178,13 @@ pub fn register_linux_desktop(
     if std::fs::hard_link(&exe, &launcher).is_err() {
         std::fs::copy(&exe, &launcher).map_err(|e| e.to_string())?;
     }
-    std::fs::rename(&launcher, paths.recover_launcher(dir)).map_err(|e| e.to_string())?;
+    use maktab_kit::update::{fs_ops, owned_tree};
     let recover = paths.recover_launcher(dir);
+    if std::fs::symlink_metadata(&recover).is_ok() {
+        fs_ops::rename(&recover, &owned_tree::collision_free_path(&recover))
+            .map_err(|e| e.to_string())?;
+    }
+    fs_ops::rename(&launcher, &recover).map_err(|e| e.to_string())?;
     let recover_str = recover.to_str().ok_or("Invalid installation path")?;
     let categories = if paths.stem == "bareed" {
         "Network;Email;"
@@ -195,8 +200,17 @@ pub fn register_linux_desktop(
         ),
     )
     .map_err(|e| e.to_string())?;
-    file.persist(folder.join(format!("{desktop_id}.desktop")))
-        .map_err(|e| e.to_string())?;
+    let desktop = folder.join(format!("{desktop_id}.desktop"));
+    if std::fs::symlink_metadata(&desktop).is_ok() {
+        if maktab_kit::update::install_paths::plain(&desktop, false)
+            && owned_tree::sha256_regular_file(&desktop).ok()
+                == Some(owned_tree::sha256_regular_file(file.path()).map_err(|e| e.to_string())?)
+        {
+            return Ok(());
+        }
+        return Err(format!("Kept existing desktop entry {}", desktop.display()));
+    }
+    file.persist_noclobber(desktop).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -220,7 +234,12 @@ pub fn delete_self_later(exe: &Path) {
     if let (Ok(parent), Ok(temp)) = (parent.canonicalize(), std::env::temp_dir().canonicalize())
         && parent == temp
     {
-        let _ = std::fs::remove_file(exe);
+        use maktab_kit::update::{fs_ops, owned_tree};
+        if std::env::current_exe().is_ok_and(|me| me == exe)
+            && let Ok(digest) = owned_tree::sha256_regular_file(exe)
+        {
+            let _ = fs_ops::remove_verified(exe, digest);
+        }
     }
 }
 

@@ -859,6 +859,7 @@ pub fn park_verify_and_finalize(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(VerifiedParkRemove::AlreadyGone);
         }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(VerifiedParkRemove::Kept),
         Err(e) => return Err((path.to_owned(), e)),
     };
 
@@ -924,17 +925,20 @@ fn unlink_verified_regular_file(
     let Some(parent) = path.parent() else {
         return Ok(false);
     };
+    let Some(digest) = expected_sha256.or_else(|| sha256_regular_file(path).ok()) else {
+        return Ok(false);
+    };
     let park_dest = parent.join(format!(".maktab-rm-{}", park_token()));
     match park_verify_and_finalize(
         path,
         expected_sha256,
         |p| extra_verify(p),
         |src| {
-            patient(|| fs_ops::rename(src, &park_dest))?;
+            patient(|| fs_ops::rename_verified(src, &park_dest, digest))?;
             Ok(park_dest.clone())
         },
         |_| {},
-        |parked| match patient(|| fs_ops::remove_file(parked)) {
+        |parked| match patient(|| fs_ops::remove_verified(parked, digest)) {
             Ok(()) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err((path.to_owned(), e)),
@@ -2151,8 +2155,27 @@ fn carry_over_unowned_entries_inner(
                 continue;
             }
             if meta.is_dir() {
-                visited_subdirs.push(path.clone());
-                stack.push((path, depth + 1));
+                // Move an unrelated subtree as a unit. Never enumerate its
+                // contents or resolve junctions below it.
+                let rel = path.strip_prefix(&old_norm).unwrap();
+                let prefix = format!(
+                    "{}/",
+                    rel.to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                );
+                let tracked = filter_policy.is_some()
+                    && manifest
+                        .as_ref()
+                        .is_some_and(|m| m.keys().any(|k| k.starts_with(&prefix)));
+                let vacant = cur == old_norm
+                    && matches!(fs::symlink_metadata(new_norm.join(rel)), Err(e) if e.kind() == io::ErrorKind::NotFound);
+                if !tracked && vacant {
+                    leaf_moves.push((rel.to_owned(), path));
+                } else {
+                    visited_subdirs.push(path.clone());
+                    stack.push((path, depth + 1));
+                }
             } else if meta.is_file() {
                 if let Some(pol) = filter_policy
                     && is_provably_owned_file(
@@ -2616,6 +2639,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Bareed.exe"), b"exe").unwrap();
         fs::write(dir.join(".bareed-version"), "0.6.60").unwrap();
+        write_manifest(&dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
         fs::write(dir.join("personal.txt"), b"mine").unwrap();
         let paths = crate::update::install_paths::AppPaths::bareed();
         let policy = OwnedTreePolicy::for_app_paths_on(
@@ -2635,6 +2659,27 @@ mod tests {
         assert_eq!(fs::read(dir.join("personal.txt")).unwrap(), b"mine");
         assert!(out1.kept.contains(&dir.join("personal.txt")));
         assert!(out2.kept.contains(&dir.join("personal.txt")));
+    }
+
+    #[test]
+    fn unproven_program_stays_but_valid_marker_goes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let exe = dir.join("Bareed.exe");
+        let marker = dir.join(".bareed-version");
+        fs::write(&exe, b"personal").unwrap();
+        fs::write(&marker, b"0.6.60").unwrap();
+        let policy = OwnedTreePolicy::for_app_paths_on(
+            &crate::update::install_paths::AppPaths::bareed(),
+            crate::update::install_paths::OsLayout::Windows,
+            "BareedUninstall.exe",
+            &[],
+            false,
+        );
+        let out = remove_owned_tree(dir, &policy).unwrap();
+        assert!(out.kept.contains(&exe));
+        assert_eq!(fs::read(exe).unwrap(), b"personal");
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -3084,7 +3129,7 @@ mod tests {
 
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        for rel in ["src", "setup/src", "uninstaller/src"] {
+        for rel in ["src", "setup/src", "uninstaller/src", "suite-setup/src"] {
             collect_rs_files(&workspace_root.join(rel), &mut files);
         }
         files.sort();
@@ -3095,26 +3140,25 @@ mod tests {
         // Pinned by function (NOT count per file) so moving or adding a call in
         // ANY other production function immediately fails CI.
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
-            (
-                ("src/update/uninstall.rs", "delete_at_restart"),
-                ["MoveFileExW"].into(),
-            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
-                ("src/update/fs_ops.rs", "remove_file"),
-                ["remove_file"].into(),
-            ),
-            (
-                ("src/update/fs_ops.rs", "remove_dir"),
-                ["remove_dir"].into(),
-            ),
-            (
-                ("src/update/fs_ops.rs", "rename"),
-                ["renamex_np", "renameat2", "MoveFileExW"].into(),
+                ("src/update/fs_ops.rs", "mutate_entry"),
+                [
+                    "remove_dir",
+                    "remove_file",
+                    "renamex_np",
+                    "renameat2",
+                    "SetFileInformationByHandle",
+                ]
+                .into(),
             ),
             (
                 ("src/update/fs_ops.rs", "exchange_dirs"),
                 ["renamex_np"].into(),
+            ),
+            (
+                ("src/update/verify.rs", "remember_release"),
+                ["replace"].into(),
             ),
             // Atomic staging & verified handoff helpers
             (("src/update/handoff.rs", "drop"), ["remove_dir"].into()),
@@ -3144,6 +3188,10 @@ mod tests {
                 ),
                 ["remove_file"].into(),
             ),
+            (
+                ("src/update/install_paths.rs", "write_failure"),
+                ["rename"].into(),
+            ),
             // Launch guard & failure marker
             (
                 ("src/update/install_paths.rs", "launch_guard"),
@@ -3160,8 +3208,10 @@ mod tests {
             ),
             (
                 ("src/update/net.rs", "download_verified_asset"),
-                ["remove_file"].into(),
+                ["remove_file", "rename"].into(),
             ),
+            (("src/update/net.rs", "load"), ["rename"].into()),
+            (("src/update/net.rs", "save"), ["remove_file"].into()),
             (
                 ("src/update/net.rs", "forget_partial"),
                 ["remove_file"].into(),
@@ -3202,20 +3252,16 @@ mod tests {
                 ("src/update/owned_tree.rs", "unlink_verified_regular_file"),
                 ["remove_file", "rename"].into(),
             ),
+            (
+                ("src/update/uninstall.rs", "relocate"),
+                ["remove_file", "remove_dir"].into(),
+            ),
             // Uninstaller (all install trees go through owned_tree; these handle
             // parking the running uninstaller, deferred self-delete, shortcuts,
             // and opt-in profile data removal)
             (
-                ("src/update/uninstall.rs", "cleanup_cmd"),
-                ["deferred_delete"].into(),
-            ),
-            (
                 ("src/update/uninstall.rs", "finish_with_verified"),
                 ["remove_dir", "remove_file", "rename"].into(),
-            ),
-            (
-                ("src/update/uninstall.rs", "leave"),
-                ["deferred_delete"].into(),
             ),
             (
                 ("src/update/uninstall.rs", "park"),
@@ -3241,14 +3287,18 @@ mod tests {
                 ["remove_file", "rename"].into(),
             ),
             (
-                ("src/update/uninstall.rs", "run_once_command"),
-                ["deferred_delete"].into(),
-            ),
-            (
                 ("src/update/uninstall.rs", "run_with_gate_inner"),
-                ["remove_dir"].into(),
+                ["remove_dir", "remove_file"].into(),
             ),
             (("src/update/uninstall.rs", "unpark"), ["remove_dir"].into()),
+            (
+                ("setup/src/install.rs", "stage_recovery_copy"),
+                ["rename", "remove_dir"].into(),
+            ),
+            (
+                ("setup/src/install.rs", "finish_recovery"),
+                ["remove_file"].into(),
+            ),
             // Flat setup (install.rs): Real Ops delegates, VerifiedTempDir::drop,
             // atomic swaps, Q3 recovery reconciliation
             (
@@ -3257,7 +3307,7 @@ mod tests {
             ),
             (
                 ("setup/src/install.rs", "install_locked_inner"),
-                ["remove_dir", "remove_file", "rename"].into(),
+                ["remove_dir", "rename"].into(),
             ),
             (
                 ("setup/src/install.rs", "park_kept_dir"),
@@ -3277,16 +3327,12 @@ mod tests {
             ),
             (
                 ("setup/src/install.rs", "remove_locked_inner"),
-                ["remove_dir", "remove_file", "rename"].into(),
+                ["remove_dir", "rename"].into(),
             ),
             (("setup/src/install.rs", "rename"), ["rename"].into()),
             (
                 ("setup/src/install.rs", "set_aside"),
                 ["remove_dir", "rename"].into(),
-            ),
-            (
-                ("setup/src/install.rs", "unpack_tar_with_cancel"),
-                ["remove_file"].into(),
             ),
             (
                 ("setup/src/install.rs", "write_install_manifest_with_limits"),
@@ -3319,10 +3365,14 @@ mod tests {
                 ["rename"].into(),
             ),
             (("setup/src/versioned.rs", "switch"), ["rename"].into()),
-            // Windows shortcut cleanup & deferred self-delete
+            (
+                ("setup/src/windows.rs", "register"),
+                ["rename", "remove_dir"].into(),
+            ),
+            // Worker cleanup
             (
                 ("setup/src/windows.rs", "delete_self_later"),
-                ["deferred_delete"].into(),
+                ["remove_file"].into(),
             ),
         ]);
 
@@ -3376,7 +3426,9 @@ mod tests {
                         ));
                     }
                     let mut ops_here: Vec<&str> = Vec::new();
-                    if trimmed.contains("::remove_file(")
+                    if trimmed.contains("::remove_verified(")
+                        || trimmed.contains("::remove_verified,")
+                        || trimmed.contains("::remove_file(")
                         || trimmed.contains(".remove_file(")
                         || trimmed.contains("::remove_file,")
                     {
@@ -3388,8 +3440,17 @@ mod tests {
                     {
                         ops_here.push("remove_dir");
                     }
-                    if trimmed.contains("::rename(") || trimmed.contains(".rename(") {
+                    if trimmed.contains("::rename(")
+                        || trimmed.contains("::rename_verified(")
+                        || trimmed.contains(".rename(")
+                    {
                         ops_here.push("rename");
+                    }
+                    if trimmed.contains(".persist(") || trimmed.contains("ReplaceFileW(") {
+                        ops_here.push("replace");
+                    }
+                    if trimmed.contains("SetFileInformationByHandle(") {
+                        ops_here.push("SetFileInformationByHandle");
                     }
                     if trimmed.contains("MoveFileExW(") {
                         ops_here.push("MoveFileExW");

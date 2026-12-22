@@ -21,7 +21,7 @@
 //!   4 = invalid command-line arguments
 //!   5 = offline (unable to reach release feeds)
 //!   6 = incomplete (no hard failures, but at least one app was skipped or unconfirmed)
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod catalog;
 mod engine;
@@ -352,6 +352,15 @@ fn build_row_models(
     lang: Lang,
 ) -> ModelRc<AppRowData> {
     let rtl = lang.is_rtl();
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        ui.set_destination(
+            std::path::PathBuf::from(local)
+                .join("Programs")
+                .display()
+                .to_string()
+                .into(),
+        );
+    }
     let rows: Vec<AppRowData> = entries
         .iter()
         .enumerate()
@@ -380,6 +389,12 @@ fn build_row_models(
                 checked: entry.selected,
                 can_select: entry.is_selectable(),
                 size_text: format_size(entry.download_bytes(), rtl).into(),
+                version_text: entry
+                    .verified_asset
+                    .as_ref()
+                    .map(|(v, _)| format!("v{v}"))
+                    .unwrap_or_default()
+                    .into(),
                 badge_text: badge_text.into(),
                 badge_tone,
                 show_progress,
@@ -387,6 +402,29 @@ fn build_row_models(
                 progress_meta: progress_meta.into(),
                 is_failed,
                 is_blocked,
+                error_summary: match &entry.run_state {
+                    AppRunState::Failed(engine::SuiteReason::Update(
+                        maktab_kit::update::status::UpdateError::ChecksumMismatch,
+                    )) => {
+                        if rtl {
+                            format!(
+                                "ملف التنزيل تالف، لذا لم يُثبّت {}. أعد المحاولة.",
+                                entry.spec.name_ar
+                            )
+                        } else {
+                            format!(
+                                "The download was damaged, so {} wasn't installed. Try again.",
+                                entry.spec.name_en
+                            )
+                        }
+                    }
+                    _ if rtl => format!("لم يكتمل تثبيت {}. أعد المحاولة.", entry.spec.name_ar),
+                    _ => format!(
+                        "Setup could not finish installing {}. Try again.",
+                        entry.spec.name_en
+                    ),
+                }
+                .into(),
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
                 expanded: is_expanded,
@@ -422,6 +460,19 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_overall_progress(pct_clamped);
     ui.set_overall_pct_text(format!("{:.0}%", pct_clamped * 100.0).into());
 
+    if pres.phase == PresentationPhase::Done
+        && snap.entries.iter().all(AppEntry::is_confirmed_current)
+    {
+        let count = snap.entries.len();
+        ui.set_overall_pct_text(
+            if rtl {
+                format!("كل التطبيقات محدّثة ({count})")
+            } else {
+                format!("All {count} up to date")
+            }
+            .into(),
+        );
+    }
     let overall_status = match &snap.activity {
         OverallActivity::RunningApp {
             app_en,
@@ -435,26 +486,56 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         ) =>
         {
             let name = if rtl { app_ar } else { app_en };
+            let chosen: Vec<_> = snap.entries.iter().filter(|e| e.selected).collect();
+            let total = chosen.len();
+            let index = chosen
+                .iter()
+                .position(|e| e.spec.name_en == *app_en)
+                .unwrap_or_default()
+                + 1;
+            let bytes: u64 = chosen.iter().map(|e| e.download_bytes()).sum();
+            let received: u64 = chosen
+                .iter()
+                .map(|e| match e.run_state {
+                    AppRunState::Downloading { received, .. } => received,
+                    AppRunState::Installing | AppRunState::Verifying | AppRunState::Done { .. } => {
+                        e.download_bytes()
+                    }
+                    _ => 0,
+                })
+                .sum();
+            if bytes > 0 {
+                let unit = if rtl { "م.ب" } else { "MB" };
+                ui.set_overall_pct_text(
+                    format!(
+                        "{:.0}% · {} / {} {unit}",
+                        pct_clamped * 100.,
+                        received / 1048576,
+                        bytes / 1048576
+                    )
+                    .into(),
+                );
+            }
             match state {
                 AppRunState::Downloading { .. } => {
                     if rtl {
-                        format!("جارٍ تنزيل {name}…")
+                        format!("جارٍ التثبيت {index} من {total} — {name}")
                     } else {
-                        format!("Downloading {name}…")
+                        format!("Installing {index} of {total} — {name}")
                     }
                 }
                 AppRunState::Verifying => {
                     if rtl {
-                        format!("جارٍ التحقق من توقيع {name}…")
+                        format!("جارٍ فحص التنزيل — {name}")
                     } else {
-                        format!("Verifying signature for {name}…")
+                        format!("Checking the download — {name}")
                     }
                 }
                 AppRunState::Installing => {
                     if rtl {
-                        format!("جارٍ تثبيت {name}…")
+                        format!("جارٍ التثبيت {index} من {total} — {name}")
                     } else {
-                        format!("Installing {name}…")
+                        format!("Installing {index} of {total} — {name}")
                     }
                 }
                 _ => {
@@ -572,27 +653,41 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         } => {
             let incomplete = failed + skipped + unconfirmed;
             let joined = problem_names.join(if rtl { "، " } else { ", " });
-            if rtl {
-                (
-                    format!("اكتمل {succeeded} · لم يكتمل {incomplete}"),
-                    if joined.is_empty() {
-                        "راجع تفاصيل التطبيقات أدناه ثم أعد المحاولة.".into()
-                    } else {
-                        format!("التطبيقات غير المكتملة: {joined}. راجع التفاصيل أو انسخ الكل.")
-                    },
-                    String::new(),
+            let damaged = snap.entries.iter().any(|e| {
+                matches!(
+                    e.run_state,
+                    AppRunState::Failed(engine::SuiteReason::Update(
+                        maktab_kit::update::status::UpdateError::ChecksumMismatch
+                    ))
                 )
+            });
+            let status = if rtl {
+                format!("اكتمل {succeeded} · لم يكتمل {incomplete}")
             } else {
-                (
-                    format!("{succeeded} completed · {incomplete} incomplete"),
-                    if joined.is_empty() {
-                        "Review the per-app details below and retry.".into()
-                    } else {
-                        format!("Needs attention: {joined}. Expand any row or use Copy all.")
-                    },
-                    String::new(),
-                )
-            }
+                format!("{succeeded} finished · {incomplete} incomplete")
+            };
+            ui.set_overall_status(
+                if incomplete == 1 && !joined.is_empty() {
+                    format!("{status} ({joined})")
+                } else {
+                    status
+                }
+                .into(),
+            );
+            let title = match (rtl, joined.is_empty(), incomplete) {
+                (true, true, _) => "لم يكتمل التثبيت".into(),
+                (false, true, _) => "Setup didn’t finish".into(),
+                (true, _, _) => format!("تعذّر تثبيت {joined}"),
+                (false, _, 1) => format!("{joined} wasn't installed"),
+                (false, _, _) => format!("Setup couldn't finish installing {joined}"),
+            };
+            let desc = match (rtl, damaged && incomplete == 1) {
+                (true, true) => "ملف التنزيل تالف. أعد المحاولة.",
+                (false, true) => "The download was damaged. Try again.",
+                (true, false) => "راجع التفاصيل ثم أعد المحاولة.",
+                (false, false) => "Check the details and try again.",
+            };
+            (title, desc.into(), String::new())
         }
         ActiveBanner::Cancelled {
             succeeded,
@@ -1187,6 +1282,13 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
     }
 
     let weak = ui.as_weak();
+    ui.on_minimize_window(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_minimized(true);
+        }
+    });
+
+    let weak = ui.as_weak();
     ui.on_drag(move || {
         if let Some(ui) = weak.upgrade() {
             platform::drag_window(ui.window());
@@ -1366,6 +1468,13 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
     let run_skip_prompt = active_run.clone();
     ui.on_skip_open_app(move || {
         run_skip_prompt.respond_prompt(OpenAppDecision::Skip);
+    });
+
+    let single = engine.clone();
+    ui.on_open_one(move |idx| {
+        if let Ok(guard) = single.try_lock() {
+            guard.open_confirmed(idx as usize);
+        }
     });
 
     let engine_open = engine.clone();

@@ -791,7 +791,7 @@ fn wrong_hash_and_wrong_publisher_stop_execution_without_stopping_other_apps() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(retried_ids, vec![AppId::Wathaeq, AppId::Rosoom]);
+    assert_eq!(retried_ids, vec![AppId::Rosoom, AppId::Wathaeq]);
 }
 
 #[test]
@@ -973,7 +973,7 @@ fn already_current_and_unknown_newer_versions_are_unticked_and_never_downgrade()
     assert!(!engine.entries[AppId::Jadawel.index()].selected);
     assert!(!engine.entries[AppId::Jadawel.index()].is_selectable());
     let (nosos_badge, _) = format_entry_badge(&engine.entries[AppId::Nosos.index()], Lang::En);
-    assert_eq!(nosos_badge, "Up to date (0.2.0)");
+    assert_eq!(nosos_badge, "Up to date · 0.2.0");
 
     let cancel = AtomicBool::new(false);
     let summary = engine.run_batch(
@@ -1396,11 +1396,8 @@ fn v3_v7_v8_s8_layout_assertions_titlebar_and_uptodate_counts() {
     assert_eq!(ui.get_selectable_count(), 5);
     assert_eq!(ui.get_actionable_count(), 5);
     assert_eq!(ui.get_total_size_text(), "200 MB");
-    assert_eq!(ui.get_selection_summary(), "5/5 selected · 200 MB download");
-    assert_eq!(
-        ui.get_primary_button_label(),
-        "Install & update selected (5)"
-    );
+    assert_eq!(ui.get_selection_summary(), "5 selected · 200 MB download");
+    assert_eq!(ui.get_primary_button_label(), "Install 5 apps");
     assert!(
         !ui.get_apps()
             .row_data(AppId::Nosos.index())
@@ -1436,9 +1433,8 @@ fn v3_v7_v8_s8_layout_assertions_titlebar_and_uptodate_counts() {
         tx + tw
     );
     assert!(
-        cy + ch <= ay,
-        "EN controls overlap artwork: ctrl_bottom={}, ay={ay}",
-        cy + ch
+        cy >= ay && cy + ch <= ui.get_layout_header_height(),
+        "Theme controls must fit on the header artwork"
     );
     assert!(
         fy + fh <= wh + 1.0,
@@ -1471,7 +1467,7 @@ fn v3_v7_v8_s8_layout_assertions_titlebar_and_uptodate_counts() {
         "V4: AR controls overlap Arabic header text: ctrl_end={}, tx_ar={tx_ar}",
         cx_ar + cw_ar
     );
-    assert_eq!(ui.get_primary_button_label(), "تثبيت وتحديث المحدد (5)");
+    assert_eq!(ui.get_primary_button_label(), "تثبيت 5 تطبيقات");
     assert_eq!(format_size(40 * 1024 * 1024, true), "40 م.ب");
 }
 
@@ -1513,14 +1509,14 @@ fn s11_s12_mid_run_language_switch_and_full_per_app_errors() {
     assert!(row_r.expanded && row_r.error_detail.contains("Ed25519-signed SHA-256"));
     let all_en = ui.get_all_errors_text();
     assert!(all_en.contains("Wathaeq:") && all_en.contains("Rosoom:"));
-    assert!(ui.get_banner_desc().contains("Wathaeq") && ui.get_banner_desc().contains("Rosoom"));
+    assert!(ui.get_banner_title().contains("Wathaeq") && ui.get_banner_title().contains("Rosoom"));
 
     // S11: Switch language mid-state to Arabic -> every badge, status, banner, and error re-localizes!
     ui.set_rtl(true);
     render_snapshot(&ui, &snap, Lang::Ar);
-    assert!(ui.get_banner_title().contains("اكتمل 4"));
-    assert!(ui.get_banner_desc().contains("وثائق") && ui.get_banner_desc().contains("رسوم"));
-    assert!(ui.get_overall_status().contains("إعادة المحاولة"));
+    assert!(ui.get_overall_status().contains("اكتمل 4"));
+    assert!(ui.get_banner_title().contains("وثائق") && ui.get_banner_title().contains("رسوم"));
+    assert!(ui.get_banner_desc().contains("أعد المحاولة"));
     assert_eq!(
         ui.get_apps()
             .row_data(AppId::Wathaeq.index())
@@ -1590,11 +1586,16 @@ fn s13_accessible_mixed_checkbox_live_announcement_prompt_focus_and_rtl_tab_orde
             win_t.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.clone() });
             win_t.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key });
         };
-        // Tab #1 lands on titlebar Close button.
+        // First traverse both title-bar controls in visual reading order.
+        press(slint::platform::Key::Tab.into());
+        assert!(
+            ui_t.get_probe_minimize_focused(),
+            "Z10 (rtl={rtl}): first Tab must focus Minimize"
+        );
         press(slint::platform::Key::Tab.into());
         assert!(
             ui_t.get_probe_close_focused(),
-            "Z10 (rtl={rtl}): first Tab must focus Close button"
+            "Z10 (rtl={rtl}): second Tab must focus Close button"
         );
         // Tab through header controls (2 buttons) -> Select-all checkbox.
         press(slint::platform::Key::Tab.into());
@@ -1616,6 +1617,8 @@ fn s13_accessible_mixed_checkbox_live_announcement_prompt_focus_and_rtl_tab_orde
             ui_t.get_probe_close_focused(),
             "Z10 (rtl={rtl}): Shift+Tab must walk focus back to Close button"
         );
+        press(slint::platform::Key::Backtab.into());
+        assert!(ui_t.get_probe_minimize_focused());
     }
 
     ui.set_rtl(true);
@@ -1818,7 +1821,7 @@ esac
             "log-{event}-{tag}-{publish}-{state}-{missing_exe}-{fail_upload}-{current_latest}.txt"
         ));
         let _ = fs::remove_file(&log);
-        let out = std::process::Command::new(bash)
+        let out = maktab_kit::update::command_without_console(bash)
             .arg(&script)
             .env("GH_BIN", &fake_gh)
             .env("GH_REPO", "Hamza-Labs-Core/Maktab-Kit")
@@ -2987,7 +2990,8 @@ fn screenshots() {
 
     let catalog = official_catalog();
     let sample_rows = |ui: &SuiteSetup, rtl: bool, mode: &str| -> ModelRc<AppRowData> {
-        let sizes = [55, 37, 37, 36, 36, 37];
+        let sizes = [55, 38, 39, 38, 37, 38];
+        let versions = ["0.6.59", "0.1.9", "0.1.10", "0.1.8", "0.1.7", "0.1.8"];
         let rows: Vec<AppRowData> = catalog
             .iter()
             .enumerate()
@@ -2997,8 +3001,8 @@ fn screenshots() {
                     match mode {
                         "progress" => match spec.id {
                             AppId::Bareed => (
-                                "Updated (0.6.57)",
-                                "تم التحديث (0.6.57)",
+                                "Updated (0.6.59)",
+                                "تم التحديث (0.6.59)",
                                 3,
                                 true,
                                 1.0,
@@ -3008,8 +3012,8 @@ fn screenshots() {
                                 "",
                             ),
                             AppId::Nosos => (
-                                "Up to date (0.1.7)",
-                                "محدّث (0.1.7)",
+                                "Up to date · 0.1.9",
+                                "محدّث · 0.1.9",
                                 2,
                                 false,
                                 0.0,
@@ -3029,16 +3033,16 @@ fn screenshots() {
                                 false,
                                 "",
                             ),
-                            AppId::Wathaeq => (
+                            AppId::Shara2e7 => (
                                 "Downloading 64%",
                                 "جارٍ التنزيل 64%",
                                 0,
                                 true,
                                 0.64,
                                 if rtl {
-                                    "23.0 / 36.0 م.ب (64%)"
+                                    "24.3 / 38 م.ب (64%)"
                                 } else {
-                                    "23.0 / 36.0 MB (64%)"
+                                    "24.3 / 38 MB (64%)"
                                 },
                                 false,
                                 false,
@@ -3059,8 +3063,8 @@ fn screenshots() {
                                 "",
                             ),
                             AppId::Nosos => (
-                                "Up to date (0.1.7)",
-                                "محدّث (0.1.7)",
+                                "Up to date · 0.1.9",
+                                "محدّث · 0.1.9",
                                 2,
                                 false,
                                 0.0,
@@ -3099,8 +3103,8 @@ fn screenshots() {
                                 },
                             ),
                             AppId::Nosos => (
-                                "Up to date (0.1.7)",
-                                "محدّث (0.1.7)",
+                                "Up to date · 0.1.9",
+                                "محدّث · 0.1.9",
                                 2,
                                 false,
                                 0.0,
@@ -3110,8 +3114,8 @@ fn screenshots() {
                                 "",
                             ),
                             AppId::Bareed => (
-                                "Updated (0.6.57)",
-                                "تم التحديث (0.6.57)",
+                                "Updated (0.6.59)",
+                                "تم التحديث (0.6.59)",
                                 3,
                                 false,
                                 0.0,
@@ -3135,8 +3139,8 @@ fn screenshots() {
                         ),
                         "done" => match spec.id {
                             AppId::Bareed => (
-                                "Updated (0.6.57)",
-                                "تم التحديث (0.6.57)",
+                                "Updated (0.6.59)",
+                                "تم التحديث (0.6.59)",
                                 3,
                                 false,
                                 0.0,
@@ -3146,8 +3150,8 @@ fn screenshots() {
                                 "",
                             ),
                             AppId::Nosos => (
-                                "Up to date (0.1.7)",
-                                "محدّث (0.1.7)",
+                                "Up to date · 0.1.9",
+                                "محدّث · 0.1.9",
                                 2,
                                 false,
                                 0.0,
@@ -3160,8 +3164,8 @@ fn screenshots() {
                         },
                         _ => match spec.id {
                             AppId::Bareed => (
-                                "Update 0.6.56 → 0.6.57",
-                                "تحديث 0.6.56 ← 0.6.57",
+                                "Update 0.6.58 → 0.6.59",
+                                "تحديث من 0.6.58 إلى 0.6.59",
                                 1,
                                 false,
                                 0.0,
@@ -3171,8 +3175,8 @@ fn screenshots() {
                                 "",
                             ),
                             AppId::Nosos => (
-                                "Up to date (0.1.7)",
-                                "محدّث (0.1.7)",
+                                "Up to date · 0.1.9",
+                                "محدّث · 0.1.9",
                                 2,
                                 false,
                                 0.0,
@@ -3204,23 +3208,28 @@ fn screenshots() {
                     icon: icon_for(ui, spec.id),
                     checked: !is_nosos,
                     can_select: !is_nosos,
-                    size_text: if is_nosos {
-                        "—".into()
-                    } else if rtl {
+                    version_text:format!("v{}",versions[i]).into(),
+                    size_text: if rtl {
                         format!("{} م.ب", sizes[i]).into()
                     } else {
                         format!("{} MB", sizes[i]).into()
                     },
-                    badge_text: if rtl { badge_ar } else { badge_en }.into(),
+                    badge_text: if badge_en=="Not installed" {
+                        format!("{} · {}",if rtl {"جديد"}else{"New"},versions[i]).into()
+                    } else if tone==3 {
+                        let label=match (rtl,i==0) {(true,true)=>"تم التحديث",(true,false)=>"تم التثبيت",(false,true)=>"Updated",_=>"Installed"};
+                        format!("{label} · {}",versions[i]).into()
+                    } else {if rtl {badge_ar}else{badge_en}.into()},
                     badge_tone: tone,
                     show_progress: show_prog,
                     progress: prog,
                     progress_meta: meta.into(),
                     is_failed: failed,
                     is_blocked: blocked,
+                    error_summary: "".into(),
                     error_detail: err_detail.into(),
                     download_url: "".into(),
-                    expanded: !err_detail.is_empty(),
+                    expanded: false,
                 }
             })
             .collect();
@@ -3228,7 +3237,14 @@ fn screenshots() {
     };
 
     let render_at = |name: &str, rw: u32, rh: u32| {
+        let (rw, rh) = (rw * 2, rh * 2);
+        window
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
         let pixels = render_suite_frame(&window, rw, rh);
+        assert!(
+            ui.get_layout_footer_y() + ui.get_layout_footer_height() <= rh as f32 / 2.0 + 1.0,
+            "{name} footer outside visible window"
+        );
         let file = fs::File::create(folder.join(format!("{name}.png"))).unwrap();
         let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), rw, rh);
         encoder.set_color(png::ColorType::Rgb);
@@ -3242,6 +3258,42 @@ fn screenshots() {
     };
 
     let shots = [
+        (
+            "progress-en-dark",
+            false,
+            true,
+            "progress",
+            SuitePhase::Running,
+            w,
+            h,
+        ),
+        (
+            "progress-ar-light",
+            true,
+            false,
+            "progress",
+            SuitePhase::Running,
+            w,
+            h,
+        ),
+        (
+            "small-screen-en-dark",
+            false,
+            true,
+            "ready",
+            SuitePhase::Ready,
+            680,
+            560,
+        ),
+        (
+            "small-screen-ar-light",
+            true,
+            false,
+            "ready",
+            SuitePhase::Ready,
+            680,
+            560,
+        ),
         (
             "install-en-light",
             false,
@@ -3449,7 +3501,32 @@ fn screenshots() {
         ui.set_selected_count(5);
         ui.set_selectable_count(5);
         ui.set_actionable_count(5);
-        ui.set_total_size_text(if rtl { "201 م.ب" } else { "201 MB" }.into());
+        ui.set_total_size_text(if rtl { "207 م.ب" } else { "207 MB" }.into());
+        ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+        ui.set_selection_summary(
+            if rtl {
+                "5 محددة · تنزيل 207 م.ب"
+            } else {
+                "5 selected · 207 MB download"
+            }
+            .into(),
+        );
+        ui.set_primary_button_label(
+            if mode == "ready" {
+                if rtl {
+                    "تثبيت 4 وتحديث 1"
+                } else {
+                    "Install 4 and update 1"
+                }
+            } else {
+                ""
+            }
+            .into(),
+        );
+        ui.set_all_errors_text("".into());
+        ui.set_banner_desc("".into());
+        ui.set_banner_title("".into());
+        ui.set_primary_enabled(mode == "ready" || mode == "done" || mode == "partial-fail");
         ui.set_has_retryable(mode == "partial-fail");
         ui.set_has_installed_to_open(mode == "done" || mode == "partial-fail");
         ui.set_apps(sample_rows(&ui, rtl, mode));
@@ -3457,12 +3534,19 @@ fn screenshots() {
         match mode {
             "progress" => {
                 ui.set_overall_progress(0.58);
-                ui.set_overall_pct_text("58%".into());
+                ui.set_overall_pct_text(
+                    if rtl {
+                        "58% · 121 / 207 م.ب"
+                    } else {
+                        "58% · 121 / 207 MB"
+                    }
+                    .into(),
+                );
                 ui.set_overall_status(
                     if rtl {
-                        "جارٍ تثبيت وثائق (3 من 5)…"
+                        "جارٍ التثبيت 3 من 5 — شرائح"
                     } else {
-                        "Installing Wathaeq (3 of 5)…"
+                        "Installing 3 of 5 — Shara2e7"
                     }
                     .into(),
                 );
@@ -3508,25 +3592,25 @@ fn screenshots() {
                 ui.set_overall_pct_text("80%".into());
                 ui.set_overall_status(
                     if rtl {
-                        "اكتمل مع عنصر واحد غير مكتمل (وثائق)"
+                        "اكتمل 4 · فشل 1 (وثائق)"
                     } else {
-                        "Completed with 1 incomplete item (Wathaeq)"
+                        "4 finished · 1 failed (Wathaeq)"
                     }
                     .into(),
                 );
                 ui.set_banner_title(
                     if rtl {
-                        "اكتمل 4 · لم يكتمل 1"
+                        "تعذّر تثبيت وثائق"
                     } else {
-                        "4 completed · 1 incomplete"
+                        "Wathaeq wasn't installed"
                     }
                     .into(),
                 );
                 ui.set_banner_desc(
                     if rtl {
-                        "التطبيقات غير المكتملة: وثائق. راجع التفاصيل أو انسخ الكل."
+                        "ملف التنزيل تالف. أعد المحاولة."
                     } else {
-                        "Needs attention: Wathaeq. Expand any row or use Copy all."
+                        "The download was damaged. Try again."
                     }
                     .into(),
                 );
@@ -3534,7 +3618,7 @@ fn screenshots() {
                     "Wathaeq: Downloaded file did not match the signed SHA-256 digest in release.json."
                         .into(),
                 );
-                // Y2: Scroll to the first failed row (Wathaeq = index 3) so its error is visible!
+                // Y2: Scroll to the first failed row (Wathaeq = index 5) so its error is visible!
                 ui.invoke_scroll_to_row(AppId::Wathaeq.index() as i32);
             }
             "offline" => {
@@ -3557,12 +3641,19 @@ fn screenshots() {
             }
             "done" => {
                 ui.set_overall_progress(1.0);
-                ui.set_overall_pct_text("100%".into());
+                ui.set_overall_pct_text(
+                    if rtl {
+                        "التطبيقات الستة محدّثة"
+                    } else {
+                        "All 6 up to date"
+                    }
+                    .into(),
+                );
                 ui.set_overall_status(
                     if rtl {
-                        "جميع تطبيقات مكتب المحددة جاهزة للاستخدام"
+                        "اكتمل تثبيت وتحديث 5 تطبيقات"
                     } else {
-                        "All selected Maktab apps are ready"
+                        "5 apps installed and updated"
                     }
                     .into(),
                 );
@@ -4077,7 +4168,7 @@ fn m6_single_presentation_function_table_covers_all_state_combinations() {
         p3.selection_summary
     );
     assert_eq!(p3.retry_action, RetryAction::ReloadFailedFeeds);
-    assert!(p3.primary_enabled && p3.primary_button_label.contains("(1)"));
+    assert!(p3.primary_enabled && p3.primary_button_label.contains('1'));
     assert!(!p3.selection_locked);
 
     // Case 4: PartialFail with 1 Done + 1 Skipped -> Close, ContinueBatch, Incomplete exit code, selection frozen.
@@ -4380,8 +4471,10 @@ fn o1_cancel_stalled_connect_and_stalled_body_responds_under_one_second_and_isol
     let stall_accept = TcpListener::bind("127.0.0.1:0").unwrap();
     let stall_accept_addr = stall_accept.local_addr().unwrap();
     let (stop_tx1, stop_rx1) = std::sync::mpsc::channel::<()>();
+    let (ready_tx1, ready_rx1) = std::sync::mpsc::channel();
     let t1 = std::thread::spawn(move || {
         if let Ok((stream, _)) = stall_accept.accept() {
+            let _ = ready_tx1.send(());
             // Keep socket open without sending any response until test drops stop_tx1.
             let _ = stop_rx1.recv_timeout(std::time::Duration::from_secs(10));
             drop(stream);
@@ -4392,6 +4485,7 @@ fn o1_cancel_stalled_connect_and_stalled_body_responds_under_one_second_and_isol
     let stall_body = TcpListener::bind("127.0.0.1:0").unwrap();
     let stall_body_addr = stall_body.local_addr().unwrap();
     let (stop_tx2, stop_rx2) = std::sync::mpsc::channel::<()>();
+    let (ready_tx2, ready_rx2) = std::sync::mpsc::channel();
     let t2 = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = stall_body.accept() {
             let mut req_buf = [0u8; 512];
@@ -4401,106 +4495,117 @@ fn o1_cancel_stalled_connect_and_stalled_body_responds_under_one_second_and_isol
                 "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\nhello-partial"
             );
             let _ = stream.flush();
+            let _ = ready_tx2.send(());
             let _ = stop_rx2.recv_timeout(std::time::Duration::from_secs(10));
             drop(stream);
         }
     });
 
     // Helper: run a real OnlinePackageSource download against a stalled URL,
-    // cancel after 100ms, and assert run_batch_with_cancel returns in < 1.0s!
-    let run_stalled_case = |label: &str, installer_url: String| {
-        let mut spec = test_catalog_with_keys(&keys)
-            .into_iter()
-            .find(|s| s.id == AppId::Nosos)
-            .unwrap();
-        spec.allowed_hosts = vec!["127.0.0.1".into()];
-        let feed_server = TcpListener::bind("127.0.0.1:0").unwrap();
-        let feed_addr = feed_server.local_addr().unwrap();
-        spec.feed_url = format!("http://{feed_addr}/release.json");
+    // Cancel only once the fixture has reached the intended stall. A fixed
+    // delay can cancel before accept(), leaving the server thread stuck.
+    let run_stalled_case =
+        |label: &str, installer_url: String, ready: std::sync::mpsc::Receiver<()>| {
+            let mut spec = test_catalog_with_keys(&keys)
+                .into_iter()
+                .find(|s| s.id == AppId::Nosos)
+                .unwrap();
+            spec.allowed_hosts = vec!["127.0.0.1".into()];
+            let feed_server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let feed_addr = feed_server.local_addr().unwrap();
+            spec.feed_url = format!("http://{feed_addr}/release.json");
 
-        let feed_bytes = signed_feed_json(
-            &keys[&AppId::Nosos],
-            "0.2.0",
-            2026_0601_0000,
-            "windows-x64",
-            &[b'x'; 10000],
-            Some(&installer_url),
-            Some("NososSetup-0.2.0-windows-x64.exe"),
-        );
-        let feed_thread = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = feed_server.accept() {
-                let mut buf = [0u8; 512];
-                let _ = std::io::Read::read(&mut s, &mut buf);
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    feed_bytes.len()
-                );
-                let _ = s.write_all(&feed_bytes);
-                let _ = s.flush();
-            }
-        });
+            let feed_bytes = signed_feed_json(
+                &keys[&AppId::Nosos],
+                "0.2.0",
+                2026_0601_0000,
+                "windows-x64",
+                &[b'x'; 10000],
+                Some(&installer_url),
+                Some("NososSetup-0.2.0-windows-x64.exe"),
+            );
+            let feed_thread = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = feed_server.accept() {
+                    let mut buf = [0u8; 512];
+                    let _ = std::io::Read::read(&mut s, &mut buf);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        feed_bytes.len()
+                    );
+                    let _ = s.write_all(&feed_bytes);
+                    let _ = s.flush();
+                }
+            });
 
-        let installed = Arc::new(Mutex::new(HashMap::new()));
-        let inspector = FakeInspector {
-            installed: installed.clone(),
-            exe_root: PathBuf::new(),
+            let installed = Arc::new(Mutex::new(HashMap::new()));
+            let inspector = FakeInspector {
+                installed: installed.clone(),
+                exe_root: PathBuf::new(),
+            };
+            let runner = FakeRunner::with_installed(installed);
+            let mut engine = SuiteEngine::new(
+                vec![spec],
+                None,
+                "windows-x64",
+                OnlinePackageSource {
+                    allow_localhost_http: true,
+                    log_file: None,
+                },
+                runner,
+                inspector,
+                None,
+            );
+            engine.refresh_all(Lang::En);
+            let _ = feed_thread.join();
+            assert!(
+                matches!(
+                    engine.entries[0].availability,
+                    AppAvailability::NotInstalled { .. }
+                ),
+                "{label}: feed must load cleanly: {:?}",
+                engine.entries[0].availability
+            );
+
+            let cancel = Arc::new(SuiteCancel::new());
+            let cancel_bg = cancel.clone();
+            let trigger = std::thread::spawn(move || {
+                let stalled = ready.recv_timeout(std::time::Duration::from_secs(10));
+                let started = std::time::Instant::now();
+                cancel_bg.request_cancel();
+                stalled.map(|_| started)
+            });
+            let mut obs = QuietObserver { allow_close: false };
+            let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut obs);
+            let finished = std::time::Instant::now();
+            let started = trigger
+                .join()
+                .unwrap()
+                .expect("fixture never reached its stall");
+            let elapsed = finished.duration_since(started);
+            assert!(
+                summary.cancelled && summary.exit_code == SuiteExitCode::Cancelled as u8,
+                "{label}: expected Cancelled summary, got {summary:?}"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "O1 ({label}): cancel must respond in < 1s (took {elapsed:?})"
+            );
+            assert!(
+                engine.runner.executed.lock().unwrap().is_empty(),
+                "O1 ({label}): cancelled download must never launch child installer"
+            );
         };
-        let runner = FakeRunner::with_installed(installed);
-        let mut engine = SuiteEngine::new(
-            vec![spec],
-            None,
-            "windows-x64",
-            OnlinePackageSource {
-                allow_localhost_http: true,
-                log_file: None,
-            },
-            runner,
-            inspector,
-            None,
-        );
-        engine.refresh_all(Lang::En);
-        let _ = feed_thread.join();
-        assert!(
-            matches!(
-                engine.entries[0].availability,
-                AppAvailability::NotInstalled { .. }
-            ),
-            "{label}: feed must load cleanly: {:?}",
-            engine.entries[0].availability
-        );
-
-        let cancel = Arc::new(SuiteCancel::new());
-        let cancel_bg = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            cancel_bg.request_cancel();
-        });
-        let started = std::time::Instant::now();
-        let mut obs = QuietObserver { allow_close: false };
-        let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut obs);
-        let elapsed = started.elapsed();
-        assert!(
-            summary.cancelled && summary.exit_code == SuiteExitCode::Cancelled as u8,
-            "{label}: expected Cancelled summary, got {summary:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "O1 ({label}): cancel must respond in < 1s (took {elapsed:?})"
-        );
-        assert!(
-            engine.runner.executed.lock().unwrap().is_empty(),
-            "O1 ({label}): cancelled download must never launch child installer"
-        );
-    };
 
     run_stalled_case(
         "stalled-connect",
         format!("http://{stall_accept_addr}/NososSetup-0.2.0-windows-x64.exe"),
+        ready_rx1,
     );
     run_stalled_case(
         "stalled-body",
         format!("http://{stall_body_addr}/NososSetup-0.2.0-windows-x64.exe"),
+        ready_rx2,
     );
 
     // Also verify a brand-new run succeeds immediately while abandoned threads are still open!
@@ -4736,7 +4841,7 @@ esac
     let run = |latest_mode: &str, tag_mode: &str, tag: &str| {
         let log = temp.path().join(format!("o4-{latest_mode}-{tag_mode}.log"));
         let _ = fs::remove_file(&log);
-        let out = std::process::Command::new(bash)
+        let out = maktab_kit::update::command_without_console(bash)
             .arg(&script)
             .env("GH_BIN", &fake_gh)
             .env("GH_REPO", "Hamza-Labs-Core/Maktab-Kit")
@@ -5118,7 +5223,7 @@ fn minor_small_screens_rendered_all_controls_reachable_in_en_and_ar() {
                 official_catalog()
                     .into_iter()
                     .map(|spec| {
-                        let is_last = spec.id == AppId::Shara2e7;
+                        let is_last = spec.id == AppId::Wathaeq;
                         let mut e = AppEntry::new(spec, true);
                         e.availability = AppAvailability::NotInstalled {
                             latest: Version::new(0, 2, 0),
@@ -5180,7 +5285,7 @@ fn minor_small_screens_rendered_all_controls_reachable_in_en_and_ar() {
                 snap.mode = mode;
                 snap.banner = banner;
                 if with_fail {
-                    snap.sync_row_auto_expand(AppId::Shara2e7.index());
+                    snap.sync_row_auto_expand(AppId::Wathaeq.index());
                 }
                 render_snapshot(&ui, &snap, lang);
                 let _ = render_suite_frame(&win, w, h);

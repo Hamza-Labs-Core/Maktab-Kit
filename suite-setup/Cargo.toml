@@ -20,9 +20,13 @@ ed25519-dalek = "3.0"
 maktab-kit = { path = "..", default-features = false, features = ["update"] }
 semver = "1"
 sha2 = "0.10"
+serde_json = "1"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }
 tempfile = "3"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -40,7 +44,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 png = "0.17"
-serde_json = "1"
 
 [build-dependencies]
 embed-resource = "3.0"

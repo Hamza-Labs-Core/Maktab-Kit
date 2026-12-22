@@ -824,6 +824,15 @@ pub fn evaluate_suite_presentation(
         .iter()
         .filter(|e| e.selected && e.needs_action())
         .count();
+    let installs = entries
+        .iter()
+        .filter(|e| {
+            e.selected
+                && e.needs_action()
+                && matches!(e.availability, AppAvailability::NotInstalled { .. })
+        })
+        .count();
+    let updates = actionable_count - installs;
     let total_download_bytes: u64 = entries
         .iter()
         .filter(|e| e.selected && e.needs_action())
@@ -892,9 +901,9 @@ pub fn evaluate_suite_presentation(
         }
     } else {
         let base = if rtl {
-            format!("{selected_count}/{selectable_count} محدد · {size_text} تنزيل")
+            format!("{selected_count} محددة · تنزيل {size_text}")
         } else {
-            format!("{selected_count}/{selectable_count} selected · {size_text} download")
+            format!("{selected_count} selected · {size_text} download")
         };
         if !unchecked_joined.is_empty() {
             if rtl {
@@ -941,16 +950,15 @@ pub fn evaluate_suite_presentation(
     };
 
     let (primary_button_label, primary_enabled) = match phase {
-        PresentationPhase::Done | PresentationPhase::PartialFail | PresentationPhase::Cancelled => {
-            (
-                if rtl {
-                    "فتح التطبيقات المثبّتة".into()
-                } else {
-                    "Open installed apps".into()
-                },
-                has_installed_to_open,
-            )
-        }
+        PresentationPhase::Done => (if rtl { "تم" } else { "Done" }.into(), true),
+        PresentationPhase::PartialFail | PresentationPhase::Cancelled => (
+            if rtl {
+                "فتح التطبيقات المثبّتة".into()
+            } else {
+                "Open installed apps".into()
+            },
+            has_installed_to_open,
+        ),
         PresentationPhase::Running => (
             if cancelling {
                 if rtl {
@@ -990,10 +998,18 @@ pub fn evaluate_suite_presentation(
             false,
         ),
         PresentationPhase::Ready => (
-            if rtl {
-                format!("تثبيت وتحديث المحدد ({actionable_count})")
-            } else {
-                format!("Install & update selected ({actionable_count})")
+            match (installs, updates, rtl) {
+                (0, 0, true) => "اختر تطبيقًا للتثبيت".into(),
+                (0, 0, false) => "Choose apps to install".into(),
+                (0, n, true) => format!("تحديث {n}"),
+                (0, n, false) => format!("Update {n}"),
+                (1, 0, true) => "تثبيت تطبيق واحد".into(),
+                (2, 0, true) => "تثبيت تطبيقين".into(),
+                (n, 0, true) => format!("تثبيت {n} تطبيقات"),
+                (1, 0, false) => "Install 1 app".into(),
+                (n, 0, false) => format!("Install {n} apps"),
+                (n, m, true) => format!("تثبيت {n} وتحديث {m}"),
+                (n, m, false) => format!("Install {n} and update {m}"),
             },
             actionable_count > 0,
         ),
@@ -1053,10 +1069,18 @@ pub fn evaluate_suite_presentation(
 
     let overall_status = match phase {
         PresentationPhase::Done => {
-            if rtl {
-                "جميع تطبيقات مكتب المحددة جاهزة للاستخدام".into()
-            } else {
-                "All selected Maktab apps are ready".into()
+            let count = entries
+                .iter()
+                .filter(|e| matches!(e.run_state, AppRunState::Done { .. }))
+                .count();
+            match (count, rtl) {
+                (0, true) => "التطبيقات محدّثة".into(),
+                (0, false) => "Apps are up to date".into(),
+                (1, true) => "اكتمل إعداد تطبيق واحد".into(),
+                (1, false) => "1 app is ready".into(),
+                (2, true) => "اكتمل إعداد تطبيقين".into(),
+                (_, true) => format!("اكتمل إعداد {count} تطبيقات"),
+                (_, false) => format!("{count} apps installed and updated"),
             }
         }
         PresentationPhase::PartialFail => {
@@ -1770,6 +1794,9 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     let abandoned_bg = Arc::clone(&abandoned);
                     std::thread::spawn(move || {
                         let app_stage = app_staging.path().join(spec_bg.id.slug());
+                        // Capture only this transfer's output in the new, locked stage.
+                        // A stale stage never gets this proof from a filename alone.
+                        let mut transfer = LiveTransfer::new(&app_stage, &spec_bg.name_en);
                         let res = source.fetch_installer(
                             &spec_bg,
                             &version_bg,
@@ -1778,11 +1805,15 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                             &app_stage,
                             &local_cancel_bg,
                             &mut |received, total| {
+                                transfer.observe(received);
                                 if !abandoned_bg.load(Ordering::Acquire) {
                                     let _ = dl_tx.send(DownloadMsg::Progress(received, total));
                                 }
                             },
                         );
+                        if res.is_err() {
+                            transfer.discard(&version_bg, &asset_bg.sha256);
+                        }
                         if abandoned_bg.load(Ordering::Acquire) {
                             cleanup_app_stage_dir(&app_stage);
                             drop(app_staging);
@@ -2091,6 +2122,17 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
         classify_selected_entries(&self.entries, lang, cancelled)
     }
 
+    pub fn open_confirmed(&self, index: usize) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if entry.is_confirmed_current()
+            && let Some(exe) = self.inspector.executable_path(&entry.spec)
+        {
+            let _ = self.runner.open_app(&entry.spec, &exe);
+        }
+    }
+
     /// Launches all currently installed selected apps (or any app installed in
     /// this run) for "Open installed apps".
     pub fn open_installed_selected(&self) -> Vec<(AppId, Result<(), String>)> {
@@ -2111,6 +2153,94 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
 }
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct LiveTransfer {
+    path: PathBuf,
+    record: PathBuf,
+    output: Option<fs::File>,
+    created_here: bool,
+}
+
+impl LiveTransfer {
+    fn new(stage: &Path, name: &str) -> Self {
+        Self {
+            path: stage.join(format!("{name}Setup-partial.exe")),
+            record: stage.join(format!("{name}-partial.json")),
+            output: None,
+            created_here: matches!(fs::symlink_metadata(stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        }
+    }
+
+    fn observe(&mut self, received: u64) {
+        use maktab_kit::update::{fs_ops, install_paths::plain};
+        if !self.created_here || self.output.is_some() {
+            return;
+        }
+        let Ok(_pins) = fs_ops::pin_parents(&self.path) else {
+            return;
+        };
+        if !plain(&self.path, false) {
+            return;
+        }
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x00200000);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        if let Ok(file) = options.open(&self.path)
+            && file
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == received)
+        {
+            self.output = Some(file);
+        }
+    }
+
+    fn discard(self, version: &str, hash: &str) {
+        use maktab_kit::update::{fs_ops, install_paths::plain, owned_tree};
+        use sha2::{Digest, Sha256};
+        if !self.created_here {
+            return;
+        }
+        if let Some(mut output) = self.output {
+            let mut digest = Sha256::new();
+            if std::io::copy(&mut output, &mut digest).is_ok() {
+                let _ = fs_ops::remove_observed(&self.path, digest.finalize().into(), &output);
+            }
+        }
+        if let Ok(_pins) = fs_ops::pin_parents(&self.record)
+            && plain(&self.record, false)
+            && fs::symlink_metadata(&self.record).is_ok_and(|m| m.len() <= 4096)
+            && let Ok(bytes) = fs::read(&self.record)
+            && let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && record["version"] == version
+            && record["sha256"] == hash
+        {
+            let _ = fs_ops::remove_verified(&self.record, owned_tree::sha256_bytes(&bytes));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_transfer_preserves_same_content_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = tmp.path().join("nosos");
+    let mut transfer = LiveTransfer::new(&stage, "Nosos");
+    fs::create_dir(&stage).unwrap();
+    let path = transfer.path.clone();
+    fs::write(&path, b"partial").unwrap();
+    transfer.observe(7);
+    assert!(transfer.output.is_some());
+    fs::rename(&path, stage.join("moved")).unwrap();
+    fs::write(&path, b"partial").unwrap();
+    transfer.discard("1", "hash");
+    assert_eq!(fs::read(path).unwrap(), b"partial");
+}
 
 /// M1: RAII private staging directory (`maktab-suite-stage-<16hex>`) that holds
 /// an exclusive lock on `.maktab-stage.lock` AND writes `.maktab-suite-stage-owner`,
@@ -2289,7 +2419,7 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
         }
         AppRunState::Verifying => (
             match lang {
-                Lang::En => "Verifying…".into(),
+                Lang::En => "Checking the download".into(),
                 Lang::Ar => "جارٍ التحقق…".into(),
             },
             0,
@@ -2320,10 +2450,10 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
             was_update,
         } => (
             match (lang, *was_update) {
-                (Lang::En, true) => format!("Updated ({version})"),
-                (Lang::En, false) => format!("Installed ({version})"),
-                (Lang::Ar, true) => format!("تم التحديث ({version})"),
-                (Lang::Ar, false) => format!("تم التثبيت ({version})"),
+                (Lang::En, true) => format!("Updated · {version}"),
+                (Lang::En, false) => format!("Installed · {version}"),
+                (Lang::Ar, true) => format!("تم التحديث · {version}"),
+                (Lang::Ar, false) => format!("تم التثبيت · {version}"),
             },
             3,
         ),
@@ -2370,24 +2500,24 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
                 },
                 0,
             ),
-            AppAvailability::NotInstalled { .. } => (
+            AppAvailability::NotInstalled { latest } => (
                 match lang {
-                    Lang::En => "Not installed".into(),
-                    Lang::Ar => "غير مثبّت".into(),
+                    Lang::En => format!("New · {latest}"),
+                    Lang::Ar => format!("جديد · {latest}"),
                 },
                 0,
             ),
             AppAvailability::UpdateAvailable { installed, latest } => (
                 match lang {
                     Lang::En => format!("Update {installed} → {latest}"),
-                    Lang::Ar => format!("تحديث {installed} ← {latest}"),
+                    Lang::Ar => format!("تحديث من {installed} إلى {latest}"),
                 },
                 1,
             ),
             AppAvailability::UpToDate { installed } => (
                 match lang {
-                    Lang::En => format!("Up to date ({installed})"),
-                    Lang::Ar => format!("محدّث ({installed})"),
+                    Lang::En => format!("Up to date · {installed}"),
+                    Lang::Ar => format!("محدّث · {installed}"),
                 },
                 2,
             ),
@@ -2455,8 +2585,8 @@ pub fn entry_progress(entry: &AppEntry, lang: Lang) -> (bool, f32, String) {
             true,
             0.78,
             match lang {
-                Lang::En => "Verifying SHA-256 & signature".into(),
-                Lang::Ar => "جارٍ التحقق من التوقيع".into(),
+                Lang::En => "Checking the download".into(),
+                Lang::Ar => "جارٍ فحص التنزيل".into(),
             },
         ),
         AppRunState::WaitingClose | AppRunState::WaitingUnknownConfirm => {

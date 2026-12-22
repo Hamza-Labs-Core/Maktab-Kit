@@ -2727,6 +2727,7 @@ dependencies = [
  "ed25519-dalek",
  "embed-resource",
  "i-slint-backend-testing",
+ "libc",
  "maktab-kit",
  "png 0.17.16",
  "raw-window-handle",

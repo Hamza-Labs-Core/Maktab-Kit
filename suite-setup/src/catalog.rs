@@ -83,9 +83,9 @@ impl AppId {
         AppId::Bareed,
         AppId::Nosos,
         AppId::Jadawel,
-        AppId::Wathaeq,
-        AppId::Rosoom,
         AppId::Shara2e7,
+        AppId::Rosoom,
+        AppId::Wathaeq,
     ];
 
     /// Stable lowercase CLI identifier (`bareed`, `nosos`, `jadawel`, `wathaeq`, `rosoom`, `shara2e7`).
@@ -128,9 +128,9 @@ impl AppId {
             AppId::Bareed => 0,
             AppId::Nosos => 1,
             AppId::Jadawel => 2,
-            AppId::Wathaeq => 3,
+            AppId::Wathaeq => 5,
             AppId::Rosoom => 4,
-            AppId::Shara2e7 => 5,
+            AppId::Shara2e7 => 3,
         }
     }
 }
@@ -288,9 +288,9 @@ pub fn official_catalog() -> Vec<AppSpec> {
             id: AppId::Bareed,
             name_en: "Bareed".into(),
             name_ar: "بريد".into(),
-            desc_en: "Private desktop email".into(),
-            desc_ar: "بريد إلكتروني خاص لسطح المكتب".into(),
-            accent_hex: "#7c3aed".into(),
+            desc_en: "Desktop email for your accounts".into(),
+            desc_ar: "بريد إلكتروني لسطح المكتب".into(),
+            accent_hex: "#a78bfa".into(),
             feed_url: "https://bareed.hamzalabs.dev/release.json".into(),
             download_base_url: "https://github.com/Hamza-Labs-Core/Bareed/releases/download".into(),
             public_key_hex: "6ebf2694857d8833b91359561ee2f750cdd42cd22b68ade892a0c4d7182acacc"
@@ -306,9 +306,9 @@ pub fn official_catalog() -> Vec<AppSpec> {
             id: AppId::Nosos,
             name_en: "Nosos".into(),
             name_ar: "نصوص".into(),
-            desc_en: "Documents & writing".into(),
-            desc_ar: "المستندات والكتابة".into(),
-            accent_hex: "#2563eb".into(),
+            desc_en: "Word files with per-paragraph RTL & LTR direction".into(),
+            desc_ar: "مستندات Word باتجاه مستقل لكل فقرة".into(),
+            accent_hex: "#60a5fa".into(),
             feed_url:
                 "https://github.com/Hamza-Labs-Core/Nosos/releases/latest/download/release.json"
                     .into(),
@@ -326,9 +326,9 @@ pub fn official_catalog() -> Vec<AppSpec> {
             id: AppId::Jadawel,
             name_en: "Jadawel".into(),
             name_ar: "جداول".into(),
-            desc_en: "Spreadsheets & tables".into(),
-            desc_ar: "جداول البيانات والحسابات".into(),
-            accent_hex: "#10b981".into(),
+            desc_en: "Right-to-left spreadsheets with Umm al-Qura dates".into(),
+            desc_ar: "جداول تبدأ من اليمين وتفهم تواريخ أم القرى".into(),
+            accent_hex: "#34d399".into(),
             feed_url:
                 "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json"
                     .into(),
@@ -344,33 +344,33 @@ pub fn official_catalog() -> Vec<AppSpec> {
             min_version: catalog_floor_for("jadawel"),
         },
         AppSpec {
-            id: AppId::Wathaeq,
-            name_en: "Wathaeq".into(),
-            name_ar: "وثائق".into(),
-            desc_en: "Safe PDF reader & signing".into(),
-            desc_ar: "قراءة وتوقيع ملفات PDF بأمان".into(),
-            accent_hex: "#e11d48".into(),
+            id: AppId::Shara2e7,
+            name_en: "Shara2e7".into(),
+            name_ar: "شرائح".into(),
+            desc_en: "Slide decks with speaker notes while presenting".into(),
+            desc_ar: "عروض شرائح تُظهر ملاحظاتك أثناء التقديم".into(),
+            accent_hex: "#fb923c".into(),
             feed_url:
-                "https://github.com/Hamza-Labs-Core/Wathaeq/releases/latest/download/release.json"
+                "https://github.com/Hamza-Labs-Core/Shara2e7/releases/latest/download/release.json"
                     .into(),
-            download_base_url: "https://github.com/Hamza-Labs-Core/Wathaeq/releases/download"
+            download_base_url: "https://github.com/Hamza-Labs-Core/Shara2e7/releases/download"
                 .into(),
-            public_key_hex: "b7ff5b5ef64168a0338436de7e5b97017e73e613df98d78c722ab3e2fa5988db"
+            public_key_hex: "4270b7b73dc50a417c3b0dbec9c2c04ae5182ca0900a831fc344202195a72464"
                 .into(),
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
-            paths: AppPaths::new("Wathaeq", InstallLayout::Flat),
-            registry_key: "HamzaLabs.Wathaeq".into(),
+            paths: AppPaths::new("Shara2e7", InstallLayout::Flat),
+            registry_key: "HamzaLabs.Shara2e7".into(),
             cli_style: InstallerCliStyle::Kit,
-            min_version: catalog_floor_for("wathaeq"),
+            min_version: catalog_floor_for("shara2e7"),
         },
         AppSpec {
             id: AppId::Rosoom,
             name_en: "Rosoom".into(),
             name_ar: "رسوم".into(),
-            desc_en: "Diagrams & flowcharts".into(),
-            desc_ar: "المخططات والرسوم الانسيابية".into(),
-            accent_hex: "#06b6d4".into(),
+            desc_en: "Creates and edits draw.io diagrams and flowcharts".into(),
+            desc_ar: "إنشاء وتعديل مخططات draw.io".into(),
+            accent_hex: "#22d3ee".into(),
             feed_url:
                 "https://github.com/Hamza-Labs-Core/Rosoom/releases/latest/download/release.json"
                     .into(),
@@ -385,25 +385,25 @@ pub fn official_catalog() -> Vec<AppSpec> {
             min_version: catalog_floor_for("rosoom"),
         },
         AppSpec {
-            id: AppId::Shara2e7,
-            name_en: "Shara2e7".into(),
-            name_ar: "شرائح".into(),
-            desc_en: "Presentations & slides".into(),
-            desc_ar: "العروض التقديمية والشرائح".into(),
-            accent_hex: "#f97316".into(),
+            id: AppId::Wathaeq,
+            name_en: "Wathaeq".into(),
+            name_ar: "وثائق".into(),
+            desc_en: "Reads PDFs and searches Arabic text inside pages".into(),
+            desc_ar: "قراءة PDF والبحث في النص العربي داخل الصفحات".into(),
+            accent_hex: "#fb7185".into(),
             feed_url:
-                "https://github.com/Hamza-Labs-Core/Shara2e7/releases/latest/download/release.json"
+                "https://github.com/Hamza-Labs-Core/Wathaeq/releases/latest/download/release.json"
                     .into(),
-            download_base_url: "https://github.com/Hamza-Labs-Core/Shara2e7/releases/download"
+            download_base_url: "https://github.com/Hamza-Labs-Core/Wathaeq/releases/download"
                 .into(),
-            public_key_hex: "4270b7b73dc50a417c3b0dbec9c2c04ae5182ca0900a831fc344202195a72464"
+            public_key_hex: "b7ff5b5ef64168a0338436de7e5b97017e73e613df98d78c722ab3e2fa5988db"
                 .into(),
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
-            paths: AppPaths::new("Shara2e7", InstallLayout::Flat),
-            registry_key: "HamzaLabs.Shara2e7".into(),
+            paths: AppPaths::new("Wathaeq", InstallLayout::Flat),
+            registry_key: "HamzaLabs.Wathaeq".into(),
             cli_style: InstallerCliStyle::Kit,
-            min_version: catalog_floor_for("shara2e7"),
+            min_version: catalog_floor_for("wathaeq"),
         },
     ]
 }

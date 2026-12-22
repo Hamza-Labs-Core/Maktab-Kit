@@ -3148,6 +3148,10 @@ mod tests {
                 ("suite-setup/src/platform.rs", "remove_stage_controls"),
                 ["remove_dir", "remove_file"].into(),
             ),
+            (
+                ("suite-setup/src/engine.rs", "discard"),
+                ["remove_file"].into(),
+            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "mutate_entry"),
@@ -3434,7 +3438,9 @@ mod tests {
                         ));
                     }
                     let mut ops_here: Vec<&str> = Vec::new();
-                    if trimmed.contains("::remove_verified(")
+                    if trimmed.contains("::remove_observed(")
+                        || trimmed.contains("::remove_observed,")
+                        || trimmed.contains("::remove_verified(")
                         || trimmed.contains("::remove_verified,")
                         || trimmed.contains("::remove_file(")
                         || trimmed.contains(".remove_file(")

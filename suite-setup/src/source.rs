@@ -20,7 +20,6 @@ use maktab_kit::update::{
 use semver::Version;
 use std::{
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::AtomicBool,
 };
 
@@ -223,7 +222,7 @@ impl InstallerRunner for SystemInstallerRunner {
     fn open_app(&self, app: &AppSpec, exe: &Path) -> Result<(), String> {
         let avoid = app.paths.destination().unwrap_or_else(|_| PathBuf::new());
         let cwd = crate::platform::safe_working_dir(&avoid);
-        Command::new(exe)
+        maktab_kit::update::command_without_console(exe)
             .current_dir(cwd)
             .spawn()
             .map(|_| ())
@@ -287,7 +286,7 @@ impl SystemInstallerRunner {
                     pinned_exe.display()
                 ),
             );
-            let status = Command::new(pinned_exe)
+            let status = maktab_kit::update::command_without_console(pinned_exe)
                 .args(&args)
                 .current_dir(std::env::temp_dir())
                 .status()

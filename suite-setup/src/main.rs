@@ -153,12 +153,10 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         allow_close: cli.close,
     };
     let summary = engine.run_batch_with_cancel(lang, false, &cancel, &mut observer);
-    let final_pres = evaluate_suite_state(
+    let final_pres = engine::quiet_result(
         &engine.entries,
-        SessionMode::AfterBatch {
-            cancelled: summary.cancelled,
-        },
-        false,
+        cli.apps.as_deref(),
+        summary.cancelled,
         lang,
     );
     for (id, reason) in &final_pres.batch_summary.failed {
@@ -402,29 +400,31 @@ fn build_row_models(
                 progress_meta: progress_meta.into(),
                 is_failed,
                 is_blocked,
-                error_summary: match &entry.run_state {
-                    AppRunState::Failed(engine::SuiteReason::Update(
-                        maktab_kit::update::status::UpdateError::ChecksumMismatch,
-                    )) => {
-                        if rtl {
-                            format!(
-                                "ملف التنزيل تالف، لذا لم يُثبّت {}. أعد المحاولة.",
-                                entry.spec.name_ar
-                            )
-                        } else {
-                            format!(
-                                "The download was damaged, so {} wasn't installed. Try again.",
-                                entry.spec.name_en
-                            )
+                error_summary: entry
+                    .recovery_message(lang)
+                    .unwrap_or_else(|| match &entry.run_state {
+                        AppRunState::Failed(engine::SuiteReason::Update(
+                            maktab_kit::update::status::UpdateError::ChecksumMismatch,
+                        )) => {
+                            if rtl {
+                                format!(
+                                    "ملف التنزيل تالف، لذا لم يُثبّت {}. أعد المحاولة.",
+                                    entry.spec.name_ar
+                                )
+                            } else {
+                                format!(
+                                    "The download was damaged, so {} wasn't installed. Try again.",
+                                    entry.spec.name_en
+                                )
+                            }
                         }
-                    }
-                    _ if rtl => format!("لم يكتمل تثبيت {}. أعد المحاولة.", entry.spec.name_ar),
-                    _ => format!(
-                        "Setup could not finish installing {}. Try again.",
-                        entry.spec.name_en
-                    ),
-                }
-                .into(),
+                        _ if rtl => format!("لم يكتمل تثبيت {}. أعد المحاولة.", entry.spec.name_ar),
+                        _ => format!(
+                            "Setup could not finish installing {}. Try again.",
+                            entry.spec.name_en
+                        ),
+                    })
+                    .into(),
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
                 expanded: is_expanded,
@@ -687,7 +687,13 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
                 (true, false) => "راجع التفاصيل ثم أعد المحاولة.",
                 (false, false) => "Check the details and try again.",
             };
-            (title, desc.into(), String::new())
+            let desc = if incomplete == 1 {
+                snap.entries.iter().find_map(|e| e.recovery_message(lang))
+            } else {
+                None
+            }
+            .unwrap_or_else(|| desc.into());
+            (title, desc, String::new())
         }
         ActiveBanner::Cancelled {
             succeeded,

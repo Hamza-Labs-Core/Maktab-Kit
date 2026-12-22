@@ -214,27 +214,36 @@ pub enum SuiteReason {
 }
 
 impl SuiteReason {
+    fn disk_full(&self) -> bool {
+        let (Self::Update(UpdateError::Io(detail)) | Self::StagingIo(detail)) = self else {
+            return false;
+        };
+        let low = detail.to_ascii_lowercase();
+        [
+            "no space",
+            "not enough space",
+            "insufficient disk space",
+            "disk full",
+            "disk is full",
+            "storagefull",
+            "os error 28",
+            "os error 112",
+            "os error 39",
+        ]
+        .iter()
+        .any(|pattern| low.contains(pattern))
+    }
+
     pub fn localize(&self, lang: Lang) -> String {
         match self {
-            SuiteReason::Update(UpdateError::Io(d))
-                if {
-                    let low = d.to_ascii_lowercase();
-                    low.contains("space")
-                        || low.contains("disk full")
-                        || low.contains("storagefull")
-                        || low.contains("os error 28")
-                        || low.contains("os error 112")
-                } =>
-            {
-                match lang {
-                    Lang::En => format!(
-                        "Not enough free disk space to complete the download. Free some space and retry. ({d})"
-                    ),
-                    Lang::Ar => format!(
-                        "لا توجد مساحة كافية على القرص لإكمال التنزيل. أفرغ بعض المساحة ثم أعد المحاولة. ({d})"
-                    ),
-                }
-            }
+            SuiteReason::Update(UpdateError::Io(d)) if self.disk_full() => match lang {
+                Lang::En => format!(
+                    "Not enough free disk space to complete the download. Free some space and retry. ({d})"
+                ),
+                Lang::Ar => format!(
+                    "لا توجد مساحة كافية على القرص لإكمال التنزيل. أفرغ بعض المساحة ثم أعد المحاولة. ({d})"
+                ),
+            },
             SuiteReason::Update(err) => {
                 let summary = err.message(lang);
                 let detail = match err {
@@ -432,6 +441,39 @@ impl AppEntry {
             verified_asset: None,
             run_state: AppRunState::Idle,
         }
+    }
+
+    /// Actionable guidance without the underlying system or server text.
+    pub fn recovery_message(&self, lang: Lang) -> Option<String> {
+        let reason = match &self.run_state {
+            AppRunState::Failed(reason) => reason,
+            AppRunState::Idle => match &self.availability {
+                AppAvailability::FeedFailed { reason, .. } => reason,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if reason.disk_full() {
+            let mb = self.download_bytes().div_ceil(1024 * 1024);
+            return Some(match (lang, mb) {
+                (Lang::En, 0) => "The disk is full. Free up some space and try again.".into(),
+                (Lang::Ar, 0) => "القرص ممتلئ. وفّر مساحة ثم أعد المحاولة.".into(),
+                (Lang::En, _) => {
+                    format!("The disk is full. Make room for the {mb} MB download and try again.")
+                }
+                (Lang::Ar, _) => format!("القرص ممتلئ. وفّر مساحة لتنزيل {mb} م.ب ثم أعد المحاولة."),
+            });
+        }
+        if matches!(reason, SuiteReason::Update(UpdateError::Network(_))) {
+            return Some(
+                match lang {
+                    Lang::En => "Couldn’t connect. Check your internet connection and try again.",
+                    Lang::Ar => "تعذّر الاتصال. تحقّق من اتصالك بالإنترنت ثم أعد المحاولة.",
+                }
+                .into(),
+            );
+        }
+        None
     }
 
     /// Download size in bytes when a verified feed asset is known.
@@ -756,6 +798,21 @@ pub fn all_entries_offline(entries: &[AppEntry]) -> bool {
                 AppAvailability::FeedFailed { offline: true, .. }
             )
         })
+}
+
+/// Quiet mode reports every requested app, including those the release
+/// gate made unavailable. Never change the live checkbox or launch selection.
+pub fn quiet_result(
+    entries: &[AppEntry],
+    requested: Option<&[AppId]>,
+    cancelled: bool,
+    lang: Lang,
+) -> SuitePresentation {
+    let mut report = entries.to_vec();
+    for entry in &mut report {
+        entry.selected = requested.is_none_or(|ids| ids.contains(&entry.spec.id));
+    }
+    evaluate_suite_state(&report, SessionMode::AfterBatch { cancelled }, false, lang)
 }
 
 /// O2/O5/M6: THE ONE authoritative presentation function deriving phase,

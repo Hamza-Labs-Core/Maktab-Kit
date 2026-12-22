@@ -100,7 +100,7 @@ fn test_catalog_with_keys(keys: &HashMap<AppId, SigningKey>) -> Vec<AppSpec> {
                 spec.public_key_hex = encode_hex(k.verifying_key().as_bytes());
             }
             // Tests using synthetic keys configure a test floor so batch/download
-            // scenarios can run; M3 floor tests inspect `official_catalog()` directly.
+            // scenarios can run. Gate tests override it explicitly.
             spec.min_version = Some(Version::new(0, 1, 0));
             spec
         })
@@ -435,17 +435,6 @@ fn official_catalog_has_six_valid_keys_https_feeds_and_bareed_compatibility() {
         vec!["--quiet", "--close"]
     );
 
-    // M3: Until each app ships a release built on the new kit, its floor in
-    // `suite-setup/floors.json` is unset (None) so publishing and running old
-    // setups is refused. Once above the floor, every kit app supports `--close`.
-    for spec in &catalog {
-        assert_eq!(
-            spec.min_version, None,
-            "M3: {} floor must stay unset in floors.json until its post-new-kit release exists",
-            spec.name_en
-        );
-        assert!(spec.check_version_floor(&Version::new(9, 9, 9)).is_err());
-    }
     for spec in catalog.iter().filter(|s| s.id != AppId::Bareed) {
         let args = spec.quiet_install_args(&Version::new(0, 2, 0), Lang::En, true);
         assert_eq!(args, vec!["--quiet", "--lang=en", "--close"]);
@@ -453,13 +442,124 @@ fn official_catalog_has_six_valid_keys_https_feeds_and_bareed_compatibility() {
 }
 
 #[test]
+fn quiet_requested_floor_refusals_are_named_and_incomplete() {
+    let keys = signing_keys_for_all();
+    for floor in [None, Some(Version::new(0, 3, 0))] {
+        let mut specs = test_catalog_with_keys(&keys);
+        specs.retain(|s| matches!(s.id, AppId::Nosos | AppId::Jadawel));
+        specs
+            .iter_mut()
+            .find(|s| s.id == AppId::Nosos)
+            .unwrap()
+            .min_version = floor;
+        for request in [None, Some(vec![AppId::Nosos]), Some(vec![AppId::Jadawel])] {
+            let source = FakeSource::new();
+            populate_good_feeds(
+                &source,
+                &keys,
+                &[(AppId::Nosos, "0.2.0"), (AppId::Jadawel, "0.2.0")],
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
+            let mut engine = SuiteEngine::new(
+                specs.clone(),
+                request.as_deref(),
+                "windows-x64",
+                source,
+                runner,
+                inspector,
+                None,
+            );
+            engine.refresh_all(Lang::En);
+            let batch = engine.run_batch_with_cancel(
+                Lang::En,
+                false,
+                &SuiteCancel::new(),
+                &mut QuietObserver { allow_close: false },
+            );
+            let report = crate::engine::quiet_result(
+                &engine.entries,
+                request.as_deref(),
+                batch.cancelled,
+                Lang::En,
+            );
+            assert!(
+                !engine
+                    .entries
+                    .iter()
+                    .find(|e| e.spec.id == AppId::Nosos)
+                    .unwrap()
+                    .selected
+            );
+            assert!(
+                !engine
+                    .source
+                    .downloads_started
+                    .lock()
+                    .unwrap()
+                    .contains(&AppId::Nosos)
+            );
+            if request.as_deref() == Some(&[AppId::Jadawel][..]) {
+                assert_eq!(report.exit_code, SuiteExitCode::Success);
+                assert!(report.batch_summary.skipped.is_empty());
+            } else {
+                assert_eq!(report.exit_code as u8, 6);
+                assert_eq!(report.batch_summary.skipped, vec![AppId::Nosos]);
+            }
+            if request.is_none() {
+                assert_eq!(report.batch_summary.succeeded, vec![AppId::Jadawel]);
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_guidance_is_localized_and_keeps_details_private() {
+    let mut entry = AppEntry::new(official_catalog().remove(0), true);
+    entry.run_state = AppRunState::Failed(SuiteReason::Update(UpdateError::Io(
+        "disk full (raw-detail)".into(),
+    )));
+    assert!(
+        entry
+            .recovery_message(Lang::En)
+            .unwrap()
+            .contains("Free up")
+    );
+    entry.verified_asset = Some((
+        Version::new(1, 0, 0),
+        ReleaseAsset {
+            size: 41 * 1024 * 1024 + 1,
+            sha256: "00".repeat(32),
+            url: None,
+            filename: None,
+        },
+    ));
+    for lang in [Lang::En, Lang::Ar] {
+        let msg = entry.recovery_message(lang).unwrap();
+        assert!(msg.contains("42") && !msg.contains("raw-detail"));
+        assert!(entry.detail_reason(lang).unwrap().contains("raw-detail"));
+    }
+    entry.run_state = AppRunState::Failed(SuiteReason::Update(UpdateError::Network(
+        "raw-detail".into(),
+    )));
+    for (lang, hint) in [
+        (Lang::En, "internet connection"),
+        (Lang::Ar, "اتصالك بالإنترنت"),
+    ] {
+        let msg = entry.recovery_message(lang).unwrap();
+        assert!(msg.contains(hint) && !msg.contains("raw-detail"));
+    }
+}
+
+#[test]
 fn m3_unset_floor_and_below_floor_feeds_are_refused_in_engine_and_runner() {
     let keys = signing_keys_for_all();
-    // 1. Official catalog has unset floors (`None`): engine must refuse with FloorUnset!
+    // Exercise an unset floor independently of the current release catalog.
     let mut unset_specs: Vec<AppSpec> = official_catalog()
         .into_iter()
         .filter(|s| s.id == AppId::Nosos)
         .map(|mut s| {
+            s.min_version = None;
             s.public_key_hex = encode_hex(keys[&AppId::Nosos].verifying_key().as_bytes());
             s
         })
@@ -2080,25 +2180,6 @@ esac
         "{err_s}"
     );
     assert!(calls_s.is_empty());
-
-    // Real committed `suite-setup/floors.json` currently has unset floors -> MUST fail publish!
-    let real_floors = manifest_dir.join("floors.json");
-    let (ok_real, calls_real, err_real) = run_case(
-        "push",
-        "v0.9.6",
-        "false",
-        "missing",
-        false,
-        false,
-        "",
-        &real_floors,
-        &assets_dir,
-    );
-    assert!(
-        !ok_real && err_real.contains("floor (min_new_setup_version) is unset"),
-        "{err_real}"
-    );
-    assert!(calls_real.is_empty());
 }
 
 #[test]
@@ -5002,6 +5083,7 @@ fn minor_floor_unset_or_old_feed_shows_not_available_here_yet_unticked_with_down
         .into_iter()
         .find(|s| s.id == AppId::Nosos)
         .unwrap();
+    unset_spec.min_version = None;
     unset_spec.public_key_hex = encode_hex(keys[&AppId::Nosos].verifying_key().as_bytes());
     let src1 = FakeSource::new();
     populate_good_feeds(&src1, &keys, &[(AppId::Nosos, "0.1.7")]);

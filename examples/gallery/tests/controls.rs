@@ -426,7 +426,7 @@ fn long_tooltips_wrap_at_the_maximum_width() {
     for rtl in [true, false] {
         bed.set_rtl(rtl);
         let long = if rtl {
-            "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائماً."
+            "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائمًا."
         } else {
             "A long tooltip: long text wraps onto several lines at a fixed maximum width and always stays inside the window."
         };

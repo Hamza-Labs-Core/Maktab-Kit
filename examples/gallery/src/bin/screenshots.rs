@@ -200,7 +200,7 @@ fn main() {
         tokens.set_dark(true);
         let tips = ui.global::<TooltipState>();
         let text = if rtl {
-            "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائماً."
+            "تلميح طويل: يلتف النص الطويل على عدة أسطر بعرض أقصى ثابت، ويبقى داخل النافذة دائمًا."
         } else {
             "A long tooltip: long text wraps onto several lines at a fixed maximum width and always stays inside the window."
         };

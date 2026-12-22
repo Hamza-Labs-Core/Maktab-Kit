@@ -29,6 +29,7 @@ pub mod commands;
 pub mod console;
 pub mod motion;
 pub mod paper;
+pub mod plural;
 #[cfg(feature = "slint")]
 pub mod snap;
 #[cfg(feature = "slint")]

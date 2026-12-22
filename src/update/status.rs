@@ -80,16 +80,18 @@ pub enum StatusState {
 pub fn format_status_en(state: &StatusState, app_name: &str) -> String {
     match state {
         StatusState::Idle => String::new(),
-        StatusState::Checking => "Checking for updates...".to_owned(),
-        StatusState::Downloading => "Downloading and verifying setup...".to_owned(),
+        StatusState::Checking => "Checking for updates…".to_owned(),
+        StatusState::Downloading => "Downloading and verifying setup…".to_owned(),
         StatusState::Latest => "You have the latest version.".to_owned(),
         StatusState::Available(v) => format!("{app_name} {v} is available."),
         StatusState::Paused => {
             "An update is ready to download. Choose Check for updates to get it.".to_owned()
         }
         StatusState::Blocked => "Finish saving before updating.".to_owned(),
+        StatusState::Waiting(0) => "No background tasks remaining.".to_owned(),
+        StatusState::Waiting(1) => "Waiting for 1 background task.".to_owned(),
         StatusState::Waiting(n) => format!("Waiting for {n} background tasks."),
-        StatusState::Closing => format!("Closing {app_name} to finish the update..."),
+        StatusState::Closing => format!("Closing {app_name} to finish the update…"),
         StatusState::RelaunchFailed => "Setup failed. Check for updates to retry.".to_owned(),
         StatusState::Failed(reason) => {
             if reason.is_empty() {
@@ -103,18 +105,26 @@ pub fn format_status_en(state: &StatusState, app_name: &str) -> String {
 
 /// Formats `state` in Arabic using `app_name_ar`.
 pub fn format_status_ar(state: &StatusState, app_name_ar: &str) -> String {
+    const WAITING_TASKS_AR: crate::plural::ArabicForms<'static> = crate::plural::ArabicForms {
+        zero: "لا توجد مهام في الخلفية.",
+        one: "بانتظار اكتمال مهمة واحدة في الخلفية.",
+        two: "بانتظار اكتمال مهمتين في الخلفية.",
+        few: "بانتظار اكتمال {n} مهام في الخلفية.",
+        many: "بانتظار اكتمال {n} مهمة في الخلفية.",
+        other: "بانتظار اكتمال {n} مهمة في الخلفية.",
+    };
     match state {
         StatusState::Idle => String::new(),
-        StatusState::Checking => "جارٍ التحقق من وجود تحديثات...".to_owned(),
-        StatusState::Downloading => "جارٍ تنزيل المثبّت والتحقق منه...".to_owned(),
+        StatusState::Checking => "جارٍ التحقق من وجود تحديثات…".to_owned(),
+        StatusState::Downloading => "جارٍ تنزيل المثبّت والتحقق منه…".to_owned(),
         StatusState::Latest => "لديك أحدث إصدار.".to_owned(),
-        StatusState::Available(v) => format!("الإصدار {v} من {app_name_ar} متاح الآن."),
+        StatusState::Available(v) => format!("الإصدار {v} من «{app_name_ar}» متاح الآن."),
         StatusState::Paused => {
             "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه.".to_owned()
         }
         StatusState::Blocked => "أكمل الحفظ قبل التحديث.".to_owned(),
-        StatusState::Waiting(n) => format!("بانتظار اكتمال {n} من المهام في الخلفية."),
-        StatusState::Closing => format!("جارٍ إغلاق {app_name_ar} لإتمام التحديث..."),
+        StatusState::Waiting(n) => WAITING_TASKS_AR.format(*n as u64),
+        StatusState::Closing => format!("جارٍ إغلاق «{app_name_ar}» لإتمام التحديث…"),
         StatusState::RelaunchFailed => {
             "فشل التثبيت. تحقق من وجود تحديثات لإعادة المحاولة.".to_owned()
         }
@@ -214,7 +224,7 @@ impl UpdateError {
                 "The update server redirected too many times.".to_owned()
             }
             (UpdateError::TooManyRedirects, Lang::Ar) => {
-                "أعاد خادم التحديث التوجيه مرات كثيرة.".to_owned()
+                "أعاد خادم التحديثات التوجيه مرات كثيرة.".to_owned()
             }
 
             (UpdateError::Network(_), Lang::En) => "Could not reach the update server.".to_owned(),
@@ -241,7 +251,7 @@ impl UpdateError {
             (UpdateError::MalformedSignature, Lang::Ar) => "توقيع الإصدار غير صالح.".to_owned(),
 
             (UpdateError::InvalidSignature, Lang::En) => "Release signature rejected.".to_owned(),
-            (UpdateError::InvalidSignature, Lang::Ar) => "تم رفض توقيع الإصدار.".to_owned(),
+            (UpdateError::InvalidSignature, Lang::Ar) => "رُفض توقيع الإصدار.".to_owned(),
 
             (UpdateError::InvalidVersion(_), Lang::En) => "Invalid release version.".to_owned(),
             (UpdateError::InvalidVersion(_), Lang::Ar) => "رقم الإصدار غير صالح.".to_owned(),
@@ -277,7 +287,7 @@ impl UpdateError {
             }
 
             (UpdateError::Cancelled, Lang::En) => "Update check was cancelled.".to_owned(),
-            (UpdateError::Cancelled, Lang::Ar) => "تم إلغاء التحقق من التحديث.".to_owned(),
+            (UpdateError::Cancelled, Lang::Ar) => "أُلغي التحقق من التحديث.".to_owned(),
 
             (UpdateError::AuthenticodeFailed(_), Lang::En) => {
                 "Installer digital signature could not be verified.".to_owned()

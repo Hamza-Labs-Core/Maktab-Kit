@@ -53,7 +53,7 @@ export component Setup inherits Window {
 
     out property <string> heading:
         root.uninstall
-        ? (root.phase == Phase.done ? (Tokens.rtl ? "تمت إزالة " + root.name : root.name + " was removed")
+        ? (root.phase == Phase.done ? (Tokens.rtl ? "أُزيل " + root.name : root.name + " was removed")
             : (Tokens.rtl ? "إزالة " + root.name : "Remove " + root.name))
         : (root.phase == Phase.done ? (Tokens.rtl ? root.name + " جاهز" : root.name + " is ready")
             : root.updating ? (Tokens.rtl ? "تحديث " + root.name : "Update " + root.name)
@@ -65,15 +65,15 @@ export component Setup inherits Window {
         : (Tokens.rtl ? "الإصدار " + root.version + " لهذا المستخدم فقط، دون صلاحيات المسؤول."
             : "Version " + root.version + ", for this user only. No administrator rights needed.");
     out property <string> status:
-        root.phase == Phase.busy ? (root.uninstall ? (Tokens.rtl ? "جارٍ الإزالة…" : "Removing…") : (Tokens.rtl ? "جارٍ التثبيت…" : "Installing…"))
+        root.phase == Phase.busy ? (root.uninstall ? (Tokens.rtl ? "تجري الإزالة…" : "Removing…") : (Tokens.rtl ? "جارٍ التثبيت…" : "Installing…"))
         : root.phase == Phase.failed
         ? (root.app-open
-            ? (Tokens.rtl ? root.name + " مفتوح. أغلقه ثم حاول مرة أخرى." : root.name + " is open. Close it, then try again.")
+            ? (Tokens.rtl ? "«" + root.name + "» مفتوح. أغلقه ثم حاول مرة أخرى." : root.name + " is open. Close it, then try again.")
             : (Tokens.rtl ? "لم يكتمل الإعداد." : "Setup didn't finish."))
         : root.phase == Phase.done
         ? (root.uninstall ? (Tokens.rtl ? "بقيت مستنداتك كما هي." : "Your documents were left as they are.")
-            : root.notice != "" ? (Tokens.rtl ? "تم التثبيت، لكن تعذّر إكمال بعض الخطوات:" : "Installed, but some steps could not be completed:")
-            : (Tokens.rtl ? "تم التثبيت. تجده في قائمة ابدأ." : "Installed. You'll find it in the Start menu."))
+            : root.notice != "" ? (Tokens.rtl ? "اكتمل التثبيت، لكن تعذّر إكمال بعض الخطوات:" : "Installed, but some steps could not be completed:")
+            : (Tokens.rtl ? "اكتمل التثبيت. تجده في قائمة ابدأ." : "Installed. You'll find it in the Start menu."))
         : (Tokens.rtl ? "تبقى مستنداتك وإعداداتك كما هي." : "Your documents and settings stay as they are.");
 
     title: root.uninstall ? (Tokens.rtl ? "إزالة " + root.app-ar : root.app + " Uninstall") : (Tokens.rtl ? "إعداد " + root.app-ar : root.app + " Setup");

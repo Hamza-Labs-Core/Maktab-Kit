@@ -336,6 +336,9 @@ export global Brand {{\n\
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        println!("cargo::rustc-link-arg-bin=maktab-setup=/DEPENDENTLOADFLAG:0x800");
+    }
     // The manifest keeps Windows from asking for administrator rights (its
     // installer detection would, for a file named "...Setup" or "uninstall").
     let uninstaller = payload.metadata().map(|m| m.len() == 0).unwrap_or(true);

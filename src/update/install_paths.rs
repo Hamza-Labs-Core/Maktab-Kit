@@ -247,7 +247,17 @@ impl AppPaths {
                 self.app_name
             ))
         })?;
+        self.forget_set_aside(&dest);
         Ok(Some(guard))
+    }
+
+    /// Deletes what an earlier setup set aside after an unfinished uninstall
+    /// once the managed app is safely back in place.
+    pub fn forget_set_aside(&self, dir: &Path) {
+        let aside = self.unfinished_uninstall(dir);
+        if plain(&aside, true) && self.managed_version(dir).is_ok() {
+            let _ = fs::remove_dir_all(aside);
+        }
     }
 
     /// Returns `true` if a running copy of the app currently holds the install

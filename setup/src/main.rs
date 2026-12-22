@@ -53,6 +53,7 @@ slint::include_modules!();
 const APP: &str = env!("MAKTAB_SETUP_APP");
 const APP_AR: &str = env!("MAKTAB_SETUP_APP_AR");
 const VERSION: &str = env!("MAKTAB_SETUP_VERSION");
+#[allow(dead_code)]
 const URL: &str = env!("MAKTAB_SETUP_URL");
 const LAYOUT_MODE: &str = env!("MAKTAB_SETUP_LAYOUT");
 const REGISTRY_KEY: &str = env!("MAKTAB_SETUP_REGISTRY_KEY");
@@ -550,22 +551,31 @@ fn image_digest(file: &mut std::fs::File) -> Result<String, String> {
     Ok(format!("{hex}:{size}"))
 }
 
+#[cfg(windows)]
+fn restrict_dll_search() {
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
+}
+
 fn with_worker_image<T>(
     exe: &Path,
     expected: Option<&str>,
     spawn: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
     #[cfg(windows)]
-    let (_directory, mut file, exe) =
+    let (_directory, mut file, pinned) =
         maktab_kit::update::install_paths::open_image(exe).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    let mut file = std::fs::File::open(exe).map_err(|e| e.to_string())?;
+    let (mut file, pinned) = (std::fs::File::open(exe).map_err(|e| e.to_string())?, exe);
     if let Some(expected) = expected
         && image_digest(&mut file)? != expected
     {
         return Err("Installer verification failed".into());
     }
-    spawn(exe.as_ref())
+    spawn(&pinned)
 }
 
 #[cfg(target_os = "macos")]
@@ -690,6 +700,9 @@ enum InitialWindow {
 }
 
 fn main() -> ExitCode {
+    // Restrict DLL search order before any library loads from the download folder.
+    #[cfg(windows)]
+    restrict_dll_search();
     // Step out of any managed install folder immediately so Windows can rename it.
     let _ = env::set_current_dir(env::temp_dir());
 
@@ -1674,5 +1687,135 @@ mod tests {
                 render(name, full_w, full_h);
             }
         }
+    }
+
+    /// Runs in a child process because `SetDefaultDllDirectories` changes the
+    /// whole process's DLL search path.
+    #[cfg(windows)]
+    #[test]
+    fn a_library_next_to_the_setup_is_not_loaded() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        const NAME: &str = "maktab-setup-decoy.dll";
+        if env::var_os("MAKTAB_SETUP_DLL_TEST").is_some() {
+            let load = |name: &str| {
+                let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                !unsafe { LoadLibraryW(wide.as_ptr()) }.is_null()
+            };
+            restrict_dll_search();
+            assert!(
+                !load(NAME),
+                "loaded from the setup's folder, working folder, or PATH"
+            );
+            assert!(load("version.dll"), "Windows system DLLs still load");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let windows = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(windows.join("version.dll"), temp.path().join(NAME)).unwrap();
+        let copy = temp.path().join("tests.exe");
+        std::fs::copy(env::current_exe().unwrap(), &copy).unwrap();
+        let output = Command::new(&copy)
+            .args([
+                "--exact",
+                "tests::a_library_next_to_the_setup_is_not_loaded",
+            ])
+            .env("MAKTAB_SETUP_DLL_TEST", "1")
+            .env(
+                "PATH",
+                env::join_paths([temp.path().to_owned(), windows]).unwrap(),
+            )
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && shown.contains("1 passed"),
+            "{shown}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_rejects_replaced_setup_before_spawn() {
+        if let Some(marker) = env::var_os("MAKTAB_SETUP_STUB_MARKER") {
+            assert!(Path::new(&marker).starts_with(env::temp_dir()));
+            std::fs::write(marker, b"unexpected").unwrap();
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("setup.exe");
+        std::fs::write(&exe, b"original").unwrap();
+        let expected = image_digest(&mut std::fs::File::open(&exe).unwrap()).unwrap();
+        let marker = temp.path().join("started");
+        std::fs::rename(&exe, temp.path().join("original")).unwrap();
+        std::fs::copy(env::current_exe().unwrap(), &exe).unwrap();
+        let result = with_worker_image(&exe, Some(&expected), |image| {
+            Command::new(image)
+                .args([
+                    "--exact",
+                    "tests::worker_rejects_replaced_setup_before_spawn",
+                ])
+                .env("MAKTAB_SETUP_STUB_MARKER", &marker)
+                .status()
+                .map_err(|e| e.to_string())
+        });
+        assert_eq!(result.unwrap_err(), "Installer verification failed");
+        assert!(!marker.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::zombie_processes)]
+    fn interrupted_update_relaunches_managed_desktop() {
+        // Optional CI integration fixture (run in an isolated temp home):
+        // exits the worker at the rename checkpoint and proves Relaunch
+        // restores `.bareed-previous` and starts the managed app cleanly.
+        if env::var_os("BAREED_TEST_INTERRUPTED_UPDATE").is_none() {
+            return;
+        }
+        let paths = app_paths();
+        let dir = paths.destination().unwrap();
+        let temp = env::temp_dir().canonicalize().unwrap();
+        assert!(dir.canonicalize().unwrap().starts_with(&temp));
+        let before = paths.managed_version(&dir).unwrap();
+        let original = std::fs::read(paths.executable(&dir)).unwrap();
+        let root = dir.parent().unwrap();
+        let next = root.join("next");
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(paths.marker(&next), VERSION).unwrap();
+        std::fs::write(paths.executable(&next), b"unused").unwrap();
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "versioned::tests::abrupt_exit_during_swap_restores_managed_app",
+            ])
+            .env("BAREED_TEST_SWAP_ROOT", root)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reason = worker_result(child).unwrap_err();
+        assert_eq!(reason, "Setup stopped unexpectedly.");
+        assert!(!dir.exists());
+        let mut desktop = Relaunch {
+            paths: paths.clone(),
+            dir: dir.clone(),
+            armed: true,
+        }
+        .launch(Some(&reason))
+        .unwrap();
+        assert_eq!(paths.managed_version(&dir).unwrap(), before);
+        assert!(std::fs::read(paths.executable(&dir)).unwrap() == original);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                desktop.try_wait().unwrap().is_none(),
+                "restored desktop exited early"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(matches!(
+            paths.lock(&dir).unwrap().try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
     }
 }

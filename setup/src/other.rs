@@ -220,6 +220,7 @@ pub fn register_linux_desktop(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn register(_entry: &Entry) -> Result<(), String> {
     Ok(())
 }

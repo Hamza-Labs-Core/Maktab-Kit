@@ -25,6 +25,12 @@ const APP_CONTAINER: &str = env!("MAKTAB_UNINSTALL_APP_CONTAINER");
 
 fn main() {
     #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
+    #[cfg(windows)]
     if let Err(e) = windows::start() {
         eprintln!("{APP} uninstall failed. {e}");
         std::process::exit(1);

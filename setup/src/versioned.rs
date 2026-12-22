@@ -424,4 +424,54 @@ mod tests {
         );
         assert!(!paths.unfinished_uninstall(&dir).exists());
     }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn abrupt_exit_during_swap_restores_managed_app() {
+        let paths = crate::app_paths();
+        if let Some(root) = std::env::var_os("BAREED_TEST_SWAP_ROOT") {
+            let root = std::path::PathBuf::from(root);
+            let dir = root.join("current");
+            let next = root.join("next");
+            let _lock = paths.lock(&dir).unwrap();
+            _lock.lock().unwrap();
+            let _ = switch(
+                &paths,
+                crate::VERSION,
+                crate::UNINSTALLER_NAME,
+                &dir,
+                &next,
+                || Ok(()),
+                &mut |_, stoppable, tries| {
+                    if !stoppable && tries == 0 {
+                        std::process::exit(9);
+                    }
+                    false
+                },
+            );
+            unreachable!("checkpoint exits immediately after moving current to previous");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        let next = temp.path().join("next");
+        fixture(&paths, &current, "0.1.0");
+        fixture(&paths, &next, crate::VERSION);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "versioned::tests::abrupt_exit_during_swap_restores_managed_app",
+            ])
+            .env("BAREED_TEST_SWAP_ROOT", temp.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(9));
+        assert!(!current.exists());
+        assert!(paths.previous(&current).is_dir());
+        recover(&paths, &current, crate::UNINSTALLER_NAME).unwrap();
+        assert_eq!(
+            paths.managed_version(&current).unwrap().to_string(),
+            "0.1.0"
+        );
+        assert!(!paths.previous(&current).exists());
+    }
 }

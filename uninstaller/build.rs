@@ -91,6 +91,9 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
+        println!("cargo::rustc-link-arg-bin=maktab-uninstall=/DEPENDENTLOADFLAG:0x800");
+    }
 
     let icon = file("MAKTAB_UNINSTALL_ICON");
     let quote = |p: &PathBuf| {

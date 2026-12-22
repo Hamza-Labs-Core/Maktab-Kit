@@ -17,8 +17,10 @@ use super::{
     closing,
     install_paths::{AppPaths, SETTLE_DELAY, SETTLE_RETRIES, plain},
 };
+#[cfg(windows)]
+use std::env;
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     thread,
@@ -843,6 +845,7 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
     Ok(Some(status.code().unwrap_or(1)))
 }
 
+#[cfg(windows)]
 fn worker_dir(worker_prefix: &str) -> Option<PathBuf> {
     let folder = env::current_exe().ok()?.parent()?.to_owned();
     folder

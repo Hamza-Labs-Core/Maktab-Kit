@@ -527,3 +527,63 @@ fn only_directional_icons_mirror_and_only_in_arabic() {
     );
     assert_eq!(bed.ui.get_settings_drawn(), gear, "the gear never mirrors");
 }
+
+#[test]
+fn document_chrome_contrast_and_light_pixels() {
+    use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+    use maktab_kit_gallery::Accents;
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let ui = Gallery::new().unwrap();
+    wire(&ui);
+    ui.window().set_size(LogicalSize::new(WIDTH, HEIGHT));
+    ui.show().unwrap();
+    let t = ui.global::<Tokens>();
+    let a = ui.global::<Accents>();
+    let luminance = |c: slint::Color| {
+        let linear = |x: u8| {
+            let v = f64::from(x) / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.red()) + 0.7152 * linear(c.green()) + 0.0722 * linear(c.blue())
+    };
+    let ratio = |fg, bg| {
+        let (x, y) = (luminance(fg), luminance(bg));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    };
+    for rtl in [false, true] {
+        t.set_rtl(rtl);
+        t.set_dark(false);
+        t.set_document_chrome(false);
+        let before = ui.window().take_snapshot().unwrap();
+        t.set_document_chrome(true);
+        let after = ui.window().take_snapshot().unwrap();
+        assert!(before.as_bytes() == after.as_bytes());
+        t.set_dark(true);
+        for accent in [
+            a.get_nosos(),
+            a.get_jadawel(),
+            a.get_rosoom(),
+            a.get_shara2e7(),
+            a.get_wathaeq(),
+        ] {
+            t.set_accent(accent);
+            assert!(ratio(t.get_primary_ink(), accent) >= 4.5);
+            for bg in [t.get_panel(), t.get_popover(), t.get_control()] {
+                for ink in [t.get_ink_body(), t.get_ink_muted(), t.get_accent_ink()] {
+                    assert!(ratio(ink, bg) >= 4.5);
+                }
+                assert!(ratio(t.get_border_strong(), bg) >= 3.);
+                assert!(ratio(t.get_focus(), bg) >= 3.);
+            }
+        }
+    }
+}

@@ -134,7 +134,7 @@ export component IconButton inherits Rectangle {
         icon: { path: root.drawn };
         width: root.size >= 32px ? 20px : 16px;
         height: self.width;
-        color: root.primary ? #ffffff
+        color: root.primary ? Tokens.primary-ink
             : root.destructive ? Tokens.err-ink
             : root.checked ? Tokens.accent-ink
             : root.hot ? Tokens.ink
@@ -190,7 +190,7 @@ export component IconLabelButton inherits Rectangle {
     property <bool> down: area.pressed && root.enabled;
     property <length> pad: root.size >= 32px ? 12px : 10px;
     property <length> icon-size: root.size >= 32px ? 18px : 16px;
-    property <color> ink: root.primary ? #ffffff : root.destructive ? Tokens.err-ink : Tokens.ink;
+    property <color> ink: root.primary ? Tokens.primary-ink : root.destructive ? Tokens.err-ink : Tokens.ink;
 
     height: root.size;
     width: 2 * root.pad + root.icon-size + 6px + text.preferred-width;

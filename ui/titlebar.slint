@@ -131,8 +131,9 @@ component PaperMenu inherits Rectangle {
                 accessible-action-default => { root.apply-choice(i); }
                 if i > 0 && i <= PageView.samples.length: Rectangle {
                     x: Tokens.rtl ? parent.width - 44px : 8px; y: 5px; width: 36px; height: 28px;
+                    property <color> sample-ink: parent.palette.ink;
                     background: parent.palette.page; border-color: parent.palette.edge; border-width: 1px;
-                    Text { color: parent.parent.palette.ink; text: Tokens.rtl ? "أب" : "Aa"; horizontal-alignment: center; vertical-alignment: center; }
+                    Text { color: parent.sample-ink; text: Tokens.rtl ? "أب" : "Aa"; horizontal-alignment: center; vertical-alignment: center; }
                 }
                 Text { x: Tokens.rtl ? 26px : 49px; width: parent.width - 75px;
                     text: parent.caption; color: Tokens.ink; font-size: 13px;

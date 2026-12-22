@@ -476,10 +476,25 @@ impl AppPaths {
     /// Opens (creating if needed) the install coordination lock file for `dir`.
     pub fn lock(&self, dir: &Path) -> io::Result<fs::File> {
         let parent = Self::state_parent(dir)?;
-        if !parent.is_dir() {
-            fs_ops::create_dir_all(parent)?;
+        let open = || {
+            if !parent.is_dir() {
+                fs_ops::create_dir_all(parent)?;
+            }
+            fs_ops::open_lock(&self.lock_path(dir))
+        };
+        // A Windows uninstall may be retiring the last empty lock and parent.
+        // If we opened first our handle prevents retirement. Otherwise repeat
+        // both creation steps after the exclusive delete handle closes.
+        #[cfg(windows)]
+        for _ in 0..10 {
+            match open() {
+                Err(e) if matches!(e.raw_os_error(), Some(2 | 3 | 5 | 32 | 303)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
         }
-        fs_ops::open_lock(&self.lock_path(dir))
+        open()
     }
 
     /// Acquires a shared lock when the current executable is running from its

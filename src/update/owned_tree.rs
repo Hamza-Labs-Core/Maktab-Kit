@@ -3351,6 +3351,10 @@ mod tests {
                 ("setup/src/other.rs", "register_linux_desktop"),
                 ["rename"].into(),
             ),
+            (
+                ("setup/src/versioned.rs", "finish_cleanup"),
+                ["remove_dir"].into(),
+            ),
             // Versioned setup atomic swaps & macOS bundle exchange
             (
                 ("setup/src/versioned.rs", "clean_or_park_dir"),
@@ -3366,8 +3370,8 @@ mod tests {
             ),
             (("setup/src/versioned.rs", "switch"), ["rename"].into()),
             (
-                ("setup/src/windows.rs", "register"),
-                ["rename", "remove_dir"].into(),
+                ("src/update/uninstall.rs", "retire_unused_lock"),
+                ["SetFileInformationByHandle"].into(),
             ),
             // Worker cleanup
             (

@@ -650,6 +650,25 @@ fn open_leaf_no_follow(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Holds the original staging directory open so a replacement at the same
+/// path cannot inherit the setup run's ownership, even after a rename.
+pub struct CreatedDirectory(fs::File);
+
+impl CreatedDirectory {
+    pub fn observe(path: &Path) -> io::Result<Self> {
+        let file = open_dir_no_follow(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || super::owned_tree::is_symlink_or_reparse(&meta) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self(file))
+    }
+
+    pub fn still_at(&self, path: &Path) -> bool {
+        matches!((file_id(&self.0), open_dir_identity(path)), (Ok(a), Ok((b, false))) if a == b)
+    }
+}
+
 /// Opens a directory without following a reparse point at the leaf and returns
 /// `(file_id, is_reparse)` if it is a directory (or directory reparse point).
 fn open_dir_identity(path: &Path) -> io::Result<(FileIdentity, bool)> {
@@ -976,9 +995,13 @@ fn classify_program_entry_for(
                 suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
             }) {
                 Some(ProgramEntryKind::StageDir)
-            } else if versioned_dirs
-                .iter()
-                .any(|f| entry_name_eq(f, name, case_insensitive))
+            } else if strip_entry_prefix(name, &format!(".{stem}-rollback-"), case_insensitive)
+                .is_some_and(|suffix| {
+                    suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                || versioned_dirs
+                    .iter()
+                    .any(|f| entry_name_eq(f, name, case_insensitive))
             {
                 Some(ProgramEntryKind::ManagedDir)
             } else if cfg
@@ -2592,9 +2615,23 @@ fn run_with_gate_inner(
             .push(format!("Kept unknown file: {}", shown(&kept_uninst)));
         done.kept.push(kept_uninst);
     }
-    // G3/W6: Never delete the lock file's name! `_lock` drops here and unlocks
-    // explicitly via `FileLock::drop` while leaving the lock file in place so
-    // concurrent processes can never race on a recreated inode.
+    // On Unix keep the permanent inode. Windows can exclude all waiters.
+    #[cfg(windows)]
+    if plan.config.paths.layout == InstallLayout::Versioned
+        && dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(std::ffi::OsStr::new("current")))
+        && base.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case(std::ffi::OsStr::new(&plan.config.paths.app_name))
+        })
+        && let Some(lock) = _lock
+        && let Ok(id) = file_id(&lock)
+    {
+        drop(lock);
+        if retire_unused_lock(&plan.config.paths.lock_path(dir), id).is_ok() {
+            let _ = fs_ops::remove_dir(base);
+        }
+    }
     #[cfg(windows)]
     // Only a live uninstall changes shell associations. A synchronous flush
     // in an isolated recovery test would wait for every desktop listener.
@@ -2615,6 +2652,51 @@ fn run_with_gate_inner(
         eprintln!("{} uninstall: {problem}", plan.config.paths.app_name);
     }
     Ok(done)
+}
+
+/// After all work is done, retire only the exact empty lock if alone.
+/// Any waiting installer already has it open, preventing this exclusive open.
+#[cfg(windows)]
+fn retire_unused_lock(path: &Path, id: FileIdentity) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let _pins = fs_ops::pin_parents(path)?;
+    let mut entries = fs::read_dir(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    if entries
+        .next()
+        .transpose()?
+        .is_none_or(|item| item.path() != path)
+        || entries.next().is_some()
+    {
+        return Err(io::ErrorKind::DirectoryNotEmpty.into());
+    }
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.len() != 0
+        || super::owned_tree::is_symlink_or_reparse(&meta)
+        || file_id(&file)? != id
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: mark only the inspected, exclusively open file for deletion.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Copies the running uninstaller to `%TEMP%` when invoked from inside the
@@ -4211,7 +4293,23 @@ mod tests {
     }
 
     #[test]
-    fn w6_uninstall_never_deletes_the_install_lock_file_and_unlocks_it() {
+    fn w6_uninstall_keeps_a_waiters_lock_and_unlocks_it() {
+        #[cfg(windows)]
+        const WAITING: &str = "MAKTAB_TEST_W6_WAITING_LOCK";
+        #[cfg(windows)]
+        if let Some(path) = std::env::var_os(WAITING) {
+            let waiter = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            println!("waiter ready");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            waiter.try_lock().unwrap();
+            return;
+        }
+
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("Programs/Bareed");
         let current = base.join("current");
@@ -4229,17 +4327,63 @@ mod tests {
             delete_data: false,
             say: english,
         };
+        #[cfg(windows)]
+        let mut child = {
+            use std::io::{BufRead, BufReader};
+            use std::process::Stdio;
+            drop(cfg.paths.lock(&current).unwrap());
+            let mut child =
+                crate::update::command_without_console(std::env::current_exe().unwrap())
+                    .args([
+                        "w6_uninstall_keeps_a_waiters_lock_and_unlocks_it",
+                        "--nocapture",
+                    ])
+                    .env(WAITING, &lock_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("waiter ready") {
+                assert_ne!(output.read_line(&mut line).unwrap(), 0);
+            }
+            child.stdout = Some(output.into_inner());
+            child
+        };
+        #[cfg(not(windows))]
+        let waiter = cfg.paths.lock(&current).unwrap();
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
         assert!(done.problems.is_empty());
         assert!(!current.exists());
         assert!(
             lock_path.is_file(),
-            "W6/G3: uninstall must never delete the permanent install lock file"
+            "uninstall must not remove the lock under a waiter"
         );
         // And the lock must be cleanly unlocked so another process can lock it immediately.
-        let reacquire = cfg.paths.lock(&current).unwrap();
-        reacquire.try_lock().unwrap();
-        let _ = reacquire.unlock();
+        #[cfg(not(windows))]
+        waiter.try_lock().unwrap();
+        #[cfg(windows)]
+        {
+            drop(child.stdin.take());
+            assert!(child.wait_with_output().unwrap().status.success());
+            fixture_manifested(&cfg, &current);
+            run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+            assert!(!base.exists(), "retire the unused lock and empty base");
+            let fresh = cfg.paths.lock(&current).unwrap();
+            fresh.try_lock().unwrap();
+            drop(fresh);
+            fixture_manifested(&cfg, &current);
+            fs::write(&lock_path, b"personal").unwrap();
+            run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+            assert_eq!(fs::read(&lock_path).unwrap(), b"personal");
+            fs::write(&lock_path, b"").unwrap();
+            fixture_manifested(&cfg, &current);
+            fs::write(base.join("mine.pdf"), b"personal").unwrap();
+            run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+            assert_eq!(fs::read(base.join("mine.pdf")).unwrap(), b"personal");
+            assert!(lock_path.exists());
+        }
     }
 
     #[test]

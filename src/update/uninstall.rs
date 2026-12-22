@@ -19,10 +19,8 @@ use super::{
     install_paths::{AppPaths, InstallLayout, SETTLE_DELAY, SETTLE_RETRIES, plain},
     owned_tree::{OwnedTreeError, OwnedTreePolicy, remove_owned_tree},
 };
-#[cfg(windows)]
-use std::env;
 use std::{
-    fs, io,
+    env, fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -1941,10 +1939,7 @@ fn run_with_gate_inner(
     } else if is_current_running_image(&running_path) {
         true
     } else {
-        match super::owned_tree::file_matches_manifest(dir, &plan.config.uninstaller_name) {
-            Some(matched) => matched,
-            None => true,
-        }
+        super::owned_tree::file_matches_manifest(dir, &plan.config.uninstaller_name).unwrap_or(true)
     };
     if left.is_empty() && dir.exists() {
         let policy = uninstall_tree_policy(&plan.config, remove_uninstaller, false);

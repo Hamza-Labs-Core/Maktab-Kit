@@ -162,7 +162,7 @@ export component Setup inherits Window {
 
     out property <string> heading:
         root.uninstall
-        ? (root.phase == Phase.done ? (root.rtl ? "تمت إزالة " + root.name : root.name + " was removed")
+        ? (root.phase == Phase.done ? (root.rtl ? "أُزيل " + root.name : root.name + " was removed")
             : (root.rtl ? "إزالة " + root.name : "Remove " + root.name))
         : (root.phase == Phase.done ? (root.rtl ? root.name + " جاهز" : root.name + " is ready")
             : root.updating ? (root.rtl ? "تحديث " + root.name : "Update " + root.name)
@@ -171,19 +171,19 @@ export component Setup inherits Window {
     out property <string> status:
         root.phase == Phase.busy
         ? (root.progress-text != "" ? root.progress-text
-            : root.uninstall ? (root.rtl ? "جارٍ الإزالة…" : "Removing…")
+            : root.uninstall ? (root.rtl ? "تجري الإزالة…" : "Removing…")
             : root.updating ? (root.rtl ? "جارٍ التحديث…" : "Updating…")
             : (root.rtl ? "جارٍ التثبيت…" : "Installing…"))
         : root.phase == Phase.failed
         ? (root.app-open
-            ? (root.rtl ? root.name + " مفتوح. أغلقه ثم حاول مرة أخرى." : root.name + " is open. Close it, then try again.")
+            ? (root.rtl ? "«" + root.name + "» مفتوح. أغلقه ثم حاول مرة أخرى." : root.name + " is open. Close it, then try again.")
             : (root.rtl ? "لم يكتمل الإعداد." : "Setup didn't finish."))
         : root.phase == Phase.done
         ? (root.uninstall ? (root.rtl ? "بقيت مستنداتك كما هي." : "Your documents were left as they are.")
-            : root.notice != "" ? (root.rtl ? "تم التثبيت، لكن تعذّر إكمال بعض الخطوات:" : "Installed, but some steps could not be completed:")
-            : (root.rtl ? "تم التثبيت. تجده في قائمة ابدأ." : "Installed. You'll find it in the Start menu."))
+            : root.notice != "" ? (root.rtl ? "اكتمل التثبيت، لكن تعذّر إكمال بعض الخطوات:" : "Installed, but some steps could not be completed:")
+            : (root.rtl ? "اكتمل التثبيت. تجده في قائمة ابدأ." : "Installed. You'll find it in the Start menu."))
         : root.confirm
-        ? (root.rtl ? root.name + " مفتوح. سيغلقه الإعداد لإكمال التحديث؛ احفظ عملك أولاً." : root.name + " is open. Setup will close it to finish, so save your work first.")
+        ? (root.rtl ? "«" + root.name + "» مفتوح. سيغلقه الإعداد لإكمال التحديث؛ احفظ عملك أولًا." : root.name + " is open. Setup will close it to finish, so save your work first.")
         : (root.rtl ? "تبقى مستنداتك وإعداداتك كما هي." : "Your documents and settings stay as they are.");
 
     property <string> copyable-text:
@@ -628,7 +628,7 @@ export component Setup inherits Window {
                                 ? "تُحذف ملفات البرنامج فقط، وتبقى مستنداتك وإعداداتك دون تغيير."
                                 : "Only the program files are removed. Your documents and settings remain intact.")
                             : (root.rtl
-                                ? "يُثبّت لحسابك فقط على هذا الجهاز، وتستخدم التحديثات القادمة المجلد نفسه تلقائياً."
+                                ? "يُثبّت لحسابك فقط على هذا الجهاز، وتستخدم التحديثات القادمة المجلد نفسه تلقائيًا."
                                 : "Installed for your account only. Future updates use this same folder automatically.");
                         color: root.muted-col;
                         font-size: 11.5px;

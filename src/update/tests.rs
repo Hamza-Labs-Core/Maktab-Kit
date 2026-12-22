@@ -668,13 +668,13 @@ fn bilingual_status_formatting_covers_all_states_in_arabic_and_english() {
         (StatusState::Idle, "", ""),
         (
             StatusState::Checking,
-            "Checking for updates...",
-            "جارٍ التحقق من وجود تحديثات...",
+            "Checking for updates…",
+            "جارٍ التحقق من وجود تحديثات…",
         ),
         (
             StatusState::Downloading,
-            "Downloading and verifying setup...",
-            "جارٍ تنزيل المثبّت والتحقق منه...",
+            "Downloading and verifying setup…",
+            "جارٍ تنزيل المثبّت والتحقق منه…",
         ),
         (
             StatusState::Latest,
@@ -684,7 +684,7 @@ fn bilingual_status_formatting_covers_all_states_in_arabic_and_english() {
         (
             StatusState::Available("0.8.0".into()),
             "Nosos 0.8.0 is available.",
-            "الإصدار 0.8.0 من نصوص متاح الآن.",
+            "الإصدار 0.8.0 من «نصوص» متاح الآن.",
         ),
         (
             StatusState::Paused,
@@ -697,14 +697,39 @@ fn bilingual_status_formatting_covers_all_states_in_arabic_and_english() {
             "أكمل الحفظ قبل التحديث.",
         ),
         (
+            StatusState::Waiting(0),
+            "No background tasks remaining.",
+            "لا توجد مهام في الخلفية.",
+        ),
+        (
+            StatusState::Waiting(1),
+            "Waiting for 1 background task.",
+            "بانتظار اكتمال مهمة واحدة في الخلفية.",
+        ),
+        (
+            StatusState::Waiting(2),
+            "Waiting for 2 background tasks.",
+            "بانتظار اكتمال مهمتين في الخلفية.",
+        ),
+        (
             StatusState::Waiting(3),
             "Waiting for 3 background tasks.",
-            "بانتظار اكتمال 3 من المهام في الخلفية.",
+            "بانتظار اكتمال 3 مهام في الخلفية.",
+        ),
+        (
+            StatusState::Waiting(11),
+            "Waiting for 11 background tasks.",
+            "بانتظار اكتمال 11 مهمة في الخلفية.",
+        ),
+        (
+            StatusState::Waiting(100),
+            "Waiting for 100 background tasks.",
+            "بانتظار اكتمال 100 مهمة في الخلفية.",
         ),
         (
             StatusState::Closing,
-            "Closing Nosos to finish the update...",
-            "جارٍ إغلاق نصوص لإتمام التحديث...",
+            "Closing Nosos to finish the update…",
+            "جارٍ إغلاق «نصوص» لإتمام التحديث…",
         ),
         (
             StatusState::RelaunchFailed,
@@ -730,6 +755,23 @@ fn bilingual_status_formatting_covers_all_states_in_arabic_and_english() {
         assert_eq!(format_status_en(&state, "Nosos"), expected_en);
         assert_eq!(format_status_ar(&state, "نصوص"), expected_ar);
     }
+
+    // Dynamic values / placeholders must appear in both English and Arabic outputs.
+    for (state, value) in [
+        (StatusState::Available("1.2.3".into()), "1.2.3"),
+        (StatusState::Waiting(3), "3"),
+        (StatusState::Waiting(11), "11"),
+        (StatusState::Waiting(100), "100"),
+        (StatusState::Failed("E_TIMEOUT".into()), "E_TIMEOUT"),
+    ] {
+        let en = format_status(&state, Lang::En, "Nosos", "نصوص");
+        let ar = format_status(&state, Lang::Ar, "Nosos", "نصوص");
+        assert!(en.contains(value), "EN missing {value}: {en}");
+        assert!(ar.contains(value), "AR missing {value}: {ar}");
+    }
+    let http_err = UpdateError::HttpStatus(503);
+    assert!(http_err.message(Lang::En).contains("503"));
+    assert!(http_err.message(Lang::Ar).contains("503"));
 
     // Verify all UpdateError variants have distinct non-empty English and Arabic messages.
     let errors = [

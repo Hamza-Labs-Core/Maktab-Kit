@@ -444,18 +444,18 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
         return "جارٍ إنهاء التثبيت…".into();
     }
     if raw == format!("Removing {app}...") || raw == format!("Removing {app}…") {
-        return format!("جارٍ إزالة {app_ar}…");
+        return format!("تجري إزالة «{app_ar}»…");
     }
     if raw == format!("Closing {app}. If an editor is open in {app}, save or cancel it.") {
         return format!(
-            "جارٍ إغلاق {app_ar}. إذا كانت هناك نافذة تحرير مفتوحة في {app_ar}، فاحفظ عملك أو ألغه."
+            "جارٍ إغلاق «{app_ar}». إذا كانت هناك نافذة تحرير مفتوحة في «{app_ar}»، فاحفظ عملك أو ألغه."
         );
     }
     if raw == format!("Timed out waiting for {app} to close.") {
-        return format!("انتهت مهلة انتظار إغلاق {app_ar}.");
+        return format!("انتهت مهلة انتظار إغلاق «{app_ar}».");
     }
     if raw == format!("Close {app} before installing.") {
-        return format!("أغلق {app_ar} قبل التثبيت.");
+        return format!("أغلق «{app_ar}» قبل التثبيت.");
     }
     if let Some(rest) = raw.strip_prefix("Waiting for Windows to release ")
         && let Some(path) = rest.strip_suffix(". Close any window or program using it.")
@@ -466,19 +466,31 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
         return "يوجد إصدار أحدث مثبّت بالفعل.".into();
     }
     if let Some(rest) = raw.strip_prefix("Kept unverified backup folder untouched: ") {
-        return format!("تم الإبقاء على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
+        return format!("أُبقِيَ على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
     }
     if let Some(rest) = raw.strip_prefix("Kept ")
         && let Some((count, paths)) = rest.split_once(" unverified backup folders untouched: ")
     {
+        const KEPT_BACKUPS_AR: maktab_kit::plural::ArabicForms<'static> =
+            maktab_kit::plural::ArabicForms {
+                zero: "أُبقِيَ على 0 مجلدات نسخ احتياطي غير متحقَّق منها دون تعديل",
+                one: "أُبقِيَ على مجلد نسخ احتياطي واحد غير متحقَّق منه دون تعديل",
+                two: "أُبقِيَ على مجلدَي نسخ احتياطي غير متحقَّق منهما دون تعديل",
+                few: "أُبقِيَ على {n} مجلدات نسخ احتياطي غير متحقَّق منها دون تعديل",
+                many: "أُبقِيَ على {n} مجلدًا من مجلدات النسخ الاحتياطي غير المتحقَّق منها دون تعديل",
+                other: "أُبقِيَ على {n} مجلد نسخ احتياطي غير متحقَّق منه دون تعديل",
+            };
+        if let Ok(n) = count.trim().parse::<u64>() {
+            return format!("{}: {paths}", KEPT_BACKUPS_AR.format(n));
+        }
         return format!(
-            "تم الإبقاء على {count} من مجلدات النسخ الاحتياطي غير المتحقَّق منها دون تعديل: {paths}"
+            "أُبقِيَ على {count} من مجلدات النسخ الاحتياطي غير المتحقَّق منها دون تعديل: {paths}"
         );
     }
     if let Some(rest) = raw.strip_prefix("Unable to open ")
         && let Some(err) = rest.strip_prefix(&format!("{app}: "))
     {
-        return format!("تعذّر فتح {app_ar}: {err}");
+        return format!("تعذّر فتح «{app_ar}»: {err}");
     }
     raw.to_owned()
 }
@@ -487,21 +499,21 @@ fn localize_error(err: &Error, app: &str, app_ar: &str, rtl: bool) -> String {
     match err {
         Error::AppOpen => {
             if rtl {
-                format!("{app_ar} مفتوح حالياً. أغلقه ثم حاول مرة أخرى.")
+                format!("«{app_ar}» مفتوح حاليًا. أغلقه ثم حاول مرة أخرى.")
             } else {
                 format!("{app} is open. Close it, then try again.")
             }
         }
         Error::MustCloseManually => {
             if rtl {
-                format!("لا يمكن إغلاق {app_ar} تلقائياً. يرجى إغلاقه يدوياً ثم المحاولة مرة أخرى.")
+                format!("لا يمكن إغلاق «{app_ar}» تلقائيًا. يرجى إغلاقه يدويًا ثم المحاولة مرة أخرى.")
             } else {
                 format!("{app} cannot be closed automatically. Close it manually, then try again.")
             }
         }
         Error::Cancelled => {
             if rtl {
-                "تم إلغاء التثبيت.".into()
+                "أُلغِيَ التثبيت.".into()
             } else {
                 CANCELLED.into()
             }
@@ -512,7 +524,7 @@ fn localize_error(err: &Error, app: &str, app_ar: &str, rtl: bool) -> String {
         } => {
             if rtl {
                 format!(
-                    "الإصدار {installed} من {app_ar} مثبّت بالفعل؛ لا يمكن الرجوع إلى الإصدار {incoming}."
+                    "الإصدار {installed} من «{app_ar}» مثبّت بالفعل؛ لا يمكن الرجوع إلى الإصدار {incoming}."
                 )
             } else {
                 format!("{app} {installed} is already installed; cannot downgrade to {incoming}.")
@@ -530,7 +542,7 @@ fn localize_done_detail(versioned: bool, rtl: bool) -> String {
         return String::new();
     }
     if rtl {
-        "تم التثبيت لهذا المستخدم. لم تتأثر رسائلك وإعداداتك الحالية.".into()
+        "اكتمل التثبيت لهذا المستخدم. لم تتأثر رسائلك وإعداداتك الحالية.".into()
     } else {
         "Installed for this user. Your existing mail and settings were left untouched.".into()
     }
@@ -550,7 +562,7 @@ fn localize_done_notice(
     }
     if rtl {
         format!(
-            "تم التثبيت لهذا المستخدم. لم تتأثر بياناتك وإعداداتك الحالية. {translated} افتح {app_ar} من مجلده: {exe_display}"
+            "اكتمل التثبيت لهذا المستخدم. لم تتأثر بياناتك وإعداداتك الحالية. {translated} افتح «{app_ar}» من مجلده: {exe_display}"
         )
     } else {
         format!(
@@ -2037,7 +2049,7 @@ mod tests {
         }
 
         let done_ar = localize_done_detail(true, true);
-        assert!(done_ar.contains("تم التثبيت"));
+        assert!(done_ar.contains("اكتمل التثبيت"));
         let notice_ar = localize_done_notice(
             true,
             "Kept unverified backup folder untouched: C:\\b.",
@@ -2046,8 +2058,8 @@ mod tests {
             r"C:\Programs\Bareed\current\Bareed.exe",
             true,
         );
-        assert!(notice_ar.contains("تم التثبيت"));
-        assert!(notice_ar.contains("بريد"));
+        assert!(notice_ar.contains("اكتمل التثبيت"));
+        assert!(notice_ar.contains("«بريد»"));
 
         let downgrade_ar = localize_error(
             &Error::Downgrade {
@@ -2058,10 +2070,10 @@ mod tests {
             "نصوص",
             true,
         );
-        assert!(downgrade_ar.contains("نصوص") && downgrade_ar.contains("0.2.0"));
+        assert!(downgrade_ar.contains("«نصوص»") && downgrade_ar.contains("0.2.0"));
 
         let manual_ar = localize_error(&Error::MustCloseManually, "Nosos", "نصوص", true);
-        assert!(manual_ar.contains("نصوص") && manual_ar.contains("يدوياً"));
+        assert!(manual_ar.contains("«نصوص»") && manual_ar.contains("يدويًا"));
     }
 
     #[cfg(windows)]
@@ -3327,8 +3339,7 @@ mod tests {
             true,
         );
         assert!(
-            singular.contains("تم الإبقاء على مجلد النسخ الاحتياطي")
-                && singular.contains(".Nosos-old-1"),
+            singular.contains("أُبقِيَ على مجلد النسخ الاحتياطي") && singular.contains(".Nosos-old-1"),
             "W11: singular Arabic notice: {singular}"
         );
         let plural = localize_runtime_message(
@@ -3338,10 +3349,20 @@ mod tests {
             true,
         );
         assert!(
-            plural.contains("تم الإبقاء على 2 من مجلدات النسخ الاحتياطي")
+            plural.contains("أُبقِيَ على مجلدَي نسخ احتياطي")
                 && plural.contains(".Nosos-old-1")
                 && plural.contains(".Nosos-old-2"),
-            "W11: plural Arabic notice must not stay English: {plural}"
+            "W11: dual Arabic notice via ArabicForms: {plural}"
+        );
+        let few = localize_runtime_message(
+            "Kept 3 unverified backup folders untouched: C:\\a, C:\\b, C:\\c.",
+            "Nosos",
+            "نصوص",
+            true,
+        );
+        assert!(
+            few.contains("أُبقِيَ على 3 مجلدات نسخ احتياطي"),
+            "W11: few Arabic notice via ArabicForms: {few}"
         );
     }
 

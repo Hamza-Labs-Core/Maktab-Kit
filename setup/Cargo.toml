@@ -7,11 +7,12 @@
 # - with MAKTAB_SETUP_PAYLOAD (a .tgz of the app folder) it is the setup.
 #
 # The UI is built from the kit's own `ui` folder in this repository.
-# The app's names, version, icon, logo and accent come from MAKTAB_SETUP_*
-# variables at build time (see build.rs and docs/RELEASING.md).
+# The app's brand preset, names, version, icon, logo, artwork, accent,
+# tagline, layout, and optional custom `.slint` window come from
+# `MAKTAB_SETUP_*` variables at build time (see build.rs and docs/RELEASING.md).
 [package]
 name = "maktab-setup"
-version = "0.9.4"
+version = "0.9.6"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -20,25 +21,40 @@ publish = false
 name = "maktab-setup"
 path = "src/main.rs"
 
+[features]
+test-registry = ["maktab-kit/test-registry"]
+
 [dependencies]
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "raw-window-handle-06", "unstable-winit-030"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
+semver = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
+maktab-kit = { path = "..", default-features = false, features = ["uninstall", "fault-injection"] }
 # The ignored `screenshots` test writes the window as PNG files.
 png = "0.17"
 

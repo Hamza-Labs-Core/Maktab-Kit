@@ -469,20 +469,41 @@ fn partial_record_path(staging_dir: &Path, app_name: &str) -> PathBuf {
     staging_dir.join(format!("{app_name}-partial.json"))
 }
 
-/// Removes any partial download and its tracking record from `staging_dir`.
+pub use super::install_paths::is_staged_update_artifact;
+
+/// A record can authenticate a completed download, never arbitrary partial
+/// bytes. Keep incomplete bytes until a new transfer needs the same name.
 pub fn forget_partial(staging_dir: &Path, app_name: &str, target: &str) {
-    let _ = fs::remove_file(partial_file_path(staging_dir, app_name, target));
-    let _ = fs::remove_file(partial_record_path(staging_dir, app_name));
+    let record = partial_record_path(staging_dir, app_name);
+    let path = partial_file_path(staging_dir, app_name, target);
+    let Ok(_pins) = super::fs_ops::pin_parents(&record) else {
+        return;
+    };
+    if matches!(is_plain_object(&record, false), Ok(true))
+        && let Ok(bytes) = fs::read(&record)
+        && let Ok(saved) = serde_json::from_slice::<PartialRecord>(&bytes)
+        && let Ok(digest) = super::owned_tree::sha256_regular_file(&path)
+        && encode_hex(&digest).eq_ignore_ascii_case(&saved.sha256)
+        && super::install_paths::verify_signed_by_publisher(
+            &path,
+            super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+        )
+        && super::fs_ops::remove_verified(&path, digest).is_ok()
+    {
+        let _ = super::fs_ops::remove_verified(&record, super::owned_tree::sha256_bytes(&bytes));
+    }
 }
 
-/// Deletes stale partial or temporary installer files for `running_version` or
-/// older versions from `staging_dir`.
+/// Remove only signed stale setup downloads.
 pub fn cleanup_stale_downloads(
     staging_dir: &Path,
     app_name: &str,
     target: &str,
     running_version: &str,
 ) {
+    if !matches!(is_plain_object(staging_dir, true), Ok(true)) {
+        return;
+    }
     let record_path = partial_record_path(staging_dir, app_name);
     if matches!(is_plain_object(&record_path, false), Ok(true))
         && let Ok(file) = open_private_file(&record_path)
@@ -498,10 +519,8 @@ pub fn cleanup_stale_downloads(
             forget_partial(staging_dir, app_name, target);
         }
     }
-    // Remove leftover temporary staging files that aren't the active partial.
+    // Remove leftover staged artifacts for this app that aren't the active partial.
     let active_partial = partial_file_path(staging_dir, app_name, target);
-    let setup_prefix = format!("{app_name}Setup-");
-    let archive_prefix = format!("{app_name}-");
     if let Ok(entries) = fs::read_dir(staging_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -510,11 +529,17 @@ pub fn cleanup_stale_downloads(
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let is_stale_artifact = (name.starts_with(&setup_prefix) && name.ends_with(".exe"))
-                || (name.starts_with(&archive_prefix) && name.ends_with(".tar.gz"))
-                || name.starts_with(".tmp");
-            if is_stale_artifact && entry.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = fs::remove_file(path);
+            if (is_staged_update_artifact(app_name, &name)
+                || super::install_paths::is_legacy_random_download_name(app_name, &name))
+                && let Ok(_pins) = super::fs_ops::pin_parents(&path)
+                && matches!(is_plain_object(&path, false), Ok(true))
+                && let Ok(digest) = super::owned_tree::sha256_regular_file(&path)
+                && super::install_paths::verify_signed_by_publisher(
+                    &path,
+                    super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+                )
+            {
+                let _ = super::fs_ops::remove_verified(&path, digest);
             }
         }
     }
@@ -539,6 +564,9 @@ impl PartialRecord {
             }
         }
         forget_partial(staging_dir, app_name, target);
+        if fs::symlink_metadata(&path).is_ok() {
+            super::fs_ops::rename(&path, &super::owned_tree::collision_free_path(&path))?;
+        }
         let partial = Self {
             version: version.to_owned(),
             sha256: asset.sha256.clone(),
@@ -553,7 +581,17 @@ impl PartialRecord {
         let mut out = tempfile::NamedTempFile::new_in(staging_dir)?;
         serde_json::to_writer(&mut out, self).map_err(|e| UpdateError::Io(e.to_string()))?;
         out.as_file().sync_all()?;
-        out.persist(partial_record_path(staging_dir, app_name))
+        let path = partial_record_path(staging_dir, app_name);
+        if is_plain_object(&path, false)? {
+            let bytes = fs::read(&path)?;
+            if !serde_json::from_slice::<PartialRecord>(&bytes)
+                .is_ok_and(|r| r.version == self.version && r.sha256 == self.sha256)
+            {
+                return Err(UpdateError::UnsafePath(path.display().to_string()));
+            }
+            super::fs_ops::remove_verified(&path, super::owned_tree::sha256_bytes(&bytes))?;
+        }
+        out.persist_noclobber(path)
             .map_err(|e| UpdateError::Io(e.to_string()))?;
         Ok(())
     }
@@ -639,7 +677,40 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
         req.asset,
     )?;
     let partial_path = partial_file_path(req.staging_dir, req.app_name, req.target);
-    let mut file = open_private_file(&partial_path)?;
+    let _pins = super::fs_ops::pin_parents(&partial_path)?;
+    // Always write to a file created by this call. Existing bytes can seed a
+    // range request but never become a truncation or deletion target.
+    let previous = if is_plain_object(&partial_path, false)? {
+        let old = open_private_file(&partial_path)?;
+        super::fs_ops::rename(
+            &partial_path,
+            &super::owned_tree::collision_free_path(&partial_path),
+        )?;
+        Some(old)
+    } else {
+        None
+    };
+    let mut opts = fs::File::options();
+    opts.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&partial_path)?;
+    if let Some(mut old) = previous
+        && partial.tag.is_some()
+        && old.metadata()?.len() <= req.asset.size
+    {
+        std::io::copy(&mut old, &mut file)?;
+    }
+    let discard = |mut file: fs::File| -> std::io::Result<()> {
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        drop(file);
+        super::fs_ops::remove_verified(&partial_path, hash.finalize().into())
+    };
     let share = req.asset.size.saturating_mul(BACKGROUND_SHARE);
     let mut fresh = false;
 
@@ -692,8 +763,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
             }
             if status == 206 {
                 if fresh {
-                    drop(file);
-                    let _ = fs::remove_file(&partial_path);
+                    let _ = discard(file);
                     partial.tag = None;
                     let _ = partial.save(req.staging_dir, req.app_name);
                     return Err(TransferError::settled(UpdateError::ChecksumMismatch));
@@ -731,8 +801,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
             );
             if let Err(err) = receive_res {
                 if err.cause == TransferCause::Settled {
-                    drop(file);
-                    let _ = fs::remove_file(&partial_path);
+                    let _ = discard(file);
                     partial.tag = None;
                     let _ = partial.save(req.staging_dir, req.app_name);
                 }
@@ -762,8 +831,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
             Err(_) => {
                 file.set_len(0)?;
                 if fresh {
-                    drop(file);
-                    let _ = fs::remove_file(&partial_path);
+                    let _ = discard(file);
                     partial.tag = None;
                     let _ = partial.save(req.staging_dir, req.app_name);
                     log_event(

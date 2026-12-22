@@ -1,0 +1,50 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="206" height="380" viewBox="0 0 206 380">
+<defs>
+<linearGradient id="bg" x2="0.4" y2="1">
+<stop stop-color="#62e2af"/>
+<stop offset=".45" stop-color="#00674b"/>
+<stop offset="1" stop-color="#013b31"/>
+</linearGradient>
+<linearGradient id="paper" x2=".3" y2="1">
+<stop stop-color="white"/>
+<stop offset="1" stop-color="#bdffeb"/>
+</linearGradient>
+</defs>
+<rect width="206" height="380" fill="url(#bg)"/>
+<circle cx="20" cy="42" r="125" fill="#00be88"/>
+<g transform="translate(-24 86) skewY(-16)">
+<rect width="270" height="260" fill="url(#paper)"/>
+<path d="M0 30H270M0 60H270M0 90H270M0 120H270M0 150H270M0 180H270M0 210H270M0 240H270M50 0V260M110 0V260M170 0V260M230 0V260" stroke="#81c5b5" stroke-width="1.5"/>
+<rect x="50" y="30" width="60" height="30" stroke="#008065" stroke-width="4" fill="#9bf0cd"/>
+<rect x="105" y="55" width="10" height="10" fill="#005048"/>
+</g>
+<g transform="translate(0 300) skewY(-16)">
+<g transform="translate(-8 0)">
+<rect y="-58" width="29" height="58" fill="#00b882"/>
+<path d="M29 0l11-8v-58l-11 8" fill="#006457"/>
+<path d="M0 -58l11-8h29l-11 8" fill="#71ffcd"/>
+</g>
+<g transform="translate(39 0)">
+<rect y="-99" width="29" height="99" fill="#00b882"/>
+<path d="M29 0l11-8v-99l-11 8" fill="#006457"/>
+<path d="M0 -99l11-8h29l-11 8" fill="#71ffcd"/>
+</g>
+<g transform="translate(86 0)">
+<rect y="-83" width="29" height="83" fill="#00b882"/>
+<path d="M29 0l11-8v-83l-11 8" fill="#006457"/>
+<path d="M0 -83l11-8h29l-11 8" fill="#71ffcd"/>
+</g>
+<g transform="translate(133 0)">
+<rect y="-152" width="29" height="152" fill="#ffc34c"/>
+<path d="M29 0l11-8v-152l-11 8" fill="#cc781c"/>
+<path d="M0 -152l11-8h29l-11 8" fill="#ffe9a0"/>
+</g>
+<g transform="translate(180 0)">
+<rect y="-193" width="29" height="193" fill="#00b882"/>
+<path d="M29 0l11-8v-193l-11 8" fill="#006457"/>
+<path d="M0 -193l11-8h29l-11 8" fill="#71ffcd"/>
+</g>
+</g>
+<path d="M-10 225L60 164 102 172 190 61m-37 7 37-7-1 38" stroke="#003732" stroke-width="6" fill="none"/>
+</svg>

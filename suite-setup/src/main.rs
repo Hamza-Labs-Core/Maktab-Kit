@@ -676,6 +676,7 @@ impl PromptCoordinator {
         Self::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn reset(&self) {
         let mut g = self.state.lock().unwrap();
         g.0 = false;

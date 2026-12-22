@@ -54,6 +54,7 @@ impl SuiteCancel {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn reset(&self) {
         self.batch.store(false, Ordering::Release);
         *self.active_gate.lock().unwrap() = None;

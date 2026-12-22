@@ -2823,13 +2823,17 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
 
     // Real stale artifacts for Nosos (must be removed)
     fs::write(staging.join("NososSetup-0.1.6-windows-x64.exe"), b"old").unwrap();
+    fs::write(staging.join("NososSetup-a1b2c3.exe"), b"v0.6.52-temp").unwrap();
     fs::write(staging.join("Nosos-0.1.6-linux-x64.tar.gz"), b"old").unwrap();
 
     // User files with overlapping prefixes (must be kept!)
     fs::write(staging.join("NososSetup-notes.txt"), b"notes").unwrap();
-    fs::write(staging.join("NososSetup-backup.exe"), b"backup").unwrap();
+    fs::write(staging.join("NososSetup-my-backup.exe"), b"backup").unwrap();
     fs::write(staging.join("Nosos-notes.tar.gz"), b"notes-tar").unwrap();
     fs::write(staging.join(".tmp-user-draft"), b"draft").unwrap();
+    // Random-looking download nested in a subfolder must NOT be deleted (direct child only!).
+    fs::create_dir_all(staging.join("subdir")).unwrap();
+    fs::write(staging.join("subdir/NososSetup-a1b2c3.exe"), b"nested").unwrap();
 
     #[cfg(unix)]
     {
@@ -2842,14 +2846,19 @@ fn review_cleanup_stale_downloads_keeps_user_files_and_symlinks() {
     cleanup_stale_downloads(&staging, "Nosos", "windows-x64", "0.2.0");
 
     assert!(!staging.join("NososSetup-0.1.6-windows-x64.exe").exists());
+    assert!(!staging.join("NososSetup-a1b2c3.exe").exists());
     assert!(!staging.join("Nosos-0.1.6-linux-x64.tar.gz").exists());
     assert_eq!(
         fs::read(staging.join("NososSetup-notes.txt")).unwrap(),
         b"notes"
     );
     assert_eq!(
-        fs::read(staging.join("NososSetup-backup.exe")).unwrap(),
+        fs::read(staging.join("NososSetup-my-backup.exe")).unwrap(),
         b"backup"
+    );
+    assert_eq!(
+        fs::read(staging.join("subdir/NososSetup-a1b2c3.exe")).unwrap(),
+        b"nested"
     );
     assert_eq!(
         fs::read(staging.join("Nosos-notes.tar.gz")).unwrap(),

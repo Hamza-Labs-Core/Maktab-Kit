@@ -622,14 +622,13 @@ fn seed_versioned(
             fs::write(current.join("BareedUninstall.exe"), b"bareed-uninst-0.6.57").unwrap();
             fs::write(current.join("README.md"), b"original-readme-0.6.57").unwrap();
             fs::write(current.join("LICENSE.txt"), RELEASED_DOC_SAMPLE).unwrap();
-            fs::write(&marker, b"0.6.57").unwrap();
+            fs::write(&marker, b"unreadable-version!!!").unwrap();
             if with_manifest {
                 owned_tree::write_manifest(&current, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
             }
-            // Edit README.md, drop unknown file, corrupt version marker!
+            // Edit README.md and drop unknown file after manifest snapshot.
             fs::write(current.join("README.md"), EDITED_APP_README).unwrap();
             fs::write(current.join("archive.db"), UNKNOWN_ARCHIVE).unwrap();
-            fs::write(&marker, b"unreadable-version!!!").unwrap();
         }
     }
     (paths, current, worker)
@@ -753,6 +752,10 @@ fn assert_versioned_final(
         assert!(
             !current.join("BareedUninstall.exe").exists(),
             "{label}: invariant (b) violated — uninstaller still exists after uninstall"
+        );
+        assert!(
+            !paths.marker(current).exists(),
+            "{label}: Probe 6 — version marker must be removed on uninstall even when personal files stay"
         );
         // Q2: unchanged released doc sample removed on pre-manifest uninstall!
         assert!(
@@ -1137,7 +1140,7 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                 copy_tree(crashed.path(), upd_dir.path());
                 let upd_current = upd_dir.path().join("Programs/Bareed/current");
                 let tgz = versioned_payload(&paths, "0.6.60");
-                versioned::run_bounded_typed(
+                let res = versioned::run_bounded_typed(
                     &paths,
                     &upd_current,
                     &tgz,
@@ -1149,20 +1152,58 @@ fn exercise_versioned_action(action: VersionedAction, with_manifest: bool) -> (u
                     None,
                     |_| None,
                     |_, _| {},
-                )
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "versioned {action:?}(m={with_manifest}) {mode:?} -> normal update failed: {e}"
-                    );
-                });
-                assert_versioned_final(
-                    upd_dir.path(),
-                    &paths,
-                    &upd_current,
-                    &format!("versioned {action:?}(m={with_manifest}) {mode:?} -> normal update"),
-                    Some("0.6.60"),
-                    expect_app_readme,
                 );
+                // On a pre-manifest (`m=false`) uninstall that already removed
+                // every Bareed file (`Bareed.exe`, `BareedUninstall.exe`, and
+                // `.bareed-version` per Probe 6) leaving ONLY personal files
+                // (`README.md`, `archive.db`) with no `.maktab-manifest`,
+                // `current/` is now an unmarked user folder and setup MUST
+                // refuse it rather than overwriting personal files.
+                let unmarked_user_only = !with_manifest
+                    && matches!(
+                        action,
+                        VersionedAction::Uninstall | VersionedAction::QuietUninstall
+                    )
+                    && !paths.executable(&upd_current).exists()
+                    && !upd_current.join("BareedUninstall.exe").exists()
+                    && !paths.marker(&upd_current).exists()
+                    && !upd_current.join(owned_tree::INSTALL_MANIFEST).exists();
+                if unmarked_user_only {
+                    let err = res.expect_err(
+                        "unmarked user-only folder after pre-manifest uninstall must be refused",
+                    );
+                    assert!(
+                        err.to_string()
+                            .contains("Unexpected installation directory"),
+                        "versioned {action:?}(m={with_manifest}) {mode:?} -> expected Unexpected installation directory, got: {err}"
+                    );
+                    assert_versioned_final(
+                        upd_dir.path(),
+                        &paths,
+                        &upd_current,
+                        &format!(
+                            "versioned {action:?}(m={with_manifest}) {mode:?} -> refused unmarked"
+                        ),
+                        None,
+                        expect_app_readme,
+                    );
+                } else {
+                    res.unwrap_or_else(|e| {
+                        panic!(
+                            "versioned {action:?}(m={with_manifest}) {mode:?} -> normal update failed: {e}"
+                        );
+                    });
+                    assert_versioned_final(
+                        upd_dir.path(),
+                        &paths,
+                        &upd_current,
+                        &format!(
+                            "versioned {action:?}(m={with_manifest}) {mode:?} -> normal update"
+                        ),
+                        Some("0.6.60"),
+                        expect_app_readme,
+                    );
+                }
             }
         }
     }

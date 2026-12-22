@@ -858,11 +858,13 @@ fn is_valid_artifact_version(raw: &str) -> bool {
 /// Returns `true` ONLY for exact filenames written by the updater for `app_name`:
 /// - `<App>Setup-partial.exe`, `<App>Setup-partial`, `<App>Setup-partial.json`,
 ///   `<App>-partial.tar.gz`, `<App>-partial.json`
+/// - `<App>Setup-<6 ASCII letters/digits>.exe` (Bareed v0.6.52 `tempfile::Builder`
+///   random downloads directly inside the app's own `updates` folder)
 /// - `<App>Setup-<semver>-<windows-target>.exe`
 /// - `<App>Setup-<semver>-<unix-target>` or `<App>Setup-<semver>-<unix-target>.tar.gz`
 /// - `<App>-<semver>-<unix-target>.tar.gz`
 ///
-/// Never matches user files such as `BareedSetup-notes.txt` or `NososSetup-backup.exe`.
+/// Never matches user files such as `BareedSetup-notes.txt` or `NososSetup-my-backup.exe`.
 pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
     if file_name == format!("{app_name}Setup-partial.exe")
         || file_name == format!("{app_name}Setup-partial")
@@ -874,6 +876,11 @@ pub fn is_staged_update_artifact(app_name: &str, file_name: &str) -> bool {
     }
     if let Some(rest) = file_name.strip_prefix(&format!("{app_name}Setup-")) {
         if let Some(stem) = rest.strip_suffix(".exe") {
+            // Bareed v0.6.52 staged downloads with `tempfile::Builder::new().prefix("<App>Setup-").suffix(".exe")`
+            // which generates exactly 6 ASCII alphanumeric characters.
+            if stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return true;
+            }
             return ["windows-x64", "windows-arm64"].iter().any(|target| {
                 stem.strip_suffix(&format!("-{target}"))
                     .is_some_and(is_valid_artifact_version)
@@ -1211,5 +1218,37 @@ mod tests {
         fs::write(&file, b"hello").unwrap();
         let (_dir, _fh, resolved) = open_image(&file).unwrap();
         assert_eq!(resolved, file.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn probe_4_is_staged_update_artifact_matches_v0652_random_downloads_only() {
+        assert!(is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-a1b2c3.exe"
+        ));
+        assert!(is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-Z9x8Y7.exe"
+        ));
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-notes.txt"
+        ));
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-12345.exe"
+        ));
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-1234567.exe"
+        ));
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-a1b2c_.exe"
+        ));
+        assert!(!is_staged_update_artifact(
+            "Bareed",
+            "BareedSetup-my-backup.exe"
+        ));
     }
 }

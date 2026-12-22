@@ -87,12 +87,6 @@ pub struct OwnedTreePolicy {
     /// program, the version marker stays intact and the installation remains
     /// recoverable.
     pub defer_last_paths: Vec<PathBuf>,
-    /// N1/pre-manifest: optional relative path to the version marker file
-    /// (e.g. `.bareed-version` or `Contents/Resources/.bareed-version`) that is
-    /// removed ONLY once no kept/skipped files remain when no `.maktab-manifest`
-    /// is present, so a pre-manifest uninstall with kept user files never leaves
-    /// an unmarked folder that blocks subsequent reinstalls.
-    pub keep_marker_if_nonempty: Option<PathBuf>,
 }
 
 impl OwnedTreePolicy {
@@ -128,8 +122,7 @@ impl OwnedTreePolicy {
         Self {
             legacy_known_files,
             legacy_known_paths,
-            defer_last_paths: vec![rel_exe, rel_marker.clone()],
-            keep_marker_if_nonempty: Some(rel_marker),
+            defer_last_paths: vec![rel_exe, rel_marker],
             ..Self::default()
         }
     }
@@ -180,7 +173,6 @@ impl Default for OwnedTreePolicy {
             max_entries: DEFAULT_MAX_ENTRIES,
             max_manifest_bytes: DEFAULT_MAX_MANIFEST_BYTES,
             defer_last_paths: Vec::new(),
-            keep_marker_if_nonempty: None,
         }
     }
 }
@@ -543,6 +535,32 @@ pub fn read_manifest(
         }
     }
     Ok(Some(entries))
+}
+
+/// Checks whether `rel_name` inside `dir` matches its SHA-256 entry in
+/// `dir/.maktab-manifest`.
+///
+/// - `None` when `dir/.maktab-manifest` does not exist (pre-manifest install).
+/// - `Some(true)` when `.maktab-manifest` is valid, lists `rel_name`, and the
+///   plain regular file's current SHA-256 matches.
+/// - `Some(false)` when `.maktab-manifest` exists but is malformed, omits
+///   `rel_name`, or the file is missing/modified/non-plain.
+pub fn file_matches_manifest(dir: &Path, rel_name: &str) -> Option<bool> {
+    let norm = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let manifest = match read_manifest(&norm, DEFAULT_MAX_MANIFEST_BYTES) {
+        Ok(Some(m)) => m,
+        Ok(None) => return None,
+        Err(_) => return Some(false),
+    };
+    let key = normalize_manifest_rel(rel_name)?;
+    let Some(&expected) = manifest.get(&key) else {
+        return Some(false);
+    };
+    let path = norm.join(rel_name);
+    if !plain(&path, false) {
+        return Some(false);
+    }
+    Some(sha256_regular_file(&path).is_ok_and(|actual| actual == expected))
 }
 
 /// Writes `.maktab-manifest` (`maktab-manifest-v1`) covering every plain
@@ -1311,23 +1329,17 @@ pub fn remove_owned_tree(
         return remove_macos_bundle_atomic(&norm, policy, cr_manifest, &legacy_abs);
     }
 
-    let keep_marker_abs = policy
-        .keep_marker_if_nonempty
-        .as_deref()
-        .and_then(resolve_rel);
-
     let mut ctx = CleanCtx {
         root: &norm,
         policy,
         manifest: manifest.as_ref(),
         legacy_abs: &legacy_abs,
         defer_abs: &defer_abs,
-        keep_marker_abs: keep_marker_abs.as_deref(),
         visited: &mut visited,
         outcome: &mut outcome,
     };
 
-    let root_kept_anything = clean_dir_recursive(&norm, 0, &mut ctx)?;
+    let (root_kept_anything, _) = clean_dir_recursive(&norm, 0, &mut ctx)?;
 
     // N1: Keep `.maktab-manifest` whenever ANY unknown/modified/unowned file
     // stays behind (`!outcome.kept.is_empty()`), so a repeated cleanup run
@@ -1350,53 +1362,8 @@ pub fn remove_owned_tree(
         }
     }
 
-    // N1 (pre-manifest): When NO `.maktab-manifest` exists, remove the version
-    // marker ONLY once no unknown/edited files remain (`outcome.kept.is_empty()`),
-    // then prune any now-empty parent dirs up to `norm`. If any unknown/edited
-    // file stays, keeping the version marker preserves the folder's ownership
-    // record so subsequent reinstalls cleanly park kept files instead of
-    // failing with "Unexpected installation directory".
-    let mut marker_removed = false;
-    if manifest.is_none()
-        && outcome.kept.is_empty()
-        && let Some(ref marker_path) = keep_marker_abs
-        && plain(marker_path, false)
-    {
-        match unlink_verified_regular_file(marker_path, None) {
-            Ok(true) => {
-                outcome.removed_files += 1;
-                marker_removed = true;
-                let mut cur = marker_path.parent();
-                while let Some(parent) = cur {
-                    if parent == norm {
-                        break;
-                    }
-                    if let Err(e) = patient(|| fs_ops::remove_dir(parent))
-                        && e.kind() != io::ErrorKind::NotFound
-                        && e.kind() != io::ErrorKind::DirectoryNotEmpty
-                    {
-                        return Err(OwnedTreeError::Io {
-                            path: parent.to_path_buf(),
-                            source: e,
-                            removed_files: outcome.removed_files,
-                        });
-                    }
-                    cur = parent.parent();
-                }
-            }
-            Ok(false) => outcome.kept.push(marker_path.clone()),
-            Err((p, e)) => {
-                return Err(OwnedTreeError::Io {
-                    path: p,
-                    source: e,
-                    removed_files: outcome.removed_files,
-                });
-            }
-        }
-    }
-
     if policy.remove_root_if_empty
-        && (!root_kept_anything || marker_removed)
+        && !root_kept_anything
         && outcome.kept.is_empty()
         && let Err(e) = patient(|| fs_ops::remove_dir(&norm))
         && e.kind() != io::ErrorKind::NotFound
@@ -1420,7 +1387,6 @@ struct CleanCtx<'a> {
     manifest: Option<&'a BTreeMap<String, [u8; 32]>>,
     legacy_abs: &'a [PathBuf],
     defer_abs: &'a [PathBuf],
-    keep_marker_abs: Option<&'a Path>,
     visited: &'a mut usize,
     outcome: &'a mut OwnedTreeOutcome,
 }
@@ -1429,10 +1395,10 @@ fn clean_dir_recursive(
     cur: &Path,
     depth: usize,
     ctx: &mut CleanCtx<'_>,
-) -> Result<bool, OwnedTreeError> {
+) -> Result<(bool, bool), OwnedTreeError> {
     if depth > ctx.policy.max_depth {
         ctx.outcome.kept.push(cur.to_owned());
-        return Ok(true);
+        return Ok((true, false));
     }
     let read = fs::read_dir(cur).map_err(|e| OwnedTreeError::Io {
         path: cur.to_owned(),
@@ -1449,13 +1415,14 @@ fn clean_dir_recursive(
         *ctx.visited += 1;
         if *ctx.visited > ctx.policy.max_entries {
             ctx.outcome.kept.push(cur.to_owned());
-            return Ok(true);
+            return Ok((true, false));
         }
         entries.push(item.path());
     }
     entries.sort();
 
     let mut kept_here = false;
+    let mut removed_any = false;
     let mut deferred_files: Vec<(PathBuf, Option<[u8; 32]>)> = Vec::new();
 
     for path in entries {
@@ -1464,9 +1431,6 @@ fn clean_dir_recursive(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if cur == ctx.root && name.eq_ignore_ascii_case(INSTALL_MANIFEST) {
-            continue;
-        }
-        if ctx.manifest.is_none() && ctx.keep_marker_abs == Some(path.as_path()) {
             continue;
         }
         if cur == ctx.root
@@ -1529,25 +1493,36 @@ fn clean_dir_recursive(
                     })
             };
             if should_descend {
-                let sub_kept = clean_dir_recursive(&path, depth + 1, ctx)?;
-                if sub_kept {
-                    kept_here = true;
-                } else if let Err(e) = patient(|| fs_ops::remove_dir(&path))
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    if e.kind() == io::ErrorKind::DirectoryNotEmpty {
-                        kept_here = true;
-                    } else {
-                        return Err(OwnedTreeError::Io {
-                            path,
-                            source: e,
-                            removed_files: ctx.outcome.removed_files,
-                        });
-                    }
+                let (sub_kept, sub_removed) = clean_dir_recursive(&path, depth + 1, ctx)?;
+                if sub_removed {
+                    removed_any = true;
                 }
-            } else if prune_if_only_empty_dirs(&path, true, depth + 1, ctx.policy.max_depth)? {
-                // Empty plain subdirectory with no files/links inside — pruned.
+                // Only remove empty directories the manifest says we created, or
+                // parents of files we actually removed; unrelated empty folders stay.
+                let may_remove_dir = !sub_kept && (ctx.manifest.is_some() || sub_removed);
+                if may_remove_dir {
+                    if let Err(e) = patient(|| fs_ops::remove_dir(&path))
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        if e.kind() == io::ErrorKind::DirectoryNotEmpty {
+                            kept_here = true;
+                        } else {
+                            return Err(OwnedTreeError::Io {
+                                path,
+                                source: e,
+                                removed_files: ctx.outcome.removed_files,
+                            });
+                        }
+                    }
+                } else {
+                    if !sub_kept {
+                        ctx.outcome.kept.push(path);
+                    }
+                    kept_here = true;
+                }
             } else {
+                // Unrelated directory (even if empty): never created by our
+                // manifest and holds no files we removed -> keep and report.
                 ctx.outcome.kept.push(path);
                 kept_here = true;
             }
@@ -1634,7 +1609,10 @@ fn clean_dir_recursive(
 
     for (path, expected_sha) in deferred_files {
         match unlink_verified_regular_file(&path, expected_sha) {
-            Ok(true) => ctx.outcome.removed_files += 1,
+            Ok(true) => {
+                ctx.outcome.removed_files += 1;
+                removed_any = true;
+            }
             Ok(false) => {
                 ctx.outcome.kept.push(path);
                 kept_here = true;
@@ -1649,7 +1627,7 @@ fn clean_dir_recursive(
         }
     }
 
-    Ok(kept_here)
+    Ok((kept_here, removed_any))
 }
 
 /// Returns `Ok(true)` and removes `dir` bottom-up ONLY if `dir` contains zero
@@ -1906,6 +1884,62 @@ mod tests {
         );
         assert!(out2.kept.iter().any(|p| p.ends_with("README.md")));
         assert!(dir.join(INSTALL_MANIFEST).is_file());
+    }
+
+    #[test]
+    fn probe_6_marker_removed_even_when_personal_files_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Bareed.exe"), b"exe").unwrap();
+        fs::write(dir.join(".bareed-version"), "0.6.60").unwrap();
+        fs::write(dir.join("personal.txt"), b"mine").unwrap();
+        let paths = crate::update::install_paths::AppPaths::bareed();
+        let policy = OwnedTreePolicy::for_app_paths_on(
+            &paths,
+            crate::update::install_paths::OsLayout::Windows,
+            "BareedUninstall.exe",
+            &[],
+            false,
+        );
+        let out1 = remove_owned_tree(&dir, &policy).unwrap();
+        let out2 = remove_owned_tree(&dir, &policy).unwrap();
+        assert!(!dir.join("Bareed.exe").exists());
+        assert!(
+            !dir.join(".bareed-version").exists(),
+            "probe 6: .bareed-version must be removed even when personal files keep the folder"
+        );
+        assert_eq!(fs::read(dir.join("personal.txt")).unwrap(), b"mine");
+        assert!(out1.kept.contains(&dir.join("personal.txt")));
+        assert!(out2.kept.contains(&dir.join("personal.txt")));
+    }
+
+    #[test]
+    fn probe_7_only_manifest_or_removed_parent_empty_dirs_are_removed_and_unrelated_empty_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Demo");
+        fs::create_dir_all(dir.join("assets/icons")).unwrap();
+        fs::create_dir_all(dir.join("user-empty")).unwrap();
+        fs::write(dir.join("Demo.exe"), b"bin").unwrap();
+        fs::write(dir.join("assets/icons/app.png"), b"png").unwrap();
+        write_manifest(&dir, DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+
+        let policy = OwnedTreePolicy {
+            require_manifest: true,
+            remove_root_if_empty: true,
+            ..OwnedTreePolicy::default()
+        };
+        let out = remove_owned_tree(&dir, &policy).unwrap();
+        assert!(!dir.join("Demo.exe").exists());
+        assert!(
+            !dir.join("assets").exists(),
+            "empty directory created by manifest must be removed"
+        );
+        assert!(
+            dir.join("user-empty").is_dir(),
+            "probe 7: unrelated empty directory not in manifest must stay"
+        );
+        assert!(out.kept.contains(&dir.join("user-empty")));
     }
 
     #[test]

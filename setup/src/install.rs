@@ -3246,6 +3246,7 @@ mod tests {
         let old = layout.base.join(".Demo-old-abc123");
         fs::create_dir_all(old.join("sub")).unwrap();
         fs::write(old.join("Demo.exe"), b"old").unwrap();
+        fs::write(old.join("sub").join("helper.dat"), b"h").unwrap();
         write_install_manifest(&old).unwrap();
         fs::create_dir_all(layout.base.join(".Demo-new-def456")).unwrap();
         fs::create_dir_all(layout.base.join("Other")).unwrap();

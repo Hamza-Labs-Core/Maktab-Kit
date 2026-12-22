@@ -66,6 +66,16 @@ fn main() {
             app.clone()
         }
     });
+    assert!(
+        !profile_subpath.is_empty()
+            && !profile_subpath.starts_with(['\\', '/'])
+            && !profile_subpath.ends_with(['\\', '/'])
+            && !profile_subpath.contains(':')
+            && profile_subpath
+                .split(['\\', '/'])
+                .all(|seg| !seg.is_empty() && seg != "." && seg != ".."),
+        "MAKTAB_UNINSTALL_PROFILE_SUBPATH must be a clean relative app folder subpath"
+    );
     let app_container = var("MAKTAB_UNINSTALL_APP_CONTAINER").unwrap_or_else(|| {
         if is_bareed {
             "hamzalabs.bareed.attachmentviewer".into()

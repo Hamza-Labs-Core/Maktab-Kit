@@ -526,11 +526,13 @@ pub fn register(cfg: &AppUninstallConfig, dir: &Path, scope: &Scope) -> io::Resu
     Ok(())
 }
 
-/// Returns `true` iff `HKCU\<parent>\<key>` exists AND appears to belong to
-/// this installation (matching `expected_publisher` OR matching the exact
-/// `InstallLocation` / `UninstallString` for `(layout, dir)`). Never matches
-/// a shared parent like `Programs` for flat apps, and refuses unrelated
-/// foreign entries.
+/// Returns `true` iff `HKCU\<parent>\<key>` exists AND resolves to THIS
+/// installation (`InstallLocation` or `UninstallString` matches `(layout, dir)`).
+///
+/// Publisher alone NEVER proves ownership: an entry with matching `Publisher`
+/// whose `InstallLocation` points elsewhere (or with no location/uninstall
+/// match) is refused. When `Publisher` is present, it is additionally checked
+/// against `expected_publisher`.
 #[cfg(any(windows, test))]
 pub fn registry_entry_owned(
     parent: &str,
@@ -545,30 +547,95 @@ pub fn registry_entry_owned(
     if publisher.is_none() && location.is_none() && uninstall_str.is_none() {
         return false;
     }
-    if let Some(Value::Text(pub_text)) = &publisher
-        && pub_text.eq_ignore_ascii_case(expected_publisher)
-    {
-        return true;
+    if let Some(Value::Text(pub_text)) = &publisher {
+        let trimmed = pub_text.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(expected_publisher) {
+            return false;
+        }
     }
+
     let install_loc = match layout {
         InstallLayout::Versioned => dir.parent().unwrap_or(dir),
         InstallLayout::Flat => dir,
     };
-    let loc_norm = shown(install_loc).trim_end_matches('\\').to_lowercase();
-    let loc_prefix = format!("{loc_norm}\\");
+    let normalize = |raw: &str| {
+        let s = raw
+            .trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(raw.trim())
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_owned();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let path_candidates = |p: &Path| -> Vec<String> {
+        let mut out = vec![normalize(&windows_path(p))];
+        if let Ok(canon) = fs::canonicalize(p) {
+            let c = normalize(&shown(&canon));
+            if !c.is_empty() && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    };
+
+    let loc_candidates = path_candidates(install_loc);
+    let dir_candidates = path_candidates(dir);
+
+    let mut loc_matches = false;
     if let Some(Value::Text(loc)) = &location {
-        let low = loc.replace('/', "\\").trim_end_matches('\\').to_lowercase();
-        if !loc_norm.is_empty() && low == loc_norm {
-            return true;
+        let norm_loc = normalize(loc);
+        if !norm_loc.is_empty() {
+            if loc_candidates
+                .iter()
+                .any(|c| !c.is_empty() && c == &norm_loc)
+            {
+                loc_matches = true;
+            } else {
+                // Explicit InstallLocation points to a different installation.
+                return false;
+            }
         }
     }
+
+    let mut uninstall_matches = false;
     if let Some(Value::Text(cmd)) = &uninstall_str {
-        let low = cmd.replace('/', "\\").to_lowercase();
-        if !loc_norm.is_empty() && low.contains(&loc_prefix) {
-            return true;
+        let trimmed = cmd.trim();
+        let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split_once('"').map(|(exe, _)| exe).unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        let norm_exe = normalize(exe_str);
+        if !norm_exe.is_empty() {
+            // Require the uninstaller executable itself to sit directly inside `dir`
+            // (or for flat recovery, be the exact `<base>\.<App>-uninstall-recovery.exe`).
+            let exe_parent = norm_exe
+                .rsplit_once('\\')
+                .map(|(parent, _)| parent)
+                .unwrap_or("");
+            if dir_candidates
+                .iter()
+                .any(|d| !d.is_empty() && d == exe_parent)
+            {
+                uninstall_matches = true;
+            } else if layout == InstallLayout::Flat
+                && let Some(base) = dir.parent()
+                && let Some(app_name) = dir.file_name().and_then(|n| n.to_str())
+            {
+                let recovery = base.join(format!(".{app_name}-uninstall-recovery.exe"));
+                let rec_candidates = path_candidates(&recovery);
+                if rec_candidates
+                    .iter()
+                    .any(|r| !r.is_empty() && r == &norm_exe)
+                {
+                    uninstall_matches = true;
+                }
+            }
         }
     }
-    false
+
+    loc_matches || uninstall_matches
 }
 
 /// Expected filesystem kind of a managed sibling entry in `base`.
@@ -580,10 +647,33 @@ enum ProgramEntryKind {
     ExtraDir,
 }
 
-fn classify_program_entry(
+fn entry_name_eq(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn strip_entry_prefix<'a>(name: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    if !case_insensitive {
+        return name.strip_prefix(prefix);
+    }
+    if name.len() >= prefix.len()
+        && name.is_char_boundary(prefix.len())
+        && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&name[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn classify_program_entry_for(
     cfg: &AppUninstallConfig,
     base: &Path,
     name: &str,
+    case_insensitive: bool,
 ) -> Option<ProgramEntryKind> {
     let stem = &cfg.paths.stem;
     let state_files = [
@@ -591,7 +681,10 @@ fn classify_program_entry(
         format!(".{stem}-update-failed"),
         format!(".{stem}-recover"),
     ];
-    if state_files.iter().any(|f| f == name) {
+    if state_files
+        .iter()
+        .any(|f| entry_name_eq(f, name, case_insensitive))
+    {
         return Some(ProgramEntryKind::StateFile);
     }
     match cfg.paths.layout {
@@ -602,13 +695,20 @@ fn classify_program_entry(
                 format!(".{stem}-unfinished-uninstall"),
             ];
             let stage_prefix = format!(".{stem}-stage-");
-            if name.strip_prefix(&stage_prefix).is_some_and(|suffix| {
+            if strip_entry_prefix(name, &stage_prefix, case_insensitive).is_some_and(|suffix| {
                 suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
             }) {
                 Some(ProgramEntryKind::StageDir)
-            } else if versioned_dirs.iter().any(|f| f == name) {
+            } else if versioned_dirs
+                .iter()
+                .any(|f| entry_name_eq(f, name, case_insensitive))
+            {
                 Some(ProgramEntryKind::ManagedDir)
-            } else if cfg.extra_program_entries.iter().any(|e| e == name) {
+            } else if cfg
+                .extra_program_entries
+                .iter()
+                .any(|e| entry_name_eq(e, name, case_insensitive))
+            {
                 Some(ProgramEntryKind::ExtraDir)
             } else {
                 None
@@ -625,14 +725,14 @@ fn classify_program_entry(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let is_flat_scratch = |prefix: &str| {
-                name.strip_prefix(prefix).is_some_and(|suffix| {
+                strip_entry_prefix(name, prefix, case_insensitive).is_some_and(|suffix| {
                     !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
                 })
             };
             if is_flat_scratch(&stage_prefix) {
                 Some(ProgramEntryKind::StageDir)
-            } else if name.eq_ignore_ascii_case(&cfg.paths.app_name)
-                || name == removing_name
+            } else if entry_name_eq(name, &cfg.paths.app_name, case_insensitive)
+                || entry_name_eq(name, &removing_name, case_insensitive)
                 || is_flat_scratch(&old_prefix)
                 || is_flat_scratch(&new_prefix)
             {
@@ -642,6 +742,14 @@ fn classify_program_entry(
             }
         }
     }
+}
+
+fn classify_program_entry(
+    cfg: &AppUninstallConfig,
+    base: &Path,
+    name: &str,
+) -> Option<ProgramEntryKind> {
+    classify_program_entry_for(cfg, base, name, cfg!(windows))
 }
 
 /// Program entries in the install parent `base` that setup created (excluding
@@ -752,6 +860,19 @@ impl Plan {
         dir: &Path,
         profile_subpath: &str,
     ) -> io::Result<Self> {
+        let valid_subpath = !profile_subpath.is_empty()
+            && !profile_subpath.starts_with(['\\', '/'])
+            && !profile_subpath.ends_with(['\\', '/'])
+            && !profile_subpath.contains(':')
+            && profile_subpath
+                .split(['\\', '/'])
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        if !valid_subpath {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid app profile subpath",
+            ));
+        }
         let local = AppPaths::base("LOCALAPPDATA")?;
         let profile = local.join(profile_subpath);
         let worker = worker_dir(&config.worker_prefix).unwrap_or_else(env::temp_dir);
@@ -842,53 +963,386 @@ impl Plan {
     }
 }
 
-/// Returns `true` iff `link` is a plain regular Windows `.lnk` file (starting
-/// with the 4-byte `ShellLinkHeader` size `0x4C, 0, 0, 0`, never a symlink)
-/// whose narrow or UTF-16LE (even or odd aligned) payload references `target`
-/// (supporting English and Arabic/Unicode paths).
-pub fn shortcut_opens(link: &Path, target: &Path) -> bool {
-    use io::Read;
-    if !plain(link, false) {
-        return false;
+const LNK_CLSID: [u8; 16] = [
+    0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+
+fn read_lnk_c_ansi(buf: &[u8], offset: usize) -> Option<String> {
+    if offset == 0 || offset >= buf.len() {
+        return None;
     }
-    let Ok(file) = fs::File::open(link) else {
-        return false;
-    };
-    let mut bytes = Vec::new();
-    if file.take(64 * 1024).read_to_end(&mut bytes).is_err() {
-        return false;
+    let slice = &buf[offset..];
+    let end = slice.iter().position(|&b| b == 0)?;
+    Some(slice[..end].iter().map(|&b| b as char).collect())
+}
+
+fn read_lnk_c_utf16(buf: &[u8], offset: usize) -> Option<String> {
+    if offset == 0 || offset >= buf.len() {
+        return None;
     }
-    // Real Windows `.lnk` files always start with `ShellLinkHeader.HeaderSize = 0x0000004C`.
-    if bytes.len() < 4 || bytes[..4] != [0x4c, 0x00, 0x00, 0x00] {
-        return false;
-    }
-    let mut candidates = vec![windows_path(target).to_lowercase()];
-    if let Ok(canon) = fs::canonicalize(target) {
-        let canon_str = shown(&canon).to_lowercase();
-        if !candidates.contains(&canon_str) {
-            candidates.push(canon_str);
+    let mut units = Vec::new();
+    let mut pos = offset;
+    while pos + 1 < buf.len() {
+        let u = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+        if u == 0 {
+            return String::from_utf16(&units).ok();
         }
+        units.push(u);
+        pos += 2;
     }
-    let narrow = String::from_utf8_lossy(&bytes).to_lowercase();
-    let decode_utf16 = |slice: &[u8]| {
-        let units: Vec<u16> = slice
+    None
+}
+
+fn read_lnk_string_data(bytes: &[u8], pos: &mut usize, is_unicode: bool) -> Option<String> {
+    if pos.checked_add(2)? > bytes.len() {
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[*pos], bytes[*pos + 1]]) as usize;
+    *pos += 2;
+    if is_unicode {
+        let byte_len = count.checked_mul(2)?;
+        let end = pos.checked_add(byte_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let units: Vec<u16> = bytes[*pos..end]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
-        String::from_utf16_lossy(&units).to_lowercase()
-    };
-    let wide_even = decode_utf16(&bytes);
-    let wide_odd = if bytes.len() > 1 {
-        decode_utf16(&bytes[1..])
+        *pos = end;
+        String::from_utf16(&units).ok()
     } else {
-        String::new()
+        let end = pos.checked_add(count)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let s: String = bytes[*pos..end].iter().map(|&b| b as char).collect();
+        *pos = end;
+        Some(s)
+    }
+}
+
+fn normalize_lnk_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let unified = stripped.replace('/', "\\");
+    let mut prefix = String::new();
+    let mut rest = unified.as_str();
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        prefix.push_str(&rest[..2]);
+        rest = &rest[2..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            prefix.push('\\');
+            rest = after;
+        }
+    } else if let Some(after) = rest.strip_prefix('\\') {
+        prefix.push('\\');
+        rest = after;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return String::new();
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = format!("{prefix}{}", parts.join("\\"));
+    joined.to_lowercase()
+}
+
+fn resolve_lnk_relative(link_dir: &Path, rel: &str) -> Option<String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_abs = trimmed.starts_with(['\\', '/'])
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+    let combined = if is_abs {
+        trimmed.to_owned()
+    } else {
+        format!(
+            "{}\\{}",
+            windows_path(link_dir).trim_end_matches(['\\', '/']),
+            trimmed
+        )
     };
-    candidates.iter().any(|wanted| {
-        !wanted.is_empty()
-            && (narrow.contains(wanted) || wide_even.contains(wanted) || wide_odd.contains(wanted))
-    })
+    let norm = normalize_lnk_path(&combined);
+    (!norm.is_empty()).then_some(norm)
+}
+
+#[cfg(windows)]
+fn resolve_lnk_target_com(link: &Path) -> Option<String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr, ptr::NonNull};
+    use windows_sys::{
+        Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        core::{GUID, HRESULT},
+    };
+    const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+    const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+    const SLGP_RAWPATH: u32 = 4;
+
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type QueryFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type LoadFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT;
+    type GetPathFn =
+        unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> HRESULT;
+
+    unsafe fn vtable_fn<T: Copy>(obj: NonNull<c_void>, index: usize) -> T {
+        unsafe {
+            let table = *(obj.as_ptr() as *const *const usize);
+            std::mem::transmute_copy(&*table.add(index))
+        }
+    }
+
+    let wide_link: Vec<u16> = link.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let init_hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let should_uninit = init_hr >= 0;
+        if init_hr < 0 && init_hr != RPC_E_CHANGED_MODE {
+            return None;
+        }
+        let result = (|| -> Option<String> {
+            let mut shell: *mut c_void = ptr::null_mut();
+            if CoCreateInstance(
+                &CLSID_SHELL_LINK,
+                ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_SHELL_LINK_W,
+                &mut shell,
+            ) < 0
+            {
+                return None;
+            }
+            let shell = NonNull::new(shell)?;
+            let mut persist: *mut c_void = ptr::null_mut();
+            let qhr =
+                vtable_fn::<QueryFn>(shell, 0)(shell.as_ptr(), &IID_PERSIST_FILE, &mut persist);
+            let out = if qhr >= 0
+                && let Some(persist) = NonNull::new(persist)
+            {
+                // IPersistFile::Load = vtable index 5 (STGM_READ = 0).
+                let lhr = vtable_fn::<LoadFn>(persist, 5)(persist.as_ptr(), wide_link.as_ptr(), 0);
+                let path = if lhr >= 0 {
+                    let mut buf = vec![0u16; 4096];
+                    // IShellLinkW::GetPath = vtable index 3.
+                    let ghr = vtable_fn::<GetPathFn>(shell, 3)(
+                        shell.as_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len() as i32,
+                        ptr::null_mut(),
+                        SLGP_RAWPATH,
+                    );
+                    if ghr >= 0 {
+                        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                vtable_fn::<ReleaseFn>(persist, 2)(persist.as_ptr());
+                path
+            } else {
+                None
+            };
+            vtable_fn::<ReleaseFn>(shell, 2)(shell.as_ptr());
+            out
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+/// Returns `true` iff `link` is a plain regular Windows `.lnk` file whose real
+/// target (parsed from MS-SHLLINK `LinkInfo` and/or `RELATIVE_PATH` resolved
+/// against `link.parent()`, never from `ICON_LOCATION`, `WORKING_DIR`, or raw
+/// substring scanning) equals `target`. Unreadable or corrupt shortcuts return
+/// `false` (keep).
+pub fn shortcut_opens(link: &Path, target: &Path) -> bool {
+    use io::Read;
+    if !plain(link, false) {
+        return false;
+    }
+    let Some(link_dir) = link.parent() else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(link) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+        return false;
+    }
+    if bytes.len() < 76 || bytes[..4] != [0x4c, 0x00, 0x00, 0x00] || bytes[4..20] != LNK_CLSID {
+        return false;
+    }
+
+    const HAS_LINK_TARGET_ID_LIST: u32 = 0x0001;
+    const HAS_LINK_INFO: u32 = 0x0002;
+    const HAS_NAME: u32 = 0x0004;
+    const HAS_RELATIVE_PATH: u32 = 0x0008;
+    const IS_UNICODE: u32 = 0x0080;
+
+    let flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let mut pos = 76usize;
+
+    if (flags & HAS_LINK_TARGET_ID_LIST) != 0 {
+        if pos + 2 > bytes.len() {
+            return false;
+        }
+        let id_size = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos = match pos.checked_add(2).and_then(|p| p.checked_add(id_size)) {
+            Some(p) if p <= bytes.len() => p,
+            _ => return false,
+        };
+    }
+
+    let mut link_info_target: Option<String> = None;
+    if (flags & HAS_LINK_INFO) != 0 {
+        if pos + 28 > bytes.len() {
+            return false;
+        }
+        let info_size =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let hdr_size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let info_flags = u32::from_le_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
+        if info_size < 28 || hdr_size < 28 || hdr_size > info_size || pos + info_size > bytes.len()
+        {
+            return false;
+        }
+        let info = &bytes[pos..pos + info_size];
+        if (info_flags & 1) != 0 {
+            let base_ansi_off =
+                u32::from_le_bytes([info[16], info[17], info[18], info[19]]) as usize;
+            let suffix_ansi_off =
+                u32::from_le_bytes([info[24], info[25], info[26], info[27]]) as usize;
+            let unicode_pair = if hdr_size >= 36 {
+                let base_uni_off =
+                    u32::from_le_bytes([info[28], info[29], info[30], info[31]]) as usize;
+                let suffix_uni_off =
+                    u32::from_le_bytes([info[32], info[33], info[34], info[35]]) as usize;
+                read_lnk_c_utf16(info, base_uni_off).map(|b| {
+                    (
+                        b,
+                        read_lnk_c_utf16(info, suffix_uni_off).unwrap_or_default(),
+                    )
+                })
+            } else {
+                None
+            };
+            let (pair, is_unicode_li) = match unicode_pair {
+                Some(p) => (Some(p), true),
+                None => (
+                    read_lnk_c_ansi(info, base_ansi_off).map(|b| {
+                        (
+                            b,
+                            read_lnk_c_ansi(info, suffix_ansi_off).unwrap_or_default(),
+                        )
+                    }),
+                    false,
+                ),
+            };
+            if let Some((base_str, suffix_str)) = pair {
+                let full = if suffix_str.is_empty() {
+                    base_str
+                } else {
+                    format!(
+                        "{}\\{}",
+                        base_str.trim_end_matches(['\\', '/']),
+                        suffix_str.trim_start_matches(['\\', '/'])
+                    )
+                };
+                // Windows writes `?` in ANSI-only LinkInfo (`hdr_size < 36`) for
+                // non-ASCII (e.g. Arabic) paths; treat lossy ANSI as absent so
+                // Unicode `RELATIVE_PATH` / COM `GetPath` resolves the real target.
+                if is_unicode_li || !full.contains('?') {
+                    let norm = normalize_lnk_path(&full);
+                    if !norm.is_empty() {
+                        link_info_target = Some(norm);
+                    }
+                }
+            }
+        }
+        pos += info_size;
+    }
+
+    let is_unicode = (flags & IS_UNICODE) != 0;
+    if (flags & HAS_NAME) != 0 && read_lnk_string_data(&bytes, &mut pos, is_unicode).is_none() {
+        return false;
+    }
+    let relative_target = if (flags & HAS_RELATIVE_PATH) != 0 {
+        let Some(rel) = read_lnk_string_data(&bytes, &mut pos, is_unicode) else {
+            return false;
+        };
+        let Some(resolved) = resolve_lnk_relative(link_dir, &rel) else {
+            return false;
+        };
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let mut target_candidates = vec![normalize_lnk_path(&windows_path(target))];
+    if let Ok(canon) = fs::canonicalize(target) {
+        let c = normalize_lnk_path(&shown(&canon));
+        if !c.is_empty() && !target_candidates.contains(&c) {
+            target_candidates.push(c);
+        }
+    }
+    let matches_target = |candidate: &str| {
+        !candidate.is_empty()
+            && (target_candidates.iter().any(|t| t == candidate)
+                || fs::canonicalize(Path::new(candidate))
+                    .ok()
+                    .map(|c| normalize_lnk_path(&shown(&c)))
+                    .is_some_and(|c| !c.is_empty() && target_candidates.contains(&c)))
+    };
+
+    match (link_info_target.as_deref(), relative_target.as_deref()) {
+        (Some(li), Some(rel)) => matches_target(li) && matches_target(rel),
+        (Some(li), None) => matches_target(li),
+        (None, Some(rel)) => matches_target(rel),
+        (None, None) => {
+            #[cfg(windows)]
+            {
+                resolve_lnk_target_com(link)
+                    .map(|p| normalize_lnk_path(&p))
+                    .is_some_and(|p| matches_target(&p))
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+    }
 }
 
 const PATIENCE: u32 = if cfg!(test) { 12 } else { SETTLE_RETRIES };
@@ -1154,12 +1608,48 @@ fn unpark(parked: &Path, worker: &Path) {
     }
 }
 
-fn finish(plan: &Plan, kept_in_dir: bool) -> Result<Option<PathBuf>, String> {
+fn is_current_running_image(path: &Path) -> bool {
+    if !plain(path, false) {
+        return false;
+    }
+    let Ok(cur) = env::current_exe() else {
+        return false;
+    };
+    if let (Ok(a), Ok(b)) = (cur.canonicalize(), path.canonicalize())
+        && a == b
+    {
+        return true;
+    }
+    // Relocated Windows uninstallers run from a `%TEMP%\<worker_prefix>*` copy
+    // of `<dir>\<uninstaller_name>`: verify same filename + identical SHA-256.
+    let same_name = match (cur.file_name(), path.file_name()) {
+        (Some(a), Some(b)) => {
+            entry_name_eq(&a.to_string_lossy(), &b.to_string_lossy(), cfg!(windows))
+        }
+        _ => false,
+    };
+    if !same_name {
+        return false;
+    }
+    match (
+        super::owned_tree::sha256_regular_file(&cur),
+        super::owned_tree::sha256_regular_file(path),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn finish(
+    plan: &Plan,
+    kept_in_dir: bool,
+    remove_uninstaller: bool,
+) -> Result<Option<PathBuf>, String> {
     validate_install_root(plan)?;
     let dir = &plan.dir;
     let running = dir.join(&plan.config.uninstaller_name);
     let failed = |path: &Path, e: &io::Error| plan.unfinished(&[plan.item(path, e)]);
-    let parked = if plain(&running, false) {
+    let parked = if remove_uninstaller && plain(&running, false) {
         Some(
             park(
                 &running,
@@ -1360,7 +1850,16 @@ fn run_with_gate_inner(
     for (bad_path, err) in list_errors {
         left.push(plan.item(&bad_path, &err));
     }
-    for path in entries.into_iter().filter(|p| p != dir) {
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for path in entries.into_iter().filter(|p| {
+        let same_as_dir = p == dir
+            || p.file_name()
+                .is_some_and(|n| entry_name_eq(&n.to_string_lossy(), &dir_name, cfg!(windows)));
+        !same_as_dir
+    }) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1432,8 +1931,23 @@ fn run_with_gate_inner(
         }
     }
     let mut kept_in_dir = false;
+    let running_path = dir.join(&plan.config.uninstaller_name);
+    // Remove the uninstaller ONLY if it is the running image or its contents
+    // match `.maktab-manifest` (or pre-manifest legacy install without a
+    // manifest). A modified uninstaller under a manifest is left untouched and
+    // reported as kept.
+    let remove_uninstaller = if !plain(&running_path, false) {
+        false
+    } else if is_current_running_image(&running_path) {
+        true
+    } else {
+        match super::owned_tree::file_matches_manifest(dir, &plan.config.uninstaller_name) {
+            Some(matched) => matched,
+            None => true,
+        }
+    };
     if left.is_empty() && dir.exists() {
-        let policy = uninstall_tree_policy(&plan.config, true, false);
+        let policy = uninstall_tree_policy(&plan.config, remove_uninstaller, false);
         match remove_owned_tree(dir, &policy) {
             Ok(out) => {
                 kept_in_dir = !out.kept.is_empty();
@@ -1507,7 +2021,7 @@ fn run_with_gate_inner(
             }
         }
     }
-    done.parked = finish(plan, kept_in_dir).map_err(UninstallError::Other)?;
+    done.parked = finish(plan, kept_in_dir, remove_uninstaller).map_err(UninstallError::Other)?;
     // G3/W6: Never delete the lock file's name! `_lock` drops here and unlocks
     // explicitly via `FileLock::drop` while leaving the lock file in place so
     // concurrent processes can never race on a recreated inode.
@@ -2280,6 +2794,35 @@ mod tests {
         fn start_uninstaller(&self) -> Running {
             let exe = self.plan.dir.join(&self.plan.config.uninstaller_name);
             fs::copy(system_folder().unwrap().join("cmd.exe"), &exe).unwrap();
+            let manifest_path = self
+                .plan
+                .dir
+                .join(crate::update::owned_tree::INSTALL_MANIFEST);
+            if manifest_path.is_file() {
+                let sha = crate::update::owned_tree::sha256_regular_file(&exe).unwrap();
+                let mut hex = String::with_capacity(64);
+                for b in sha {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                let key = self.plan.config.uninstaller_name.to_ascii_lowercase();
+                let old = fs::read_to_string(&manifest_path).unwrap();
+                let mut updated: String = old
+                    .lines()
+                    .map(|line| {
+                        if let Some((_, rel)) = line.split_once(' ')
+                            && rel.eq_ignore_ascii_case(&key)
+                        {
+                            format!("{hex} {rel}")
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                updated.push('\n');
+                fs::write(&manifest_path, updated).unwrap();
+            }
             Running(
                 std::process::Command::new(windows_path(&exe))
                     .arg("/d")
@@ -2964,7 +3507,6 @@ mod tests {
             PathBuf::from("Contents/MacOS/Bareed"),
             PathBuf::from("Contents/Resources/.bareed-version"),
         ];
-        policy.keep_marker_if_nonempty = Some(PathBuf::from("Contents/Resources/.bareed-version"));
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(out.kept.is_empty());
         assert!(!app_dir.exists());
@@ -2980,8 +3522,8 @@ mod tests {
         let out = remove_owned_tree(&app_dir, &policy).unwrap();
         assert!(!exe.exists());
         assert!(
-            marker.exists(),
-            "N1 pre-manifest: version marker stays as ownership record while unknown user files stay"
+            !marker.exists(),
+            "our own .bareed-version marker must always be removed even when user files stay"
         );
         assert!(!macos.exists(), "empty MacOS folder should be pruned");
         assert!(
@@ -3339,16 +3881,76 @@ mod tests {
         );
     }
 
-    fn synthetic_lnk(target: &Path, odd_utf16_offset: bool) -> Vec<u8> {
-        let mut bytes = vec![0x4c, 0x00, 0x00, 0x00]; // ShellLinkHeader.HeaderSize = 0x4C
-        bytes.resize(0x4c, 0);
-        if odd_utf16_offset {
-            bytes.push(0x01); // force UTF-16LE string to start on an odd byte offset
+    /// Builds a genuine MS-SHLLINK binary with `LinkInfo` (UTF-16LE Unicode local
+    /// base path, optionally with a `LinkTargetIDList` padding byte to exercise
+    /// odd offsets) pointing to `target`.
+    fn synthetic_lnk(target: &Path, odd_offset: bool) -> Vec<u8> {
+        let mut bytes = vec![0u8; 76];
+        bytes[0..4].copy_from_slice(&76u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&LNK_CLSID);
+        let flags: u32 = if odd_offset { 0x0001 | 0x0002 } else { 0x0002 };
+        bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+        if odd_offset {
+            // 3-byte IDList (2-byte size + 3 bytes = 5 bytes -> odd offset before LinkInfo)
+            bytes.extend_from_slice(&3u16.to_le_bytes());
+            bytes.extend_from_slice(&[0x00, 0x00, 0x00]);
         }
-        for u in windows_path(target).encode_utf16() {
-            bytes.extend_from_slice(&u.to_le_bytes());
+        // Build LinkInfo with 36-byte header + ANSI base/suffix + UTF-16LE Unicode base/suffix.
+        let path_str = windows_path(target);
+        let ansi_bytes: Vec<u8> = path_str
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+            .chain([0])
+            .collect();
+        let uni_bytes: Vec<u8> = path_str
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let hdr_size = 36u32;
+        let vol_id_off = hdr_size;
+        let vol_id_bytes = [16u8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0];
+        let base_ansi_off = vol_id_off + vol_id_bytes.len() as u32;
+        let suffix_ansi_off = base_ansi_off + ansi_bytes.len() as u32;
+        let base_uni_off = suffix_ansi_off + 1;
+        let suffix_uni_off = base_uni_off + uni_bytes.len() as u32;
+        let info_size = suffix_uni_off + 2;
+
+        let mut info = Vec::with_capacity(info_size as usize);
+        info.extend_from_slice(&info_size.to_le_bytes());
+        info.extend_from_slice(&hdr_size.to_le_bytes());
+        info.extend_from_slice(&1u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        info.extend_from_slice(&vol_id_off.to_le_bytes());
+        info.extend_from_slice(&base_ansi_off.to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&suffix_ansi_off.to_le_bytes());
+        info.extend_from_slice(&base_uni_off.to_le_bytes());
+        info.extend_from_slice(&suffix_uni_off.to_le_bytes());
+        info.extend_from_slice(&vol_id_bytes);
+        info.extend_from_slice(&ansi_bytes);
+        info.push(0); // empty ANSI CommonPathSuffix
+        info.extend_from_slice(&uni_bytes);
+        info.extend_from_slice(&[0, 0]); // empty Unicode CommonPathSuffix
+        debug_assert_eq!(info.len(), info_size as usize);
+        bytes.extend_from_slice(&info);
+        bytes
+    }
+
+    /// Builds a genuine MS-SHLLINK binary with Unicode `RELATIVE_PATH` and
+    /// `ICON_LOCATION` (matching `harness.rs::probe_shortcut`).
+    fn synthetic_relative_lnk(rel_target: &str, icon_location: &str) -> Vec<u8> {
+        let mut bytes = vec![0u8; 76];
+        bytes[0..4].copy_from_slice(&76u32.to_le_bytes());
+        bytes[4..20].copy_from_slice(&LNK_CLSID);
+        // HAS_RELATIVE_PATH (0x08) | HAS_ICON_LOCATION (0x40) | IS_UNICODE (0x80) = 0xC8
+        bytes[20..24].copy_from_slice(&0x0000_00C8u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&1u32.to_le_bytes());
+        for s in [rel_target, icon_location] {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            bytes.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            bytes.extend(units.into_iter().flat_map(u16::to_le_bytes));
         }
-        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&[0; 4]);
         bytes
     }
 
@@ -3471,6 +4073,7 @@ mod tests {
                 format!("{app}Setup-partial.exe"),
                 format!("{app}Setup-partial"),
                 format!("{app}Setup-partial.json"),
+                format!("{app}Setup-a1b2c3.exe"),
                 format!("{app}-partial.tar.gz"),
                 format!("{app}-partial.json"),
                 format!("{app}Setup-0.6.58-windows-x64.exe"),
@@ -3480,7 +4083,9 @@ mod tests {
             ];
             let unowned = [
                 format!("{app}Setup-notes.txt"),
-                format!("{app}Setup-backup.exe"),
+                format!("{app}Setup-my-backup.exe"),
+                format!("{app}Setup-12345.exe"),
+                format!("{app}Setup-1234567.exe"),
                 format!("{app}Setup-custom-windows-x64.exe"),
                 format!("{app}-notes.tar.gz"),
                 "release-watermark".to_owned(),
@@ -3744,5 +4349,430 @@ mod tests {
             b"keep",
             "directory named .bareed-quit must not be deleted"
         );
+    }
+
+    #[test]
+    fn probe_1_shortcut_keeps_foreign_target_with_our_icon_and_removes_relative_target_with_other_icon()
+     {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Bareed");
+        let dir = base.join("current");
+        let menu = tmp.path().join("menu");
+        fs::create_dir_all(&menu).unwrap();
+        fs::write(tmp.path().join("Other.exe"), b"other").unwrap();
+
+        // (a) Shortcut targeting `..\Other.exe` that uses our exe as its icon -> MUST STAY!
+        fixture(&cfg, &dir);
+        let exe = cfg.paths.executable(&dir);
+        let exe_rel = exe.strip_prefix(tmp.path()).unwrap();
+        let rel_target = format!(r"..\{}", exe_rel.to_string_lossy().replace('/', "\\"));
+        let foreign_lnk = menu.join("Bareed.lnk");
+        fs::write(
+            &foreign_lnk,
+            synthetic_relative_lnk(r"..\Other.exe", &windows_path(&exe)),
+        )
+        .unwrap();
+        let plan = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: Some(menu.clone()),
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.problems.is_empty());
+        assert!(
+            foreign_lnk.is_file(),
+            "probe 1: foreign shortcut using Bareed icon must stay"
+        );
+
+        // (b) Relative shortcut targeting our exe with another icon -> MUST GO!
+        fixture(&cfg, &dir);
+        fs::write(
+            &foreign_lnk,
+            synthetic_relative_lnk(&rel_target, r"C:\Windows\System32\shell32.dll"),
+        )
+        .unwrap();
+        let done2 = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done2.problems.is_empty());
+        assert!(
+            !foreign_lnk.exists(),
+            "probe 1: relative shortcut targeting our exe with another icon must be removed"
+        );
+
+        // (c) Corrupt / truncated shortcut -> MUST STAY!
+        fixture(&cfg, &dir);
+        let mut corrupt = vec![0u8; 76];
+        corrupt[0..4].copy_from_slice(&76u32.to_le_bytes());
+        corrupt[4..20].copy_from_slice(&LNK_CLSID);
+        corrupt[20..24].copy_from_slice(&0x0000_0008u32.to_le_bytes()); // HAS_RELATIVE_PATH but truncated
+        fs::write(&foreign_lnk, &corrupt).unwrap();
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            foreign_lnk.is_file(),
+            "probe 1: unreadable/truncated shortcut must stay"
+        );
+    }
+
+    #[test]
+    fn probe_2_publisher_alone_never_proves_registry_ownership() {
+        let _reg = registry::use_memory_registry();
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        fixture(&cfg, &dir);
+
+        // (a) Matching Publisher, different InstallLocation -> NOT owned!
+        registry::write(
+            "fake",
+            "Bareed",
+            &[
+                ("Publisher", Value::Text("Hamza Labs".into())),
+                (
+                    "InstallLocation",
+                    Value::Text(windows_path(&tmp.path().join("another"))),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !registry_entry_owned("fake", "Bareed", "Hamza Labs", cfg.paths.layout, &dir),
+            "probe 2: Publisher + foreign InstallLocation must not count as owned"
+        );
+
+        // (b) Matching Publisher ONLY (no InstallLocation / UninstallString) -> NOT owned!
+        registry::write(
+            "fake",
+            "BareedOnlyPub",
+            &[("Publisher", Value::Text("Hamza Labs".into()))],
+        )
+        .unwrap();
+        assert!(
+            !registry_entry_owned(
+                "fake",
+                "BareedOnlyPub",
+                "Hamza Labs",
+                cfg.paths.layout,
+                &dir
+            ),
+            "probe 2: Publisher alone must never prove ownership"
+        );
+
+        // (c) Matching InstallLocation + different Publisher -> NOT owned!
+        registry::write(
+            "fake",
+            "BareedWrongPub",
+            &[
+                ("Publisher", Value::Text("Other Vendor".into())),
+                (
+                    "InstallLocation",
+                    Value::Text(windows_path(dir.parent().unwrap())),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !registry_entry_owned(
+                "fake",
+                "BareedWrongPub",
+                "Hamza Labs",
+                cfg.paths.layout,
+                &dir
+            ),
+            "probe 2: conflicting Publisher must be rejected even when location matches"
+        );
+
+        // (d) Matching InstallLocation + matching Publisher -> owned!
+        registry::write(
+            "fake",
+            "BareedOwned",
+            &[
+                ("Publisher", Value::Text("Hamza Labs".into())),
+                (
+                    "InstallLocation",
+                    Value::Text(windows_path(dir.parent().unwrap())),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(registry_entry_owned(
+            "fake",
+            "BareedOwned",
+            "Hamza Labs",
+            cfg.paths.layout,
+            &dir
+        ));
+    }
+
+    #[test]
+    fn probe_3_changed_uninstaller_is_kept_and_reported_while_matching_is_removed() {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        fixture(&cfg, &dir);
+        crate::update::owned_tree::write_manifest(
+            &dir,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+
+        // Replace BareedUninstall.exe with user content after manifest was written.
+        let uninst = dir.join("BareedUninstall.exe");
+        fs::write(&uninst, b"mine").unwrap();
+        let plan = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(
+            fs::read(&uninst).unwrap(),
+            b"mine",
+            "probe 3: modified uninstaller must be kept"
+        );
+        assert!(
+            done.kept.iter().any(|p| p.ends_with("BareedUninstall.exe")),
+            "probe 3: kept modified uninstaller must be reported in done.kept: {:?}",
+            done.kept
+        );
+        assert!(
+            done.problems
+                .iter()
+                .any(|p| p.contains("BareedUninstall.exe")),
+            "probe 3: kept modified uninstaller must be reported in done.problems: {:?}",
+            done.problems
+        );
+
+        // Second uninstall run must STILL keep it (N1: manifest stayed).
+        let done2 = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&uninst).unwrap(), b"mine");
+        assert!(
+            done2
+                .kept
+                .iter()
+                .any(|p| p.ends_with("BareedUninstall.exe")),
+            "probe 3: second run must still keep and report modified uninstaller"
+        );
+
+        // Fresh manifest matching uninstaller -> cleanly removed!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let dir2 = tmp2.path().join("Bareed/current");
+        fixture(&cfg, &dir2);
+        crate::update::owned_tree::write_manifest(
+            &dir2,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+        let plan2 = Plan {
+            config: cfg,
+            dir: dir2.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp2.path().join("profile"),
+            packages: None,
+            worker: tmp2.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done_ok = run(&plan2, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done_ok.problems.is_empty());
+        assert!(!dir2.exists());
+    }
+
+    #[test]
+    fn probe_4_legacy_random_download_removed_in_updates_while_notes_and_nested_survive() {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        let updates = tmp.path().join("profile/updates");
+        fs::create_dir_all(updates.join("nested")).unwrap();
+        fixture(&cfg, &dir);
+        let legacy = updates.join("BareedSetup-a1b2c3.exe");
+        let notes = updates.join("BareedSetup-notes.txt");
+        let nested = updates.join("nested/BareedSetup-a1b2c3.exe");
+        fs::write(&legacy, b"fixture").unwrap();
+        fs::write(&notes, b"user notes").unwrap();
+        fs::write(&nested, b"nested").unwrap();
+        let plan = Plan {
+            config: cfg,
+            dir,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(done.problems.is_empty());
+        assert!(
+            !legacy.exists(),
+            "probe 4: legacy v0.6.52 random download directly in updates/ must be removed"
+        );
+        assert_eq!(fs::read(&notes).unwrap(), b"user notes");
+        assert_eq!(
+            fs::read(&nested).unwrap(),
+            b"nested",
+            "probe 4: nested file inside updates/subdir must survive"
+        );
+    }
+
+    #[test]
+    fn probe_5_case_insensitive_managed_folder_names_on_windows_only() {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Bareed");
+
+        // Windows policy matches `.BAREED-PREVIOUS` / `.BAREED-STAGE-Ab12Cd` case-insensitively;
+        // Unix policy requires exact lowercase case!
+        assert_eq!(
+            classify_program_entry_for(&cfg, &base, ".BAREED-PREVIOUS", true),
+            Some(ProgramEntryKind::ManagedDir)
+        );
+        assert_eq!(
+            classify_program_entry_for(&cfg, &base, ".BAREED-PREVIOUS", false),
+            None
+        );
+        assert_eq!(
+            classify_program_entry_for(&cfg, &base, ".BAREED-STAGE-Ab12Cd", true),
+            Some(ProgramEntryKind::StageDir)
+        );
+        assert_eq!(
+            classify_program_entry_for(&cfg, &base, ".BAREED-STAGE-Ab12Cd", false),
+            None
+        );
+
+        // End-to-end check on current OS:
+        let dir = base.join("current");
+        fixture(&cfg, &dir);
+        fs::create_dir(base.join(".BAREED-PREVIOUS")).unwrap();
+        fs::write(base.join(".BAREED-PREVIOUS/Bareed.exe"), b"old").unwrap();
+        let plan = Plan {
+            config: cfg,
+            dir,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        if cfg!(windows) {
+            assert!(
+                !base.join(".BAREED-PREVIOUS/Bareed.exe").exists(),
+                "probe 5: Windows must remove .BAREED-PREVIOUS case-insensitively"
+            );
+        } else {
+            assert!(
+                base.join(".BAREED-PREVIOUS/Bareed.exe").is_file(),
+                "probe 5: Unix must treat .BAREED-PREVIOUS case-sensitively and keep it"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_6_and_7_marker_always_removed_and_unrelated_empty_folder_stays() {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        fixture(&cfg, &dir);
+        let personal = dir.join("personal.txt");
+        let empty_user = dir.join("my-empty-folder");
+        fs::write(&personal, b"user").unwrap();
+        fs::create_dir(&empty_user).unwrap();
+        let marker = cfg.paths.marker(&dir);
+        assert!(marker.is_file(), "fixture must create version marker");
+        let plan = Plan {
+            config: cfg,
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done1 = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        let done2 = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&personal).unwrap(), b"user");
+        assert!(
+            !marker.exists(),
+            "probe 6: .bareed-version must be removed even when personal files keep the folder"
+        );
+        assert!(
+            empty_user.is_dir(),
+            "probe 7: unrelated empty user folder must stay"
+        );
+        assert!(done1.kept.iter().any(|p| p.ends_with("my-empty-folder")));
+        assert!(done2.kept.iter().any(|p| p.ends_with("personal.txt")));
+    }
+
+    #[test]
+    fn probe_8_delete_data_ruling_default_off_and_removes_whole_app_folder_without_following_links()
+    {
+        let cfg = AppUninstallConfig::bareed("0.6.60");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        let profile = tmp.path().join("profile/Bareed/Desktop");
+        let outside = tmp.path().join("outside-docs");
+        fs::create_dir_all(profile.join("updates")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("important.txt"), b"external").unwrap();
+        let user_note = profile.join("updates/BareedSetup-notes.txt");
+        fs::write(&user_note, b"mine").unwrap();
+
+        // 1. Default (delete_data = false): leaves the entire profile folder intact.
+        fixture(&cfg, &dir);
+        let mut plan = Plan {
+            config: cfg.clone(),
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: profile.clone(),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(&user_note).unwrap(), b"mine");
+
+        // 2. When ticked (delete_data = true): removes the whole app data folder
+        //    (including files someone put there), unlinks any link/junction inside
+        //    WITHOUT following it or touching external files.
+        fixture(&cfg, &dir);
+        let link_inside = profile.join("linked-folder");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_inside).unwrap();
+        #[cfg(windows)]
+        junction(&link_inside, &outside);
+        plan.delete_data = true;
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            !profile.exists(),
+            "ruling 8: delete_data=true removes the entire app data folder"
+        );
+        assert!(!user_note.exists());
+        assert_eq!(
+            fs::read(outside.join("important.txt")).unwrap(),
+            b"external",
+            "ruling 8: link/junction inside profile must never be followed"
+        );
+        let _ = done;
     }
 }

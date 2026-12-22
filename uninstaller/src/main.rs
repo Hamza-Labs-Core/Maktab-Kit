@@ -116,10 +116,13 @@ mod windows {
                 "Removes {app} from this computer for your account." => {
                     format!("يزيل {APP_AR} من هذا الجهاز لحسابك فقط.")
                 }
-                "Also delete my mail data" => "حذف بيانات البريد أيضًا".into(),
-                "Also delete my app data" => "حذف بيانات التطبيق أيضًا".into(),
-                "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone." => {
-                    "تبقى رسائلك وحساباتك وإعداداتك في {0} ما لم تحدد هذا الخيار. لا يمكن التراجع عن الحذف.".into()
+                "Also delete my mail data" => "حذف مجلد بيانات البريد بالكامل أيضًا".into(),
+                "Also delete my app data" => "حذف مجلد بيانات التطبيق بالكامل أيضًا".into(),
+                "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted." => {
+                    "يبقى كل ما في المجلد {0} (رسائلك وحساباتك وإعداداتك وأي ملفات أخرى داخله) ما لم تحدد هذا الخيار. عند تحديده سيُحذف المجلد بأكمله وكل ما فيه نهائيًا ولا يمكن التراجع عن ذلك.".into()
+                }
+                "Everything in {0} (your app data, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted." => {
+                    "يبقى كل ما في المجلد {0} (بيانات التطبيق وإعداداته وأي ملفات أخرى داخله) ما لم تحدد هذا الخيار. عند تحديده سيُحذف المجلد بأكمله وكل ما فيه نهائيًا ولا يمكن التراجع عن ذلك.".into()
                 }
                 "Uninstall" => "إزالة".into(),
                 "Close {app} and uninstall" => format!("إغلاق {APP_AR} والإزالة"),
@@ -259,14 +262,15 @@ mod windows {
         };
         let profile = plan.profile.display().to_string().replace('/', "\\");
         let open = plan.config.paths.is_running(dir);
+        let data_warning_key = if APP.eq_ignore_ascii_case("Bareed") {
+            "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted."
+        } else {
+            "Everything in {0} (your app data, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted."
+        };
         let mut content = format!(
             "{}\n\n{}",
             say(ar, "Removes {app} from this computer for your account.", ""),
-            say(
-                ar,
-                "Your messages, accounts and settings stay in {0} unless you tick this. Deleting them can't be undone.",
-                &profile
-            ),
+            say(ar, data_warning_key, &profile),
         );
         if open {
             content = format!(
@@ -513,6 +517,8 @@ mod windows {
                 "Removes {app} from this computer for your account.",
                 "Also delete my mail data",
                 "Also delete my app data",
+                "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
+                "Everything in {0} (your app data, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
                 "Uninstall",
                 "Close {app} and uninstall",
                 "Removing {app}...",
@@ -526,6 +532,20 @@ mod windows {
                 assert_ne!(en, ar, "{text}");
                 assert_eq!(ar.contains('X'), text.contains("{0}"), "{text}");
             }
+            // Ruling #8: both EN and AR text explicitly explain that the entire
+            // folder and everything inside it is deleted when ticked.
+            let en = say(
+                false,
+                "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
+                r"C:\Users\u\AppData\Local\Bareed\Desktop",
+            );
+            let ar = say(
+                true,
+                "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
+                r"C:\Users\u\AppData\Local\Bareed\Desktop",
+            );
+            assert!(en.contains("entire folder and everything in it"));
+            assert!(ar.contains("المجلد بأكمله وكل ما فيه"));
         }
 
         #[test]

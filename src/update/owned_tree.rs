@@ -3160,6 +3160,23 @@ mod tests {
                 ("src/update/verify.rs", "remember_release"),
                 ["replace"].into(),
             ),
+            // Per-user update window records and empty peer requests only.
+            // These operations never target the install tree or documents.
+            (("src/update/reopen.rs", "drop"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "poll"),
+                ["remove_file", "rename"].into(),
+            ),
+            (("src/update/reopen.rs", "peers"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "dispatch"),
+                ["remove_file", "rename"].into(),
+            ),
+            (
+                ("src/update/reopen.rs", "claim"),
+                ["remove_file", "rename"].into(),
+            ),
+            (("src/update/reopen.rs", "scan"), ["remove_file"].into()),
             // Atomic staging & verified handoff helpers
             (("src/update/handoff.rs", "drop"), ["remove_dir"].into()),
             (

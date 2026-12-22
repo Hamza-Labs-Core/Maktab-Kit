@@ -22,7 +22,7 @@ pub const THEMES: [Paper; 3] = [
         text: [233, 230, 223],
         link: [166, 212, 244],
         selection: [56, 89, 120],
-        highlight: [102, 84, 42],
+        highlight: [246, 225, 111],
         edge: [148, 150, 155],
     },
     Paper {
@@ -32,7 +32,7 @@ pub const THEMES: [Paper; 3] = [
         text: [230, 233, 237],
         link: [159, 209, 255],
         selection: [52, 92, 128],
-        highlight: [102, 85, 41],
+        highlight: [246, 225, 111],
         edge: [141, 159, 177],
     },
     Paper {
@@ -42,7 +42,7 @@ pub const THEMES: [Paper; 3] = [
         text: [236, 229, 217],
         link: [162, 216, 220],
         selection: [66, 93, 108],
-        highlight: [107, 83, 37],
+        highlight: [246, 225, 111],
         edge: [163, 151, 140],
     },
 ];
@@ -126,11 +126,32 @@ impl Paper {
         if rgb == [255; 3] {
             return self.page;
         }
-        let brightest = *rgb.iter().max().unwrap();
+        // Tint a slightly raised surface. Keep the darkest channel above
+        // the base, even for very saturated source fills.
+        let min = *rgb.iter().min().unwrap();
+        let range = rgb.iter().max().unwrap() - min;
         std::array::from_fn(|i| {
-            let channel = i16::from(self.page[i]) + 14 - i16::from(brightest - rgb[i]).min(40);
-            channel.max(12) as u8
+            self.page[i] + 4 + ((u16::from(rgb[i] - min) * 20) / (u16::from(range) + 16)) as u8
         })
+    }
+
+    /// A highlight is a bright band with dark type, distinct from cell shading.
+    pub fn marker(self, rgb: Rgb) -> Rgb {
+        let min = *rgb.iter().min().unwrap();
+        let range = rgb.iter().max().unwrap() - min;
+        if range == 0 {
+            return self.highlight;
+        }
+        let mut band = rgb.map(|c| 111 + (u16::from(c - min) * 135 / u16::from(range)) as u8);
+        while contrast(band, self.page) < 3.2 || contrast(band, [40; 3]) < 4.5 {
+            band = band.map(|c| c.saturating_add(5).min(246));
+        }
+        band
+    }
+
+    pub fn marked_ink(self, rgb: Rgb) -> Rgb {
+        let max = *rgb.iter().max().unwrap();
+        rgb.map(|c| 15 + (u16::from(c) * 25 / u16::from(max.max(1))) as u8)
     }
 }
 
@@ -259,8 +280,17 @@ mod tests {
             assert!(contrast(paper.text, paper.page) >= 7.);
             assert!(contrast(paper.edge, paper.page) >= 3.);
             assert!(contrast(paper.link, paper.page) >= 4.5);
-            for bg in [paper.selection, paper.highlight] {
-                assert!(contrast(paper.text, bg) >= 4.5);
+            assert!(contrast(paper.text, paper.selection) >= 4.5);
+            let markers = [[255, 238, 110], [0, 255, 0], [255, 90, 180], [0, 80, 255]];
+            for rgb in markers {
+                let band = paper.marker(rgb);
+                assert!(contrast(band, paper.page) >= 3.);
+                assert!(contrast(paper.marked_ink([0; 3]), band) >= 4.5);
+                assert!(contrast(paper.marked_ink([25, 89, 222]), band) >= 4.5);
+                for i in 0..3 {
+                    let j = (i + 1) % 3;
+                    assert_eq!(rgb[i].cmp(&rgb[j]), band[i].cmp(&band[j]));
+                }
             }
             let headings = [
                 [20, 39, 69],
@@ -292,6 +322,7 @@ mod tests {
                 }
                 assert!(contrast(inks[i], paper.page) >= 4.5);
                 for bg in shades {
+                    assert!(luminance(bg) > luminance(paper.page));
                     assert!(contrast(inks[i], bg) >= 4.5);
                 }
             }

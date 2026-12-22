@@ -26,6 +26,7 @@ component Action inherits Rectangle {
     in property <color> ink;
     in property <color> fill: transparent;
     in property <bool> primary;
+    in property <bool> align-start;
     in property <bool> enabled: true;
     callback clicked();
 
@@ -48,11 +49,12 @@ component Action inherits Rectangle {
         }
     }
     if root.glyph.path == "": Text {
+        width: parent.width;
         text: root.label;
         color: root.ink;
         font-size: root.primary ? 14px : 12px;
         font-weight: root.primary ? 600 : 400;
-        horizontal-alignment: center;
+        horizontal-alignment: root.align-start ? (Tokens.rtl ? right : left) : center;
         vertical-alignment: center;
         accessible-role: none;
     }
@@ -289,14 +291,32 @@ export component Setup inherits Window {
             vertical-alignment: center;
             horizontal-alignment: root.rtl ? right : left;
         }
-        if root.package-mb > 0 && !root.uninstall: Text {
-            x: root.rtl ? ver-label.x - self.width - 8px : ver-label.width + 8px;
+        // Keep the separator independent of the bidi runs on either side.
+        if root.package-mb > 0 && !root.uninstall: Rectangle {
+            x: root.rtl ? ver-label.x - self.width : ver-label.width;
             y: 0px;
-            height: 52px;
-            text: root.rtl ? root.package-mb + " م.ب   ·" : "·   " + root.package-mb + " MB";
-            font-size: 11px;
-            color: root.muted-col;
-            vertical-alignment: center;
+            width: 20px + size-label.preferred-width;
+            height: ver-label.height;
+            Text {
+                x: root.rtl ? parent.width - self.width : 0px;
+                width: 20px;
+                height: parent.height;
+                text: "·";
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                font-size: 11px;
+                color: root.muted-col;
+                accessible-role: none;
+            }
+            size-label := Text {
+                x: root.rtl ? 0px : 20px;
+                width: self.preferred-width;
+                height: parent.height;
+                text: root.package-mb + (root.rtl ? " م.ب" : " MB");
+                font-size: 11px;
+                color: root.muted-col;
+                vertical-alignment: center;
+            }
         }
         Action {
             x: root.rtl ? 38px : parent.width - self.width - 38px;
@@ -400,6 +420,7 @@ export component Setup inherits Window {
             y: message.y + message.preferred-height;
             height: 24px;
             width: 122px;
+            align-start: true;
             label: root.failed ? (root.rtl ? "نسخ تفاصيل الخطأ" : "Copy error details")
                 : (root.rtl ? "نسخ التفاصيل" : "Copy details");
             ink: root.accent-fill;

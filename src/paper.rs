@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Screen colours only. Never pass a display palette to a writer or printer.
+pub type Rgb = [u8; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paper {
+    pub name: &'static str,
+    pub arabic: &'static str,
+    pub page: Rgb,
+    pub text: Rgb,
+    pub link: Rgb,
+    pub selection: Rgb,
+    pub highlight: Rgb,
+    pub edge: Rgb,
+}
+
+pub const THEMES: [Paper; 3] = [
+    Paper {
+        name: "Graphite",
+        arabic: "رمادي",
+        page: [57, 58, 60],
+        text: [233, 230, 223],
+        link: [166, 212, 244],
+        selection: [56, 89, 120],
+        highlight: [102, 84, 42],
+        edge: [148, 150, 155],
+    },
+    Paper {
+        name: "Slate",
+        arabic: "أزرق رمادي",
+        page: [52, 61, 72],
+        text: [230, 233, 237],
+        link: [159, 209, 255],
+        selection: [52, 92, 128],
+        highlight: [102, 85, 41],
+        edge: [141, 159, 177],
+    },
+    Paper {
+        name: "Warm charcoal",
+        arabic: "بنّي دافئ",
+        page: [64, 58, 55],
+        text: [236, 229, 217],
+        link: [162, 216, 220],
+        selection: [66, 93, 108],
+        highlight: [107, 83, 37],
+        edge: [163, 151, 140],
+    },
+];
+
+pub fn theme(id: i32) -> Option<Paper> {
+    THEMES
+        .get(usize::try_from(id.checked_sub(1)?).ok()?)
+        .copied()
+}
+
+fn luminance(rgb: Rgb) -> f32 {
+    let [r, g, b] = rgb.map(|v| {
+        let x = f32::from(v) / 255.;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Paper {
+    /// Preserve stroke coverage at the antialiased edges of black PDF type.
+    pub fn coverage(self, gray: u8) -> Rgb {
+        let k = u32::from(gray);
+        std::array::from_fn(|i| {
+            ((u32::from(self.text[i]) * (255 - k) + u32::from(self.page[i]) * k + 127) / 255) as u8
+        })
+    }
+
+    /// Map flattened vector colours only. Image areas are excluded by the reader.
+    pub fn pixel(self, rgb: Rgb) -> Rgb {
+        let min = *rgb.iter().min().unwrap();
+        let max = *rgb.iter().max().unwrap();
+        if max == min {
+            return self.coverage(min);
+        }
+        if min > 180 {
+            return self.shading(rgb);
+        }
+        if min < 45 && max > 210 && rgb[0] > 210 && rgb[1] > 185 {
+            return self.highlight;
+        }
+        self.ink(rgb)
+    }
+
+    /// Preserve hue by scaling all channels about the same neutral point.
+    pub fn ink(self, rgb: Rgb) -> Rgb {
+        if rgb == [0; 3] {
+            return self.text;
+        }
+        if rgb != [255; 3] && contrast(rgb, self.page) >= 7. {
+            return rgb;
+        }
+        let max = *rgb.iter().max().unwrap();
+        let min = *rgb.iter().min().unwrap();
+        let range = f32::from(max - min);
+        if range == 0. {
+            return [211 + max / 7; 3];
+        }
+        let strength = (42. + range * 0.34).min(114.);
+        let tint = |floor: f32| {
+            rgb.map(|c| {
+                (floor + (f32::from(c - min) / range) * strength.min(249. - floor)).round() as u8
+            })
+        };
+        let mut floor = 115. + f32::from(max) * 0.11;
+        while floor < 205. && contrast(tint(floor), self.page) < 6.8 {
+            floor += 3.;
+        }
+        tint(floor)
+    }
+
+    pub fn shading(self, rgb: Rgb) -> Rgb {
+        if rgb == [255; 3] {
+            return self.page;
+        }
+        let brightest = *rgb.iter().max().unwrap();
+        std::array::from_fn(|i| {
+            let channel = i16::from(self.page[i]) + 14 - i16::from(brightest - rgb[i]).min(40);
+            channel.max(12) as u8
+        })
+    }
+}
+
+/// Preference file contains only a signed palette number. Negative means
+/// white preview, with the absolute value identifying the last dark paper.
+#[derive(Clone, Copy)]
+pub enum Reader {
+    Nosos,
+    Wathaeq,
+}
+
+impl Reader {
+    fn path(self) -> Option<std::path::PathBuf> {
+        let root = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+                })
+        }?;
+        Some(
+            root.join("Maktab")
+                .join(match self {
+                    Self::Nosos => "Nosos",
+                    Self::Wathaeq => "Wathaeq",
+                })
+                .join("page-view"),
+        )
+    }
+
+    pub fn load(self) -> i32 {
+        self.path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .filter(|i| i.checked_abs().and_then(theme).is_some())
+            .unwrap_or(-1)
+    }
+
+    pub fn remember(self, choice: i32) {
+        if let Some(path) = self.path()
+            && let Some(dir) = path.parent()
+        {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(path, choice.to_string());
+        }
+    }
+}
+
+/// Bind the generated Slint types from the host. Only the app window owns
+/// these settings. The host's document and export sessions never receive them.
+#[cfg(feature = "slint")]
+#[macro_export]
+macro_rules! install_page_view {
+    ($window:expr, $reader:ident, $types:path) => {{
+        use slint::{ComponentHandle as _, Model as _};
+        use types::{PageSample, PageView, PaletteItem};
+        use $crate::paper::{Reader, THEMES};
+        use $types as types;
+        let reader = Reader::$reader;
+        let view = $window.global::<PageView>();
+        let color = |[r, g, b]| slint::Color::from_rgb_u8(r, g, b);
+        view.set_samples(
+            std::rc::Rc::new(slint::VecModel::from(
+                THEMES
+                    .map(|p| PageSample {
+                        name: p.name.into(),
+                        arabic: p.arabic.into(),
+                        page: color(p.page),
+                        ink: color(p.text),
+                        selection: color(p.selection),
+                        highlight: color(p.highlight),
+                        edge: color(p.edge),
+                    })
+                    .to_vec(),
+            ))
+            .into(),
+        );
+        view.set_choice(reader.load());
+        let pdf = matches!(reader, Reader::Wathaeq);
+        view.set_pdf(pdf);
+        view.on_remember(move |id| reader.remember(id));
+        view.on_commands(move |base, query, active| {
+            let mut rows = base.iter().collect::<Vec<_>>();
+            let mut add = |id, ar: &str, en: &str, keys: &str| {
+                if $crate::commands::matches(&query, &[ar, en, keys]) {
+                    rows.push(PaletteItem {
+                        id,
+                        ar: ar.into(),
+                        en: en.into(),
+                        keys: keys.into(),
+                    });
+                }
+            };
+            if active {
+                add(9100, "صفحة بيضاء", "White page", "Ctrl+Alt+Shift+P");
+            } else {
+                add(9100, "صفحة داكنة", "Dark page", "Ctrl+Alt+Shift+P");
+            }
+            for (i, p) in THEMES.iter().enumerate() {
+                add(9101 + i as i32, p.arabic, p.name, "");
+            }
+            if pdf {
+                add(9104, "تطبيق على كل الصفحات", "Apply to all pages", "");
+            }
+            std::rc::Rc::new(slint::VecModel::from(rows)).into()
+        });
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn contrast_and_authored_hues() {
+        for paper in THEMES {
+            assert_eq!(paper.coverage(0), paper.text);
+            assert_eq!(paper.coverage(255), paper.page);
+            assert!(contrast(paper.text, paper.page) >= 7.);
+            assert!(contrast(paper.edge, paper.page) >= 3.);
+            assert!(contrast(paper.link, paper.page) >= 4.5);
+            for bg in [paper.selection, paper.highlight] {
+                assert!(contrast(paper.text, bg) >= 4.5);
+            }
+            let headings = [
+                [20, 39, 69],
+                [113, 17, 29],
+                [18, 85, 40],
+                [82, 25, 111],
+                [113, 65, 29],
+                [20, 45, 80],
+            ];
+            let pale = [
+                [230, 240, 255],
+                [255, 231, 235],
+                [225, 251, 238],
+                [240, 229, 254],
+                [250, 236, 222],
+                [220, 238, 255],
+            ];
+            let inks = headings.map(|rgb| paper.ink(rgb));
+            let shades = pale.map(|rgb| paper.shading(rgb));
+            for i in 0..headings.len() {
+                assert!(!inks[..i].contains(&inks[i]));
+                assert!(!shades[..i].contains(&shades[i]));
+                for j in 0..3 {
+                    let k = (j + 1) % 3;
+                    assert_eq!(
+                        headings[i][j].cmp(&headings[i][k]),
+                        inks[i][j].cmp(&inks[i][k])
+                    );
+                }
+                assert!(contrast(inks[i], paper.page) >= 4.5);
+                for bg in shades {
+                    assert!(contrast(inks[i], bg) >= 4.5);
+                }
+            }
+        }
+    }
+}

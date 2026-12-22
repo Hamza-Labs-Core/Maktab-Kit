@@ -587,3 +587,33 @@ fn document_chrome_contrast_and_light_pixels() {
         }
     }
 }
+
+#[test]
+fn paper_is_opt_in_and_light_always_uses_the_source() {
+    use maktab_kit_gallery::PageView;
+    let bed = bed();
+    let ui = &bed.ui;
+    let page = ui.global::<PageView>();
+    assert!(!page.get_available());
+    maktab_kit::install_page_view!(ui, Nosos, maktab_kit_gallery);
+    page.on_remember(|_| {});
+    page.set_choice(-1);
+    let tokens = ui.global::<Tokens>();
+    for rtl in [false, true] {
+        tokens.set_rtl(rtl);
+        tokens.set_dark(true);
+        for id in 1..=3 {
+            page.invoke_choose(id);
+            assert_eq!(page.get_active(), id);
+            page.invoke_choose(0);
+            assert_eq!(page.get_active(), 0);
+            page.invoke_choose(0);
+            assert_eq!(page.get_active(), id);
+            tokens.set_dark(false);
+            assert!(!page.get_available());
+            assert_eq!(page.get_active(), 0);
+            tokens.set_dark(true);
+            assert_eq!(page.get_active(), id);
+        }
+    }
+}

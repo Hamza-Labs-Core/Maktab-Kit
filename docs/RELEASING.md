@@ -323,10 +323,60 @@ compatible with Bareed's `release.json`.
 
 ## Releasing the kit
 
-Bump `version` in `Cargo.toml`, `setup/Cargo.toml` and
-`examples/gallery/Cargo.toml`, and the `kit-ref` default in
-`.github/workflows/release.yml` to the new tag, in a PR. After it merges, tag
-it `v<version>`. Apps move by changing both `@v<version>` and `kit-ref`.
+Bump `version` in `Cargo.toml`, `setup/Cargo.toml`, `suite-setup/Cargo.toml`,
+`uninstaller/Cargo.toml`, and `examples/gallery/Cargo.toml`, and the `kit-ref`
+default in `.github/workflows/release.yml` to the new tag, in a PR. After it
+merges, tag it `v<version>`. Apps move by changing both `@v<version>` and
+`kit-ref`.
+
+**Every stable `Maktab-Kit` release (`vX.Y.Z`) must carry
+`MaktabSetup-windows-x64.exe` and `MaktabSetup-SHA256SUMS.txt`** because the
+website links directly to
+`https://github.com/Hamza-Labs-Core/Maktab-Kit/releases/latest/download/MaktabSetup-windows-x64.exe`.
+`.github/workflows/maktab-setup-release.yml` calls
+`.github/scripts/publish_maktab_setup.sh`, which inspects the GitHub release
+state and app floors first:
+- **M3 new-setup floors (`suite-setup/floors.json`)**: `verify_suite_floors.py`
+  fails publishing while ANY of the six apps has an unset
+  `min_new_setup_version` floor or its live Ed25519-signed `release.json` is
+  below its floor. Maktab Setup is published only after all six apps ship
+  setups built from the new kit (enforcing downgrade checks under their own
+  install locks).
+- **Checksum integrity**: verifies `MaktabSetup-SHA256SUMS.txt` matches the
+  actual SHA-256 of `MaktabSetup-windows-x64.exe` before uploading.
+- Missing release → creates a draft, uploads both assets, verifies both assets
+  are attached, and publishes (never marking an older tag as Latest if a newer
+  stable Latest already exists).
+- Existing draft release → uploads both assets (`--clobber`), verifies both
+  assets are attached, and publishes.
+- Already-published release → fails with an error and never overwrites live
+  release assets.
+- Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
+  workflow (neither automatically on tag push nor manually via
+  `workflow_dispatch`) and never marked Latest.
+- **Published-release guard**: `verify-published-release` runs on every
+  `release: [published, edited]` event and fails if any stable `vX.Y.Z`
+  Maktab-Kit release lacks `MaktabSetup-windows-x64.exe` or
+  `MaktabSetup-SHA256SUMS.txt`.
+
+### Feed key rotation & format changes (Maktab Setup)
+
+`MaktabSetup-windows-x64.exe` pins every app's Ed25519 release verifying key,
+built-in minimum version floor, and feed schema at compile time
+(`suite-setup/src/catalog.rs`). When rotating an app's Ed25519 signing key or
+introducing a breaking feed schema change:
+1. Update the pinned public key (and/or feed parser + `min_version` floors) in
+   `Maktab-Kit` and publish a new stable `vX.Y.Z` `MaktabSetup-windows-x64.exe`
+   release **before** publishing feeds signed solely with the new key or new
+   schema.
+2. Older `MaktabSetup-windows-x64.exe` binaries that encounter an unknown feed
+   schema or rotated signing key fail closed, tell the user to download the
+   latest `MaktabSetup-windows-x64.exe` with a direct link to
+   `https://github.com/Hamza-Labs-Core/Maktab-Kit/releases/latest`, and do not
+   offer an endless Retry loop.
+3. On startup, `MaktabSetup` also checks whether a newer stable `Maktab-Kit`
+   release exists and surfaces the same official download link when an update
+   to `MaktabSetup` itself is available.
 
 Apps hand their Certum secrets to whatever the kit tag points at, so protect
 the kit's `v*` tags (a tag ruleset that blocks updates and deletions, with

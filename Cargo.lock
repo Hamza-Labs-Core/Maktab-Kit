@@ -2721,6 +2721,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "maktab-suite-setup"
+version = "0.9.5"
+dependencies = [
+ "ed25519-dalek",
+ "embed-resource",
+ "i-slint-backend-testing",
+ "maktab-kit",
+ "png 0.17.16",
+ "raw-window-handle",
+ "semver",
+ "serde_json",
+ "sha2 0.10.9",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "maktab-uninstall"
 version = "0.9.6"
 dependencies = [

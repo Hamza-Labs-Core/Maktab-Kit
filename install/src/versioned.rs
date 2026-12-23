@@ -1358,8 +1358,10 @@ pub mod tests {
                 assert!(!paths.previous(&current).exists());
             }
             if case == "edited" {
-                let old = paths.executable(&paths.previous(&current));
-                assert_eq!(fs::read(old).unwrap(), b"my build");
+                let exe = paths.executable(&current);
+                let copy = exe.with_file_name("Bareed (kept)");
+                assert_eq!(fs::read(copy).unwrap(), b"my build");
+                assert!(notice.contains("Bareed (kept)"), "{notice}");
             }
             if case == "personal" {
                 assert_eq!(fs::read(&aside).unwrap(), b"mine");

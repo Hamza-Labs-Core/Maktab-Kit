@@ -137,7 +137,7 @@ fn launcher_entries(
 /// Whether the launcher with this digest is a second name for the program of
 /// an earlier release. A backup that is still there proves it, by its manifest
 /// or by holding the same bytes, so new releases need no entry in the list.
-/// A program the user changed is not lost: its backup is kept.
+/// A program the user changed is not lost: setup keeps that one and says so.
 #[cfg(target_os = "linux")]
 fn is_earlier_program(paths: &AppPaths, dir: &Path, digest: [u8; 32]) -> bool {
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

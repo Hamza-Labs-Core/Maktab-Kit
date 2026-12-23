@@ -2,7 +2,7 @@
 //! Use the File menu and its recent files with the keyboard and the pointer,
 //! in Arabic and English, joined to a real list on the disk.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use maktab_kit::files::{self, Answer, Ask};
+use maktab_kit::files::{self, Answer, Ask, Save};
 use maktab_kit::recent::{Shown, Store};
 use maktab_kit_gallery::{FileMenuPreview, KitText, PaletteItem, RecentFiles, Tokens};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -325,6 +325,31 @@ fn a_test_answers_for_the_systems_window() {
     }));
     assert_eq!(got.take(), Some(Answer::Files(chosen)));
     assert!(!files::asking());
+    // Where to save: with a test's answers in place the system's window never
+    // opens, even for a question the test did not expect.
+    let place = |then: Rc<RefCell<Option<Answer>>>| {
+        let save = Save {
+            title: "Save as".into(),
+            kinds: vec![("Documents".into(), vec!["docx".into()])],
+            folder: bed.recent.folder(),
+            name: "Untitled.docx".into(),
+        };
+        files::save(bed.ui.window(), save, move |answer| {
+            *then.borrow_mut() = Some(answer);
+        })
+    };
+    assert!(place(got.clone()));
+    assert_eq!(got.take(), Some(Answer::Unavailable));
+    files::stand_in_save(|save| {
+        assert_eq!(save.name, "Untitled.docx");
+        Answer::Files(vec![save.folder.clone().unwrap().join("خطة")])
+    });
+    assert!(place(got.clone()));
+    let whole = bed.dir.path().join("خطة.docx");
+    assert_eq!(got.take(), Some(Answer::Files(vec![whole])));
+    files::stand_in_save(|_| Answer::Cancelled);
+    assert!(place(got.clone()));
+    assert_eq!(got.take(), Some(Answer::Cancelled));
     // The last folder is where the next window starts.
     let folder = asked.borrow()[0].folder.clone().unwrap();
     assert_eq!(folder, bed.dir.path());

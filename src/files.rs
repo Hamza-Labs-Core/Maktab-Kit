@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The system's own window for opening files, on Windows, macOS and Linux.
+//! The system's own windows for opening and saving files, on Windows, macOS
+//! and Linux.
 //!
-//! The app's window keeps painting while it is open. On Linux it comes from
+//! The app's window keeps painting while one is open. On Linux they come from
 //! the desktop portal, or from `zenity` where there is no portal. Where there
 //! is neither, the answer is [`Answer::Unavailable`] and the app asks for the
 //! path itself.
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-/// What to ask for.
+/// Which files to ask for.
 #[derive(Clone, Debug, Default)]
 pub struct Ask {
     pub title: String,
@@ -23,29 +24,59 @@ pub struct Ask {
     pub many: bool,
 }
 
+/// Where to ask for, to save a file.
+#[derive(Clone, Debug, Default)]
+pub struct Save {
+    pub title: String,
+    /// The kinds of file that can be written, as in [`Ask`]. A name without
+    /// one of these endings gets that of `name`, or the first one.
+    pub kinds: Vec<(String, Vec<String>)>,
+    pub folder: Option<PathBuf>,
+    /// The name to suggest, with its ending.
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// One file or several, in the order the system gives them.
+    /// One file or several, in the order the system gives them. For
+    /// [`save`], the one place to write to.
     Files(Vec<PathBuf>),
     Cancelled,
     /// This computer has no such window (some Linux desktops).
     Unavailable,
 }
 
-type Stand = Box<dyn FnMut(&Ask) -> Answer>;
+type StandIn<Q> = RefCell<Option<Box<dyn FnMut(&Q) -> Answer>>>;
 
 thread_local! {
     static ASKING: Cell<bool> = const { Cell::new(false) };
-    static STAND_IN: RefCell<Option<Stand>> = const { RefCell::new(None) };
+    static OPENS: StandIn<Ask> = const { RefCell::new(None) };
+    static SAVES: StandIn<Save> = const { RefCell::new(None) };
 }
 
-/// For tests: from now on `answer` answers on this thread, at once, and the
-/// system's window never opens.
+/// For tests: from now on `answer` answers [`open`] on this thread, at once,
+/// and no window of the system ever opens.
 pub fn stand_in(answer: impl FnMut(&Ask) -> Answer + 'static) {
-    STAND_IN.set(Some(Box::new(answer)));
+    OPENS.set(Some(Box::new(answer)));
 }
 
-/// The system's window is open.
+/// The same for [`save`]. The path it gives is what the user typed: a missing
+/// ending is added.
+pub fn stand_in_save(answer: impl FnMut(&Save) -> Answer + 'static) {
+    SAVES.set(Some(Box::new(answer)));
+}
+
+/// What a test answers. `None`: this is no test.
+fn stood_in<Q>(
+    answers: &'static std::thread::LocalKey<StandIn<Q>>,
+    question: &Q,
+) -> Option<Answer> {
+    let answer = answers.with_borrow_mut(|answer| answer.as_mut().map(|answer| answer(question)));
+    let test = OPENS.with_borrow(Option::is_some) || SAVES.with_borrow(Option::is_some);
+    answer.or(test.then_some(Answer::Unavailable))
+}
+
+/// A window of the system for files is open.
 pub fn asking() -> bool {
     ASKING.get()
 }
@@ -54,27 +85,59 @@ pub fn asking() -> bool {
 /// later, on this thread. While one is open, asking again does nothing and
 /// returns false.
 pub fn open(window: &slint::Window, ask: Ask, then: impl FnOnce(Answer) + 'static) -> bool {
-    if ASKING.replace(true) {
+    let test = stood_in(&OPENS, &ask);
+    run(window, Question::Open(ask), test, then)
+}
+
+/// Asks where to save, the same way. The system asks before a file that is
+/// there is replaced, also when its ending was left out. Nothing is written:
+/// the app does that, with its own checks.
+pub fn save(window: &slint::Window, save: Save, then: impl FnOnce(Answer) + 'static) -> bool {
+    let test = stood_in(&SAVES, &save).map(|answer| match answer {
+        Answer::Files(files) => {
+            let whole = files.into_iter().map(|path| with_ending(path, &save));
+            Answer::Files(whole.collect())
+        }
+        answer => answer,
+    });
+    run(window, Question::Save(save), test, then)
+}
+
+enum Question {
+    Open(Ask),
+    Save(Save),
+}
+
+fn run(
+    window: &slint::Window,
+    question: Question,
+    test: Option<Answer>,
+    then: impl FnOnce(Answer) + 'static,
+) -> bool {
+    if ASKING.get() {
         return false;
     }
-    let stood_in = STAND_IN.with_borrow_mut(|answer| answer.as_mut().map(|answer| answer(&ask)));
-    if let Some(answer) = stood_in {
-        ASKING.set(false);
+    if let Some(answer) = test {
         then(answer);
         return true;
     }
-    show(&window.window_handle(), ask, move |answer| {
+    ASKING.set(true);
+    show(&window.window_handle(), question, move |answer| {
         ASKING.set(false);
         then(answer);
     });
     true
 }
 
-fn dialog(ask: &Ask, parent: &slint::WindowHandle) -> rfd::AsyncFileDialog {
+fn dialog(question: &Question, parent: &slint::WindowHandle) -> rfd::AsyncFileDialog {
+    let (title, kinds) = match question {
+        Question::Open(ask) => (&ask.title, &ask.kinds),
+        Question::Save(save) => (&save.title, &save.kinds),
+    };
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title(&ask.title)
+        .set_title(title)
         .set_parent(parent);
-    for (name, endings) in &ask.kinds {
+    for (name, endings) in kinds {
         // macOS shows one list of every ending and has no word for all files.
         if cfg!(target_os = "macos") && endings.iter().any(|ending| ending == "*") {
             continue;
@@ -84,26 +147,83 @@ fn dialog(ask: &Ask, parent: &slint::WindowHandle) -> rfd::AsyncFileDialog {
     dialog
 }
 
-async fn choose(dialog: rfd::AsyncFileDialog, many: bool) -> Vec<PathBuf> {
-    let files = if many {
-        dialog.pick_files().await.unwrap_or_default()
-    } else {
-        dialog.pick_file().await.into_iter().collect()
+/// Starts in this folder. One that is gone would keep the window from opening.
+fn starting(dialog: rfd::AsyncFileDialog, folder: Option<&Path>) -> rfd::AsyncFileDialog {
+    match folder.filter(|folder| folder.is_dir()) {
+        Some(folder) => dialog.set_directory(folder),
+        None => dialog,
+    }
+}
+
+async fn choose(dialog: rfd::AsyncFileDialog, question: Question) -> Vec<PathBuf> {
+    let path = |file: rfd::FileHandle| file.path().to_owned();
+    let mut save = match question {
+        Question::Open(ask) => {
+            let dialog = starting(dialog, ask.folder.as_deref());
+            let files = if ask.many {
+                dialog.pick_files().await.unwrap_or_default()
+            } else {
+                dialog.pick_file().await.into_iter().collect()
+            };
+            return files.into_iter().map(path).collect();
+        }
+        Question::Save(save) => save,
     };
-    files.iter().map(|file| file.path().to_owned()).collect()
+    loop {
+        let dialog = starting(dialog.clone(), save.folder.as_deref()).set_file_name(&save.name);
+        let Some(typed) = dialog.save_file().await.map(path) else {
+            return vec![];
+        };
+        let whole = with_ending(typed.clone(), &save);
+        if whole == typed || std::fs::symlink_metadata(&whole).is_err() {
+            return vec![whole];
+        }
+        // The system asked about the name without its ending, if at all. Ask
+        // again with the whole name, so that nothing is replaced unasked.
+        save.folder = whole.parent().map(Path::to_owned);
+        save.name = whole
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+}
+
+/// The path with one of the endings of the kinds: only some systems add it.
+fn with_ending(path: PathBuf, save: &Save) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path;
+    };
+    let has = |name: &str, ending: &str| {
+        name.to_lowercase()
+            .ends_with(&format!(".{}", ending.to_lowercase()))
+    };
+    let text = name.to_string_lossy();
+    let endings: Vec<&String> = save.kinds.iter().flat_map(|kind| &kind.1).collect();
+    let any = endings.iter().any(|ending| *ending == "*") && path.extension().is_some();
+    if any || endings.iter().any(|ending| has(&text, ending)) {
+        return path;
+    }
+    let mut real = endings.into_iter().filter(|ending| *ending != "*");
+    let suggested = real.clone().find(|ending| has(&save.name, ending));
+    let Some(ending) = suggested.or_else(|| real.next()) else {
+        return path;
+    };
+    let mut name = name.to_owned();
+    if !text.ends_with('.') {
+        name.push(".");
+    }
+    name.push(ending);
+    path.with_file_name(name)
 }
 
 /// The panel belongs to the thread of the windows and tells when it is done.
 #[cfg(target_os = "macos")]
-fn show(parent: &slint::WindowHandle, ask: Ask, then: impl FnOnce(Answer) + 'static) {
-    let mut dialog = dialog(&ask, parent);
-    if let Some(folder) = &ask.folder {
-        dialog = dialog.set_directory(folder);
-    }
+fn show(parent: &slint::WindowHandle, question: Question, then: impl FnOnce(Answer) + 'static) {
+    let dialog = dialog(&question, parent);
     let then = std::rc::Rc::new(Cell::new(Some(then)));
     let answer = then.clone();
     let waiting = slint::spawn_local(async move {
-        let files = choose(dialog, ask.many).await;
+        let files = choose(dialog, question).await;
         if let Some(then) = answer.take() {
             then(if files.is_empty() {
                 Answer::Cancelled
@@ -122,17 +242,12 @@ fn show(parent: &slint::WindowHandle, ask: Ask, then: impl FnOnce(Answer) + 'sta
 /// The window runs on a thread of its own, so that even one that is slow to
 /// appear, over a folder that is slow to answer, never holds up the app.
 #[cfg(not(target_os = "macos"))]
-fn show(parent: &slint::WindowHandle, ask: Ask, then: impl FnOnce(Answer) + 'static) {
-    let dialog = dialog(&ask, parent);
+fn show(parent: &slint::WindowHandle, question: Question, then: impl FnOnce(Answer) + 'static) {
+    let dialog = dialog(&question, parent);
     let (answer, answered) = mpsc::channel();
     let started = std::thread::Builder::new().spawn(move || {
-        let folder = ask.folder.filter(|folder| folder.is_dir());
-        let dialog = match folder {
-            Some(folder) => dialog.set_directory(folder),
-            None => dialog,
-        };
         let start = std::time::Instant::now();
-        let files = wait(choose(dialog, ask.many));
+        let files = wait(choose(dialog, question));
         let _ = answer.send(judge(files, start.elapsed()));
     });
     // Without the thread the channel is closed, which reads as unavailable.
@@ -225,6 +340,47 @@ mod tests {
             Answer::Cancelled
         };
         assert_eq!(judge(vec![], quick), none);
+    }
+
+    #[test]
+    fn a_place_to_save_always_has_an_ending_that_can_be_written() {
+        let kind = |name: &str, endings: &[&str]| {
+            (
+                name.to_owned(),
+                endings.iter().map(|e| (*e).into()).collect(),
+            )
+        };
+        let mut save = Save {
+            kinds: vec![kind("Word", &["docx", "docm"]), kind("Text", &["txt"])],
+            name: "Untitled.docx".into(),
+            ..Save::default()
+        };
+        let ended = |name: &str, save: &Save| {
+            let path = with_ending(Path::new("folder").join(name), save);
+            assert_eq!(path.parent(), Some(Path::new("folder")));
+            path.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        for (typed, whole) in [
+            ("a", "a.docx"),
+            ("a.", "a.docx"),
+            ("تقرير 2027", "تقرير 2027.docx"),
+            ("v1.2", "v1.2.docx"),
+            ("a.docx", "a.docx"),
+            ("a.DOCX", "a.DOCX"),
+            ("a.txt", "a.txt"),
+            ("docx", "docx.docx"),
+        ] {
+            assert_eq!(ended(typed, &save), whole);
+        }
+        // The ending of the suggested name goes before the first of the list.
+        save.name = "Untitled.txt".into();
+        assert_eq!(ended("a", &save), "a.txt");
+        // Every file: an ending the user typed is what they want.
+        save.kinds.push(kind("All", &["*"]));
+        assert_eq!(ended("a.csv", &save), "a.csv");
+        assert_eq!(ended("a", &save), "a.txt");
+        save.kinds.clear();
+        assert_eq!(ended("a", &save), "a");
     }
 
     #[cfg(not(target_os = "macos"))]

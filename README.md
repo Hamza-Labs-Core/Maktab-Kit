@@ -34,7 +34,7 @@ Everything that is the same in every app lives here once:
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
-| The files an app opened last, the system's window for opening files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
+| The files an app opened last, the system's windows for opening and saving files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.
@@ -450,6 +450,26 @@ files::open(ui.window(), ask, move |answer| match answer {
 });
 ```
 
+Saving works the same way. The answer is only a path: the app writes the file, with its own checks.
+
+```rust
+use maktab_kit::files::Save;
+let save = Save {
+    title: "Save as".into(),
+    kinds: vec![("Word document".into(), vec!["docx".into()])],
+    folder: recent.folder(),
+    name: "Report.docx".into(),
+};
+files::save(ui.window(), save, move |answer| match answer {
+    Answer::Files(paths) => { /* paths[0]: the system asked before replacing a file */ }
+    Answer::Cancelled => {}
+    Answer::Unavailable => { /* ask for the path yourself */ }
+});
+```
+
+- The system asks before a file is replaced. If the user leaves the ending out, the kit adds it,
+  and asks again with the whole name when that file exists. An app whose writer refuses to
+  overwrite has to allow it for the path this window gave.
 - The list is read again each time the menu or the command field opens, so several windows and
   processes share it. Rows act on the file they show, even if the list changed meanwhile.
 - `open` is called only for a file that is there. For one that is gone, `RecentFiles.missing` is set
@@ -458,8 +478,8 @@ files::open(ui.window(), ask, move |answer| match answer {
   `RecentFiles.first-command` (9300) on; set another start if the app uses those. A command field
   of the app's own calls `RecentFiles.commands(found, query, RecentFiles.first-command)` and
   `RecentFiles.run(id)`.
-- Tests call `files::stand_in` to answer instead of the system's window, and give a temporary
-  folder for the list.
+- Tests call `files::stand_in` and `files::stand_in_save` to answer instead of the system's
+  windows, and give a temporary folder for the list.
 - On Linux the window comes from the desktop portal, or from `zenity`. A failed window and a
   closed one give the same empty answer there; an empty answer within 0.4 seconds counts as
   unavailable.

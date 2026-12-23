@@ -26,7 +26,8 @@
 //!   bilingual Arabic/English status formatting, and safe install handoff.
 //!
 //! - `recent` and `files` (behind the `files` feature, off by default): the
-//!   files this app opened last, and the system's own window for opening files.
+//!   files this app opened last, and the system's own windows for opening
+//!   and saving files.
 //!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 

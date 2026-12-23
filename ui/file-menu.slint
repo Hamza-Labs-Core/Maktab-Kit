@@ -129,8 +129,8 @@ export component FileMenu inherits Rectangle {
                 root.chosen = row;
                 root.on-pin = false;
                 let y = root.top(row);
-                if y + list.content-y < 0px { list.content-y = -y; }
-                if y + 44px + list.content-y > list.height { list.content-y = max(list.height - root.full, list.height - y - 44px); }
+                if y + rows.content-y < 0px { rows.content-y = -y; }
+                if y + 44px + rows.content-y > rows.height { rows.content-y = max(rows.height - root.full, rows.height - y - 44px); }
             }
             key-pressed(e) => {
                 if e.text == Key.Escape { popup.close(); root.closed(); return accept; }
@@ -155,7 +155,7 @@ export component FileMenu inherits Rectangle {
                 if e.text == Key.Return || e.text == " " { root.run(root.chosen); return accept; }
                 return reject;
             }
-            list := Flickable {
+            rows := Flickable {
                 x: 5px; y: 5px;
                 width: parent.width - 10px;
                 height: parent.height - 10px;
@@ -163,7 +163,7 @@ export component FileMenu inherits Rectangle {
                 content-height: root.full;
                 interactive: root.full > self.height;
                 for item[i] in root.commands: Row {
-                    y: i * 34px; width: list.width; height: 34px;
+                    y: i * 34px; width: rows.width; height: 34px;
                     enabled: item.enabled;
                     chosen: root.chosen == i;
                     hover => { root.chosen = i; root.on-pin = false; }
@@ -186,7 +186,7 @@ export component FileMenu inherits Rectangle {
                     y: root.count * 34px + 4px; height: 1px; background: Tokens.border-card;
                 }
                 if root.files > 0: RowText {
-                    x: 10px; y: root.count * 34px + 9px; width: list.width - 20px; height: 26px;
+                    x: 10px; y: root.count * 34px + 9px; width: rows.width - 20px; height: 26px;
                     text: KitText.recent-files;
                     color: Tokens.ink-body;
                     font-size: 11px;
@@ -195,7 +195,7 @@ export component FileMenu inherits Rectangle {
                 for file[i] in RecentFiles.files: Row {
                     property <int> place: root.count + i;
                     property <bool> pin-chosen: self.chosen && root.on-pin;
-                    y: root.files-top + i * 44px; width: list.width; height: 44px;
+                    y: root.files-top + i * 44px; width: rows.width; height: 44px;
                     chosen: root.chosen == self.place;
                     hover => { root.chosen = self.place; root.on-pin = false; }
                     clicked => { root.on-pin = false; root.run(self.place); }
@@ -244,7 +244,7 @@ export component FileMenu inherits Rectangle {
                     y: root.full - 39px; height: 1px; background: Tokens.border-card;
                 }
                 if root.files > 0: Row {
-                    y: root.full - 34px; width: list.width; height: 34px;
+                    y: root.full - 34px; width: rows.width; height: 34px;
                     chosen: root.chosen == root.last;
                     hover => { root.chosen = root.last; root.on-pin = false; }
                     clicked => { root.run(root.last); }

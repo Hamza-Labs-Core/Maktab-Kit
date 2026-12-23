@@ -384,6 +384,15 @@ pub fn restore_missing(path: &Path) -> bool {
     restored
 }
 
+/// Write a document and leave another version beside it, the way a save that
+/// was cut short does. For the tests of the apps.
+#[doc(hidden)]
+pub fn simulate_interrupted(path: &Path, now: &[u8], other: &[u8]) -> io::Result<()> {
+    fs::write(path, now)?;
+    let name = format!("{}test", recovery_prefix(path));
+    fs::write(path.with_file_name(name), other)
+}
+
 /// A version of the document that an interrupted save left beside it. It has a
 /// plain name by the time it is offered, so it is offered only once.
 #[derive(Debug)]

@@ -123,6 +123,12 @@ impl App {
     fn running(&mut self, name: &str) -> bool {
         self.child(name).try_wait().unwrap().is_none()
     }
+    fn kill(&mut self, names: &[&str]) {
+        for name in names {
+            self.child(name).kill().unwrap();
+            self.child(name).wait().unwrap();
+        }
+    }
     fn log(&self, name: &str) -> Vec<String> {
         lines(&self.root.join(format!("{name}.log")))
     }
@@ -382,6 +388,9 @@ fn worker() {
     }
     if role == "slow" {
         thread::sleep(Duration::from_secs(2));
+    }
+    while role == "leaving" && !file("go").exists() && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -651,6 +660,7 @@ fn a_cancel_keeps_the_record_of_an_offline_document() {
     assert_eq!(app.records().len(), 1);
 }
 
+/// B has left when A and C are killed.
 #[test]
 fn everyone_killed_while_closing_comes_back() {
     let mut app = App::new();
@@ -658,13 +668,56 @@ fn everyone_killed_while_closing_comes_back() {
     app.open("stalled", "C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
-    for name in ["A", "C"] {
-        app.child(name).kill().unwrap();
-        app.child(name).wait().unwrap();
-    }
+    until("B to exit", || !app.running("B"));
+    app.kill(&["A", "C"]);
     assert_eq!(
         app.saved_for("1"),
         ["A", "B", "C"].map(|name| app.document(name))
+    );
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+/// B was told to close and still runs while the app is started again. Its
+/// record does not count yet, but nobody deletes it.
+#[test]
+fn a_start_while_a_window_is_leaving_keeps_its_record() {
+    let mut app = App::new();
+    app.open("leaving", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    app.kill(&["A", "C"]);
+    assert_eq!(
+        app.saved_for("1"),
+        ["A", "C"].map(|name| app.document(name))
+    );
+    assert!(app.running("B") && app.has_record("B"));
+    fs::write(app.root.join("B.go"), "").unwrap();
+    until("B to exit", || !app.running("B"));
+    assert_eq!(app.saved_for("1"), [app.document("B")]);
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+/// C had agreed but not left when A died. C is an open window again and owns
+/// its document, so killing it later is an ordinary crash.
+#[test]
+fn a_released_window_killed_later_is_an_ordinary_crash() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    until("B to exit", || !app.running("B"));
+    app.kill(&["A"]);
+    assert!(app.has_record("C"));
+    fs::write(app.root.join("C.go"), "").unwrap();
+    until("C to be released", || {
+        app.log("C") == ["prepare", "release"] && !app.has_record("C")
+    });
+    app.kill(&["C"]);
+    assert_eq!(
+        app.saved_for("1"),
+        ["A", "B"].map(|name| app.document(name))
     );
     assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
 }

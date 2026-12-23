@@ -5,6 +5,10 @@
 //! written for restores it, and so does any other release that starts while
 //! nobody is updating: then the update did not happen. A start first renames a
 //! record to its own reservation, so dying halfway never loses the document.
+//! A window that was told to close may take a moment to exit. A start in that
+//! moment skips its record, and the next one restores it. A window that was
+//! released owns its document again: if it dies later, that is an ordinary
+//! crash, and nothing is reopened.
 //! There is no other state: a window that stays open deletes its own record,
 //! and nobody deletes the record of another window that may still be needed.
 use serde::{Deserialize, Serialize};

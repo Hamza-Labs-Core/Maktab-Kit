@@ -212,6 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           MAKTAB_SETUP_TEST_UI=1 cargo test -p maktab-setup --release --locked --bin maktab-setup
+          cargo test -p maktab-install --release --locked
           MAKTAB_SETUP_BRAND=bareed MAKTAB_SETUP_VERSION=0.6.57 MAKTAB_SETUP_TEST_UI=1 \
             cargo test -p maktab-setup --release --locked --bin maktab-setup -- tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english --exact
       # Render the gallery with the software renderer; no window is opened.

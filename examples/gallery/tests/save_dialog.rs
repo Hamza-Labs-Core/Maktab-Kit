@@ -7,6 +7,7 @@ use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::{cell::RefCell, rc::Rc};
 
 slint::slint! {
+    #[edition = "1.19"]
     import { SaveDialog, SaveQuestion, Tokens } from "../../../ui/kit.slint";
     export { Tokens, SaveQuestion }
     export component Bed inherits Window {

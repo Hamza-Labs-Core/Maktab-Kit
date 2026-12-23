@@ -157,7 +157,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $hash = (Get-FileHash dist/out/MaktabSetup-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash *MaktabSetup-windows-x64.exe" | Set-Content -Encoding ascii dist/out/MaktabSetup-SHA256SUMS.txt
+          "$hash *MaktabSetup-windows-x64.exe`n" | Set-Content -NoNewline -Encoding ascii dist/out/MaktabSetup-SHA256SUMS.txt
           Get-Content dist/out/MaktabSetup-SHA256SUMS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

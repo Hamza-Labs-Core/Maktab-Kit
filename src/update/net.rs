@@ -519,30 +519,7 @@ pub fn cleanup_stale_downloads(
             forget_partial(staging_dir, app_name, target);
         }
     }
-    // Remove leftover staged artifacts for this app that aren't the active partial.
-    let active_partial = partial_file_path(staging_dir, app_name, target);
-    if let Ok(entries) = fs::read_dir(staging_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path == active_partial || path == record_path {
-                continue;
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if (is_staged_update_artifact(app_name, &name)
-                || super::install_paths::is_legacy_random_download_name(app_name, &name))
-                && let Ok(_pins) = super::fs_ops::pin_parents(&path)
-                && matches!(is_plain_object(&path, false), Ok(true))
-                && let Ok(digest) = super::owned_tree::sha256_regular_file(&path)
-                && super::install_paths::verify_signed_by_publisher(
-                    &path,
-                    super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
-                )
-            {
-                let _ = super::fs_ops::remove_verified(&path, digest);
-            }
-        }
-    }
+    // No other file has a matching download record. Leave it untouched.
 }
 
 impl PartialRecord {

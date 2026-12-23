@@ -347,18 +347,7 @@ fn format_kept_notice(kept: &[PathBuf], sweep_errors: &[String]) -> Option<Strin
     let mut parts = Vec::new();
     if !kept.is_empty() {
         let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
-        if list.len() == 1 {
-            parts.push(format!(
-                "Kept unverified backup folder untouched: {}.",
-                list[0]
-            ));
-        } else {
-            parts.push(format!(
-                "Kept {} unverified backup folders untouched: {}.",
-                list.len(),
-                list.join(", ")
-            ));
-        }
+        parts.push(format!("Kept: {}.", list.join(", ")));
     }
     for err in sweep_errors {
         parts.push(err.clone());
@@ -455,29 +444,6 @@ fn replaceable(paths: &AppPaths, current: &Path) -> Result<(), String> {
     paths.is_managed_folder(current)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn pending_backups(paths: &AppPaths, base: &Path, previous: &Path) -> Vec<PathBuf> {
-    let prefix = format!(".{}-rollback-", paths.stem);
-    let mut dirs = vec![
-        previous.to_owned(),
-        base.join(format!(".{}-rollback", paths.stem)),
-    ];
-    if let Ok(entries) = fs::read_dir(base) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_prefix(&prefix))
-                .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
-            {
-                dirs.push(entry.path());
-            }
-        }
-    }
-    dirs.retain(|dir| plain(dir, true));
-    dirs
-}
-
 fn switch(
     paths: &AppPaths,
     expected_version: &str,
@@ -512,7 +478,7 @@ fn switch(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let pending = pending_backups(paths, base, &previous);
+    let pending = paths.pending_backups(current);
     #[cfg(target_os = "macos")]
     let pending = [previous.clone()];
     if !current_exists
@@ -666,18 +632,58 @@ fn switch(
     }
     result?;
     #[cfg(not(target_os = "macos"))]
-    for dir in pending {
-        let policy = versioned_tree_policy(paths, uninstaller_name);
-        let carry = owned_tree::carry_over_unowned_from_backup(&dir, current, &policy);
-        kept.extend(carry.renamed_collisions);
-        if !carry.left_in_old.is_empty() || !carry.errors.is_empty() {
-            // Leave the manifest and all remaining entries for the next run.
-            kept.extend(carry.left_in_old);
-            sweep_errors.extend(carry.errors);
-            continue;
+    {
+        // Capture all receipts before retiring any. Multiple backups may
+        // share the same executable hash. Only act after registration succeeds.
+        let backups: Vec<_> = upgrade
+            .then_some(previous.clone())
+            .into_iter()
+            .chain(pending)
+            .map(|dir| {
+                let mut policy = versioned_tree_policy(paths, uninstaller_name);
+                let receipt = if paths.app_name == "Bareed" && plain(&dir, true) {
+                    let exe = paths.executable(Path::new(""));
+                    exe.to_str().and_then(|name| {
+                        owned_tree::bareed_receipt(&dir, current, name, &mut policy)
+                    })
+                } else {
+                    None
+                };
+                (dir, policy, receipt)
+            })
+            .collect();
+        let mut receipts = std::collections::BTreeMap::new();
+        for (dir, policy, receipt) in backups {
+            let carry = owned_tree::carry_over_unowned_from_backup(&dir, current, &policy);
+            if dir == previous {
+                kept.extend(carry.renamed_collisions);
+            } else {
+                kept.extend(carry.moved);
+            }
+            if !carry.left_in_old.is_empty() || !carry.errors.is_empty() {
+                kept.extend(carry.left_in_old);
+                sweep_errors.extend(carry.errors);
+                continue;
+            }
+            // Keep Kit's normal rollback copy. Retire the legacy payload
+            // only where the matching receipt proves ownership.
+            if dir == previous && receipt.is_none() {
+                continue;
+            }
+            match remove_owned_tree(&dir, &policy) {
+                Ok(out) => {
+                    kept.extend(out.kept);
+                    if let Some((path, digest)) = receipt {
+                        receipts.insert(path, digest);
+                    }
+                }
+                Err(e) => sweep_errors.push(format!("{}: {e}", dir.display())),
+            }
         }
-        if let Err(e) = remove_owned_tree(&dir, &policy) {
-            sweep_errors.push(format!("{}: {e}", dir.display()));
+        for (path, digest) in receipts {
+            if fs_ops::remove_verified(&path, digest).is_err() {
+                kept.push(path);
+            }
         }
     }
     Ok((kept, sweep_errors))
@@ -697,7 +703,7 @@ fn replace(
     kept: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
-    let _ = base;
+    let _ = (base, kept, uninstaller_name);
     let mut hold_commit =
         |path: &Path, stoppable: bool, tries: u32| -> bool { hold(path, stoppable, tries) };
     let upgrade = current.try_exists().map_err(|e| e.to_string())? || current.is_symlink();
@@ -763,18 +769,6 @@ fn replace(
             .map_err(|err| err.to_string())?;
         }
         return Err(e);
-    }
-    // After swap and registration succeed (off macOS so sealed `.app` bundles
-    // are never modified after signing per P6), carry over any personal or
-    // modified files from `previous` into `current` via rename (never
-    // overwriting; name collisions get a ` (kept)` suffix beside the new file).
-    #[cfg(not(target_os = "macos"))]
-    if upgrade {
-        let policy = versioned_tree_policy(paths, uninstaller_name);
-        let carry = owned_tree::carry_over_unowned_from_backup(previous, current, &policy);
-        if !carry.left_in_old.is_empty() {
-            kept.extend(carry.left_in_old);
-        }
     }
     Ok(())
 }
@@ -1144,6 +1138,102 @@ mod tests {
         assert_eq!(paths.managed_version(dir).unwrap().to_string(), version);
         assert_eq!(fs::read(paths.executable(dir)).unwrap(), version.as_bytes());
         result
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn maintenance_recover_released_rollback_names_and_report_notes() {
+        let paths = AppPaths::bareed();
+        for name in [
+            ".bareed-rollback",
+            ".bareed-rollback-abc123",
+            ".bareed-rollback-1234567890ab4def8123456789abcdef",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let previous = paths.previous(&current);
+            fs::create_dir(&previous).unwrap();
+            fs::write(previous.join("mine.pdf"), b"personal").unwrap();
+            let rollback = tmp.path().join(name);
+            fixture(&paths, &rollback, "0.6.61");
+            let guard = paths
+                .launch_guard(&current, Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(guard.kept_backup(), Some(previous.as_path()));
+            drop(guard);
+            assert_eq!(
+                paths.managed_version(&current).unwrap().to_string(),
+                "0.6.61"
+            );
+            assert_eq!(fs::read(previous.join("mine.pdf")).unwrap(), b"personal");
+            fs::create_dir(&rollback).unwrap();
+            fs::write(rollback.join("older.txt"), b"older").unwrap();
+            let notice = maintenance_setup(&current, "0.6.63", |_| None).unwrap();
+            assert_eq!(fs::read(current.join("mine.pdf")).unwrap(), b"personal");
+            assert_eq!(fs::read(current.join("older.txt")).unwrap(), b"older");
+            assert!(
+                notice.contains("mine.pdf") && notice.contains("older.txt"),
+                "{notice}"
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn maintenance_legacy_receipt_only_retires_verified_payload() {
+        let paths = AppPaths::bareed();
+        let hex = |bytes: &[u8]| {
+            owned_tree::sha256_bytes(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        for case in ["valid", "damaged", "changed", "wrong-exe"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            fixture(&paths, &current, "0.6.61");
+            let exe = paths.executable(Path::new(""));
+            let hash = hex(b"0.6.61");
+            let worker = "BareedUninstall.exe";
+            fs::write(
+                current.join(worker),
+                if case == "changed" { "edited" } else { "old" },
+            )
+            .unwrap();
+            fs::write(current.join("mine.pdf"), b"mine").unwrap();
+            let receipt = tmp.path().join(format!(".bareed-files-{hash}"));
+            let body = format!(
+                "{}:{};.bareed-version:{hash};{worker}:{};mine.pdf:{};",
+                exe.display(),
+                if case == "wrong-exe" {
+                    hex(b"other")
+                } else {
+                    hash.clone()
+                },
+                hex(b"old"),
+                hex(b"mine")
+            );
+            let checksum = if case == "damaged" {
+                hex(b"wrong")
+            } else {
+                hex(body.as_bytes())
+            };
+            fs::write(&receipt, format!("{checksum}\n{body}")).unwrap();
+            let notice = maintenance_setup(&current, "0.6.63", |_| None);
+            assert_eq!(fs::read(current.join("mine.pdf")).unwrap(), b"mine");
+            assert_eq!(fs::read(paths.executable(&current)).unwrap(), b"0.6.63");
+            assert_eq!(receipt.exists(), matches!(case, "damaged" | "wrong-exe"));
+            let kept = current.join("BareedUninstall (kept).exe");
+            if case == "valid" {
+                assert!(!kept.exists() && !paths.previous(&current).exists());
+            } else {
+                assert_eq!(
+                    fs::read(&kept).unwrap(),
+                    if case == "changed" { "edited" } else { "old" }.as_bytes()
+                );
+                assert!(notice.unwrap().contains("BareedUninstall (kept).exe"));
+            }
+        }
     }
 
     #[cfg(not(target_os = "macos"))]

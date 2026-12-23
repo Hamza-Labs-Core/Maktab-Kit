@@ -372,7 +372,11 @@ impl install::RegistrationStore for LiveRegistration {
     fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String> {
         #[cfg(windows)]
         {
-            platform::switch_uninstaller(REGISTRY_KEY, uninstaller)
+            platform::switch_uninstaller(
+                REGISTRY_KEY,
+                uninstaller,
+                self.prepared.borrow_mut().as_mut(),
+            )
         }
         #[cfg(not(windows))]
         {
@@ -389,7 +393,7 @@ impl install::RegistrationStore for LiveRegistration {
         }
     }
 
-    fn unregister_app(&self) -> Result<(), String> {
+    fn unregister_app(&self) -> Result<Option<String>, String> {
         let _ = maktab_kit::update::fs_ops::record_hook("unregister_app", Path::new(REGISTRY_KEY));
         #[cfg(windows)]
         {
@@ -399,7 +403,7 @@ impl install::RegistrationStore for LiveRegistration {
         #[cfg(not(windows))]
         {
             let _ = &self.dir;
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -496,6 +500,12 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     }
     if raw == "A newer version is already installed." {
         return "يوجد إصدار أحدث مثبّت بالفعل.".into();
+    }
+    if let Some(rest) = raw.strip_prefix("Kept: ") {
+        return format!("تم الاحتفاظ بما يلي: {rest}");
+    }
+    if let Some(key) = raw.strip_prefix("Kept Installed apps entry: ") {
+        return format!("تم الاحتفاظ بإدخال التطبيقات المثبتة: {key}");
     }
     if let Some(rest) = raw.strip_prefix("Kept unverified backup folder untouched: ") {
         return format!("أُبقِيَ على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
@@ -666,7 +676,7 @@ struct Relaunch {
 impl Relaunch {
     fn launch(&mut self, failure: Option<&str>) -> Result<RelaunchOutcome, String> {
         self.armed = false;
-        let _guard = self
+        let guard = self
             .paths
             .launch_guard(&self.dir, LAUNCH_WAIT)
             .map_err(|e| e.to_string())?;
@@ -676,6 +686,13 @@ impl Relaunch {
         if let Some(reason) = failure
             && accepts_failure_flag(&installed)
         {
+            let combined;
+            let reason = if let Some(kept) = guard.kept_backup() {
+                combined = format!("Kept files in {}. {reason}", kept.display());
+                &combined
+            } else {
+                reason
+            };
             let _ = self.paths.write_failure(&self.dir, reason);
             command.arg(UPDATE_FAILED);
         }

@@ -42,7 +42,8 @@ struct Bed {
 }
 
 fn bed(arabic: bool, path: Option<std::path::PathBuf>) -> Bed {
-    i_slint_backend_testing::init_no_event_loop();
+    thread_local!(static BACKEND: () = i_slint_backend_testing::init_no_event_loop());
+    BACKEND.with(|()| ());
     let ui = PrintSample::new().unwrap();
     ui.set_rtl(arabic);
     ui.show().unwrap();
@@ -88,6 +89,8 @@ impl Bed {
             i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
             self.state().invoke_refresh();
             if ready(&self.state()) {
+                // The fields take over what changed.
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
                 return;
             }
             assert!(Instant::now() < end, "never ready");
@@ -109,7 +112,10 @@ impl Bed {
     }
     fn click(&self, element: &ElementHandle) {
         let (p, s) = (element.absolute_position(), element.size());
-        let position = LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+        self.click_at(p.x + s.width / 2., p.y + s.height / 2.);
+    }
+    fn click_at(&self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
         let button = PointerEventButton::Left;
         for event in [
             WindowEvent::PointerMoved { position },
@@ -190,8 +196,11 @@ fn every_choice_has_a_name_and_a_role() {
 fn a_list_is_picked_from_with_the_pointer_and_the_keyboard() {
     let bed = bed(false, None);
     assert_eq!(bed.value("Paper"), "As in the document");
-    bed.click(&bed.element("Paper"));
-    bed.click(&bed.element("Letter"));
+    let paper = bed.element("Paper");
+    bed.click(&paper);
+    // The list lies 4 pixels under the control, and Letter is its sixth line.
+    let (p, s) = (paper.absolute_position(), paper.size());
+    bed.click_at(p.x + s.width / 2., p.y + s.height + 8. + 5. * 30. + 15.);
     bed.settle();
     assert_eq!(bed.value("Paper"), "Letter");
     // The keyboard is on the choice now: up from Letter to B5, and into the
@@ -273,6 +282,7 @@ fn turns_pages_and_can_be_opened_again() {
     bed.settle();
     assert_eq!(bed.state().get_position(), "2 of 3");
     bed.click(&bed.element("Previous page"));
+    bed.settle();
     assert_eq!(bed.state().get_page(), 0);
     bed.click(&bed.element("Close"));
     assert!(!bed.state().get_open());

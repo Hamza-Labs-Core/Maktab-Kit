@@ -21,17 +21,16 @@
 //! Both `--lang=ar` and `--lang=en` override the Windows UI language.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-#[cfg(test)]
-mod fault_tests;
-mod install;
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(not(windows), path = "other.rs")]
 mod platform;
 #[allow(dead_code)]
 mod theme;
-mod versioned;
 
-use install::{Error, Layout};
+use maktab_install::{
+    install::{self, Error, Layout},
+    versioned,
+};
 use maktab_kit::update::{
     closing::{self, CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
     install_paths::{AppPaths, InstallLayout, LAUNCH_WAIT, UPDATE_FAILED},
@@ -3282,6 +3281,23 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    /// The child process of the test below.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn worker_that_stops_during_the_swap() {
+        let Some(root) = env::var_os("BAREED_TEST_SWAP_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let result = versioned::switch_for_tests(
+            &app_paths(),
+            VERSION,
+            UNINSTALLER_NAME,
+            &root.join("current"),
+            &root.join("next"),
+        );
+        panic!("the swap was not interrupted: {result:?}");
+    }
+
     #[cfg(windows)]
     #[test]
     #[allow(clippy::zombie_processes)]
@@ -3304,10 +3320,7 @@ mod tests {
         std::fs::write(paths.marker(&next), VERSION).unwrap();
         std::fs::write(paths.executable(&next), b"unused").unwrap();
         let child = maktab_kit::update::command_without_console(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "versioned::tests::abrupt_exit_during_swap_restores_managed_app",
-            ])
+            .args(["--exact", "tests::worker_that_stops_during_the_swap"])
             .env("BAREED_TEST_SWAP_ROOT", root)
             .stderr(Stdio::piped())
             .spawn()

@@ -226,7 +226,7 @@ impl Sha256 {
     }
 }
 
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -1069,7 +1069,7 @@ fn lexical_collapse_win32(path: &Path) -> Option<PathBuf> {
 /// Returns `true` when `path` lies inside (or equals) `dir`, accounting for
 /// chained symlinks/junctions, nonexistent targets, parent resolution, and
 /// Windows case-insensitive / `\\?\` / Win32 lexical `..` normalization.
-pub(crate) fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+pub fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
     let Some(canon_dir) = resolve_path_following_symlinks(dir) else {
         return false;
     };

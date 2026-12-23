@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MPL-2.0
+# The per-user install, update and removal code of the setup program, without
+# a window, so that other programs of the suite can use it too.
+[package]
+name = "maktab-install"
+version = "0.9.14"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[features]
+# Tests only: a private registry key instead of the user's, and faults.
+# No program is ever released with them.
+test-registry = []
+fault-injection = ["maktab-kit/fault-injection"]
+
+[dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["uninstall"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+semver = "1"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["uninstall", "fault-injection"] }

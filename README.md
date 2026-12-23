@@ -363,9 +363,9 @@ icons have `mirrored`.
 | `EditIcons` | new, edit, duplicate, delete, refresh, move-up, move-down, play (test), toggle-on, toggle-off, filter, sort, copy, rotate-cw, rotate-ccw, undo, redo, grip (drag handle), crop, merge |
 | `NavIcons` | first-page, previous, next, last-page, expand, collapse, single-page, thumbnails |
 | `FormatIcons` | bold, italic, underline, strikethrough, align-start, align-center, align-end, justify, paragraph-rtl, paragraph-ltr, bullets, numbering, transparent, grayscale, margins, behind (behind the content), tile (repeated over the page) |
-| `InsertIcons` | table, image, link, shape, text-box, comment, blank-page, stamp, page-numbers, label |
+| `InsertIcons` | table, image, link, shape, text-box, comment, blank-page, stamp, page-numbers, label, decision, curved-connector, guides |
 | `MailIcons` | mail, reply, reply-all, forward, archive, flag, pin, mark-read, mark-unread, attach, send, print |
-| `AppIcons` | settings, zoom-in, zoom-out, present, export, import, share, lock, sign, account, reconnect, info, warning, error, check, sidebar, inspector, sun, moon, night-paper, language, save, save-incremental, save-compact, unlock, reader, organize, close |
+| `AppIcons` | settings, zoom-in, zoom-out, present, export, import, share, lock, sign, account, reconnect, info, warning, error, check, sidebar, inspector, sun, moon, night-paper, language, save, save-incremental, save-compact, unlock, reader, organize, close, file, open |
 | `StateIcons` | enabled, disabled, loading, loading-still, error, warning, needs-permission, reconnect, conflict, unsupported, synced, syncing, offline, saved, unsaved, locked, signed, shield-check, shield-unverified, shield-alert, read-only |
 
 Directional (mirrored in Arabic): toggle-on/off, first-page, previous, next, last-page,

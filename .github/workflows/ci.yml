@@ -245,7 +245,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 41a4c703d353ae4e2f67d0aba403c36cba945dd0 # the dark-page and white-page icons
+          ref: 8ff5661b36855f75742a70db4d2ed7d847e4e7e3 # the dark-page and white-page icons
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

@@ -578,7 +578,7 @@ type FileIdentity = (u64, [u8; 16]);
 type FileIdentity = (u64, u64);
 
 #[cfg(windows)]
-fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
+pub(super) fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -602,7 +602,7 @@ fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
 }
 
 #[cfg(unix)]
-fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
+pub(super) fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))
@@ -2638,7 +2638,7 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
     if super::owned_tree::sha256_regular_file(&copy)? != expected {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let status = std::process::Command::new(&copy)
+    let status = crate::update::command_without_console(&copy)
         .args(env::args_os().skip(1))
         .current_dir(env::temp_dir())
         .status()?;
@@ -3324,7 +3324,7 @@ mod tests {
                 fs::write(&manifest_path, updated).unwrap();
             }
             Running(
-                std::process::Command::new(windows_path(&exe))
+                crate::update::command_without_console(windows_path(&exe))
                     .arg("/d")
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
@@ -3347,7 +3347,7 @@ mod tests {
     #[cfg(windows)]
     fn junction(link: &Path, target: &Path) {
         assert!(
-            std::process::Command::new(system_folder().unwrap().join("cmd.exe"))
+            crate::update::command_without_console(system_folder().unwrap().join("cmd.exe"))
                 .args(["/d", "/c", "mklink", "/J"])
                 .args([windows_path(link), windows_path(target)])
                 .stdout(std::process::Stdio::null())

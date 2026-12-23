@@ -655,6 +655,15 @@ pub struct DownloadRequest<'a> {
 /// cap, and SHA-256 verification. On mismatch or fatal error, cleans up the
 /// partial file before returning.
 pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, TransferError> {
+    download_verified_asset_with_progress(req, |_, _| {})
+}
+
+/// Same as [`download_verified_asset`], calling `on_progress(received, total)`
+/// incrementally as real streamed chunks are written to disk.
+pub fn download_verified_asset_with_progress(
+    req: &DownloadRequest<'_>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, TransferError> {
     let _span = tracing::info_span!(
         "download_verified_asset",
         app = req.app_name,
@@ -798,6 +807,7 @@ pub fn download_verified_asset(req: &DownloadRequest<'_>) -> Result<PathBuf, Tra
                 req.app_name,
                 req.asked,
                 req.cancelled,
+                &mut on_progress,
             );
             if let Err(err) = receive_res {
                 if err.cause == TransferCause::Settled {
@@ -859,11 +869,13 @@ fn receive_stream(
     app_name: &str,
     asked: &AtomicBool,
     cancelled: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), TransferError> {
     file.seek(SeekFrom::Start(have))?;
     let share = asset.size.saturating_mul(BACKGROUND_SHARE);
     let mut buf = [0u8; 65536];
     let mut counted = partial.used;
+    on_progress(have, asset.size);
 
     let end = loop {
         if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -901,6 +913,7 @@ fn receive_stream(
         }
         file.write_all(&buf[..n])?;
         have = next_have;
+        on_progress(have, asset.size);
     };
     let _ = partial.save(staging_dir, app_name);
     end

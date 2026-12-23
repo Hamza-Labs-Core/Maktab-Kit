@@ -367,7 +367,7 @@ fn check_digest(file: &mut fs::File, expected: [u8; 32]) -> io::Result<()> {
 fn mutate_entry(
     from: &Path,
     to: Option<&Path>,
-    expected: Option<[u8; 32]>,
+    expected: Option<([u8; 32], Option<&fs::File>)>,
     directory: bool,
 ) -> io::Result<()> {
     #[cfg(any(test, feature = "fault-injection"))]
@@ -408,7 +408,12 @@ fn mutate_entry(
             )
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(from)?;
-        if let Some(digest) = expected {
+        if let Some((digest, observed)) = expected {
+            if let Some(original) = observed
+                && super::uninstall::file_id(original)? != super::uninstall::file_id(&file)?
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             check_digest(&mut file, digest)?;
         }
         let ok = if let Some(dest) = to {
@@ -460,12 +465,17 @@ fn mutate_entry(
     }
     #[cfg(not(windows))]
     {
-        if let Some(digest) = expected {
+        if let Some((digest, observed)) = expected {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let mut file = fs::File::options()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(from)?;
+            if let Some(original) = observed
+                && super::uninstall::file_id(original)? != super::uninstall::file_id(&file)?
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             check_digest(&mut file, digest)?;
             let a = file.metadata()?;
             let b = fs::symlink_metadata(from)?;
@@ -513,11 +523,17 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub fn rename_verified(from: &Path, to: &Path, digest: [u8; 32]) -> io::Result<()> {
-    mutate_entry(from, Some(to), Some(digest), false)
+    mutate_entry(from, Some(to), Some((digest, None)), false)
 }
 
 pub fn remove_verified(path: &Path, expected: [u8; 32]) -> io::Result<()> {
-    mutate_entry(path, None, Some(expected), false)
+    mutate_entry(path, None, Some((expected, None)), false)
+}
+
+/// Also require the exact file observed during this transfer, even if a
+/// replacement contains identical bytes.
+pub fn remove_observed(path: &Path, expected: [u8; 32], original: &fs::File) -> io::Result<()> {
+    mutate_entry(path, None, Some((expected, Some(original))), false)
 }
 
 pub fn remove_file(path: &Path) -> io::Result<()> {

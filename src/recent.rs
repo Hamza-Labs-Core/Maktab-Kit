@@ -382,6 +382,17 @@ pub struct Row {
     pub pinned: bool,
 }
 
+impl Row {
+    /// The name and the folder on one line, for the command field. Beside a
+    /// long name less of the folder is shown, so that its end stays in view.
+    pub fn line(&self) -> String {
+        const MOST: usize = 50;
+        let room = MOST.saturating_sub(self.name.chars().count()).max(16);
+        let folder = shorter(Path::new(&self.folder), room);
+        format!("\u{2068}{}\u{2069} · \u{2066}{folder}\u{2069}", self.name)
+    }
+}
+
 impl Shown {
     pub fn new(store: Option<Store>) -> Self {
         let list = store.as_ref().map(Store::read).unwrap_or_default();
@@ -467,7 +478,7 @@ impl Shown {
         let list = self.0.list.borrow();
         let row = |e: &Entry| Row {
             name: name(&e.path),
-            folder: e.path.parent().map(shorter).unwrap_or_default(),
+            folder: e.path.parent().map(|f| shorter(f, 44)).unwrap_or_default(),
             pinned: e.pinned,
         };
         list.files.iter().map(row).collect()
@@ -481,17 +492,18 @@ fn name(path: &Path) -> String {
 
 /// The folder, with the start of a long one left out: its end is what tells
 /// two files of one name apart.
-fn shorter(folder: &Path) -> String {
-    const MOST: usize = 44;
+fn shorter(folder: &Path, most: usize) -> String {
     let text = folder.to_string_lossy();
-    if text.chars().count() <= MOST {
+    if text.chars().count() <= most {
         return text.into_owned();
     }
     let mark = std::path::MAIN_SEPARATOR;
     let mut end = String::new();
     for part in folder.components().rev() {
         let part = part.as_os_str().to_string_lossy();
-        if !end.is_empty() && end.chars().count() + part.chars().count() + 2 > MOST {
+        // It was shortened before.
+        if part == "…" || !end.is_empty() && end.chars().count() + part.chars().count() + 2 > most
+        {
             break;
         }
         end.insert_str(0, &format!("{mark}{part}"));
@@ -597,7 +609,7 @@ macro_rules! install_recent_files {
                 let mut rows = base.iter().collect::<Vec<_>>();
                 for (id, row) in (first..).zip(shown.rows()) {
                     if $crate::commands::matches(&query, &[&row.name, &row.folder]) {
-                        let text = format!("\u{2068}{}\u{2069}", row.name);
+                        let text = row.line();
                         rows.push(PaletteItem {
                             id,
                             ar: format!("فتح {text}").into(),
@@ -678,6 +690,12 @@ mod tests {
         // Removing and clearing.
         let list = store.remove(&at("new.docx")).unwrap();
         assert!(!names(&list).contains(&"new.docx".into()));
+        let list = store.clear().unwrap();
+        assert_eq!((list.files.len(), &list.folder), (SHOWN - 1, &None));
+        assert!(list.files.iter().all(|e| e.pinned));
+        for entry in list.files {
+            store.pin(&entry.path, false).unwrap();
+        }
         assert_eq!(store.clear().unwrap(), List::default());
         let text = fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert!(!text.contains("docx") && !text.contains("work"), "{text}");
@@ -733,18 +751,41 @@ mod tests {
         let store = Store::at(dir.path());
         let text = json!({"version": 2, "groups": ["work"], "files": [
             {"path": at("a.docx"), "pinned": false, "color": "red"},
-            {"path": at("b.docx"), "pinned": true},
+            {"path": at("b.docx"), "pinned": true, "color": "blue"},
         ]});
         fs::write(dir.path().join(FILE), text.to_string()).unwrap();
-        store.opened(&at("a.docx")).unwrap();
-        store.pin(&at("a.docx"), true).unwrap();
-        store.clear().unwrap();
-        let text = fs::read(dir.path().join(FILE)).unwrap();
-        let text: Value = serde_json::from_slice(&text).unwrap();
-        assert_eq!(text["version"], 2);
-        assert_eq!(text["groups"], json!(["work"]));
-        assert_eq!(text["files"][0]["color"], "red");
-        assert_eq!(names(&store.read()), ["*a.docx", "*b.docx"]);
+        // After every kind of change, the fields of the list and of each file
+        // that is still in it.
+        let kept = |change: &str, list: io::Result<List>, files: &[(&str, Value)]| {
+            list.unwrap();
+            let text = fs::read(dir.path().join(FILE)).unwrap();
+            let text: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(text["version"], 2, "{change}");
+            assert_eq!(text["groups"], json!(["work"]), "{change}");
+            let found = text["files"].as_array().unwrap().iter();
+            let found: Vec<_> = found.map(|f| (&f["path"], &f["color"])).collect();
+            let paths: Vec<_> = files.iter().map(|(name, _)| json!(at(name))).collect();
+            let files: Vec<_> = paths.iter().zip(files.iter().map(|f| &f.1)).collect();
+            assert_eq!(found, files, "{change}");
+        };
+        let (a, b) = (("a.docx", json!("red")), ("b.docx", json!("blue")));
+        let c = ("c.docx", Value::Null);
+        let all = [b.clone(), c.clone(), a.clone()];
+        kept("add", store.opened(&at("c.docx")), &all);
+        let all = [b.clone(), a.clone(), c.clone()];
+        kept("open again", store.opened(&at("a.docx")), &all);
+        // A file that is pinned now comes after those that were.
+        kept("pin", store.pin(&at("a.docx"), true), &all);
+        kept(
+            "remove",
+            store.remove(&at("c.docx")),
+            &[b.clone(), a.clone()],
+        );
+        kept("clear", store.clear(), &[b.clone(), a.clone()]);
+        let all = [a.clone(), b.clone()];
+        kept("unpin", store.pin(&at("b.docx"), false), &all);
+        kept("clear", store.clear(), &[a]);
+        kept("remove", store.remove(&at("a.docx")), &[]);
     }
 
     #[test]
@@ -854,17 +895,47 @@ mod tests {
     #[test]
     fn a_long_folder_keeps_its_end() {
         let short = root().join("reports");
-        assert_eq!(shorter(&short), short.to_string_lossy());
+        assert_eq!(shorter(&short, 44), short.to_string_lossy());
         let long = root()
             .join("a folder with quite a long name")
             .join("تقارير")
             .join("2026");
-        let text = shorter(&long);
+        let text = shorter(&long, 44);
         assert!(text.starts_with('…') && text.ends_with("2026"), "{text}");
         assert!(text.contains("تقارير") && !text.contains("quite"), "{text}");
         // One name that is too long by itself is still shown.
         let one = root().join("x".repeat(80));
-        assert!(shorter(&one).ends_with("xxx"));
+        assert!(shorter(&one, 44).ends_with("xxx"));
+        // On one line with the name, two files of one name differ, and a long
+        // name leaves less room for the folder.
+        let line = |name: &str, folder: &Path| {
+            let (name, folder, pinned) = (name.to_owned(), shorter(folder, 44), false);
+            let row = Row {
+                name,
+                folder,
+                pinned,
+            };
+            row.line()
+        };
+        assert_eq!(
+            line("a.docx", &short),
+            format!(
+                "\u{2068}a.docx\u{2069} · \u{2066}{}\u{2069}",
+                short.display()
+            )
+        );
+        assert_ne!(line("a.docx", &short), line("a.docx", &long));
+        let long = root()
+            .join("reports of the first quarter")
+            .join("budgets of the north")
+            .join("2026");
+        assert!(shorter(&long, 44).contains("budgets"));
+        let text = line(&"n".repeat(40), &long);
+        assert!(
+            text.ends_with("2026\u{2069}") && !text.contains("budgets"),
+            "{text}"
+        );
+        assert!(text.chars().count() <= 40 + 16 + 7, "{text}");
     }
 
     #[cfg(any(windows, target_os = "linux"))]

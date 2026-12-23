@@ -161,6 +161,18 @@ fn the_command_field_finds_settings_help_and_recent_files() {
         move |_: &Gallery, path: std::path::PathBuf| sink.borrow_mut().push(path)
     );
     recent.opened(&path);
+    // Each says where it is: two files may have one name.
+    let rows = bed.ui.global::<maktab_kit_gallery::RecentFiles>();
+    rows.invoke_refresh();
+    let found = rows.invoke_commands(Default::default(), "budget".into(), 0);
+    let row = slint::Model::row_data(&found, 0).unwrap();
+    let line = recent.rows()[0].line();
+    assert!(
+        line.contains("Budget.docx") && line.contains(" · "),
+        "{line}"
+    );
+    assert_eq!(row.en, format!("Open {line}"));
+    assert_eq!(row.ar, format!("فتح {line}"));
     let find = |text: &str| {
         with(&bed.ui, Key::Control, "k");
         for c in text.chars() {

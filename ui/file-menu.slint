@@ -253,7 +253,7 @@ export component FileMenu inherits Rectangle {
                     Icon {
                         icon: MailIcons.pin;
                         color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
-                        opacity: file.pinned || place == root.chosen ? 1 : 0.55;
+                        opacity: file.pinned || place == root.chosen ? 1 : 0.75;
                     }
                     TouchArea {
                         changed has-hover => {

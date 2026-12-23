@@ -121,11 +121,31 @@ fn live() {
     #[cfg(target_os = "linux")]
     let (menu, original) = {
         let menu = home.join(".local/share/applications/dev.hamzalabs.nosos.desktop");
-        // Simulate a desktop entry saved by a version using the logical HOME.
-        let original = fs::read_to_string(&menu)
-            .unwrap()
-            .replace(home.to_str().unwrap(), alias.to_str().unwrap());
-        assert!(original.contains(alias.to_str().unwrap()));
+        let original = fs::read_to_string(&menu).unwrap();
+        let exec = original
+            .lines()
+            .find_map(|s| {
+                s.strip_prefix("Exec=\"")?
+                    .split_once('"')
+                    .map(|(p, _)| PathBuf::from(p))
+            })
+            .unwrap();
+        assert_eq!(
+            exec,
+            nosos
+                .paths
+                .executable(&nosos.paths.logical_destination().unwrap())
+        );
+        assert!(exec.starts_with(&alias));
+        check_relocation(&home, &alias, &exec);
+        let physical = original.replace(alias.to_str().unwrap(), home.to_str().unwrap());
+        fs::write(&menu, physical).unwrap();
+        assert!(
+            desktop::register(nosos, &dir, &old.version)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(&menu).unwrap(), original);
         fs::write(&menu, format!("{original}NoDisplay=true\n")).unwrap();
         (menu, original)
     };
@@ -280,4 +300,21 @@ fn live() {
     #[cfg(target_os = "macos")]
     assert!(!home.join("Applications/Nosos.app").exists());
     assert_eq!(fs::read(&note).unwrap(), b"personal");
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+fn check_relocation(home: &Path, alias: &Path, exec: &Path) {
+    // Move the disposable trial home and retarget its link between runs.
+    // The existing Exec must still locate the installed executable.
+    assert_eq!(fs::read_link(alias).unwrap(), home);
+    let moved = home.with_extension("relocated");
+    assert!(fs::symlink_metadata(&moved).is_err());
+    fs_ops::rename(home, &moved).unwrap();
+    fs::remove_file(alias).unwrap();
+    std::os::unix::fs::symlink(&moved, alias).unwrap();
+    assert!(exec.is_file());
+    fs_ops::rename(&moved, home).unwrap();
+    fs::remove_file(alias).unwrap();
+    std::os::unix::fs::symlink(home, alias).unwrap();
 }

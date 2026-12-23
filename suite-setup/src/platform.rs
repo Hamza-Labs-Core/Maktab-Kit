@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Platform helpers for `maktab-suite-setup`: Windows dark/light theme,
-//! UI language, DLL search hardening, HKCU uninstall registry reading,
-//! frameless window dragging & centering, and safe working directory selection.
+//! Platform helpers for `maktab-suite-setup`: DLL search hardening,
+//! HKCU uninstall registry reading, frameless window dragging & centering,
+//! and safe working directory selection.
 
 use std::{
     fs,
@@ -534,73 +534,6 @@ pub fn restrict_dll_search() {
         windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories(
             windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
-    }
-}
-
-/// Returns `true` when the OS UI language is Arabic.
-pub fn system_arabic() -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-        unsafe { (GetUserDefaultUILanguage() & 0x03ff) == 0x01 }
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var("LANG").is_ok_and(|l| l.starts_with("ar"))
-    }
-}
-
-/// Returns `true` when the OS app theme is dark.
-pub fn system_dark() -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW,
-            RegOpenKeyExW,
-        };
-        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let value_name: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
-        let mut hkey: HKEY = std::ptr::null_mut();
-        let opened =
-            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if opened != 0 {
-            return false;
-        }
-        let mut data: u32 = 1;
-        let mut size = size_of::<u32>() as u32;
-        let rc = unsafe {
-            RegGetValueW(
-                hkey,
-                std::ptr::null(),
-                value_name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                std::ptr::null_mut(),
-                (&raw mut data).cast(),
-                &mut size,
-            )
-        };
-        unsafe { RegCloseKey(hkey) };
-        rc == 0 && data == 0
-    }
-    #[cfg(unix)]
-    {
-        #[cfg(target_os = "macos")]
-        let probe = std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output();
-        #[cfg(target_os = "linux")]
-        let probe = std::process::Command::new("/usr/bin/gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output();
-        probe.is_ok_and(|out| {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .to_lowercase()
-                    .contains("dark")
-        })
     }
 }
 

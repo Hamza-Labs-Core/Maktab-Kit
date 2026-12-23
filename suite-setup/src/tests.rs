@@ -61,6 +61,7 @@ use std::{
 };
 
 mod leftovers;
+mod look;
 mod parallel;
 
 fn sha256_hex(bytes: &[u8]) -> String {

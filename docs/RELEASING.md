@@ -194,6 +194,8 @@ Any failure fails the run, so nothing unsigned is published for Windows.
 `setup/` (the `maktab-setup` crate) is built twice per release from the app's
 inputs: without a payload it is `uninstall.exe`, which goes inside the app
 folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
+The installing itself, without the window, is the `maktab-install` library in
+`install/`.
 
 - Installs for the current user to `%LOCALAPPDATA%\Programs\<App>\<App>.exe`
   (where the suite switcher looks), with `<App>.ico`, `uninstall.exe` and
@@ -378,7 +380,7 @@ match initiator.install(&staged, lang, Path::new("nosos"), &cancel,
 
 ## Releasing the kit
 
-Bump `version` in `Cargo.toml`, `setup/Cargo.toml`, `suite-setup/Cargo.toml`,
+Bump `version` in `Cargo.toml`, `install/Cargo.toml`, `setup/Cargo.toml`, `suite-setup/Cargo.toml`,
 `uninstaller/Cargo.toml`, and `examples/gallery/Cargo.toml`, and the `kit-ref`
 default in `.github/workflows/release.yml` to the new tag, in a PR. After it
 merges, tag it `v<version>`. Apps move by changing both `@v<version>` and

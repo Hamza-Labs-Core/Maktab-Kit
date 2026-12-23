@@ -736,7 +736,7 @@ fn replace(
                 fs_ops::rename(current, previous)
             })
             .map_err(|e| format!("{e} -> {}", previous.display()))?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             if std::env::var_os("BAREED_TEST_SWAP_CRASH_AFTER_PREVIOUS").is_some() {
                 std::process::exit(9);
             }
@@ -1003,6 +1003,29 @@ pub fn run_bounded_with_gate(
     .map_err(|e| e.to_string())
 }
 
+/// Tests only: replace `current` with `next`, without setup's checks.
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn switch_for_tests(
+    paths: &AppPaths,
+    version: &str,
+    uninstaller_name: &str,
+    current: &Path,
+    next: &Path,
+) -> Result<(), String> {
+    let lock = paths.lock(current).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    switch(
+        paths,
+        version,
+        uninstaller_name,
+        current,
+        next,
+        || Ok(()),
+        &mut |_, _, _| false,
+    )
+    .map(|_| ())
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -1241,7 +1264,7 @@ pub mod tests {
         use maktab_kit::update::uninstall::BAREED_RELEASED_PROGRAM_HASHES;
         let paths = AppPaths::bareed();
         // The icon every Linux release since 0.6.42 shipped, byte for byte.
-        let logo: &[u8] = include_bytes!("../ui/bareed/logo.png");
+        let logo: &[u8] = include_bytes!("../../setup/ui/bareed/logo.png");
         let install = |dir: &Path, version: &str, logo: &[u8]| {
             fixture(&paths, dir, version);
             fs::write(dir.join("logo.png"), logo).unwrap();
@@ -1642,29 +1665,20 @@ pub mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn abrupt_exit_during_swap_restores_managed_app() {
-        let paths = crate::app_paths();
+        let paths = AppPaths::bareed();
+        let uninstaller = "BareedUninstall.exe";
         if let Some(root) = std::env::var_os("BAREED_TEST_SWAP_ROOT") {
             let root = std::path::PathBuf::from(root);
             let dir = root.join("current");
             let next = root.join("next");
-            let _lock = paths.lock(&dir).unwrap();
-            _lock.lock().unwrap();
-            let _ = switch(
-                &paths,
-                crate::VERSION,
-                crate::UNINSTALLER_NAME,
-                &dir,
-                &next,
-                || Ok(()),
-                &mut |_, _, _| false,
-            );
+            let _ = switch_for_tests(&paths, "0.6.60", uninstaller, &dir, &next);
             unreachable!("checkpoint exits immediately after moving current to previous");
         }
         let temp = tempfile::tempdir().unwrap();
         let current = temp.path().join("current");
         let next = temp.path().join("next");
         fixture(&paths, &current, "0.1.0");
-        fixture(&paths, &next, crate::VERSION);
+        fixture(&paths, &next, "0.6.60");
         let status = maktab_kit::update::command_without_console(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1677,7 +1691,7 @@ pub mod tests {
         assert_eq!(status.code(), Some(9));
         assert!(!current.exists());
         assert!(paths.previous(&current).is_dir());
-        recover(&paths, &current, crate::UNINSTALLER_NAME).unwrap();
+        recover(&paths, &current, uninstaller).unwrap();
         assert_eq!(
             paths.managed_version(&current).unwrap().to_string(),
             "0.1.0"

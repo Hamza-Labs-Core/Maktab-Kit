@@ -66,6 +66,18 @@ fn every_answer_by_keyboard_and_pointer() {
             press(&ui, Key::Escape);
             press(&ui, "x");
             assert_eq!(took(), ["dismissed", "dismissed"]);
+            // The arrows reach the end of a long text and stop there.
+            ui.invoke_open();
+            press(&ui, Key::UpArrow);
+            assert_eq!(ui.get_scrolled(), 0.);
+            press(&ui, Key::DownArrow);
+            assert_eq!(ui.get_scrolled() > 0., size < 500.);
+            (0..200).for_each(|_| press(&ui, Key::DownArrow));
+            let end = ui.get_scrolled();
+            press(&ui, Key::DownArrow);
+            assert_eq!(ui.get_scrolled(), end);
+            ui.invoke_open();
+            assert_eq!(ui.get_scrolled(), 0.);
 
             let mut at = Vec::new();
             for answer in answers {

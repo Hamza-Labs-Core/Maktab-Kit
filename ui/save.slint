@@ -60,7 +60,8 @@ component Choice inherits Rectangle {
 }
 
 /// Fills the window. Show it with `if`, or bind `visible`, and call
-/// `take-focus()` once it is up. Escape is `dismissed`.
+/// `take-focus()` once it is up. Escape is `dismissed`. The up and down arrows
+/// scroll a long text.
 export component SaveDialog inherits FocusScope {
     in property <SaveQuestion> question;
     in property <string> text;
@@ -72,7 +73,9 @@ export component SaveDialog inherits FocusScope {
     /// Cancel, or keep the recovered version where it is.
     callback dismissed();
 
-    public function take-focus() { first.take-focus(); }
+    public function take-focus() { list.content-y = 0px; first.take-focus(); }
+    /// How far a long text is scrolled.
+    out property <length> scrolled: -list.content-y;
 
     function step(back: bool) {
         if first.has-focus {
@@ -93,6 +96,11 @@ export component SaveDialog inherits FocusScope {
         }
         if e.text == Key.RightArrow || e.text == Key.LeftArrow {
             root.step((e.text == Key.LeftArrow) != Tokens.rtl);
+            return accept;
+        }
+        if e.text == Key.DownArrow || e.text == Key.UpArrow {
+            list.content-y = max(min(0px, list.visible-height - list.content-height),
+                min(0px, list.content-y + (e.text == Key.UpArrow ? 40px : -40px)));
             return accept;
         }
         if e.text == Key.Return || e.text == " " { return reject; }
@@ -116,7 +124,7 @@ export component SaveDialog inherits FocusScope {
         drop-shadow-color: #0006;
         accessible-role: groupbox;
         accessible-label: root.text;
-        ScrollView {
+        list := ScrollView {
             x: 22px; y: 20px;
             width: parent.width - 44px;
             height: parent.height - 94px;

@@ -556,6 +556,7 @@ export component SaveDialogPreview inherits Window {
     in property <string> text;
     in property <SaveQuestion> question;
     callback answer(string);
+    out property <length> scrolled: dialog.scrolled;
     public function open() { dialog.take-focus(); }
     dialog := SaveDialog {
         text: root.text;

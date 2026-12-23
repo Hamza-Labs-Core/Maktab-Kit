@@ -3392,6 +3392,15 @@ mod tests {
                 ("suite-setup/src/platform.rs", "remove_stage_controls"),
                 ["remove_dir", "remove_file"].into(),
             ),
+            // Two files with fixed names inside our own locked, marked download
+            // folder, and only by proof: the download by its signed digest or
+            // the file identity noted while it was written (or when empty), its
+            // record by the same version and digest. Links are refused, parents
+            // are pinned, and both removals recheck the bytes.
+            (
+                ("suite-setup/src/stage.rs", "remove_noted_download"),
+                ["remove_file"].into(),
+            ),
             (
                 ("suite-setup/src/engine.rs", "discard"),
                 ["remove_file"].into(),

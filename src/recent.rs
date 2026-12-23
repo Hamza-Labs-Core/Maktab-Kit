@@ -56,9 +56,20 @@ impl List {
         self.settle();
     }
 
+    /// A file to pin that is not listed any more comes back: another window
+    /// that opened one since has pushed it out, but the user saw it and wants
+    /// it kept.
     fn pin(&mut self, path: &Path, pinned: bool) {
-        if let Some(entry) = self.files.iter_mut().find(|e| same(&e.path, path)) {
-            entry.pinned = pinned;
+        match self.files.iter_mut().find(|e| same(&e.path, path)) {
+            Some(entry) => entry.pinned = pinned,
+            None if pinned => self.files.insert(
+                0,
+                Entry {
+                    path: path.to_owned(),
+                    pinned,
+                },
+            ),
+            None => {}
         }
         self.settle();
     }
@@ -648,6 +659,30 @@ mod tests {
         let long = vec![b' '; LONGEST as usize + 1];
         fs::write(dir.path().join(FILE), long).unwrap();
         assert_eq!(store.read(), List::default());
+    }
+
+    #[test]
+    fn a_file_another_window_pushed_out_can_still_be_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        for i in 0..SHOWN {
+            let path = at(&format!("{i}.docx"));
+            store.opened(&path).unwrap();
+            store.pin(&path, true).unwrap();
+        }
+        // This window opens one; before it is pinned another window opens
+        // the next, and there is room for one that is not pinned.
+        store.opened(&at("ours.docx")).unwrap();
+        let shown = Shown::new(Some(store.clone()));
+        let list = store.opened(&at("theirs.docx")).unwrap();
+        assert!(!names(&list).contains(&"ours.docx".to_owned()));
+        // Letting go of one that is not listed adds nothing.
+        assert_eq!(store.pin(&at("ours.docx"), false).unwrap(), list);
+        shown.pin(SHOWN as i32);
+        let list = store.read();
+        assert_eq!(list.files.len(), SHOWN + 2);
+        let ours = list.files.iter().find(|e| e.path == at("ours.docx"));
+        assert!(ours.unwrap().pinned);
     }
 
     /// Set for the copies of this test program that act as other windows.

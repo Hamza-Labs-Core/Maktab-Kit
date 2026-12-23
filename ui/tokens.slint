@@ -31,7 +31,8 @@ export global Tokens {
     // Opt in only for document windows. Embedded components inherit their host.
     in-out property <bool> document-chrome: false;
     private property <bool> contrast: dark && document-chrome;
-    out property <color> primary-ink: contrast && (accent == Accents.shara2e7
+    // White on these three accents is only 2.4 to 2.8:1, in both themes.
+    out property <color> primary-ink: document-chrome && (accent == Accents.shara2e7
         || accent == Accents.jadawel || accent == Accents.rosoom) ? #101418 : #ffffff;
 
     // Surface scale.
@@ -43,6 +44,9 @@ export global Tokens {
     out property <color> surface: dark ? #21252d : #e8ecf2;
     out property <color> row-alt: dark ? #2d333c : #eef1f6;
     out property <color> control: dark ? #333943 : #e2e7ef;
+    /// A toolbar button under the pointer or pressed, on `surface`: `control`
+    /// is too close to it in light. The icon changes to `ink` as well.
+    out property <color> toolbar-hover: dark ? #333943 : #dce3ed;
     out property <color> popover: dark ? #242933 : #ffffff;
     out property <color> glass: dark ? #21252db8 : #ffffffc7;
     out property <color> scrim: #0a0c107a;
@@ -65,7 +69,12 @@ export global Tokens {
     out property <color> accent-ink: contrast ? (
         accent == Accents.nosos ? #a9c8ff : accent == Accents.wathaeq ? #ffb2c0
         : accent == Accents.shara2e7 ? #ffc28c : accent == Accents.jadawel ? #79ecc2
-        : #78e4f5) : dark ? accent.brighter(0.25) : accent.darker(0.25);
+        : #78e4f5) : dark ? accent.brighter(0.25)
+        // Light document windows: readable on a checked button too.
+        : !document-chrome ? accent.darker(0.25)
+        : accent == Accents.nosos ? #14357f : accent == Accents.jadawel ? #096446
+        : accent == Accents.shara2e7 ? #863e0c : accent == Accents.rosoom ? #036272
+        : accent == Accents.wathaeq ? #7a1027 : accent.darker(0.25);
     out property <color> focus: contrast ? #a1bcff : dark ? #6d8ef0 : #3f6df0;
 
     // Status.

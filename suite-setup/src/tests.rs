@@ -3784,6 +3784,14 @@ fn screenshots() {
             let suffix = if lang.is_rtl() { "ar" } else { "en" };
             render_at(&format!("{name}-{suffix}-dark"), w, h);
         }
+        for (name, snap) in footer_states() {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            ui.invoke_scroll_to_row(0);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("small-{name}-{suffix}-dark"), 620, 460);
+        }
     }
 }
 
@@ -3947,6 +3955,99 @@ fn the_window_never_says_more_than_what_is_true() {
         crate::running_status(&entries, false),
         "Waiting for your answer"
     );
+}
+
+/// Every set of footer buttons the window can show.
+fn footer_states() -> Vec<(&'static str, UiSnapshot)> {
+    let idle = |updates: usize, current: usize| {
+        let mut snap = running_snapshot();
+        for (i, entry) in snap.entries.iter_mut().enumerate() {
+            entry.run_state = AppRunState::Idle;
+            if i < updates {
+                entry.availability = AppAvailability::UpdateAvailable {
+                    installed: Version::new(0, 1, 0),
+                    latest: Version::new(0, 2, 0),
+                };
+            } else if i < updates + current {
+                entry.availability = AppAvailability::UpToDate {
+                    installed: Version::new(0, 2, 0),
+                };
+            }
+        }
+        snap.activity = OverallActivity::None;
+        snap.mode = SessionMode::AfterCheck { cancelled: false };
+        snap
+    };
+    let offline = |entry: &mut AppEntry| {
+        entry.availability = AppAvailability::FeedFailed {
+            installed: InstalledState::NotInstalled,
+            reason: SuiteReason::Update(UpdateError::Network("offline".into())),
+            offline: true,
+        };
+    };
+    let mut unchecked = idle(2, 0);
+    offline(&mut unchecked.entries[5]);
+    let mut no_network = idle(0, 0);
+    no_network.entries.iter_mut().for_each(offline);
+    no_network.banner = ActiveBanner::Offline;
+    let mut none_chosen = idle(0, 0);
+    for entry in &mut none_chosen.entries {
+        entry.selected = false;
+    }
+    let mut checking = idle(0, 0);
+    checking.mode = SessionMode::Checking;
+    let mut stopped_check = idle(0, 0);
+    stopped_check.mode = SessionMode::AfterCheck { cancelled: true };
+    let mut done = running_snapshot();
+    let finished = done.entries[0].run_state.clone();
+    for entry in &mut done.entries {
+        entry.run_state = finished.clone();
+    }
+    done.mode = SessionMode::AfterBatch { cancelled: false };
+    done.activity = OverallActivity::Done;
+    done.overall_progress = 1.0;
+
+    let mut states = vec![
+        ("ready", idle(0, 0)),
+        ("ready-mixed", idle(2, 0)),
+        ("ready-current", idle(0, 6)),
+        ("ready-none", none_chosen),
+        ("ready-unchecked", unchecked),
+        ("offline", no_network),
+        ("checking", checking),
+        ("check-cancelled", stopped_check),
+        ("done", done),
+    ];
+    states.extend(changed_states(Lang::En));
+    states
+}
+
+#[test]
+fn the_footer_shows_whole_words_at_the_smallest_size() {
+    for (w, h) in [(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32), (620, 460)] {
+        let (ui, window) = new_test_suite_ui(w, h);
+        for lang in [Lang::En, Lang::Ar] {
+            ui.set_rtl(lang.is_rtl());
+            for (name, snap) in footer_states() {
+                render_snapshot(&ui, &snap, lang);
+                ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+                // Elsewhere this line is a folder, which may be shortened.
+                ui.set_second_destination("".into());
+                let _ = render_suite_frame(&window, w, h);
+                let at = format!("{name} {lang:?} {w}x{h}");
+                assert!(ui.get_layout_footer_note_cut() < 0.5, "note: {at}");
+                assert!(ui.get_layout_footer_buttons_cut() < 0.5, "buttons: {at}");
+                let (x, width) = (
+                    ui.get_layout_footer_buttons_x(),
+                    ui.get_layout_footer_buttons_width(),
+                );
+                assert!(
+                    x >= 0.0 && x + width <= w as f32 - 49.0,
+                    "buttons leave the window: {at} ({x} + {width})"
+                );
+            }
+        }
+    }
 }
 
 /// A batch midway: one app done, one installing, one ready, two downloading and

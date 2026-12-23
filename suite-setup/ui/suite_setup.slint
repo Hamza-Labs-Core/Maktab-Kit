@@ -153,6 +153,8 @@ component SuiteButton inherits FocusScope {
     in property <color> fg;
     in property <color> focus-ring: #6d8ef0;
     callback clicked();
+    // Room for the whole label with the same space on both sides.
+    out property <length> natural-width: Math.max(root.compact ? 60px : 80px, content.preferred-width);
 
     height: root.compact ? 26px : 36px;
     min-width: root.compact ? 60px : 80px;
@@ -183,7 +185,7 @@ component SuiteButton inherits FocusScope {
         border-color: root.has-focus ? root.focus-ring : root.border-col;
         opacity: root.disabled ? 0.55 : 1.0;
 
-        HorizontalLayout {
+        content := HorizontalLayout {
             padding-left: root.compact ? 10px : 14px;
             padding-right: root.compact ? 10px : 14px;
             alignment: center;
@@ -414,6 +416,14 @@ export component SuiteSetup inherits Window {
     out property <length> layout-artwork-width: header-artwork.width;
     out property <length> layout-footer-y: suite-footer.y;
     out property <length> layout-footer-height: suite-footer.height;
+    // What is missing of the footer's note and buttons; zero when all fits.
+    out property <length> layout-footer-note-cut: Math.max(0px, footer-note.preferred-width - footer-note.width);
+    out property <length> layout-footer-buttons-cut:
+        (cancel-btn.visible ? Math.max(0px, cancel-btn.natural-width - cancel-btn.width) : 0px)
+        + (retry-btn.visible ? Math.max(0px, retry-btn.natural-width - retry-btn.width) : 0px)
+        + (primary-btn.visible ? Math.max(0px, primary-btn.natural-width - primary-btn.width) : 0px);
+    out property <length> layout-footer-buttons-width: footer-buttons.width;
+    out property <length> layout-footer-buttons-x: footer-buttons.x;
     out property <length> layout-list-viewport-y: app-list-flick.content-y;
     out property <length> layout-list-height: app-list-flick.height;
     out property <length> layout-list-content-height: app-list-flick.content-height;
@@ -1358,17 +1368,29 @@ export component SuiteSetup inherits Window {
                             horizontal-stretch: 1;
                             spacing: 2px;
                             Text { text: root.destination; font-size: 11px; font-weight: 600; color: root.win-muted; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
-                            Text { text: root.second-destination != "" ? root.second-destination : root.phase == SuitePhase.Done ? (root.rtl ? "تجد التطبيقات المثبّتة في قائمة ابدأ" : "Find installed apps in your Start menu") : root.rtl ? "لحسابك فقط · دون كلمة مرور المسؤول" : "For your account · No administrator password"; color: root.win-muted; font-size: 10.5px; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
+                            footer-note := Text {
+                                text: root.second-destination != "" ? root.second-destination :
+                                    root.phase == SuitePhase.Done ?
+                                        (root.rtl ? "تجد التطبيقات المثبّتة في قائمة ابدأ" : "Find installed apps in your Start menu") :
+                                    // Three buttons leave room for a few words only.
+                                    cancel-btn.visible && retry-btn.visible && primary-btn.visible ?
+                                        (root.rtl ? "لحسابك فقط" : "For your account only") :
+                                        (root.rtl ? "لحسابك فقط · دون كلمة مرور المسؤول" : "For your account · No administrator password");
+                                color: root.win-muted;
+                                font-size: 10.5px;
+                                overflow: elide;
+                                horizontal-alignment: root.rtl ? right : left;
+                            }
                         }
-                        Row {
+                        footer-buttons := Row {
                             rtl: root.rtl;
                             spacing: 0px;
 
                             cancel-btn := SuiteButton {
                                 dark: root.dark;
                                 visible: !root.close-only && root.phase != SuitePhase.Done;
-                                min-width: self.visible ? 80px : 0px;
-                                max-width: self.visible ? 240px : 0px;
+                                min-width: self.visible ? self.natural-width : 0px;
+                                max-width: self.visible ? self.natural-width : 0px;
                                 disabled: !self.visible || (root.is-busy && !root.can-cancel);
                                 label: root.effective-secondary-label;
                                 bg: root.win-bg;
@@ -1381,8 +1403,8 @@ export component SuiteSetup inherits Window {
                             if cancel-btn.visible && retry-btn.visible: Rectangle { width: 8px; }
                             retry-btn := SuiteButton {
                                 visible: root.has-retryable && (root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Ready);
-                                min-width: self.visible ? 80px : 0px;
-                                max-width: self.visible ? 240px : 0px;
+                                min-width: self.visible ? self.natural-width : 0px;
+                                max-width: self.visible ? self.natural-width : 0px;
                                 disabled: !self.visible;
                                 danger: true;
                                 dark: root.dark;
@@ -1399,8 +1421,8 @@ export component SuiteSetup inherits Window {
                                 primary: true;
                                 dark: root.dark;
                                 visible: !root.is-busy && root.phase != SuitePhase.Offline && root.phase != SuitePhase.PartialFail;
-                                min-width: self.visible ? 80px : 0px;
-                                max-width: self.visible ? 280px : 0px;
+                                min-width: self.visible ? self.natural-width : 0px;
+                                max-width: self.visible ? self.natural-width : 0px;
                                 disabled: !self.visible || !root.primary-enabled;
                                 label: root.close-only ? (root.rtl ? "إغلاق" : "Close") : root.phase == SuitePhase.Done ? (root.rtl ? "تم" : "Done") : root.effective-primary-label;
                                 bg: root.maktab-btn;

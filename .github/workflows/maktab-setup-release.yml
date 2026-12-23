@@ -93,6 +93,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Building maktab-suite-setup failed' }
           New-Item -ItemType Directory -Force dist/out | Out-Null
           Copy-Item "$targetDir/release/maktab-suite-setup.exe" dist/out/MaktabSetup-windows-x64.exe
+          python .github/scripts/check_icons.py dist/out/MaktabSetup-windows-x64.exe
+          if ($LASTEXITCODE) { throw 'MaktabSetup-windows-x64.exe has no proper icon' }
           $size = (Get-Item dist/out/MaktabSetup-windows-x64.exe).Length
           Write-Output ("MaktabSetup-windows-x64.exe: {0:N0} bytes ({1:N1} MiB)" -f $size, ($size / 1MB))
       - name: Sign MaktabSetup-windows-x64.exe with Certum
@@ -303,6 +305,8 @@ jobs:
             app="Maktab Setup.app"
             mkdir -p "$app/Contents/MacOS"
             install -m755 "$exe" "$app/Contents/MacOS/MaktabSetup"
+            mkdir -p "$app/Contents/Resources"
+            install -m644 suite-setup/icons/maktab.icns "$app/Contents/Resources/Maktab.icns"
             version=$(awk -F'"' '/^version =/{print $2; exit}' suite-setup/Cargo.toml)
             cat > "$app/Contents/Info.plist" <<EOF
           <plist version="1.0"><dict>
@@ -312,6 +316,7 @@ jobs:
           <key>CFBundlePackageType</key><string>APPL</string>
           <key>CFBundleShortVersionString</key><string>$version</string>
           <key>CFBundleVersion</key><string>$version</string>
+          <key>CFBundleIconFile</key><string>Maktab</string>
           </dict></plist>
           EOF
             plutil -lint "$app/Contents/Info.plist"
@@ -319,6 +324,11 @@ jobs:
             codesign --verify --strict "$app"
             ditto -c -k --keepParent "$app" "release/$name.zip"
             ditto -x -k "release/$name.zip" extracted
+            python3 .github/scripts/check_icons.py "extracted/$app"
+            # The system reads it too, at every size.
+            iconutil -c iconset "extracted/$app/Contents/Resources/Maktab.icns" -o Maktab.iconset
+            ls Maktab.iconset
+            test -s Maktab.iconset/icon_16x16.png -a -s Maktab.iconset/icon_512x512@2x.png
             spctl --assess --type execute -vv "extracted/$app" || echo "Gatekeeper rejected Setup ($?)"
             echo "TRIAL_SETUP=$PWD/extracted/$app/Contents/MacOS/MaktabSetup" >> "$GITHUB_ENV"
           fi

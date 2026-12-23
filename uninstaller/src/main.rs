@@ -250,6 +250,23 @@ mod windows {
             config.Anonymous1.pszMainIcon = 101 as _;
             config
         }
+
+        /// Show how it went, until the user closes it.
+        fn last(&self, text: &str, icon: windows_sys::core::PCWSTR) {
+            let text = wide(text);
+            let mut config = self.config(&text);
+            config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
+            config.Anonymous1.pszMainIcon = icon;
+            config.hInstance = std::ptr::null_mut();
+            unsafe {
+                TaskDialogIndirect(
+                    &config,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+        }
     }
 
     fn interactive(dir: &Path, plan: &mut Plan) -> Result<Option<PathBuf>, String> {
@@ -368,7 +385,7 @@ mod windows {
             .unwrap()
             .take()
             .unwrap_or_else(|| Err(CANCELLED.into()));
-        let (text, icon, parked) = match result {
+        let (text, icon, mut done) = match result {
             Err(e) if e == CANCELLED => return Ok(None),
             Err(e) => (
                 say(ar, "Uninstall didn't finish. {0}", &e),
@@ -410,23 +427,21 @@ mod windows {
                         )
                     );
                 }
-                (text, TD_INFORMATION_ICON, done.parked)
+                (text, TD_INFORMATION_ICON, Some(done))
             }
         };
-        let text = wide(&text);
-        let mut config = dialog.config(&text);
-        config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-        config.Anonymous1.pszMainIcon = icon;
-        config.hInstance = std::ptr::null_mut();
-        unsafe {
-            TaskDialogIndirect(
-                &config,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        Ok(parked)
+        dialog.last(&text, icon);
+        // Windows takes the uninstall for finished when its first process
+        // ends, so that one stays until the last window is closed.
+        if let Some(mut launcher) = done.as_mut().and_then(|done| done.launcher.take()) {
+            let (parked, recovery) = launcher.finish();
+            let left: Vec<_> = parked.iter().chain(&recovery).map(|p| shown(p)).collect();
+            if !left.is_empty() {
+                let text = say(ar, "Some items could not be removed: {0}", &left.join("; "));
+                dialog.last(&text, TD_INFORMATION_ICON);
+            }
+        }
+        Ok(done.and_then(|done| done.parked))
     }
 
     struct Progress {

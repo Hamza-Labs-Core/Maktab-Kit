@@ -20,6 +20,51 @@ use std::{
 /// Standard cancellation message returned when the user cancels while waiting.
 pub const CANCELLED: &str = "Installation cancelled";
 
+/// How long a setup waits for another setup or uninstall of the same app.
+pub const SETUP_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a setup waits for a folder that was just removed to be gone.
+pub const FOLDER_WAIT: Duration = Duration::from_secs(30);
+
+/// What a setup says when [`SETUP_WAIT`] is over. Nothing has changed then.
+pub fn already_running(app: &str) -> String {
+    format!("Another {app} setup is already running. Finish or close it, then try again.")
+}
+
+/// A folder that an uninstall removed keeps its name until every program, such
+/// as a virus scanner, has let go of it. Nothing can take the name before that.
+/// Call it before anything is changed.
+pub fn wait_until_gone(
+    path: &Path,
+    limit: Duration,
+    gate: &CancelGate,
+    notify: &mut dyn FnMut(&str, bool),
+) -> Result<(), CloseError> {
+    let started = Instant::now();
+    while super::fs_ops::being_removed(path) {
+        if gate.is_cancelled() {
+            return Err(CloseError::Cancelled);
+        }
+        let path = path.display();
+        if started.elapsed() >= limit {
+            return Err(CloseError::Other(format!(
+                "Another program still uses {path}. Close it or restart the computer, then try again."
+            )));
+        }
+        // Too short to be worth a message.
+        if started.elapsed() >= Duration::from_secs(1) {
+            notify(
+                &format!(
+                    "Waiting for Windows to release {path}. Close any window or program using it."
+                ),
+                true,
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Distinct setup exit code returned when `--quiet --close` (or quiet update)
 /// encounters a running app version that does not participate in cooperative
 /// closing and must be closed manually by the user.
@@ -330,6 +375,22 @@ fn close_inner_typed(
                 paths.app_name
             )));
         }
+        // Windows of the app share the lock. Only another setup or an
+        // uninstall has it alone, and that one is about to end.
+        if !wait && matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+            if cancelled() {
+                return Err(CloseError::Cancelled);
+            }
+            if started.elapsed() >= SETUP_WAIT {
+                return Err(CloseError::Other(already_running(&paths.app_name)));
+            }
+            notify(
+                &format!("Waiting for another {} setup to finish...", paths.app_name),
+                true,
+            );
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         if !wait {
             return Err(CloseError::AppOpen(format!(
                 "Close {} before installing.",
@@ -389,6 +450,29 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "Close Bareed before installing.");
+    }
+
+    #[test]
+    fn close_waits_for_another_setup_but_not_for_the_app() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        fs::create_dir_all(&current).unwrap();
+        let held = paths.lock(&current).unwrap();
+        held.try_lock().unwrap();
+        let ending = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        let mut said = Vec::new();
+        let gate = CancelGate::new();
+        let lock = close_app(&paths, &current, &gate, false, None, &mut |text, _| {
+            said.push(text.to_owned());
+        });
+        lock.unwrap();
+        ending.join().unwrap();
+        said.dedup();
+        assert_eq!(said, ["Waiting for another Bareed setup to finish..."]);
     }
 
     #[test]

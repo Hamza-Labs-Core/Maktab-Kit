@@ -19,6 +19,12 @@ export global InsertIcons {
     out property <IconShape> page-numbers: { path: "M8 3.5 L6.5 16.5 M13.5 3.5 L12 16.5 M4 7.5 H16.5 M3.5 12.5 H16" };
     // A label or tag.
     out property <IconShape> label: { path: "M3.5 3.5 H10 L16.5 10 L10 16.5 L3.5 10 Z M7 7 V7.25" };
+    // A decision in a flow chart.
+    out property <IconShape> decision: { path: "M10 3 L17 10 L10 17 L3 10 Z" };
+    // A curved connector with its arrowhead.
+    out property <IconShape> curved-connector: { path: "M3 15 C10 15 8 5 16 5 M13 2.5 L16.5 5 L13 7.5", mirrored: "M17 15 C10 15 12 5 4 5 M7 2.5 L3.5 5 L7 7.5" };
+    // Smart guides: two shapes and the line they line up on.
+    out property <IconShape> guides: { path: "M10 2 V4 M10 6 V8 M10 10 V12 M10 14 V16 M10 18 V18.5 M3 5 H7 V9 H3 Z M13 11 H17 V15 H13 Z" };
     /// Every icon of the group, in gallery order.
     out property <[IconInfo]> all: [
         { name: "table", icon: table },
@@ -31,5 +37,8 @@ export global InsertIcons {
         { name: "stamp", icon: stamp },
         { name: "page-numbers", icon: page-numbers },
         { name: "label", icon: label },
+        { name: "decision", icon: decision },
+        { name: "curved-connector", icon: curved-connector },
+        { name: "guides", icon: guides },
     ];
 }

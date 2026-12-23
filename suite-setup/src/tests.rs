@@ -24,9 +24,9 @@ use crate::{
         inspect_dir, inspect_dir_for, official_catalog,
     },
     engine::{
-        AppAvailability, AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase,
-        ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
-        SuiteExitCode, SuiteReason, entry_progress, evaluate_suite_presentation,
+        AppAvailability, AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision,
+        PresentationPhase, ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel,
+        SuiteEngine, SuiteExitCode, SuiteReason, entry_progress, evaluate_suite_presentation,
         evaluate_suite_state, format_entry_badge, format_size, format_transfer_progress,
         parse_newer_suite_version,
     },
@@ -56,9 +56,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+mod parallel;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
@@ -114,6 +116,8 @@ struct FakeSource {
     downloads_started: Mutex<Vec<AppId>>,
     feed_fetches: Mutex<Vec<AppId>>,
     cancel_on_app: Mutex<Option<AppId>>,
+    /// Apps whose download only ends when the batch is cancelled.
+    held: Mutex<Vec<AppId>>,
 }
 
 impl FakeSource {
@@ -124,6 +128,7 @@ impl FakeSource {
             downloads_started: Mutex::new(Vec::new()),
             feed_fetches: Mutex::new(Vec::new()),
             cancel_on_app: Mutex::new(None),
+            held: Mutex::default(),
         }
     }
 }
@@ -158,6 +163,9 @@ impl PackageSource for FakeSource {
         {
             cancel.store(true, Ordering::Release);
             return Err(UpdateError::Cancelled);
+        }
+        while self.held.lock().unwrap().contains(&app.id) && !cancel.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if cancel.load(Ordering::Acquire) {
             return Err(UpdateError::Cancelled);
@@ -459,13 +467,12 @@ fn every_app_has_an_install_floor_and_a_close_flag_version() {
 
 #[test]
 fn an_open_app_whose_setup_cannot_close_it_waits_until_it_is_closed() {
-    struct ClosesOnThirdAsk(Arc<Mutex<Vec<AppId>>>, usize);
+    struct ClosesOnThirdAsk(Arc<Mutex<Vec<AppId>>>, AtomicUsize);
     impl ProgressObserver for ClosesOnThirdAsk {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, _: &AppSpec, supports_close: bool) -> OpenAppDecision {
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, _: &AppSpec, supports_close: bool) -> OpenAppDecision {
             assert!(!supports_close);
-            self.1 += 1;
-            if self.1 == 3 {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 2 {
                 self.0.lock().unwrap().clear();
             }
             OpenAppDecision::CloseAndContinue
@@ -477,7 +484,7 @@ fn an_open_app_whose_setup_cannot_close_it_waits_until_it_is_closed() {
     populate_good_feeds(&source, &keys, &[(AppId::Nosos, "0.2.0")]);
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     runner.running.lock().unwrap().push(AppId::Nosos);
-    let mut observer = ClosesOnThirdAsk(Arc::clone(&runner.running), 0);
+    let mut observer = ClosesOnThirdAsk(Arc::clone(&runner.running), AtomicUsize::new(0));
     let mut specs = test_catalog_with_keys(&keys);
     for spec in &mut specs {
         spec.close_flag_since = Some(Version::new(0, 3, 0));
@@ -493,7 +500,7 @@ fn an_open_app_whose_setup_cannot_close_it_waits_until_it_is_closed() {
     );
     engine.refresh_all(Lang::En);
     let summary = engine.run_batch(Lang::En, false, &AtomicBool::new(false), &mut observer);
-    assert_eq!(observer.1, 3);
+    assert_eq!(observer.1.into_inner(), 3);
     assert_eq!(summary.succeeded, vec![AppId::Nosos]);
     assert_eq!(
         *engine.runner.executed.lock().unwrap(),
@@ -946,7 +953,7 @@ fn wrong_hash_and_wrong_publisher_stop_execution_without_stopping_other_apps() {
     );
     assert_eq!(retry.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry.succeeded.len(), 6);
-    let retried_ids: Vec<AppId> = engine
+    let mut retried_ids: Vec<AppId> = engine
         .runner
         .executed
         .lock()
@@ -954,7 +961,10 @@ fn wrong_hash_and_wrong_publisher_stop_execution_without_stopping_other_apps() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(retried_ids, vec![AppId::Rosoom, AppId::Wathaeq]);
+    retried_ids.sort_by_key(|id| id.index());
+    let mut expected = vec![AppId::Rosoom, AppId::Wathaeq];
+    expected.sort_by_key(|id| id.index());
+    assert_eq!(retried_ids, expected);
 }
 
 #[test]
@@ -1245,6 +1255,7 @@ fn s6_cancel_checked_before_and_after_child_stops_remaining_apps() {
         &keys,
         &[(AppId::Bareed, "0.6.57"), (AppId::Nosos, "0.1.7")],
     );
+    source.held.lock().unwrap().push(AppId::Nosos);
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_hook = cancel.clone();
@@ -1376,31 +1387,31 @@ fn s7_single_instance_lock_self_update_guard_and_unknown_version_handling() {
     assert_eq!(quiet_res.skipped, vec![AppId::Nosos]);
     assert!(engine.runner.executed.lock().unwrap().is_empty());
 
-    struct ConfirmReplace(usize);
+    struct ConfirmReplace(AtomicUsize);
     impl ProgressObserver for ConfirmReplace {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, _: &AppSpec, _: bool) -> OpenAppDecision {
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, _: &AppSpec, _: bool) -> OpenAppDecision {
             OpenAppDecision::Skip
         }
-        fn on_unknown_version(&mut self, _: &AppSpec, _: &Version) -> OpenAppDecision {
-            self.0 += 1;
+        fn on_unknown_version(&self, _: &AppSpec, _: &Version) -> OpenAppDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
             OpenAppDecision::CloseAndContinue
         }
     }
-    let mut confirm = ConfirmReplace(0);
+    let mut confirm = ConfirmReplace(AtomicUsize::new(0));
     let retry_res = engine.run_batch(Lang::En, true, &cancel, &mut confirm);
-    assert_eq!(confirm.0, 1);
+    assert_eq!(confirm.0.into_inner(), 1);
     assert_eq!(retry_res.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry_res.succeeded, vec![AppId::Nosos]);
 }
 
 #[test]
 fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
-    struct Decider(OpenAppDecision, Vec<AppId>);
+    struct Decider(OpenAppDecision, Mutex<Vec<AppId>>);
     impl ProgressObserver for Decider {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, app: &AppSpec, _: bool) -> OpenAppDecision {
-            self.1.push(app.id);
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, app: &AppSpec, _: bool) -> OpenAppDecision {
+            self.1.lock().unwrap().push(app.id);
             self.0
         }
     }
@@ -1428,9 +1439,9 @@ fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
     );
     engine.refresh_all(Lang::En);
     let cancel = AtomicBool::new(false);
-    let mut decider = Decider(OpenAppDecision::Skip, Vec::new());
+    let mut decider = Decider(OpenAppDecision::Skip, Mutex::default());
     let summary = engine.run_batch(Lang::En, false, &cancel, &mut decider);
-    assert_eq!(decider.1, vec![AppId::Bareed]);
+    assert_eq!(*decider.1.lock().unwrap(), vec![AppId::Bareed]);
     assert_eq!(summary.skipped, vec![AppId::Bareed]);
     assert_eq!(summary.succeeded, vec![AppId::Nosos]);
     assert_eq!(
@@ -1441,7 +1452,7 @@ fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
     assert!(engine.entries[AppId::Bareed.index()].is_retryable());
 
     // Case B: user saves work and chooses Close & continue -> Bareed receives `--quiet --close`!
-    let mut close_decider = Decider(OpenAppDecision::CloseAndContinue, Vec::new());
+    let mut close_decider = Decider(OpenAppDecision::CloseAndContinue, Mutex::default());
     let retry = engine.run_batch(Lang::En, true, &cancel, &mut close_decider);
     assert_eq!(retry.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry.succeeded, vec![AppId::Bareed, AppId::Nosos]);
@@ -3143,57 +3154,6 @@ fn screenshots() {
                 let is_nosos = spec.id == AppId::Nosos;
                 let (badge_en, badge_ar, tone, show_prog, prog, meta, failed, blocked, err_detail) =
                     match mode {
-                        "progress" => match spec.id {
-                            AppId::Bareed => (
-                                "Updated (0.6.59)",
-                                "تم التحديث (0.6.59)",
-                                3,
-                                true,
-                                1.0,
-                                "100%",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Nosos => (
-                                "Up to date · 0.1.9",
-                                "محدّث · 0.1.9",
-                                2,
-                                false,
-                                0.0,
-                                "",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Jadawel => (
-                                "Installed (0.1.8)",
-                                "تم التثبيت (0.1.8)",
-                                3,
-                                true,
-                                1.0,
-                                "100%",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Shara2e7 => (
-                                "Downloading 64%",
-                                "جارٍ التنزيل 64%",
-                                0,
-                                true,
-                                0.64,
-                                if rtl {
-                                    "24.3 / 38 م.ب (64%)"
-                                } else {
-                                    "24.3 / 38 MB (64%)"
-                                },
-                                false,
-                                false,
-                                "",
-                            ),
-                            _ => ("Queued", "في الانتظار", 0, true, 0.0, "", false, false, ""),
-                        },
                         "open-app" => match spec.id {
                             AppId::Bareed => (
                                 "App running",
@@ -3228,7 +3188,7 @@ fn screenshots() {
                                 false,
                                 "",
                             ),
-                            _ => ("Queued", "في الانتظار", 0, false, 0.0, "", false, false, ""),
+                            _ => ("Waiting", "في الانتظار", 0, false, 0.0, "", false, false, ""),
                         },
                         "partial-fail" => match spec.id {
                             AppId::Wathaeq => (
@@ -3685,23 +3645,11 @@ fn screenshots() {
         ui.invoke_scroll_to_row(0);
         match mode {
             "progress" => {
-                ui.set_overall_progress(0.58);
-                ui.set_overall_pct_text(
-                    if rtl {
-                        "58% · 121 / 207 م.ب"
-                    } else {
-                        "58% · 121 / 207 MB"
-                    }
-                    .into(),
-                );
-                ui.set_overall_status(
-                    if rtl {
-                        "جارٍ التثبيت 3 من 5 — شرائح"
-                    } else {
-                        "Installing 3 of 5 — Shara2e7"
-                    }
-                    .into(),
-                );
+                let lang = Lang::from_rtl(rtl);
+                let snap = running_snapshot();
+                render_snapshot(&ui, &snap, lang);
+                #[cfg(windows)]
+                ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
             }
             "open-app" => {
                 ui.set_overall_progress(0.34);
@@ -3824,6 +3772,57 @@ fn screenshots() {
     }
 }
 
+/// A batch midway: one app done, one installing, one ready, two downloading and
+/// one waiting for its turn.
+fn running_snapshot() -> UiSnapshot {
+    const MB: u64 = 1024 * 1024;
+    let sizes = [55, 38, 39, 38, 37, 38];
+    let mut entries: Vec<AppEntry> = official_catalog()
+        .into_iter()
+        .map(|spec| AppEntry::new(spec, true))
+        .collect();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        let version = Version::new(0, 2, i as u64);
+        let total = sizes[i] * MB;
+        entry.availability = AppAvailability::NotInstalled {
+            latest: version.clone(),
+        };
+        entry.verified_asset = Some((
+            version.clone(),
+            ReleaseAsset {
+                size: total,
+                sha256: String::new(),
+                url: None,
+                filename: None,
+            },
+        ));
+        entry.run_state = match i {
+            0 => AppRunState::Done {
+                version,
+                was_update: true,
+            },
+            1 => AppRunState::Installing,
+            2 => AppRunState::Ready,
+            3 => AppRunState::Downloading {
+                received: total * 64 / 100,
+                total,
+            },
+            4 => AppRunState::Downloading {
+                received: total * 21 / 100,
+                total,
+            },
+            _ => AppRunState::Queued,
+        };
+    }
+    let received = (55 + 38 + 39) * MB + 38 * MB * 64 / 100 + 37 * MB * 21 / 100;
+    let total = sizes.iter().sum::<u64>() * MB;
+    let mut snap = UiSnapshot::new(entries);
+    snap.mode = SessionMode::Running;
+    snap.overall_progress = received as f32 / total as f32;
+    snap.activity = OverallActivity::Running(BatchProgress { received, total });
+    snap
+}
+
 fn synthetic_pe_with_version(major: u16, minor: u16, patch: u16) -> Vec<u8> {
     let mut pe = vec![0u8; 1024];
     pe[0..2].copy_from_slice(b"MZ");
@@ -3931,6 +3930,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
             (AppId::Jadawel, "0.2.0"),
         ],
     );
+    *source.held.lock().unwrap() = vec![AppId::Nosos, AppId::Jadawel];
     let tmp = tempfile::tempdir().unwrap();
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(SuiteCancel::new());
@@ -3980,6 +3980,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
     // Clear cancel hook and continue the batch (retry_failed_only = true):
     // Bareed MUST NOT be re-run, while Nosos and Jadawel finish cleanly!
     *engine.runner.on_run.lock().unwrap() = None;
+    engine.source.held.lock().unwrap().clear();
     engine.runner.executed.lock().unwrap().clear();
     cancel.reset();
     let resumed = engine.run_batch_with_cancel(Lang::En, true, &cancel, &mut obs);
@@ -3989,7 +3990,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
         resumed.succeeded,
         vec![AppId::Bareed, AppId::Nosos, AppId::Jadawel]
     );
-    let rerun_ids: Vec<AppId> = engine
+    let mut rerun_ids: Vec<AppId> = engine
         .runner
         .executed
         .lock()
@@ -3997,6 +3998,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
+    rerun_ids.sort_by_key(|id| id.index());
     assert_eq!(
         rerun_ids,
         vec![AppId::Nosos, AppId::Jadawel],
@@ -4549,6 +4551,7 @@ fn m1_suite_setup_production_code_has_no_remove_dir_all() {
     for file in [
         "main.rs",
         "engine.rs",
+        "engine/pipeline.rs",
         "catalog.rs",
         "platform.rs",
         "source.rs",

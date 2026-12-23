@@ -25,16 +25,7 @@ pub struct Printer {
     pub color: bool,
 }
 
-/// Which sides of the sheets are printed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sides {
-    #[default]
-    One,
-    /// Both, turned like a book.
-    LongEdge,
-    /// Both, turned like a calendar.
-    ShortEdge,
-}
+pub use crate::setup::Sides;
 
 /// What the user chose about the printer.
 #[derive(Clone, Debug, PartialEq, Eq)]

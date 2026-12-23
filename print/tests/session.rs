@@ -99,7 +99,7 @@ fn row<'a>(view: &'a View, id: &str) -> &'a Row {
 fn prints_what_was_chosen() {
     let bed = bed(
         Config::new(false, "Report"),
-        Report { rtl: true },
+        Report,
         Fake {
             printers: office(),
             ..Fake::default()
@@ -137,7 +137,7 @@ fn prints_what_was_chosen() {
 struct Folded;
 impl Source for Folded {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
-        let mut job = Report { rtl: false }.build(setup, cancel)?;
+        let mut job = Report.build(setup, cancel)?;
         job.sides = (setup.option("fold") == 1).then_some(Sides::ShortEdge);
         Ok(job)
     }
@@ -177,7 +177,7 @@ fn a_booklet_brings_its_own_sides() {
 fn a_black_and_white_printer_has_no_colours_to_choose() {
     let bed = bed(
         Config::new(false, "Report"),
-        Report { rtl: true },
+        Report,
         Fake {
             printers: office(),
             ..Fake::default()
@@ -210,7 +210,7 @@ fn a_black_and_white_printer_has_no_colours_to_choose() {
 fn says_what_is_wrong_and_goes_on() {
     let bed = bed(
         Config::new(true, "تقرير"),
-        Report { rtl: true },
+        Report,
         Fake {
             printers: office(),
             ..Fake::default()
@@ -241,7 +241,7 @@ fn says_what_is_wrong_and_goes_on() {
 fn a_printer_that_refuses() {
     let bed = bed(
         Config::new(false, "Report"),
-        Report { rtl: true },
+        Report,
         Fake {
             printers: office(),
             refuse: true,
@@ -263,11 +263,7 @@ fn without_a_printer_there_is_still_a_pdf() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("تقرير.pdf");
     std::fs::write(&path, "old").unwrap();
-    let bed = bed(
-        Config::new(false, "Report"),
-        Report { rtl: true },
-        Fake::default(),
-    );
+    let bed = bed(Config::new(false, "Report"), Report, Fake::default());
     let view = bed.until("ready", |v| {
         !v.busy && v.pages == 3 && v.rows[0].options == ["No printer found"]
     });
@@ -303,7 +299,7 @@ impl Source for Trouble {
                 cancel.check()?;
                 std::thread::yield_now();
             },
-            _ => Report { rtl: true }.build(setup, cancel),
+            _ => Report.build(setup, cancel),
         }
     }
 }
@@ -338,11 +334,7 @@ fn a_crash_or_a_slow_document_does_not_stop_the_window() {
 
 #[test]
 fn turns_the_pages_of_the_preview() {
-    let bed = bed(
-        Config::new(false, "Report"),
-        Report { rtl: true },
-        Fake::default(),
-    );
+    let bed = bed(Config::new(false, "Report"), Report, Fake::default());
     bed.session.resize(400, 400);
     let first = bed.until("drawn", |v| v.preview.is_some());
     let size = first.preview.as_ref().map(|p| (p.width, p.height)).unwrap();

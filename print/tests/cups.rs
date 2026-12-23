@@ -41,7 +41,7 @@ fn lists_printers_and_hands_over_the_pdf() {
     assert!(printers[0].duplex && !printers[0].color && !printers[0].default);
     assert!(!printers[1].duplex && printers[1].color && printers[1].default);
 
-    let job = sample::Report { rtl: true }
+    let job = sample::Report
         .build(&Setup::default(), &Cancel::default())
         .unwrap();
     let options = JobOptions {

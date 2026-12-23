@@ -78,6 +78,17 @@ impl Orientation {
     }
 }
 
+/// Which sides of the sheets are printed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sides {
+    #[default]
+    One,
+    /// Both, turned like a book.
+    LongEdge,
+    /// Both, turned like a calendar.
+    ShortEdge,
+}
+
 /// The empty edge of the paper.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Margins {

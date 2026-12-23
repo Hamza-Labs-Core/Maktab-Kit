@@ -11,9 +11,7 @@ use sample::Report;
 use std::sync::Arc;
 
 fn build(setup: &Setup) -> Printout {
-    Report { rtl: true }
-        .build(setup, &Cancel::default())
-        .unwrap()
+    Report.build(setup, &Cancel::default()).unwrap()
 }
 
 fn keep(name: &str, job: &Printout) {
@@ -74,7 +72,7 @@ fn the_same_document_gives_the_same_file() {
 
 #[test]
 fn nothing_to_print_and_nobody_waiting() {
-    let report = Report { rtl: true };
+    let report = Report;
     let setup = Setup {
         pages: "9".into(),
         ..Setup::default()

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Puts the pages an app draws on the sheets the user asked for.
 use crate::pdf::{Bookmark, Canvas, Writer};
-use crate::setup::{Scale, Setup};
-use crate::system::Sides;
+use crate::setup::{Scale, Setup, Sides};
 use crate::{Cancel, Info, Result};
 
 /// The pages of a document, laid out for a [`Setup`].

@@ -18,7 +18,7 @@ fn prints_on_the_test_printer() {
         printers.iter().any(|p| p.name == printer),
         "{printer} in {printers:?}"
     );
-    let job = sample::Report { rtl: true }
+    let job = sample::Report
         .build(&Setup::default(), &Cancel::default())
         .unwrap();
     let output = std::env::var_os("MAKTAB_TEST_PRINTER_OUT").map(std::path::PathBuf::from);
@@ -38,7 +38,7 @@ fn an_unknown_printer_is_an_error() {
     if std::env::var_os("MAKTAB_TEST_PRINTER").is_none() {
         return;
     }
-    let job = sample::Report { rtl: true }
+    let job = sample::Report
         .build(&Setup::default(), &Cancel::default())
         .unwrap();
     let options = JobOptions {

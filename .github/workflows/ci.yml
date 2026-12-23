@@ -77,7 +77,7 @@ jobs:
       # Printers that write files, so the real way to a printer is tested
       # without one. See print/tests/printer.rs.
       - name: Print to a file through CUPS
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
           sudo apt-get install -y cups cups-client cups-filters ghostscript poppler-utils
@@ -93,7 +93,7 @@ jobs:
           sudo chmod 644 print-files/printed-linux.ps
           test -s print-files/printed-linux.ps || { sudo tail -50 /var/log/cups/error_log; exit 1; }
       - name: Print to a file on Windows
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $printer = Get-Printer | Where-Object DriverName -eq 'Microsoft Print To PDF' | Select-Object -First 1
@@ -116,11 +116,11 @@ jobs:
           if ((Get-Item $env:MAKTAB_TEST_PRINTER_OUT).Length -lt 10000) { throw 'nothing was printed' }
       # Text, order, fonts and page size as other programs read them.
       - name: Read the PDFs with Poppler and PDFium
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/pdf"
-          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==11.0.0
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==12.0.0
           check="$RUNNER_TEMP/pdf/bin/python .github/scripts/check_pdf.py"
           $check print-files/document.pdf --lines print-files/expected.txt --size 595.28 841.89 --pages 3 \
             --title 'تقرير المبيعات Q3' --language ar --links 1 --outline 3 --png print-files/pages

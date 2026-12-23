@@ -93,8 +93,6 @@ pub struct Info {
     pub title: String,
     /// The main language of the text, such as `ar` or `en`.
     pub language: Option<String>,
-    /// The document reads from right to left.
-    pub rtl: bool,
     /// The app, such as `Nosos`.
     pub app: String,
 }

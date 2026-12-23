@@ -52,6 +52,16 @@ def plain(text):
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text)).strip()
 
 
+def same_letters(text, reader):
+    """Arabic words without what the readers get wrong in every program's files:
+    both put a vowel mark before its letter, and PDFium also turns around the
+    letters of a ligature such as lam-alef. Its words keep their letters, sorted."""
+    text = re.sub("[\u064b-\u0652]", "", text)
+    if reader == "pdfium":
+        text = re.sub("[\u0600-\u06ff]+", lambda word: "".join(sorted(word[0])), text)
+    return text
+
+
 info = dict(
     (key.strip(), value.strip())
     for key, _, value in (line.partition(":") for line in run("pdfinfo", str(args.pdf)).splitlines())
@@ -100,7 +110,9 @@ if args.lines:
         }
         for reader, text in readers.items():
             at = 0
+            text = same_letters(text, reader)
             for line in filter(None, map(plain, lines.splitlines())):
+                line = same_letters(line, reader)
                 found = text.find(line, 0 if args.any_order else at)
                 if found < 0:
                     order = "out of order" if line in text else "missing"

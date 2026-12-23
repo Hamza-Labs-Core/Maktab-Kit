@@ -9,6 +9,12 @@ use std::sync::{Arc, LazyLock};
 static FONT: &[u8] = include_bytes!("../../../ui/fonts/Alexandria-UI.ttf");
 static FACE: LazyLock<ttf_parser::Face<'static>> =
     LazyLock::new(|| ttf_parser::Face::parse(FONT, 0).unwrap());
+/// Noto Naskh Arabic, cut down to the Arabic letters. It draws the dots of a
+/// letter apart from its body, as many fonts do.
+static NASKH: &[u8] = include_bytes!("NotoNaskhArabic-subset.ttf");
+static NASKH_FACE: LazyLock<ttf_parser::Face<'static>> =
+    LazyLock::new(|| ttf_parser::Face::parse(NASKH, 0).unwrap());
+const IN_NASKH: &str = "يبقى بيت التجارة في شارع النخيل، ويثبت فيه خمسة وعشرون شخصا";
 
 const INK: Paint = Paint::Solid([31, 41, 55, 255]);
 const BLUE: Paint = Paint::Solid([37, 99, 235, 255]);
@@ -33,20 +39,18 @@ pub const LINES: [&[&str]; 3] = [
     &[
         "خطة الربع الرابع",
         "لا يقل هامش الربح عن 18 في كل فرع",
+        IN_NASKH,
         "Next steps are agreed with each branch.",
     ],
 ];
 
-pub struct Report {
-    pub rtl: bool,
-}
+pub struct Report;
 
 impl Report {
     pub fn info(&self) -> Info {
         Info {
             title: "تقرير المبيعات Q3".into(),
             language: Some("ar".into()),
-            rtl: self.rtl,
             app: "Maktab".into(),
         }
     }
@@ -57,15 +61,18 @@ fn arabic(c: char) -> bool {
 }
 
 /// Splits a line into runs of one direction, in reading order. Digits and
-/// Latin letters run left to right; a space goes with the run before it.
-fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+/// Latin letters run left to right; what is between two runs of different
+/// directions goes the way of the line.
+fn runs(text: &str, base: bool) -> Vec<(std::ops::Range<usize>, bool)> {
+    let way = |c: char| (arabic(c) || c.is_alphanumeric()).then(|| arabic(c));
     let mut runs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
     for (at, c) in text.char_indices() {
         let end = at + c.len_utf8();
-        let rtl = match runs.last() {
-            Some(&(_, rtl)) if !c.is_alphanumeric() && !arabic(c) => rtl,
-            _ => arabic(c),
-        };
+        let rtl = way(c).unwrap_or_else(|| {
+            let before = text[..at].chars().rev().find_map(way).unwrap_or(base);
+            let after = text[end..].chars().find_map(way).unwrap_or(base);
+            if before == after { before } else { base }
+        });
         match runs.last_mut() {
             Some((range, last)) if *last == rtl => range.end = end,
             _ => runs.push((at..end, rtl)),
@@ -77,10 +84,15 @@ fn runs(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
 /// Draws a line from its start edge: `x` is the right end of an Arabic line.
 /// Returns its width.
 pub fn line(canvas: &mut Canvas<'_>, text: &str, x: f32, y: f32, size: f32, paint: &Paint) -> f32 {
-    let face = rustybuzz::Face::from_slice(FONT, 0).unwrap();
+    let (data, drawn) = if text == IN_NASKH {
+        (NASKH, &*NASKH_FACE)
+    } else {
+        (FONT, &*FACE)
+    };
+    let face = rustybuzz::Face::from_slice(data, 0).unwrap();
     let em = size / face.units_per_em() as f32;
     let base = text.chars().any(arabic) && !text.starts_with(|c: char| c.is_ascii());
-    let mut shaped: Vec<_> = runs(text)
+    let mut shaped: Vec<_> = runs(text, base)
         .into_iter()
         .map(|(range, rtl)| {
             let mut buffer = rustybuzz::UnicodeBuffer::new();
@@ -107,7 +119,7 @@ pub fn line(canvas: &mut Canvas<'_>, text: &str, x: f32, y: f32, size: f32, pain
     for (start, run) in &shaped {
         for (info, position) in run.glyph_infos().iter().zip(run.glyph_positions()) {
             glyphs.push(Glyph {
-                face: &FACE,
+                face: drawn,
                 id: info.glyph_id as u16,
                 size,
                 x: pen + position.x_offset as f32 * em,

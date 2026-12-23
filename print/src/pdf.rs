@@ -3,8 +3,9 @@
 //!
 //! Text comes in as the glyphs the app shaped, each with the place of its
 //! letters in the source text. Every glyph is written with those letters
-//! (ToUnicode, or ActualText where several glyphs make one letter or one glyph
-//! has two meanings), so search and copy give the source text, not the shapes.
+//! (ToUnicode, with another copy of the font where one glyph stands for several
+//! letters), so search and copy give the source text, not the shapes. Dots and
+//! marks the font draws apart from their letter are written as shapes.
 //! Right-to-left runs are written in the order PDF asks for, from left to right
 //! and marked as reversed; readers put them back in reading order.
 use crate::{Error, Info, Result};
@@ -137,8 +138,19 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The most copies of one font, and the bytes they may take together.
+const COPIES: usize = 16;
+const COPIED: usize = 64 << 20;
+
 struct Typeface {
-    font: Font,
+    data: &'static [u8],
+    index: u32,
+    axes: Vec<(Tag, f32)>,
+    /// Copies of the font, each with the letters its glyphs stand for. Many
+    /// fonts draw ب, ت and ن with one body and separate dots, and a font in a
+    /// PDF gives a glyph only one text. Readers follow `ActualText`, the other
+    /// way out, badly: they reverse and break Arabic words around it.
+    copies: Vec<(Font, HashMap<u16, String>)>,
     /// The licence bits of the font allow a subset in a document. Without
     /// them its text is drawn as shapes.
     embed: bool,
@@ -180,15 +192,53 @@ impl Typeface {
             .map(|w| (Tag::new(b"wght"), w))
             .into_iter()
             .collect();
-        let font = Font::new_variable(face.raw_face().data.into(), collection_index(face), &axes)?;
+        let data = face.raw_face().data;
+        let index = collection_index(face);
+        let font = Font::new_variable(data.into(), index, &axes)?;
         // A font without the table that holds these bits sets no limit.
         let restricted = face.permissions() == Some(ttf_parser::Permissions::Restricted);
         let stated = face.tables().os2.is_some();
         Some(Self {
-            font,
+            data,
+            index,
+            axes,
+            copies: vec![(font, HashMap::new())],
             embed: !restricted
                 && (!stated || face.is_subsetting_allowed() && face.is_outline_embedding_allowed()),
         })
+    }
+
+    /// The copy of the font in which this glyph stands for these letters.
+    fn copy(&mut self, id: u16, letters: &str) -> usize {
+        if !self.embed {
+            return 0;
+        }
+        for (i, (_, known)) in self.copies.iter_mut().enumerate() {
+            match known.get(&id) {
+                Some(l) if l == letters => return i,
+                Some(_) => {}
+                None => {
+                    known.insert(id, letters.into());
+                    return i;
+                }
+            }
+        }
+        // Each copy holds the font once more until the file is written. The
+        // letters beyond the last one are told by `ActualText`.
+        let next = self.copies.len();
+        if next == COPIES || next * self.data.len() > COPIED {
+            return 0;
+        }
+        // Zeros after the last table change nothing but tell the copies apart.
+        let mut data = Vec::with_capacity(self.data.len() + next);
+        data.extend_from_slice(self.data);
+        data.resize(self.data.len() + next, 0);
+        let Some(font) = Font::new_variable(data.into(), self.index, &self.axes) else {
+            return 0;
+        };
+        self.copies
+            .push((font, HashMap::from([(id, letters.into())])));
+        next
     }
 }
 
@@ -201,6 +251,15 @@ struct Shared {
     /// Pixels decoded so far.
     decoded: u64,
     partial: bool,
+}
+
+impl Shared {
+    fn typeface(&mut self, face: &'static Face<'static>) -> Option<&mut Typeface> {
+        self.faces
+            .entry(std::ptr::from_ref(face) as usize)
+            .or_insert_with(|| Typeface::new(face))
+            .as_mut()
+    }
 }
 
 /// Writes a document page by page.
@@ -218,12 +277,9 @@ impl Writer {
         let mut metadata = krilla::metadata::Metadata::new()
             .title(info.title.clone())
             .creator(info.app.clone())
-            .producer("Maktab".into())
-            .text_direction(if info.rtl {
-                krilla::metadata::TextDirection::RightToLeft
-            } else {
-                krilla::metadata::TextDirection::LeftToRight
-            });
+            .producer("Maktab".into());
+        // No reading direction for the whole file: PDFium, the reader in
+        // Chrome and Edge, would then copy the English lines backwards.
         if let Some(language) = &info.language {
             metadata = metadata.language(language.clone());
         }
@@ -497,13 +553,39 @@ impl Canvas<'_> {
             opacity,
             rule: kp::FillRule::NonZero,
         }));
+        // The first glyph of a cluster is often a mark or the dots of a letter,
+        // away from where the letter starts. Its body carries the text, and
+        // what has no width of its own follows as a shape: text that belongs
+        // to no letter shows up as rubbish when it is copied.
+        let mut letters: Vec<(Glyph, Range<usize>, usize)> = Vec::with_capacity(shown.len());
+        let mut marks: Vec<Glyph> = Vec::new();
+        for cluster in shown.chunk_by(|(a, ra), (b, rb)| ra == rb && std::ptr::eq(a.face, b.face)) {
+            let flat = |g: &Glyph| g.advance.abs() < g.size * 0.001;
+            let body = cluster.iter().position(|(g, _)| !flat(g)).unwrap_or(0);
+            let empty = cluster[0].1.is_empty();
+            let parts = cluster.iter().filter(|(g, _)| !flat(g)).count();
+            for (i, (g, range)) in cluster.iter().enumerate() {
+                if empty || i != body && flat(g) {
+                    marks.push(*g);
+                    continue;
+                }
+                let copy = if parts > 1 {
+                    0
+                } else {
+                    self.shared
+                        .typeface(g.face)
+                        .map_or(0, |t| t.copy(g.id, &text[range.clone()]))
+                };
+                letters.push((*g, range.clone(), copy));
+            }
+        }
         // One run is one font at one size, read in one direction: the letters
         // of neighbours follow each other, forwards or backwards.
         let mut from = 0;
         let mut backwards = None;
-        for i in 1..=shown.len() {
-            let joined = i < shown.len() && {
-                let ((a, ra), (b, rb)) = (&shown[i - 1], &shown[i]);
+        for i in 1..=letters.len() {
+            let joined = i < letters.len() && {
+                let ((a, ra, ca), (b, rb, cb)) = (&letters[i - 1], &letters[i]);
                 let step = if ra == rb {
                     Some(backwards)
                 } else if ra.end == rb.start && backwards != Some(true) {
@@ -513,32 +595,30 @@ impl Canvas<'_> {
                 } else {
                     None
                 };
-                let joined = std::ptr::eq(a.face, b.face) && a.size == b.size && step.is_some();
+                let joined =
+                    std::ptr::eq(a.face, b.face) && ca == cb && a.size == b.size && step.is_some();
                 if joined {
                     backwards = step.flatten();
                 }
                 joined
             };
             if !joined {
-                self.run(&text, &shown[from..i]);
+                self.run(&text, &letters[from..i], false);
                 from = i;
                 backwards = None;
             }
         }
+        for mark in marks {
+            self.run(&text, &[(mark, 0..0, 0)], true);
+        }
     }
 
-    fn run(&mut self, text: &str, run: &[(Glyph, Range<usize>)]) {
-        let Some((first, _)) = run.first() else {
+    fn run(&mut self, text: &str, run: &[(Glyph, Range<usize>, usize)], shapes: bool) {
+        let Some((first, _, copy)) = run.first() else {
             return;
         };
-        let face = first.face;
-        let key = std::ptr::from_ref(face) as usize;
-        let typeface = self
-            .shared
-            .faces
-            .entry(key)
-            .or_insert_with(|| Typeface::new(face));
-        let Some((font, embed)) = typeface.as_ref().map(|t| (t.font.clone(), t.embed)) else {
+        let found = self.shared.typeface(first.face);
+        let Some((font, embed)) = found.map(|t| (t.copies[*copy].0.clone(), t.embed)) else {
             self.shared.partial = true;
             return;
         };
@@ -546,8 +626,10 @@ impl Canvas<'_> {
         let glyphs: Vec<KrillaGlyph> = run
             .iter()
             .enumerate()
-            .map(|(i, (g, range))| {
-                let advance = run.get(i + 1).map_or(g.advance, |(next, _)| next.x - g.x);
+            .map(|(i, (g, range, _))| {
+                let advance = run
+                    .get(i + 1)
+                    .map_or(g.advance, |(next, _, _)| next.x - g.x);
                 KrillaGlyph::new(
                     GlyphId::new(g.id.into()),
                     advance / size,
@@ -565,7 +647,7 @@ impl Canvas<'_> {
             font,
             text,
             size,
-            !embed,
+            shapes || !embed,
         );
     }
 
@@ -824,6 +906,22 @@ mod tests {
         assert_eq!(c.range(4), 4..7);
         assert_eq!(c.range(7), 7..7);
         assert_eq!(Clusters::default().range(3), 3..3);
+    }
+
+    #[test]
+    fn a_glyph_with_two_meanings_takes_two_copies_of_the_font() {
+        let data = include_bytes!("../../ui/fonts/Alexandria-UI.ttf");
+        let mut face = Typeface::new(&Face::parse(data, 0).unwrap()).unwrap();
+        assert_eq!(face.copy(5, "ب"), 0);
+        assert_eq!(face.copy(5, "ت"), 1);
+        assert_eq!(face.copy(5, "ب"), 0);
+        assert_eq!(face.copy(6, "ت"), 0);
+        assert_eq!(face.copy(5, "ن"), 2);
+        assert!(face.copies[0].0 != face.copies[1].0 && face.copies[1].0 != face.copies[2].0);
+        // Past the last copy the letters are told by `ActualText`.
+        let more = (0..COPIES).map(|i| face.copy(5, &format!("x{i}")));
+        assert_eq!(more.max(), Some(COPIES - 1));
+        assert_eq!(face.copy(5, "y"), 0);
     }
 
     #[test]

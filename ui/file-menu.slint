@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MPL-2.0
+// The File menu of the document apps: the app's own commands, then the files
+// it opened last (`RecentFiles` in `titlebar.slint`).
+//
+//     IconButton {
+//         icon: AppIcons.file; text: KitText.file-menu;
+//         clicked => { menu.show(); }
+//         menu := FileMenu {
+//             y: 32px;
+//             commands: [{ id: 1, ar: "مستند جديد", en: "New document", keys: "Ctrl+N", enabled: true }];
+//             command(id) => { root.command(id); }
+//             closed => { /* focus the document again */ }
+//         }
+//     }
+//
+// The whole menu works by keyboard: up and down, Home and End choose a row,
+// Return opens it, the arrow towards the pin goes to it and Return pins, Delete
+// takes a file off the list, Escape closes.
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { Icon } from "controls.slint";
+import { MailIcons } from "icons/mail.slint";
+import { RecentFiles } from "titlebar.slint";
+import { Choice } from "save.slint";
+
+/// A command of the app in its File menu.
+export struct FileCommand { id: int, ar: string, en: string, keys: string, enabled: bool }
+
+component Row inherits Rectangle {
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+    in property <int> index;
+    callback hover();
+    callback clicked();
+    border-radius: 6px;
+    background: root.chosen && root.enabled ? Tokens.control : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    // The fill alone is faint; the edge shows the row the keyboard is on.
+    border-width: root.chosen ? 1px : 0px;
+    border-color: Tokens.border-strong;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-item-index: root.index;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chosen;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    TouchArea {
+        enabled: root.enabled;
+        changed has-hover => { if self.has-hover { root.hover(); } }
+        clicked => { root.clicked(); }
+    }
+    @children
+}
+
+component RowText inherits Text {
+    color: Tokens.ink;
+    font-size: 13px;
+    vertical-alignment: center;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    overflow: elide;
+    accessible-role: none;
+}
+
+/// Put it inside the button that opens it and call `show`. It opens at its
+/// own place in the button, towards the middle of the window.
+export component FileMenu inherits Rectangle {
+    in property <[FileCommand]> commands;
+    /// The most it takes; a longer list scrolls.
+    in property <length> most-height: 560px;
+    in property <length> menu-width: 340px;
+    callback command(int);
+    /// It closed without running anything.
+    callback closed();
+
+    private property <int> count: root.commands.length;
+    private property <int> files: RecentFiles.files.length;
+    private property <int> last: root.count + root.files + (root.files > 0 ? 1 : 0) - 1;
+    private property <length> files-top: root.count * 34px + 37px;
+    private property <length> full: root.files > 0 ? root.files-top + root.files * 44px + 9px + 34px : root.count * 34px;
+    private property <int> chosen;
+    private property <bool> on-pin;
+    /// "Clear list" keeps the pinned files, so there may be nothing to clear.
+    private property <bool> clears: root.files > 0 && !RecentFiles.files[root.files - 1].pinned;
+
+    /// Open the menu, with the list as it is now.
+    public function show() {
+        RecentFiles.refresh();
+        root.chosen = 0;
+        root.on-pin = false;
+        popup.show();
+    }
+
+    /// The row's distance from the top.
+    pure function top(row: int) -> length {
+        return row < root.count ? row * 34px
+            : row < root.count + root.files ? root.files-top + (row - root.count) * 44px
+            : root.full - 34px;
+    }
+
+    function run(row: int) {
+        if row < 0 || row > root.last { return; }
+        if row < root.count {
+            if root.commands[row].enabled { popup.close(); root.command(root.commands[row].id); }
+        } else if row < root.count + root.files {
+            if root.on-pin { RecentFiles.pin(row - root.count); }
+            else { popup.close(); RecentFiles.open(row - root.count); }
+        } else if root.clears {
+            RecentFiles.clear();
+            root.chosen = 0;
+        }
+    }
+
+    // Without a place of its own it would hang from the middle of the button.
+    x: 0px;
+    width: 0px;
+    height: 0px;
+    popup := PopupWindow {
+        x: Tokens.rtl ? 28px - self.width : 0px;
+        y: 0px;
+        width: root.menu-width;
+        height: min(root.most-height, root.full + 10px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Tokens.popover;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Tokens.border-control;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 10px;
+            drop-shadow-color: #0000004d;
+        }
+        keys := FocusScope {
+            accessible-role: AccessibleRole.list;
+            accessible-label: KitText.file-menu;
+            // The keyboard stays here; a screen reader is told of the row or
+            // the pin the arrows chose. The pins are counted after the rows.
+            accessible-delegate-focus: root.on-pin ? root.last + 1 + root.chosen - root.count : root.chosen;
+            init => { self.focus(); }
+            function go(row: int) {
+                root.chosen = row;
+                root.on-pin = false;
+                let y = root.top(row);
+                if y + rows.content-y < 0px { rows.content-y = -y; }
+                if y + 44px + rows.content-y > rows.height { rows.content-y = max(rows.height - root.full, rows.height - y - 44px); }
+            }
+            key-pressed(e) => {
+                if e.text == Key.Escape { popup.close(); root.closed(); return accept; }
+                if e.text == Key.DownArrow || (e.text == Key.Tab && !e.modifiers.shift) {
+                    self.go(root.chosen >= root.last ? 0 : root.chosen + 1); return accept;
+                }
+                if e.text == Key.UpArrow || e.text == Key.Backtab || e.text == Key.Tab {
+                    self.go(root.chosen <= 0 ? root.last : root.chosen - 1); return accept;
+                }
+                if e.text == Key.Home { self.go(0); return accept; }
+                if e.text == Key.End { self.go(root.last); return accept; }
+                if e.text == Key.LeftArrow || e.text == Key.RightArrow {
+                    root.on-pin = root.chosen >= root.count && root.chosen < root.count + root.files
+                        && (e.text == Key.RightArrow) != Tokens.rtl;
+                    return accept;
+                }
+                if e.text == Key.Delete && root.chosen >= root.count && root.chosen < root.count + root.files {
+                    RecentFiles.remove(root.chosen - root.count);
+                    self.go(min(root.chosen, root.last));
+                    return accept;
+                }
+                if e.text == Key.Return || e.text == " " { root.run(root.chosen); return accept; }
+                return reject;
+            }
+            rows := Flickable {
+                x: 5px; y: 5px;
+                width: parent.width - 10px;
+                height: parent.height - 10px;
+                content-width: self.width;
+                content-height: root.full;
+                interactive: root.full > self.height;
+                for item[i] in root.commands: Row {
+                    y: i * 34px; width: rows.width; height: 34px;
+                    index: i;
+                    enabled: item.enabled;
+                    chosen: root.chosen == i;
+                    hover => { root.chosen = i; root.on-pin = false; }
+                    clicked => { root.run(i); }
+                    accessible-label: Tokens.rtl ? item.ar : item.en;
+                    accessible-description: item.keys;
+                    RowText {
+                        x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+                        width: parent.width - 20px - (item.keys == "" ? 0px : keys-text.width + 12px);
+                        text: Tokens.rtl ? item.ar : item.en;
+                    }
+                    keys-text := RowText {
+                        x: Tokens.rtl ? 10px : parent.width - self.width - 10px;
+                        width: self.preferred-width;
+                        text: item.keys;
+                        color: Tokens.ink-body;
+                        font-size: 11px;
+                    }
+                }
+                if root.files > 0: Rectangle {
+                    y: root.count * 34px + 4px; height: 1px; background: Tokens.border-card;
+                }
+                if root.files > 0: RowText {
+                    x: 10px; y: root.count * 34px + 9px; width: rows.width - 20px; height: 26px;
+                    text: KitText.recent-files;
+                    color: Tokens.ink-body;
+                    font-size: 11px;
+                    accessible-role: text;
+                }
+                for file[i] in RecentFiles.files: Row {
+                    property <int> place: root.count + i;
+                    property <bool> pin-chosen: self.chosen && root.on-pin;
+                    y: root.files-top + i * 44px; width: rows.width; height: 44px;
+                    index: self.place;
+                    chosen: root.chosen == self.place;
+                    accessible-item-selected: self.chosen && !root.on-pin;
+                    hover => { root.chosen = self.place; root.on-pin = false; }
+                    clicked => { root.on-pin = false; root.run(self.place); }
+                    accessible-label: file.name + ", " + file.folder;
+                    RowText {
+                        x: Tokens.rtl ? 38px : 10px; y: 4px;
+                        width: parent.width - 48px; height: 20px;
+                        text: "\u{2068}" + file.name + "\u{2069}";
+                    }
+                    // The pin is an icon: its name takes the folder's place
+                    // while it is the one chosen.
+                    RowText {
+                        x: Tokens.rtl ? 38px : 10px; y: 23px;
+                        width: parent.width - 48px; height: 17px;
+                        text: pin-chosen ? (file.pinned ? KitText.unpin : KitText.pin) : "\u{2066}" + file.folder + "\u{2069}";
+                        color: Tokens.ink-body;
+                        font-size: 11px;
+                    }
+                }
+                // Beside the rows and not in them, so that a screen reader can
+                // be told of a pin by itself.
+                for file[i] in RecentFiles.files: Rectangle {
+                    property <int> place: root.count + i;
+                    property <bool> chosen: root.chosen == self.place && root.on-pin;
+                    x: Tokens.rtl ? 6px : rows.width - self.width - 6px;
+                    y: root.files-top + i * 44px + 8px;
+                    width: 28px; height: 28px;
+                    border-radius: 5px;
+                    background: self.chosen ? Tokens.accent-soft : transparent;
+                    border-width: self.chosen ? 1px : 0px;
+                    border-color: Tokens.focus;
+                    accessible-role: button;
+                    accessible-label: (file.pinned ? KitText.unpin : KitText.pin) + ": " + file.name;
+                    accessible-checkable: true;
+                    accessible-checked: file.pinned;
+                    accessible-item-index: root.last + 1 + i;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: self.chosen;
+                    accessible-action-default => { RecentFiles.pin(i); }
+                    Icon {
+                        icon: MailIcons.pin;
+                        color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
+                        opacity: file.pinned || place == root.chosen ? 1 : 0.75;
+                    }
+                    TouchArea {
+                        changed has-hover => {
+                            if self.has-hover { root.chosen = place; root.on-pin = true; }
+                            else if root.chosen == place { root.on-pin = false; }
+                        }
+                        clicked => { RecentFiles.pin(i); }
+                    }
+                }
+                if root.files > 0: Rectangle {
+                    y: root.full - 39px; height: 1px; background: Tokens.border-card;
+                }
+                if root.files > 0: Row {
+                    y: root.full - 34px; width: rows.width; height: 34px;
+                    index: root.last;
+                    enabled: root.clears;
+                    chosen: root.chosen == root.last;
+                    hover => { root.chosen = root.last; root.on-pin = false; }
+                    clicked => { root.run(root.last); }
+                    accessible-label: KitText.clear-list;
+                    RowText { x: 10px; width: parent.width - 20px; text: KitText.clear-list; }
+                }
+            }
+        }
+    }
+}
+
+/// Asks what to do with a recent file that is gone. Show it over the window
+/// with `if RecentFiles.missing != ""`; it takes the keyboard. `answered`: it
+/// is done, and the app focuses its document again.
+export component MissingFile inherits FocusScope {
+    callback answered();
+    function answer(remove: bool) { RecentFiles.answer(remove); root.answered(); }
+    init => { first.take-focus(); }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape { root.answer(false); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            if first.has-focus { second.take-focus(); } else { first.take-focus(); }
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: #00000066;
+        TouchArea { }
+        Rectangle {
+            width: min(420px, parent.width - 32px);
+            height: body.preferred-height;
+            background: Tokens.popover;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Tokens.border-strong;
+            accessible-role: groupbox;
+            accessible-label: RecentFiles.missing + ". " + KitText.file-missing;
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Text {
+                    text: "\u{2068}" + RecentFiles.missing + "\u{2069}";
+                    color: Tokens.ink; font-size: 14px; font-weight: 600;
+                    overflow: elide;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                Text {
+                    text: KitText.file-missing;
+                    color: Tokens.ink-secondary; font-size: 13px; wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                Rectangle {
+                    height: 46px;
+                    first := Choice {
+                        primary: true; text: KitText.remove-from-list; y: 12px;
+                        x: Tokens.rtl ? 0px : parent.width - self.width;
+                        clicked => { root.answer(true); }
+                    }
+                    second := Choice {
+                        text: KitText.keep-in-list; y: 12px;
+                        x: Tokens.rtl ? first.width + 8px : parent.width - first.width - self.width - 8px;
+                        clicked => { root.answer(false); }
+                    }
+                }
+            }
+        }
+    }
+}

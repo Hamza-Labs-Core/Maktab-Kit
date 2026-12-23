@@ -298,7 +298,7 @@ fn worker() {
                         "refuse" => answer.refuse(),
                         "thinking" => *kept.borrow_mut() = Some(answer),
                         "empty" => answer.ready(None),
-                        "offline" => answer.ready(Some((offline(), format!("view {name}")))),
+                        "offline" => answer.ready(Some((offline(&name), format!("view {name}")))),
                         _ => answer.ready(Some((root.join(&name), format!("view {name}")))),
                     }
                 }
@@ -611,16 +611,16 @@ fn a_busy_record_outlives_a_failed_update() {
     assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
 }
 
-/// A document on a drive that is not there.
-fn offline() -> PathBuf {
+/// A document of its own for each window, on a drive that is not there.
+fn offline(name: &str) -> PathBuf {
     if cfg!(windows) {
         ('D'..='Z')
             .rev()
-            .map(|c| PathBuf::from(format!(r"{c}:\doc")))
+            .map(|c| PathBuf::from(format!(r"{c}:\{name}")))
             .find(|p| p.ancestors().last().unwrap().metadata().is_err())
             .unwrap()
     } else {
-        PathBuf::from("/media/maktab-kit-no-such-drive/doc")
+        Path::new("/media/maktab-kit-no-such-drive").join(name)
     }
 }
 
@@ -658,6 +658,21 @@ fn a_cancel_keeps_the_record_of_an_offline_document() {
     });
     assert!(app.saved_for("1").is_empty());
     assert_eq!(app.records().len(), 1);
+}
+
+/// B and C close for two updates in a row. Neither can be opened yet.
+#[test]
+fn offline_documents_of_two_updates_both_stay() {
+    let mut app = App::new();
+    app.open("offline", "B");
+    app.open("update", "A");
+    assert_eq!(app.result(), "done");
+    app.open("offline", "C");
+    app.open("update", "D");
+    until("D to exit", || !app.running("D"));
+    assert_eq!(app.saved(), ["A", "D"].map(|name| app.document(name)));
+    assert!(app.has_record("B") && app.has_record("C"));
+    assert_eq!(app.records().len(), 2);
 }
 
 /// B has left when A and C are killed.

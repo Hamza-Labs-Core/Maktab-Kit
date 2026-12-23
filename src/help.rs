@@ -21,6 +21,8 @@
 //! open the window. `MaktabHelp.open("find")` opens it at a page.
 use crate::guide::{self, Block, Guide, Hit, Lang, Source, Span};
 use slint::{Image, SharedString, StyledText};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// The command field's id for "Help".
 pub const COMMAND: i32 = 9201;
@@ -362,6 +364,59 @@ fn escape(text: &str, line: &mut String) {
     }
 }
 
+/// A window of the app that help can be opened from. The help window is one for
+/// all of them, so "Open online" asks in the window that opened it last.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Asker {
+    /// Whether the window shows; `None` when it is gone.
+    shown: Rc<dyn Fn() -> Option<bool>>,
+    online: Rc<dyn Fn(&str)>,
+}
+
+thread_local! {
+    /// The window that opened help last is at the end.
+    static ASKERS: RefCell<Vec<Asker>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Asker {
+    pub fn new(
+        shown: impl Fn() -> Option<bool> + 'static,
+        online: impl Fn(&str) + 'static,
+    ) -> Self {
+        let asker = Self {
+            shown: Rc::new(shown),
+            online: Rc::new(online),
+        };
+        ASKERS.with_borrow_mut(|all| {
+            all.retain(|a| (a.shown)().is_some());
+            all.insert(0, asker.clone());
+        });
+        asker
+    }
+
+    pub fn opens_help(&self) {
+        ASKERS.with_borrow_mut(|all| {
+            all.retain(|a| !Rc::ptr_eq(&a.shown, &self.shown));
+            all.push(self.clone());
+        });
+    }
+}
+
+/// Hand `address` to the window that opened help last, or to another one when
+/// that one is closed.
+#[doc(hidden)]
+pub fn ask(address: &str) {
+    let online = ASKERS.with_borrow(|all| {
+        let open = all.iter().rfind(|a| (a.shown)() == Some(true));
+        open.or(all.last()).map(|a| a.online.clone())
+    });
+    // Called outside the borrow: the app may open a window.
+    if let Some(online) = online {
+        online(address);
+    }
+}
+
 /// `text` for a Slint property.
 #[doc(hidden)]
 pub fn shared(text: &str) -> SharedString {
@@ -378,7 +433,8 @@ pub fn shared(text: &str) -> SharedString {
 ///   kit.
 /// - `guide`: the `&'static Source` that `guide::embed` made.
 /// - `site`: the app's website, for "Open online".
-/// - `online`: `|address: &str|`, the app's own way to open a link.
+/// - `online`: `|address: &str|`, the app's own way to open a link. With more
+///   than one window, that of the window help was last opened from is called.
 ///
 /// The window follows the shared Settings. In an app that has not adopted
 /// them it takes the look of `ui` each time it is opened.
@@ -397,7 +453,11 @@ macro_rules! install_help {
         let app: $crate::App = $app;
         let guide: &'static $crate::guide::Source = $guide;
         let site: String = $site.into();
-        let online: Rc<dyn Fn(&str)> = Rc::new($online);
+        let weak = ui.as_weak();
+        let asker = help::Asker::new(
+            move || weak.upgrade().map(|ui| ui.window().is_visible()),
+            $online,
+        );
 
         let weak = ui.as_weak();
         settings::app_window(move || weak.upgrade().is_some_and(|ui| ui.window().is_visible()));
@@ -422,13 +482,14 @@ macro_rules! install_help {
                 let tokens = main.global::<types::Tokens>();
                 (tokens.get_rtl(), tokens.get_dark())
             };
-            let (site, online) = (site.clone(), online.clone());
+            asker.opens_help();
+            let site = site.clone();
             settings::open(move || {
                 let window = types::HelpWindow::new()?;
                 let tokens = window.global::<types::Tokens>();
                 tokens.set_accent(app.accent());
                 tokens.set_reduced_motion($crate::motion::reduced());
-                $crate::__help_window!(window, types, guide, rtl, dark, site, online);
+                $crate::__help_window!(window, types, guide, rtl, dark, site);
                 let weak = window.as_weak();
                 settings::follow(move |look| {
                     let Some(window) = weak.upgrade() else {
@@ -458,7 +519,7 @@ macro_rules! install_help {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __help_window {
-    ($window:ident, $types:ident, $guide:ident, $rtl:ident, $dark:ident, $site:ident, $online:ident) => {{
+    ($window:ident, $types:ident, $guide:ident, $rtl:ident, $dark:ident, $site:ident) => {{
         let reader = Rc::new(RefCell::new(help::Reader::new($guide, $rtl, $dark)));
         let hits = Rc::new(RefCell::new(Vec::<$crate::guide::Hit>::new()));
         let state = $window.global::<$types::MaktabHelp>();
@@ -588,7 +649,7 @@ macro_rules! __help_window {
         let r = reader.clone();
         state.on_online(move || {
             let address = r.borrow().online(&$site);
-            $online(&address);
+            help::ask(&address);
         });
         let weak = $window.as_weak();
         let (r, s, at) = (reader, show, scroll);

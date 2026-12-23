@@ -263,8 +263,10 @@ if !MaktabSettings.ready: IconButton { /* the old theme button */ }
 - **Dark page**: `install_page_view!` reads and writes the shared choice once Settings is in
   use, so the button that flips the page to white and "Dark pages" are the same setting.
 - **An app that kept a choice of its own** calls `settings::start(own)` before the macro. The
-  `page-view` files of Nosos, Wathaeq and Shara2e7 are handed over by the macro, also after such
-  a call. Remove the app's own reading and writing of that file, and above all any code that sets
+  `page-view` file of an app is handed over by the macro, also after such a call. The macro looks
+  in the app's own data folder first (`%LOCALAPPDATA%\<App>`, macOS
+  `~/Library/Application Support/<App>`, Linux `~/.local/share/<App>` and `~/.local/state/<App>`)
+  and then in the older `%APPDATA%\Maktab\<App>` (elsewhere `~/.config/Maktab/<App>`). Remove the app's own reading and writing of that file, and above all any code that sets
   the page when the file is missing: it would overrule a white page chosen in another app.
 - **Tests and captures**: call `settings::start_in(None, choices)` before the macro, or set
   `MAKTAB_SETTINGS_DIR` to an empty folder, so they never read or change the user's settings.
@@ -349,6 +351,11 @@ maktab-kit = { /* the same tag */, default-features = false }
 // build.rs
 maktab_kit::guide::embed("docs/guide");
 ```
+
+If the crate turns on a feature of the kit in its own `[features]` (`winit = ["maktab-kit/winit"]`),
+Cargo turns it on for the build dependency too, and the build stops in Slint's winit backend. Put
+the build dependency in a small crate instead, `guide-build`, with `maktab-kit` without features
+and one line, `pub use maktab_kit::guide::embed;`, and use that crate in `build.rs`.
 
 The build stops, with the file and the line, at anything the list above does not have, a link to a
 page or heading that is not there, a missing picture, and a page in one language only.

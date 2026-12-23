@@ -653,6 +653,9 @@ fn switch(
     result?;
     #[cfg(not(target_os = "macos"))]
     {
+        // If this fails, registration tries again and reports it.
+        #[cfg(target_os = "linux")]
+        let _ = crate::platform::refresh_recover_launcher(paths, current);
         // Capture all receipts before retiring any. Multiple backups may
         // share the same executable hash. Only act after registration succeeds.
         let backups: Vec<_> = upgrade
@@ -1288,6 +1291,78 @@ pub mod tests {
                     if case == "changed" { "edited" } else { "old" }.as_bytes()
                 );
                 assert!(notice.unwrap().contains("BareedUninstall (kept).exe"));
+            }
+        }
+    }
+
+    /// None of these versions is in the list of released files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_of_an_unlisted_release_is_replaced_silently_and_others_reported() {
+        let paths = AppPaths::bareed();
+        let register = |dir: &Path| {
+            crate::platform::publish_recover_launcher(&AppPaths::bareed(), dir)
+                .unwrap()
+                .map(|kept| format!("Kept: {}.", kept.display()))
+        };
+        for case in ["manifest", "receipt", "interrupted", "edited", "personal"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let recover = paths.recover_launcher(&current);
+            let aside = owned_tree::collision_free_path(&recover);
+            if case == "receipt" {
+                // Bareed 0.6.61 to 0.6.64: a receipt beside the folder. Setup
+                // retires this backup before it registers the new version.
+                fixture(&paths, &current, "0.6.65");
+                let hex = |bytes: &[u8]| {
+                    owned_tree::sha256_bytes(bytes)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                let hash = hex(b"0.6.65");
+                let exe = paths.executable(Path::new(""));
+                let body = format!("{}:{hash};.bareed-version:{hash};", exe.display());
+                fs::write(
+                    tmp.path().join(format!(".bareed-files-{hash}")),
+                    format!("{}\n{body}", hex(body.as_bytes())),
+                )
+                .unwrap();
+                fs::write(&recover, "0.6.65").unwrap();
+            } else {
+                assert_eq!(maintenance_setup(&current, "0.6.65", register), None);
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
+            }
+            match case {
+                // Setup stopped after the swap, before it renewed the launcher.
+                "interrupted" => {
+                    maintenance_setup(&current, "0.6.66", |_| None);
+                    fs::write(&recover, "0.6.65").unwrap();
+                }
+                "edited" => {
+                    fs::write(paths.executable(&current), "my build").unwrap();
+                    fs::write(&recover, "my build").unwrap();
+                }
+                "personal" => fs::write(&recover, "mine").unwrap(),
+                _ => {}
+            }
+            let notice = maintenance_setup(&current, "0.6.67", register).unwrap_or_default();
+            assert_eq!(fs::read(&recover).unwrap(), b"0.6.67", "{case}");
+            assert_eq!(aside.exists(), case == "personal", "{case}: {notice}");
+            assert_eq!(
+                notice.contains(".bareed-recover"),
+                case == "personal",
+                "{case}: {notice}"
+            );
+            if case == "receipt" {
+                assert!(!paths.previous(&current).exists());
+            }
+            if case == "edited" {
+                let old = paths.executable(&paths.previous(&current));
+                assert_eq!(fs::read(old).unwrap(), b"my build");
+            }
+            if case == "personal" {
+                assert_eq!(fs::read(&aside).unwrap(), b"mine");
             }
         }
     }

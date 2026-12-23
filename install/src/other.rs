@@ -134,11 +134,46 @@ fn launcher_entries(
     })
 }
 
-/// Puts the stable launcher in place. The previous one is a second name for
-/// an earlier release's program: retire it when a release digest or the
-/// manifest of a retained backup proves that. Returns the path of a kept file.
+/// Whether the launcher with this digest is a second name for the program of
+/// an earlier release. A backup that is still there proves it, by its manifest
+/// or by holding the same bytes, so new releases need no entry in the list.
+/// A program the user changed is not lost: its backup is kept.
 #[cfg(target_os = "linux")]
-fn publish_recover_launcher(paths: &AppPaths, dir: &Path) -> Result<Option<PathBuf>, String> {
+fn is_earlier_program(paths: &AppPaths, dir: &Path, digest: [u8; 32]) -> bool {
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let exe = paths.executable(Path::new(""));
+    (paths.stem == "bareed" && BAREED_RELEASED_PROGRAM_HASHES.contains(&("bareed", &hex)))
+        || paths.pending_backups(dir).iter().any(|old| {
+            exe.to_str()
+                .and_then(|exe| owned_tree::manifest_expected_digest(old, exe))
+                == Some(digest)
+                || paths.is_managed_folder(old).is_ok()
+                    && owned_tree::sha256_regular_file(&paths.executable(old)).ok() == Some(digest)
+        })
+}
+
+/// Replaces an existing launcher that is provably an earlier release's
+/// program, and leaves any other for registration to report. Setup calls this
+/// before it retires the backups, which are the proof.
+#[cfg(target_os = "linux")]
+pub(crate) fn refresh_recover_launcher(paths: &AppPaths, dir: &Path) -> Result<(), String> {
+    let recover = paths.recover_launcher(dir);
+    if plain(&recover, false)
+        && owned_tree::sha256_regular_file(&recover)
+            .is_ok_and(|digest| is_earlier_program(paths, dir, digest))
+    {
+        publish_recover_launcher(paths, dir)?;
+    }
+    Ok(())
+}
+
+/// Puts the stable launcher in place and retires the previous one if it is an
+/// earlier release's program. Returns the path of a kept file.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_recover_launcher(
+    paths: &AppPaths,
+    dir: &Path,
+) -> Result<Option<PathBuf>, String> {
     let base = dir.parent().ok_or("Missing install parent directory")?;
     let exe = paths.executable(dir);
     let recover = paths.recover_launcher(dir);
@@ -150,16 +185,7 @@ fn publish_recover_launcher(paths: &AppPaths, dir: &Path) -> Result<Option<PathB
         if digest.is_some() && digest == owned_tree::sha256_regular_file(&exe).ok() {
             return Ok(None);
         }
-        let relative = paths.executable(Path::new(""));
-        let relative = relative.to_str().ok_or("Invalid installation path")?;
-        let owned = digest.filter(|digest| {
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            (paths.stem == "bareed" && BAREED_RELEASED_PROGRAM_HASHES.contains(&("bareed", &hex)))
-                || paths
-                    .pending_backups(dir)
-                    .iter()
-                    .any(|old| owned_tree::manifest_expected_digest(old, relative) == Some(*digest))
-        });
+        let owned = digest.filter(|digest| is_earlier_program(paths, dir, *digest));
         if owned.is_none_or(|digest| fs_ops::remove_verified(&recover, digest).is_err()) {
             let aside = owned_tree::collision_free_path(&recover);
             fs_ops::rename(&recover, &aside).map_err(|e| e.to_string())?;

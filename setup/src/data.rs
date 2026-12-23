@@ -81,6 +81,21 @@ fn installed(layout: &Layout) -> bool {
         .any(|dir| std::fs::symlink_metadata(dir).is_ok())
 }
 
+/// How many folders with the app's program in them the removal set aside,
+/// because it could not tell that the program is its own.
+fn kept_apps(layout: &Layout) -> usize {
+    let (prefix, exe) = (
+        format!(".{}-kept-", layout.app),
+        format!("{}.exe", layout.app),
+    );
+    std::fs::read_dir(&layout.base).map_or(0, |entries| {
+        (entries.flatten())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .filter(|entry| entry.path().join(&exe).exists())
+            .count()
+    })
+}
+
 /// Removes the app and then, if the user ticked it, the data folder the window
 /// showed. Returns what there is to tell the user.
 pub fn uninstall(
@@ -91,20 +106,25 @@ pub fn uninstall(
     notify: &mut dyn FnMut(&str, bool),
 ) -> Result<Option<String>, Error> {
     let lock = layout.wait_for_setup_lock(closing::SETUP_WAIT, gate, notify)?;
-    let before = installed(layout);
+    let (before, kept) = (installed(layout), kept_apps(layout));
     let notice = remove_flat_locked(layout, &lock, None, gate, notify, || {})?;
     let Some(shown_folder) = ticked else {
         return Ok(notice);
     };
-    let told = if !before || installed(layout) {
+    let folder = shown(shown_folder);
+    let told = if places.folder(layout).as_deref() != Some(shown_folder) {
         vec![format!(
-            "Your data was kept, because {APP} was not removed: {}",
-            shown(shown_folder)
+            "Your data was kept, because this folder may hold something else: {folder}"
         )]
-    } else if places.folder(layout).as_deref() != Some(shown_folder) {
+    } else if installed(layout) || kept_apps(layout) > kept {
+        // Also if its program was only set aside: it could still need the data.
         vec![format!(
-            "Your data was kept, because this folder may hold something else: {}",
-            shown(shown_folder)
+            "Your data was kept, because {APP} was not removed: {folder}"
+        )]
+    } else if !before {
+        // Such as a second try after only the Installed apps entry stayed.
+        vec![format!(
+            "Your data was kept, because {APP} was already removed. You can delete this folder yourself: {folder}"
         )]
     } else {
         delete(shown_folder)
@@ -133,6 +153,7 @@ fn delete(folder: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::{APP_AR, localize_runtime_message};
+    use maktab_kit::update::owned_tree;
     use std::fs;
 
     /// `Local\Programs\<App>` with the app, `Local\<App>` with its data.
@@ -151,6 +172,9 @@ mod tests {
             };
             fs::create_dir_all(pc.layout().dir()).unwrap();
             fs::write(pc.layout().exe(), "app").unwrap();
+            // The record every installation has of its own files.
+            owned_tree::write_manifest(&pc.layout().dir(), owned_tree::DEFAULT_MAX_MANIFEST_BYTES)
+                .unwrap();
             fs::create_dir_all(pc.data().join("recovery")).unwrap();
             fs::write(pc.data().join("recovery/1.xlsx"), "unsaved").unwrap();
             fs::write(pc.data().join("mine.txt"), "mine").unwrap();
@@ -230,6 +254,86 @@ mod tests {
     }
 
     #[test]
+    fn ticked_deletes_the_data_after_finishing_an_interrupted_removal() {
+        let pc = Pc::new();
+        fs::rename(pc.layout().dir(), pc.layout().removing_dir()).unwrap();
+        let told = run(&pc.layout(), Some(&pc.data()), &pc.places()).unwrap();
+        assert_eq!(told, None);
+        assert!(!pc.layout().removing_dir().exists() && !pc.data().exists());
+    }
+
+    #[test]
+    fn data_stays_when_the_program_was_only_set_aside() {
+        let pc = Pc::new();
+        fs::remove_file(pc.layout().dir().join(owned_tree::INSTALL_MANIFEST)).unwrap();
+        let told = run(&pc.layout(), Some(&pc.data()), &pc.places())
+            .unwrap()
+            .unwrap();
+        assert!(told.contains("was not removed"), "{told}");
+        assert!(kept_apps(&pc.layout()) == 1 && pc.mine());
+
+        // A file of the user's that was set aside is no reason to keep it.
+        let pc = Pc::new();
+        fs::write(pc.layout().dir().join("notes.txt"), "mine").unwrap();
+        let told = run(&pc.layout(), Some(&pc.data()), &pc.places())
+            .unwrap()
+            .unwrap();
+        assert!(told.contains("notes.txt"), "{told}");
+        assert!(kept_apps(&pc.layout()) == 0 && !pc.data().exists());
+    }
+
+    /// The first try removed the app, but not its Installed apps entry.
+    #[test]
+    fn data_stays_on_a_second_try_and_the_folder_is_named() {
+        let pc = Pc::new();
+        #[cfg(windows)]
+        pc.register(&pc.layout().dir());
+        fs::remove_dir_all(pc.layout().dir()).unwrap();
+        let told = run(&pc.layout(), Some(&pc.data()), &pc.places())
+            .unwrap()
+            .unwrap();
+        assert!(told.contains("was already removed"), "{told}");
+        assert!(told.ends_with(&shown(&pc.data())), "{told}");
+        assert!(pc.mine());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_ways_to_write_local_app_data_are_the_same_place() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(long: *const u16, short: *mut u16, len: u32) -> u32;
+        }
+        let short = |path: &Path| {
+            let long: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            let mut short = vec![0_u16; 32768];
+            // SAFETY: both buffers live through the call; the length is right.
+            let len = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), 32768) };
+            assert!(len > 0 && len < 32768);
+            PathBuf::from(std::ffi::OsString::from_wide(&short[..len as usize]))
+        };
+        for verbatim in [false, true] {
+            let pc = Pc::new();
+            let long = pc.local().canonicalize().unwrap();
+            // The same as the long one if the drive has no short names.
+            let set = if verbatim {
+                long.clone()
+            } else {
+                short(&pc.local())
+            };
+            let real = PathBuf::from(shown(&long));
+            let places = places(&set, &real);
+            pc.register(&layout(&real).dir());
+            let folder = places.folder(&layout(&set));
+            assert_eq!(folder, Some(real.join(APP)), "{}", set.display());
+            // It ends with a line about the test's bare Installed apps entry.
+            run(&layout(&set), folder.as_deref(), &places).unwrap();
+            assert!(!pc.layout().dir().exists() && !pc.data().exists());
+        }
+    }
+
+    #[test]
     fn data_stays_unticked_and_with_a_quiet_uninstall() {
         let pc = Pc::new();
         assert_eq!(run(&pc.layout(), None, &pc.places()).unwrap(), None);
@@ -244,6 +348,7 @@ mod tests {
     fn data_stays_when_the_app_could_not_be_removed() {
         let pc = Pc::new();
         fs::remove_file(pc.layout().exe()).unwrap();
+        fs::remove_file(pc.layout().dir().join(owned_tree::INSTALL_MANIFEST)).unwrap();
         fs::write(pc.layout().dir().join("other.txt"), "other").unwrap();
         assert!(run(&pc.layout(), Some(&pc.data()), &pc.places()).is_err());
         assert!(pc.mine());
@@ -354,6 +459,9 @@ mod tests {
     fn every_notice_is_told_in_arabic() {
         for raw in [
             format!("Your data was kept, because {APP} was not removed: X"),
+            format!(
+                "Your data was kept, because {APP} was already removed. You can delete this folder yourself: X"
+            ),
             "Your data was kept, because this folder may hold something else: X".into(),
             "Unable to delete X: busy".into(),
             "Also not deleted: 5".into(),

@@ -586,6 +586,13 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
         if let Some(folder) = rest.strip_prefix("this folder may hold something else: ") {
             return format!("بقيت بياناتك لأن هذا المجلد قد يحوي أشياء أخرى: {folder}");
         }
+        if let Some(folder) = rest.strip_prefix(&format!(
+            "{app} was already removed. You can delete this folder yourself: "
+        )) {
+            return format!(
+                "بقيت بياناتك لأن «{app_ar}» كان قد أُزيل من قبل. يمكنك حذف هذا المجلد بنفسك: {folder}"
+            );
+        }
         if let Some(folder) = rest.strip_prefix(&format!("{app} was not removed: ")) {
             return format!("بقيت بياناتك لأن «{app_ar}» لم يُزل: {folder}");
         }
@@ -2764,9 +2771,9 @@ mod tests {
             assert!(!ui.get_delete_data(), "off until the user ticks it");
             assert!(find(r"C:\Users\Name\AppData\Local\Demo").is_some());
             let whole = if rtl {
-                "يحذف «حذف بياناتي» مجلد البيانات كله: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
+                "يحذف «حذف بياناتي» مجلد البيانات كله وكل ما فيه: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
             } else {
-                "“Delete my data” deletes the whole data folder: settings, recent files and any recovery copies of unsaved work. This cannot be undone."
+                "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and any recovery copies of unsaved work. This cannot be undone."
             };
             let said = find(whole).unwrap();
             // The text ends above the folder, and the tick above the button.
@@ -2774,14 +2781,15 @@ mod tests {
             let bottom = |e: &ElementHandle| e.absolute_position().y + e.size().height;
             assert!(bottom(&said) <= folder.absolute_position().y + 1.);
             assert!(bottom(&tick) <= ui.get_layout_action_y());
-            // A long one goes on below, whole, and still inside the window.
+            assert!(said.absolute_position().y >= ui.get_layout_action_y() + 44.);
+            assert!(bottom(&folder) <= 378., "{} is cut", bottom(&folder));
+            // A long one goes on below, whole; what does not fit scrolls.
             let short = folder.size().height;
             let long = r"C:\Users\A rather long account name\AppData\Local\Demo and more";
             ui.set_data_folder(long.into());
             let _ = render_frame(&win, 520, 380, 1.0);
             let folder = find(long).unwrap();
             assert!(folder.size().height > short * 1.5);
-            assert!(bottom(&folder) <= 380.);
 
             tick.invoke_accessible_default_action();
             assert!(ui.get_delete_data());
@@ -3190,13 +3198,18 @@ mod tests {
                     ("uninstall", Phase::Ready),
                     ("uninstall-data", Phase::Ready),
                     ("uninstall-data-ticked", Phase::Ready),
+                    ("uninstall-data-long", Phase::Ready),
                     ("removed", Phase::Done),
                     ("compact", Phase::Busy),
                 ] {
                     let compact = state == "compact";
                     ui.set_compact(compact);
                     ui.set_uninstall(state.starts_with("uninstall") || state == "removed");
-                    let data = format!(r"C:\Users\Name\AppData\Local\{APP}");
+                    let data = if state == "uninstall-data-long" {
+                        format!(r"C:\Users\A rather long account name\AppData\Local\{APP}")
+                    } else {
+                        format!(r"C:\Users\Name\AppData\Local\{APP}")
+                    };
                     let data = if state.starts_with("uninstall-data") {
                         data
                     } else {

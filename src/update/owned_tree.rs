@@ -3470,6 +3470,10 @@ mod tests {
                 .into(),
             ),
             (
+                ("src/update/fs_ops.rs", "remove_read_only"),
+                ["SetFileInformationByHandle"].into(),
+            ),
+            (
                 ("src/update/fs_ops.rs", "exchange_dirs"),
                 ["renamex_np", "renameat2"].into(),
             ),

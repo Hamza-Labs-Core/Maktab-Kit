@@ -2157,6 +2157,11 @@ fn delete_data_entry(path: &Path) -> io::Result<()> {
         };
         #[cfg(windows)]
         if meta.permissions().readonly() {
+            match fs_ops::remove_read_only(path) {
+                // Windows or the drive cannot do that: below is the old way.
+                Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87)) => {}
+                other => return other,
+            }
             let _pins = fs_ops::pin_parents(path)?;
             let mut writable = meta.permissions();
             #[allow(clippy::permissions_set_readonly_false)] // Only Windows.
@@ -4328,6 +4333,9 @@ mod tests {
             now.set_readonly(true);
             fs::set_permissions(path, now).unwrap();
         };
+        // The same file has another name outside the folder.
+        let outside = tmp.path().join("outside.txt");
+        fs::hard_link(data.join("folder/1.txt"), &outside).unwrap();
         for path in ["folder/1.txt", "folder", "held.txt"] {
             read_only(&data.join(path));
         }
@@ -4335,6 +4343,12 @@ mod tests {
         let told = delete_data_folder(&data);
         assert_eq!(told.left.len(), 1, "{told:?}");
         assert!(!data.join("folder").exists());
+        assert_eq!(fs::read(&outside).unwrap(), b"1");
+        let mut now = fs::metadata(&outside).unwrap().permissions();
+        assert!(now.readonly(), "the outside name is as it was");
+        #[allow(clippy::permissions_set_readonly_false)] // Only Windows.
+        now.set_readonly(false);
+        fs::set_permissions(&outside, now).unwrap();
         drop(held);
         // What stays is as it was.
         let now = fs::metadata(data.join("held.txt")).unwrap();

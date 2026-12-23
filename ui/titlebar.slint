@@ -70,6 +70,39 @@ export global PageView {
     }
 }
 
+/// One row of the recent files.
+export struct RecentFile { name: string, folder: string, pinned: bool }
+
+/// The files this app opened last. Empty until the app joins it to its list
+/// with `maktab_kit::install_recent_files!`. `FileMenu` shows it, and the
+/// command field finds the files by name and folder.
+export global RecentFiles {
+    in-out property <[RecentFile]> files;
+    /// The name of a file that is not where it was; `MissingFile` asks about
+    /// it while this is not empty.
+    in-out property <string> missing;
+    /// The command field gives the files the ids from here on, one each.
+    in-out property <int> first-command: 9300;
+    /// Read the list again: another window may have changed it.
+    callback refresh();
+    callback open(int);
+    /// Pin the file, or let it go.
+    callback pin(int);
+    callback remove(int);
+    callback clear();
+    /// About the missing file: remove it from the list, or keep it.
+    callback answer(bool);
+    /// The commands, and after them the files that match the query, with ids
+    /// from the last argument on.
+    pure callback commands([PaletteItem], string, int) -> [PaletteItem];
+    /// Open the file with this id in the command field; false if it is none.
+    public function run(id: int) -> bool {
+        if id < first-command || id >= first-command + files.length { return false; }
+        open(id - first-command);
+        return true;
+    }
+}
+
 component PaperMenu inherits Rectangle {
     in property <bool> compact;
     width: compact ? 60px : toggle.width + 32px;
@@ -297,9 +330,11 @@ export component TitleBar inherits Rectangle {
 
     private property <string> query;
     private property <int> chosen;
-    private property <[PaletteItem]> results: PageView.available
+    private property <[PaletteItem]> found: PageView.available
         ? PageView.commands(root.filter(root.commands, root.query), root.query, PageView.active > 0)
         : root.filter(root.commands, root.query);
+    private property <[PaletteItem]> results: RecentFiles.files.length > 0
+        ? RecentFiles.commands(root.found, root.query, RecentFiles.first-command) : root.found;
     private property <bool> show-field: root.width >= 900px;
     private property <length> center-width: root.show-field ? clamp(root.width * 0.3, 240px, 380px) : 0px;
     private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
@@ -308,6 +343,7 @@ export component TitleBar inherits Rectangle {
 
     /// Open the command palette with an empty query (the field and Ctrl+K).
     public function open-palette() {
+        RecentFiles.refresh();
         root.query = "";
         root.chosen = 0;
         palette.show();
@@ -770,7 +806,7 @@ export component TitleBar inherits Rectangle {
     function run(id: int) {
         palette.close();
         if PageView.available && id >= 9100 && id <= 9104 { PageView.choose(id - 9100); }
-        else { root.command(id); }
+        else if !RecentFiles.run(id) { root.command(id); }
     }
 
 }

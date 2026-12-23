@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Use the File menu and its recent files with the keyboard and the pointer,
+//! in Arabic and English, joined to a real list on the disk.
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit::files::{self, Answer, Ask};
+use maktab_kit::recent::{Shown, Store};
+use maktab_kit_gallery::{FileMenuPreview, KitText, PaletteItem, RecentFiles, Tokens};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use std::path::PathBuf;
+use std::{cell::RefCell, rc::Rc, time::Duration};
+
+struct Bed {
+    ui: FileMenuPreview,
+    recent: Shown,
+    log: Rc<RefCell<Vec<String>>>,
+    dir: tempfile::TempDir,
+}
+
+/// The window with three files opened, `c.docx` last.
+fn bed(rtl: bool) -> Bed {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir().unwrap();
+    let ui = FileMenuPreview::new().unwrap();
+    ui.global::<Tokens>().set_rtl(rtl);
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let sink = log.clone();
+    let recent = maktab_kit::install_recent_files!(
+        &ui,
+        maktab_kit_gallery,
+        Some(dir.path().join("Data")),
+        move |_: &FileMenuPreview, path: PathBuf| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            sink.borrow_mut().push(format!("open {name}"));
+        }
+    );
+    for name in ["a.docx", "b.docx", "c.docx"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "x").unwrap();
+        recent.opened(&path);
+    }
+    let sink = log.clone();
+    ui.on_command(move |id| sink.borrow_mut().push(format!("command {id}")));
+    let sink = log.clone();
+    ui.on_closed(move || sink.borrow_mut().push("closed".into()));
+    let sink = log.clone();
+    ui.on_answered(move || sink.borrow_mut().push("answered".into()));
+    ui.on_filter(|items, query| {
+        maktab_kit::commands::filter(&items, &query, |c: &PaletteItem| {
+            [c.ar.clone(), c.en.clone(), c.keys.clone()]
+        })
+    });
+    ui.show().unwrap();
+    ui.window().set_size(LogicalSize::new(1000., 700.));
+    Bed {
+        ui,
+        recent,
+        log,
+        dir,
+    }
+}
+
+impl Bed {
+    fn press(&self, key: impl Into<SharedString>) {
+        let text = key.into();
+        for event in [
+            WindowEvent::KeyPressed { text: text.clone() },
+            WindowEvent::KeyReleased { text },
+        ] {
+            self.ui.window().dispatch_event(event);
+        }
+    }
+    fn times(&self, count: usize, key: Key) {
+        (0..count).for_each(|_| self.press(key));
+    }
+    fn button(&self, label: &str) -> ElementHandle {
+        ElementHandle::find_by_accessible_label(&self.ui, label)
+            .find(|b| b.accessible_role() == Some(AccessibleRole::Button))
+            .unwrap_or_else(|| panic!("no button {label:?}"))
+    }
+    /// Press the middle of the button, wherever it is drawn.
+    fn click(&self, label: &str) {
+        let button = self.button(label);
+        let (p, s) = (button.absolute_position(), button.size());
+        let position = LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+        let left = PointerEventButton::Left;
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed {
+                position,
+                button: left,
+            },
+            WindowEvent::PointerReleased {
+                position,
+                button: left,
+            },
+        ] {
+            self.ui.window().dispatch_event(event);
+        }
+    }
+    /// What happened since the last time, once the file was looked for.
+    fn took(&self) -> Vec<String> {
+        for _ in 0..100 {
+            if !self.log.borrow().is_empty() || self.missing() != "" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+        }
+        std::mem::take(&mut *self.log.borrow_mut())
+    }
+    fn missing(&self) -> SharedString {
+        self.ui.global::<RecentFiles>().get_missing()
+    }
+    /// The list on the disk, a pinned file marked with a star.
+    fn kept(&self) -> Vec<String> {
+        let list = Store::at(self.dir.path().join("Data")).read();
+        let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        let mark = |pinned| if pinned { "*" } else { "" };
+        let row = |e: &maktab_kit::recent::Entry| mark(e.pinned).to_owned() + &name(&e.path);
+        list.files.iter().map(row).collect()
+    }
+    fn row(&self, name: &str) -> String {
+        let rows = self.recent.rows();
+        let row = rows.iter().find(|r| r.name == name).unwrap();
+        format!("{}, {}", row.name, row.folder)
+    }
+}
+
+#[test]
+fn the_whole_menu_by_keyboard() {
+    for rtl in [true, false] {
+        let bed = bed(rtl);
+        let (to_pin, from_pin) = if rtl {
+            (Key::LeftArrow, Key::RightArrow)
+        } else {
+            (Key::RightArrow, Key::LeftArrow)
+        };
+        // New, Open, Save, then c, b, a, then Clear list.
+        bed.ui.invoke_open_menu();
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["command 1"], "rtl={rtl}");
+        bed.ui.invoke_open_menu();
+        bed.times(4, Key::DownArrow);
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["open b.docx"]);
+        // Up from the first row goes round to the last.
+        bed.ui.invoke_open_menu();
+        bed.times(2, Key::UpArrow);
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["open a.docx"]);
+
+        // The side arrow reaches the pin; the menu stays open.
+        bed.ui.invoke_open_menu();
+        bed.times(5, Key::Tab);
+        bed.press(to_pin);
+        bed.press(Key::Return);
+        assert_eq!(bed.kept(), ["*a.docx", "c.docx", "b.docx"]);
+        // The arrow back leaves the pin, and Return opens the file again.
+        bed.press(Key::Home);
+        bed.times(3, Key::DownArrow);
+        bed.press(to_pin);
+        bed.press(from_pin);
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["open a.docx"]);
+
+        bed.ui.invoke_open_menu();
+        bed.times(4, Key::DownArrow);
+        bed.press(Key::Delete);
+        assert_eq!(bed.kept(), ["*a.docx", "b.docx"]);
+        bed.press(Key::Escape);
+        assert_eq!(bed.took(), ["closed"]);
+
+        bed.ui.invoke_open_menu();
+        bed.press(Key::End);
+        bed.press(Key::Return);
+        assert!(bed.kept().is_empty());
+        // The commands stay, and still answer.
+        bed.press(Key::DownArrow);
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["command 2"]);
+    }
+}
+
+#[test]
+fn the_menu_by_pointer_and_what_a_screen_reader_is_told() {
+    for rtl in [true, false] {
+        let bed = bed(rtl);
+        let text = bed.ui.global::<KitText>();
+        bed.click(&text.get_file_menu());
+        let pin = format!("{}: b.docx", text.get_pin());
+        assert_eq!(bed.button(&pin).accessible_checked(), Some(false));
+        bed.click(&pin);
+        assert_eq!(bed.kept(), ["*b.docx", "c.docx", "a.docx"]);
+        let unpin = format!("{}: b.docx", text.get_unpin());
+        assert_eq!(bed.button(&unpin).accessible_checked(), Some(true));
+        // Every row lies inside the window, on the side the language reads from.
+        let row = bed.button(&bed.row("c.docx"));
+        let (p, s) = (row.absolute_position(), row.size());
+        assert!(p.x >= 0. && p.x + s.width <= 1000.);
+        assert_eq!(p.x > 500., rtl);
+        let pin = bed.button(&format!("{}: c.docx", text.get_pin()));
+        assert_eq!(pin.absolute_position().x < p.x + s.width / 2., rtl);
+        bed.click(&bed.row("c.docx"));
+        assert_eq!(bed.took(), ["open c.docx"]);
+
+        // A command that cannot be used now does nothing and says so.
+        bed.ui.set_read_only(true);
+        bed.click(&text.get_file_menu());
+        let save = if rtl {
+            "حفظ (Ctrl+S)"
+        } else {
+            "Save (Ctrl+S)"
+        };
+        assert_eq!(bed.button(save).accessible_enabled(), Some(false));
+        bed.click(save);
+        let new = if rtl {
+            "مستند جديد (Ctrl+N)"
+        } else {
+            "New document (Ctrl+N)"
+        };
+        bed.click(new);
+        assert_eq!(bed.took(), ["command 1"]);
+        bed.click(&text.get_file_menu());
+        bed.click(&text.get_clear_list());
+        assert!(bed.kept().is_empty());
+    }
+}
+
+#[test]
+fn a_menu_taller_than_its_window_scrolls_to_the_chosen_row() {
+    let bed = bed(true);
+    bed.ui.set_menu_height(150.);
+    bed.ui.invoke_open_menu();
+    let bottom = |label: &str| {
+        let row = bed.button(label);
+        row.absolute_position().y + row.size().height
+    };
+    let clear = bed.ui.global::<KitText>().get_clear_list();
+    let before = bottom(&clear);
+    bed.press(Key::End);
+    assert!(bottom(&clear) < before);
+    bed.press(Key::Home);
+    assert_eq!(bottom(&clear), before);
+}
+
+#[test]
+fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
+    for rtl in [true, false] {
+        let bed = bed(rtl);
+        let text = bed.ui.global::<KitText>();
+        std::fs::remove_file(bed.dir.path().join("c.docx")).unwrap();
+        for (keep, tabs) in [(true, 1), (false, 0)] {
+            bed.ui.invoke_open_menu();
+            bed.times(3, Key::DownArrow);
+            bed.press(Key::Return);
+            assert!(bed.took().is_empty());
+            assert_eq!(bed.missing(), "c.docx");
+            bed.button(&text.get_remove_from_list());
+            bed.times(tabs, Key::Tab);
+            bed.press(Key::Return);
+            assert_eq!(bed.missing(), "");
+            assert_eq!(bed.took(), ["answered"]);
+            assert_eq!(bed.kept().len(), if keep { 3 } else { 2 });
+        }
+        // Escape keeps the file; the pointer answers too.
+        std::fs::remove_file(bed.dir.path().join("b.docx")).unwrap();
+        for leave in [true, false] {
+            bed.ui.global::<RecentFiles>().invoke_open(0);
+            assert!(bed.took().is_empty());
+            if leave {
+                bed.press(Key::Escape);
+            } else {
+                bed.click(&text.get_remove_from_list());
+            }
+            assert_eq!(bed.took(), ["answered"]);
+        }
+        assert_eq!(bed.kept(), ["a.docx"]);
+    }
+}
+
+#[test]
+fn the_command_field_finds_the_files() {
+    for rtl in [true, false] {
+        let bed = bed(rtl);
+        // Another window opened one more.
+        let path = bed.dir.path().join("تقرير 2027.docx");
+        std::fs::write(&path, "x").unwrap();
+        Store::at(bed.dir.path().join("Data"))
+            .opened(&path)
+            .unwrap();
+        bed.ui.invoke_open_palette();
+        for c in "تقرير".chars() {
+            bed.press(c);
+        }
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["open تقرير 2027.docx"], "rtl={rtl}");
+        // The app's own commands still come first and run as before.
+        bed.ui.invoke_open_palette();
+        bed.press(Key::Return);
+        assert_eq!(bed.took(), ["command 1"]);
+    }
+}
+
+#[test]
+fn a_test_answers_for_the_systems_window() {
+    let bed = bed(false);
+    let asked = Rc::new(RefCell::new(Vec::<Ask>::new()));
+    let chosen = vec![bed.dir.path().join("a.docx"), bed.dir.path().join("b.docx")];
+    let (seen, answer) = (asked.clone(), chosen.clone());
+    files::stand_in(move |ask| {
+        seen.borrow_mut().push(ask.clone());
+        Answer::Files(answer.clone())
+    });
+    let got = Rc::new(RefCell::new(None));
+    let sink = got.clone();
+    let ask = Ask {
+        title: "Open".into(),
+        kinds: vec![("Documents".into(), vec!["docx".into()])],
+        folder: bed.recent.folder(),
+        many: true,
+    };
+    assert!(files::open(bed.ui.window(), ask, move |answer| {
+        *sink.borrow_mut() = Some(answer);
+    }));
+    assert_eq!(got.take(), Some(Answer::Files(chosen)));
+    assert!(!files::asking());
+    // The last folder is where the next window starts.
+    let folder = asked.borrow()[0].folder.clone().unwrap();
+    assert_eq!(folder, bed.dir.path());
+}

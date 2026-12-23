@@ -46,6 +46,16 @@ export global KitText {
     out property <string> state-locked: Tokens.rtl ? "مقفل" : "Locked";
     out property <string> state-signed: Tokens.rtl ? "موقّع" : "Signed";
 
+    // The File menu and the recent files.
+    out property <string> file-menu: Tokens.rtl ? "ملف" : "File";
+    out property <string> recent-files: Tokens.rtl ? "الملفات الأخيرة" : "Recent files";
+    out property <string> pin: Tokens.rtl ? "تثبيت في القائمة" : "Pin to the list";
+    out property <string> unpin: Tokens.rtl ? "إزالة التثبيت" : "Unpin from the list";
+    out property <string> clear-list: Tokens.rtl ? "مسح القائمة" : "Clear list";
+    out property <string> file-missing: Tokens.rtl ? "تعذّر العثور على الملف. ربما نُقل أو حُذف، أو أن القرص الذي يحفظه غير موصول." : "This file cannot be found. It may have been moved or deleted, or its drive is not connected.";
+    out property <string> remove-from-list: Tokens.rtl ? "إزالته من القائمة" : "Remove it from the list";
+    out property <string> keep-in-list: Tokens.rtl ? "إبقاؤه في القائمة" : "Keep it in the list";
+
     // In-app updates: menu action, banner actions, and fallback status strings.
     out property <string> check-for-updates: Tokens.rtl ? "التحقق من وجود تحديثات" : "Check for updates";
     out property <string> update-now: Tokens.rtl ? "التحديث الآن" : "Update now";

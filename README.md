@@ -32,6 +32,7 @@ Everything that is the same in every app lives here once:
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
+| The files an app opened last, the system's window for opening files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.
@@ -297,6 +298,63 @@ keep their own tooltip bubble. An app uses one tooltip family in a window: `TipB
 `Action`, `StatusIcon` and `DropMenu`, or `TooltipLayer` with `IconButton`, `StateIcon` and
 `TitleBar`.
 
+## Recent files and the File menu
+
+Turn on the `files` feature. The list is one file in the app's own data folder, `recent.json`: up to
+ten files, pinned ones first, newest first. Only paths are stored, and nothing leaves the
+computer. Removing the data folder ("Delete my data") removes the list.
+
+```slint
+import { FileMenu, MissingFile, RecentFile, RecentFiles } from "@maktab-kit/kit.slint";
+export { RecentFile, RecentFiles }   // and PaletteItem
+
+// Inside the button that opens it, whose `clicked` calls `menu.show()`:
+menu := FileMenu {
+    y: 32px;
+    commands: [{ id: 1, ar: "مستند جديد", en: "New document", keys: "Ctrl+N", enabled: true }];
+    command(id) => { root.command(id); }
+    closed => { /* focus the document again */ }
+}
+// Last in the window, over everything else:
+if RecentFiles.missing != "": MissingFile { width: 100%; height: 100%; answered => { /* focus */ } }
+```
+
+```rust
+// `data_folder()` is an Option<PathBuf>; with None the list lives in this window only.
+let recent = maktab_kit::install_recent_files!(&ui, crate, data_folder(),
+    |ui: &MainWindow, path: PathBuf| open_document(ui, &path));
+// After a file really opened, and after it was saved under a new name:
+recent.opened(&path);
+
+// The system's own window. The answer comes later, on this thread.
+use maktab_kit::files::{self, Answer, Ask};
+let ask = Ask {
+    title: "Open".into(),
+    kinds: vec![("Documents".into(), vec!["docx".into(), "odt".into()])],
+    folder: recent.folder(),
+    many: true,
+};
+files::open(ui.window(), ask, move |answer| match answer {
+    Answer::Files(paths) => { /* one or several */ }
+    Answer::Cancelled => {}
+    Answer::Unavailable => { /* a Linux desktop without one: ask for the path yourself */ }
+});
+```
+
+- The list is read again each time the menu or the command field opens, so several windows and
+  processes share it. Rows act on the file they show, even if the list changed meanwhile.
+- `open` is called only for a file that is there. For one that is gone, `RecentFiles.missing` is set
+  and `MissingFile` offers to remove it from the list.
+- `TitleBar` puts the files after the app's commands. They take the ids from
+  `RecentFiles.first-command` (9300) on; set another start if the app uses those. A command field
+  of the app's own calls `RecentFiles.commands(found, query, RecentFiles.first-command)` and
+  `RecentFiles.run(id)`.
+- Tests call `files::stand_in` to answer instead of the system's window, and give a temporary
+  folder for the list.
+- On Linux the window comes from the desktop portal, or from `zenity`. A failed window and a
+  closed one give the same empty answer there; an empty answer within 0.4 seconds counts as
+  unavailable.
+
 ## Icons, buttons, states and tooltips
 
 Every toolbar, ribbon, side-rail, status-bar, dialog-secondary and list-row
@@ -435,6 +493,7 @@ the snippet above).
 cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
+cargo run -p maktab-kit-gallery --bin file_menu_shots -- out  # the File menu and the recent files
 cargo test --workspace
 ```
 

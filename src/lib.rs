@@ -21,17 +21,24 @@
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
 //!   bilingual Arabic/English status formatting, and safe install handoff.
 //!
+//! - `recent` and `files` (behind the `files` feature, off by default): the
+//!   files this app opened last, and the system's own window for opening files.
+//!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
 #[cfg(feature = "slint")]
 pub mod commands;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "files")]
+pub mod files;
 pub mod motion;
 #[cfg(feature = "ooxml")]
 pub mod ooxml;
 pub mod paper;
 pub mod plural;
+#[cfg(feature = "files")]
+pub mod recent;
 #[cfg(feature = "slint")]
 pub mod snap;
 #[cfg(feature = "save")]

@@ -2144,6 +2144,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     Err(RunQuietError::MissingLibrary(lib)) => {
                         self.entries[idx].run_state =
                             AppRunState::Failed(SuiteReason::MissingLibrary(lib));
+                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
                     }
                     Err(RunQuietError::Update(err)) => {
                         log_suite_event(

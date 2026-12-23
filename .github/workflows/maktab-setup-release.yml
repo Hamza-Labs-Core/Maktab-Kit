@@ -337,7 +337,23 @@ jobs:
           if-no-files-found: error
       - if: runner.os == 'macOS'
         name: Open the installed app and a document through Launch Services
-        run: swift .github/scripts/suite_launch.swift
+        run: |
+          if [[ "${{ inputs.unix_only }}" == true ]]; then
+            export EXEC_TRIAL="$TRIAL_HOME/Exec Trial.app"
+            mkdir -p "$EXEC_TRIAL/Contents/MacOS"
+            cp "$TRIAL_HOME/Applications/Shara2e7.app/Contents/Info.plist" "$EXEC_TRIAL/Contents/Info.plist"
+            plutil -replace CFBundleIdentifier -string dev.hamzalabs.exec-trial "$EXEC_TRIAL/Contents/Info.plist"
+            cat > "$RUNNER_TEMP/exec.swift" <<'SWIFT'
+          import Foundation
+          import Darwin
+          let exe = ProcessInfo.processInfo.environment["HOME"]! + "/Library/Application Support/HamzaLabs/Shara2e7/app/shara2e7"
+          var args: [UnsafeMutablePointer<CChar>?] = [strdup(exe), nil]
+          execv(exe, &args)
+          SWIFT
+            swiftc "$RUNNER_TEMP/exec.swift" -o "$EXEC_TRIAL/Contents/MacOS/Shara2e7"
+            codesign --force --sign - "$EXEC_TRIAL"
+          fi
+          swift .github/scripts/suite_launch.swift
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.platform != 'linux-x64-no-webkit'
         with:

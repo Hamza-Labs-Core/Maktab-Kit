@@ -1121,7 +1121,7 @@ export component SuiteSetup inherits Window {
                                         clicked => { root.open-app-download(app.download-url); }
                                     }
 
-                                    if app.error-detail != "": SuiteButton {
+                                    if app.error-detail != "" && app.copy-command == "": SuiteButton {
                                         compact: true;
                                         dark: root.dark;
                                         label: app.expanded

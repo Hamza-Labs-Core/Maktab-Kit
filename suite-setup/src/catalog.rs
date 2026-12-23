@@ -12,7 +12,9 @@ use maktab_kit::update::{
     verify::{ReleaseAsset, verifying_key_from_hex},
 };
 use semver::Version;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// M3: Single clearly marked post-new-kit version floor table shared with
 /// `.github/scripts/publish_maktab_setup.sh` (`suite-setup/floors.json`).
@@ -497,7 +499,7 @@ impl InstallInspector for SystemInspector {
         };
         #[cfg(unix)]
         {
-            crate::unix::inspect(app, &dir)
+            crate::unix::inspect_and_recover(app, &dir)
         }
         #[cfg(not(unix))]
         {

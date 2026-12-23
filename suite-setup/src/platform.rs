@@ -540,19 +540,11 @@ pub fn system_dark() -> bool {
 /// respecting `MAKTAB_SETUP_TEST_REGISTRY_ROOT` / `BAREED_TEST_REGISTRY_ROOT` if set in CI.
 #[cfg(windows)]
 pub fn read_installed_registry_version(registry_key: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        use maktab_kit::update::uninstall::{Scope, Value, registry};
-        let parent = Scope::system().registry?;
-        match registry::read(&parent, registry_key, "DisplayVersion")? {
-            Value::Text(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
-            _ => None,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = registry_key;
-        None
+    use maktab_kit::update::uninstall::{Scope, Value, registry};
+    let parent = Scope::system().registry?;
+    match registry::read(&parent, registry_key, "DisplayVersion")? {
+        Value::Text(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+        _ => None,
     }
 }
 

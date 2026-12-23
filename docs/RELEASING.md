@@ -361,6 +361,28 @@ state and app floors first:
   promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
   `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
 
+### Maktab Setup on Linux and macOS
+
+The same workflow builds `MaktabSetup-linux-x64`, its executable-preserving
+`.tar.gz` and `MaktabSetup-macos-arm64.zip` containing Maktab Setup.app.
+Dispatch with `unix_only: true` and `publish: false` to exercise the Unix
+jobs without Windows signing. The Windows publish job runs independently.
+The Unix upload requires both operating systems, the missing-library trial
+and a successful stable Windows release.
+
+The Kit apps keep the updater’s flat layout under `HamzaLabs/<App>/app`
+in XDG data or the user’s Library/Application Support folder. Bareed keeps
+its own layout under `~/.local/opt/Bareed/current` or `~/Applications/Bareed.app`.
+Setup verifies the signed feed and the exact size and SHA-256 of each payload.
+There is no Unix publisher certificate or Apple notarization. The Mac bundle
+has only a local ad hoc seal. Setup does not remove quarantine.
+
+For a quiet install use `--quiet --lang=en` or `--quiet --lang=ar`.
+Use `--quiet --uninstall --apps=nosos` to remove one app while keeping
+its data. Only the interactive confirmation offers profile deletion.
+On Linux the installer checks shared libraries before committing each app.
+It shows package suggestions and never executes a package manager.
+
 ### Feed key rotation & format changes (Maktab Setup)
 
 `MaktabSetup-windows-x64.exe` pins every app's Ed25519 release verifying key,

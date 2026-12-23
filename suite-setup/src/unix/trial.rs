@@ -65,9 +65,28 @@ fn live() {
     older.feed_url = older
         .feed_url
         .replace("latest/download", "download/v0.1.13");
+    let mut first = older.clone();
+    first.feed_url = first.feed_url.replace("v0.1.13", "v0.1.11");
+    let initial = download(&first, &home.join("first"));
+    assert_eq!(initial.version, "0.1.11");
+    install(&first, &initial).unwrap();
     let old = download(&older, &home.join("old"));
     assert_eq!(old.version, "0.1.13");
-    install(&older, &old).unwrap();
+    // Cross a genuine release boundary using the updater's handoff,
+    // then let Setup itself upgrade the older managed installation.
+    install_tar_gz_atomically(
+        &old,
+        "Nosos",
+        &dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(nosos, &dir),
+        InstalledState::Installed(old.version.parse().unwrap())
+    );
     let note = dir.join("my notes.txt");
     fs::write(&note, b"personal").unwrap();
     let run = |args: &[&str]| {
@@ -86,6 +105,8 @@ fn live() {
             message.contains("bareed failed") && message.contains("libwebkit2gtk-4.1-0"),
             "{message}"
         );
+        #[cfg(target_os = "linux")]
+        crate::tests::capture_missing_library();
         println!("Bareed reported missing WebKitGTK and the other apps were processed");
     } else {
         run(&["--quiet", "--lang=en"]);
@@ -175,5 +196,26 @@ fn live() {
     assert_eq!(fs::read(&note).unwrap(), b"personal");
     run(&["--quiet", "--uninstall", "--apps=nosos"]);
     assert!(!dir.join("nosos").exists());
+    #[cfg(target_os = "linux")]
+    {
+        let data = home.join(".local/share");
+        for slug in ["nosos", "rosoom"] {
+            if slug == "rosoom" {
+                run(&["--quiet", "--uninstall", "--apps=rosoom"]);
+            }
+            for path in [
+                format!("applications/dev.hamzalabs.{slug}.desktop"),
+                format!("icons/hicolor/512x512/apps/dev.hamzalabs.{slug}.png"),
+                format!("mime/packages/dev.hamzalabs.{slug}.xml"),
+            ] {
+                assert!(!data.join(path).exists());
+            }
+            let cache =
+                fs::read_to_string(data.join("applications/mimeinfo.cache")).unwrap_or_default();
+            assert!(!cache.contains(&format!("dev.hamzalabs.{slug}.desktop")));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    assert!(!home.join("Applications/Nosos.app").exists());
     assert_eq!(fs::read(&note).unwrap(), b"personal");
 }

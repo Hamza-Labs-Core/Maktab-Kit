@@ -113,7 +113,7 @@ pub fn destination_label(rtl: bool) -> String {
     } else {
         "Five Kit apps"
     };
-    format!("{label} · {base}")
+    format!("{label} · \u{2066}{base}\u{2069}")
 }
 
 pub fn bareed_label() -> &'static str {
@@ -170,6 +170,70 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     }
 }
 
+// A swap leaves both directory identities intact. Record the pair before
+// committing so a later refresh can distinguish a completed swap from a
+// prepared tree, even when both packages have the same version.
+fn transaction_id(app: &AppSpec, new: &Path, old: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let new = fs::symlink_metadata(new)?;
+    let old = fs::symlink_metadata(old)?;
+    if !new.is_dir() || !old.is_dir() {
+        return Err(io::Error::other("Unrecognized update folders"));
+    }
+    Ok(format!(
+        "maktab-swap-v1 {} {} {} {} {}\n",
+        app.id.slug(),
+        new.dev(),
+        new.ino(),
+        old.dev(),
+        old.ino()
+    ))
+}
+
+fn retire(work: &Path, id: &str) -> io::Result<()> {
+    fs_ops::remove_verified(&work.join("swap"), owned_tree::sha256_bytes(id.as_bytes()))?;
+    let _ = fs::remove_dir(work);
+    Ok(())
+}
+
+fn recover(app: &AppSpec, dir: &Path) -> io::Result<()> {
+    let parent = dir.parent().unwrap();
+    fs_ops::pin_parents(dir)?;
+    for item in fs::read_dir(parent)? {
+        let item = item?;
+        if !item
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".maktab-swap-")
+            || !item.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let work = item.path();
+        let previous = work.join("payload");
+        let Ok(record) = regular(&work.join("swap")) else {
+            continue;
+        };
+        let id = std::io::read_to_string(std::io::Read::take(record, 256))?;
+        if transaction_id(app, dir, &previous).as_ref().ok() == Some(&id) {
+            finish_previous(&previous, dir)?;
+            retire(&work, &id)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn inspect_and_recover(app: &AppSpec, dir: &Path) -> InstalledState {
+    let state = inspect(app, dir);
+    if matches!(state, InstalledState::Installed(_))
+        && let Ok(_lock) = lock(app, dir)
+        && recover(app, dir).is_err()
+    {
+        return InstalledState::InstalledUnknownVersion;
+    }
+    state
+}
+
 fn finish_previous(previous: &Path, dir: &Path) -> io::Result<()> {
     let policy = policy();
     let carry = owned_tree::carry_over_unowned_from_backup(previous, dir, &policy);
@@ -185,6 +249,7 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source
     let dir = app.paths.destination()?;
     let parent = dir.parent().unwrap();
     let _lock = lock(app, &dir)?;
+    recover(app, &dir)?;
     let existing = match fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -193,8 +258,21 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source
     if existing
         && !matches!(inspect(app, &dir), InstalledState::Installed(_))
         && fs::read_dir(&dir)?.next().is_some()
+        && owned_tree::manifest_expected_digest(
+            &dir,
+            &app.paths.executable(Path::new("")).to_string_lossy(),
+        )
+        .is_none()
     {
         return Err(UpdateError::UnsafePath(dir.display().to_string()).into());
+    }
+    if let InstalledState::Installed(version) = inspect(app, &dir)
+        && staged
+            .version
+            .parse::<semver::Version>()
+            .is_ok_and(|target| version > target)
+    {
+        return Err(UpdateError::UnsafePath("A newer version is already installed".into()).into());
     }
     let work = tempfile::Builder::new()
         .prefix(".maktab-install-")
@@ -241,11 +319,18 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source
     libraries::check(&app.paths.executable(&next))?;
     desktop::register(app, &dir, &staged.version)?;
     if existing {
+        let swap = tempfile::Builder::new()
+            .prefix(".maktab-swap-")
+            .tempdir_in(parent)?;
+        let payload = swap.path().join("payload");
+        fs_ops::rename(&next, &payload)?;
+        let id = transaction_id(app, &payload, &dir)?;
+        fs_ops::write(&swap.path().join("swap"), id.as_bytes())?;
         // A TempDir must never own the old tree, even on error or panic.
-        let root = work.keep();
-        exchange(&next, &dir)?;
-        finish_previous(&next, &dir)?;
-        let _ = fs::remove_dir(root);
+        let root = swap.keep();
+        exchange(&payload, &dir)?;
+        finish_previous(&payload, &dir)?;
+        retire(&root, &id)?;
     } else {
         fs_ops::rename(&next, &dir)?;
     }
@@ -275,6 +360,13 @@ fn profile(app: &AppSpec) -> io::Result<PathBuf> {
 }
 
 fn delete_profile(path: &Path) -> io::Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::other("Invalid profile folder"));
+    }
     // The separate, explicit data choice authorizes only this standard
     // profile, never the installation folder or a custom data directory.
     match fs_ops::pin_parents(path) {
@@ -292,6 +384,7 @@ fn delete_profile(path: &Path) -> io::Result<()> {
 pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Option<PathBuf>> {
     let dir = app.paths.destination()?;
     let _lock = lock(app, &dir)?;
+    recover(app, &dir)?;
     if !matches!(inspect(app, &dir), InstalledState::Installed(_)) {
         return Err(io::Error::other("Cannot confirm installation"));
     }
@@ -316,5 +409,66 @@ pub fn removal_message(result: &io::Result<Option<PathBuf>>, rtl: bool) -> Strin
         Ok(None) => "The app was uninstalled.".into(),
         Err(_) if rtl => "تعذّرت الإزالة بأمان. أغلق التطبيق وحاول مجدداً.".into(),
         Err(_) => "Couldn’t uninstall safely. Close the app and try again.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn interrupted_swap_recovers_by_identity_and_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap();
+        let app = crate::official_catalog()
+            .into_iter()
+            .find(|a| a.id == AppId::Nosos)
+            .unwrap();
+        let dir = parent.join("app");
+        let work = parent.join(".maktab-swap-trial");
+        let payload = work.join("payload");
+        for (root, version) in [(&dir, "1.0.0"), (&payload, "1.1.0")] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("nosos"), version).unwrap();
+            fs::write(
+                root.join(INSTALL_MARKER),
+                format!("app=Nosos\nversion={version}\n"),
+            )
+            .unwrap();
+            owned_tree::write_manifest(root, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+        }
+        fs::write(dir.join("nosos"), "my modified copy").unwrap();
+        let inode = fs::metadata(dir.join("nosos")).unwrap().ino();
+        let target = parent.join("outside");
+        fs::write(&target, "untouched").unwrap();
+        symlink(&target, dir.join("link")).unwrap();
+        let id = transaction_id(&app, &payload, &dir).unwrap();
+        fs::write(work.join("swap"), id).unwrap();
+        recover(&app, &dir).unwrap();
+        assert_eq!(fs::read(dir.join("nosos")).unwrap(), b"my modified copy");
+        exchange(&payload, &dir).unwrap();
+        assert_eq!(fs::read(dir.join("nosos")).unwrap(), b"1.1.0");
+        recover(&app, &dir).unwrap();
+        assert_eq!(fs::metadata(dir.join("nosos (kept)")).unwrap().ino(), inode);
+        assert_eq!(fs::read_link(dir.join("link")).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn linked_profile_and_install_parent_are_never_traversed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let other = root.join("unrelated");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("personal"), "mine").unwrap();
+        let link = root.join("linked");
+        symlink(&other, &link).unwrap();
+        assert!(delete_profile(&link).is_err());
+        assert!(ensure_dir(&link.join("app")).is_err());
+        assert!(regular(&link.join("personal")).is_err());
+        assert_eq!(fs::read(other.join("personal")).unwrap(), b"mine");
+        assert!(!other.join("app").exists());
     }
 }

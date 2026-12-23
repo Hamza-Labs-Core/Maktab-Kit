@@ -72,8 +72,26 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<()> {
     if app.id == AppId::Rosoom {
         files.push((data.join("mime/packages/dev.hamzalabs.rosoom.xml"),br#"<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info"><mime-type type="application/vnd.jgraph.mxfile"><comment>Diagram</comment><glob pattern="*.drawio"/></mime-type></mime-info>"#));
     }
+    // Bareed's standalone installer writes an exact recovery command.
+    // Its stable hard link and icon are maintained by Bareed on update.
+    let legacy = format!(
+        "[Desktop Entry]\nName=Bareed\nType=Application\nExec=\"{}/.bareed-recover\" --launch\nIcon={}/logo.png\nCategories=Network;Email;\nTerminal=false\n",
+        dir.parent().unwrap().display(),
+        dir.display()
+    );
     for (file, bytes) in files {
         ensure_dir(file.parent().unwrap())?;
+        if app.id == AppId::Bareed
+            && file.extension().is_some_and(|s| s == "desktop")
+            && regular(&file).is_ok()
+            && owned_tree::sha256_regular_file(&file)?
+                == owned_tree::sha256_bytes(legacy.as_bytes())
+        {
+            if remove {
+                fs_ops::remove_verified(&file, owned_tree::sha256_bytes(legacy.as_bytes()))?;
+            }
+            continue;
+        }
         match fs::symlink_metadata(&file) {
             Ok(m)
                 if m.is_file()

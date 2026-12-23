@@ -55,3 +55,23 @@ waitFor {
 }
 print("Launch Services forwarded the presentation to the installed program")
 
+
+
+// Manual dry runs can compare a throwaway exec-based launcher. Never ship it.
+if let path = ProcessInfo.processInfo.environment["EXEC_TRIAL"] {
+    let probe = URL(fileURLWithPath: path)
+    let original = Set(workspace.runningApplications.map { $0.processIdentifier })
+    launch(probe, file: false)
+    RunLoop.current.run(until: Date().addingTimeInterval(5))
+    let candidates = workspace.runningApplications.filter {
+        !original.contains($0.processIdentifier) && ($0.executableURL == executable || $0.bundleIdentifier == "dev.hamzalabs.exec-trial")
+    }
+    for item in candidates {
+        print("exec trial identity", item.localizedName ?? "(none)", item.bundleIdentifier ?? "(none)", item.activationPolicy.rawValue)
+    }
+    configuration.createsNewApplicationInstance = false
+    let before = Set(workspace.runningApplications.map { $0.processIdentifier })
+    launch(probe, file: true)
+    RunLoop.current.run(until: Date().addingTimeInterval(3))
+    print("exec trial later document created a new process", workspace.runningApplications.contains { !before.contains($0.processIdentifier) && $0.executableURL == executable })
+}

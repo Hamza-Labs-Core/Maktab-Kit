@@ -5489,3 +5489,30 @@ pub(crate) fn capture_live_install() {
     sync_ui_from_entries(&ui, &engine.entries, Lang::Ar);
     render_at("installed-ar-light", w, h);
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_missing_library() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    let mut entry = AppEntry::new(
+        official_catalog()
+            .into_iter()
+            .find(|app| app.id == AppId::Bareed)
+            .unwrap(),
+        true,
+    );
+    entry.run_state = AppRunState::Failed(SuiteReason::MissingLibrary(
+        crate::unix::libraries::Missing {
+            package: "libwebkit2gtk-4.1-0".into(),
+            command: "sudo apt install libwebkit2gtk-4.1-0".into(),
+        },
+    ));
+    for lang in [Lang::En, Lang::Ar] {
+        let rows = crate::build_row_models(&ui, std::slice::from_ref(&entry), &[false], lang);
+        let row = rows.row_data(0).unwrap();
+        assert!(row.expanded && row.error_summary.contains("libwebkit2gtk-4.1-0"));
+        assert_eq!(
+            row.copy_command.as_str(),
+            "sudo apt install libwebkit2gtk-4.1-0"
+        );
+    }
+}

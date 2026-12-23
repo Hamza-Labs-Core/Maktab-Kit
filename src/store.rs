@@ -329,12 +329,14 @@ fn give_plain_name(document: &Path, kept: &Path, rtl: bool) -> PathBuf {
     kept.to_owned()
 }
 
-/// Remove unfinished files of crashed saves. Only called while no other window
-/// can be saving this document. The age allows for clocks of shared folders.
+/// Remove unfinished files of crashed saves, and checked old versions another
+/// program was holding. Only called while no other window can be saving this
+/// document. The age allows for clocks of shared folders.
 fn sweep(path: &Path) {
     let Some(folder) = path.parent() else { return };
     let prefix = working_prefix(path);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        pending_backup(&entry.path());
         let old = entry.metadata().is_ok_and(|m| {
             m.is_file()
                 && m.modified()
@@ -923,7 +925,12 @@ fn exchange_with(
 #[cfg(unix)]
 fn keep_owner(path: &Path, new: &fs::File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let gid = path.metadata()?.gid();
+    let gid = match path.metadata() {
+        Ok(old) => old.gid(),
+        // Deleted by now: go on, so that the verified new version is kept.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if new.metadata()?.gid() != gid {
         // A failure shows in `prepare`, which compares the two files.
         let _ = std::os::unix::fs::fchown(new, None, Some(gid));

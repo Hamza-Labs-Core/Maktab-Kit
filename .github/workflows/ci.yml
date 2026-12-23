@@ -66,10 +66,11 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-      - run: cargo test --workspace --locked
-      - run: cargo test -p maktab-kit --no-default-features --features slint --locked
-      - run: cargo test -p maktab-kit --no-default-features --features console --locked
-      - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+      - run: cargo test --no-fail-fast --workspace --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
         if: runner.os == 'Windows'
         shell: pwsh
@@ -112,8 +113,8 @@ jobs:
             $detachScript | diskpart | Out-Host
             Remove-Item -Force -ErrorAction SilentlyContinue $vhd
           }
-      - run: cargo test -p maktab-kit --no-default-features --features update --locked
-      - run: cargo test -p maktab-kit --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater
         if: runner.os == 'Linux'
         shell: bash
@@ -150,7 +151,7 @@ jobs:
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The default setup window in its states, Arabic and English.
-      - run: cargo test -p maktab-setup --locked -- --ignored --exact tests::screenshots
+      - run: cargo test --no-fail-fast -p maktab-setup --locked -- --ignored --exact tests::screenshots
         env:
           MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup/maktab
       # Render all six suite apps' setup designs plus Maktab Setup (all 7 side by side,
@@ -207,6 +208,8 @@ jobs:
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
+      - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

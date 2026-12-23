@@ -420,7 +420,7 @@ impl Window {
             && self
                 .exe
                 .as_ref()
-                .is_some_and(|exe| normalized_starts_with(exe, &ask.install));
+                .is_some_and(|exe| place(exe, &ask.install) == Place::Here);
         let withdrawn = || dir.join(format!("{}.off", ask.round)).exists();
         Ok((ours && !withdrawn()).then_some(ask))
     }
@@ -722,10 +722,9 @@ impl Initiator {
             unsaved: None,
             _lock: lock,
             dir,
-            install: {
-                let dir = &self.config.install_dir;
-                dir.canonicalize().unwrap_or_else(|_| dir.clone())
-            },
+            install: resolved(&self.config.install_dir)
+                .unwrap_or_else(|| self.config.install_dir.clone()),
+            places: Places::new(),
             version: version.into(),
             stage: Stage::Open,
             round: None,
@@ -793,6 +792,7 @@ struct Session {
     unsaved: Option<Instant>,
     dir: PathBuf,
     install: PathBuf,
+    places: Places,
     version: String,
     stage: Stage,
     round: Option<String>,
@@ -934,7 +934,7 @@ impl Session {
     }
 
     fn others(&mut self) -> Others {
-        let running = running(&self.install);
+        let running = running(&self.install, &mut self.places);
         let me = std::process::id();
         let mut registered = Vec::new();
         let mut pids = Vec::new();
@@ -957,19 +957,26 @@ impl Session {
                 }
                 Err(_) if pid == me => {}
                 Err(_) => {
-                    if running.as_ref().is_none_or(|r| r.contains(&pid)) {
+                    // It registered with this app, so it may be asked when its
+                    // folder is unknown: it checks that itself before it closes.
+                    if running
+                        .as_ref()
+                        .is_none_or(|r| r.here.contains(&pid) || r.unknown.contains(&pid))
+                    {
                         registered.push(name);
                         pids.push(pid);
                     }
                 }
             }
         }
-        let old: Vec<u32> = running
+        let mut old: Vec<u32> = running
+            .map(|r| r.here)
             .unwrap_or_default()
             .into_iter()
-            .filter(|pid| *pid != me && (self.deaf || !pids.contains(pid)))
+            .filter(|pid| *pid != me && !pids.contains(pid))
             .collect();
         if self.deaf {
+            old.append(&mut pids);
             registered.clear();
         }
         self.seen.retain(|pid, _| old.contains(pid));
@@ -1289,12 +1296,98 @@ fn take_lock(dir: &Path) -> Result<fs::File, TryLockError> {
 // Operating system
 // ---------------------------------------------------------------------------
 
+/// Where a program is, compared with the install folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Here,
+    Elsewhere,
+    /// Its folder cannot be found out.
+    Unknown,
+}
+
+/// What [`place`] said about each running program, so that the disk is asked
+/// once and not at every look.
+type Places = HashMap<(u32, PathBuf), Place>;
+
+/// Compares real folders. The system reports a program by the path it was
+/// started with, which may have short names (`RUNNER~1`) or go through a link.
+fn place(exe: &Path, install: &Path) -> Place {
+    if normalized_starts_with(exe, install) {
+        return Place::Here;
+    }
+    match (resolved(exe), resolved(install)) {
+        (Some(exe), Some(install)) if normalized_starts_with(&exe, &install) => Place::Here,
+        (Some(_), Some(_)) => Place::Elsewhere,
+        _ => Place::Unknown,
+    }
+}
+
+/// The real path, without links and short names. A part at the end that is gone
+/// stays as it is: a program can be running although its file was replaced.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    for (depth, known) in path.ancestors().enumerate() {
+        match known.canonicalize() {
+            Ok(real) if depth == 0 => return Some(real),
+            Ok(real) => return Some(real.join(path.strip_prefix(known).ok()?)),
+            Err(e)
+                if depth == 0
+                    || matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+struct Running {
+    /// Started from the install folder.
+    here: Vec<u32>,
+    /// Running, but it cannot be told from where.
+    unknown: Vec<u32>,
+}
+
 /// Processes started from the install folder. `None` if they cannot be listed.
+fn running(install: &Path, places: &mut Places) -> Option<Running> {
+    let mut found = Running {
+        here: Vec::new(),
+        unknown: Vec::new(),
+    };
+    let mut now = Places::new();
+    for (pid, exe) in processes()? {
+        let place = match exe {
+            Some(exe) => {
+                let key = (pid, exe);
+                let place = match places.get(&key) {
+                    Some(place) => *place,
+                    None => place(&key.1, install),
+                };
+                if place != Place::Unknown {
+                    now.insert(key, place);
+                }
+                place
+            }
+            None => Place::Unknown,
+        };
+        match place {
+            Place::Here => found.here.push(pid),
+            Place::Unknown => found.unknown.push(pid),
+            Place::Elsewhere => {}
+        }
+    }
+    *places = now;
+    Some(found)
+}
+
+/// This user's running processes and their programs, if the system tells.
+type Processes = Vec<(u32, Option<PathBuf>)>;
+
 #[cfg(windows)]
-fn running(install: &Path) -> Option<Vec<u32>> {
+fn processes() -> Option<Processes> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT},
         System::{
             ProcessStatus::K32EnumProcesses,
             Threading::{
@@ -1317,8 +1410,8 @@ fn running(install: &Path) -> Option<Vec<u32>> {
         }
         pids.resize(pids.len() * 2, 0);
     }
-    pids.retain(|&pid| {
-        let mut name = vec![0u16; 32768];
+    let mut name = vec![0u16; 32768];
+    let program = |pid: u32| {
         let mut len = name.len() as u32;
         // SAFETY: the handle is checked, used only here and closed once. The
         // name buffer is writable for `len` characters.
@@ -1329,24 +1422,27 @@ fn running(install: &Path) -> Option<Vec<u32>> {
                 pid,
             );
             if process.is_null() {
-                return false;
+                // Running, but not ours to look at. Any other error: it ended.
+                let denied =
+                    io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+                return denied.then_some((pid, None));
             }
-            let found = WaitForSingleObject(process, 0) == WAIT_TIMEOUT
-                && QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
+            if WaitForSingleObject(process, 0) != WAIT_TIMEOUT {
+                CloseHandle(process);
+                return None;
+            }
+            let found = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut len) != 0;
             CloseHandle(process);
             found
         };
-        found
-            && normalized_starts_with(
-                Path::new(&std::ffi::OsString::from_wide(&name[..len as usize])),
-                install,
-            )
-    });
-    Some(pids)
+        let exe = found.then(|| std::ffi::OsString::from_wide(&name[..len as usize]).into());
+        Some((pid, exe))
+    };
+    Some(pids.into_iter().filter_map(program).collect())
 }
 
 #[cfg(target_os = "linux")]
-fn running(install: &Path) -> Option<Vec<u32>> {
+fn processes() -> Option<Processes> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
@@ -1356,17 +1452,19 @@ fn running(install: &Path) -> Option<Vec<u32>> {
             .ok()?
             .flatten()
             .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
-            .filter(|(_, dir)| {
-                dir.metadata().is_ok_and(|m| m.uid() == user)
-                    && fs::read_link(dir.join("exe")).is_ok_and(|exe| exe.starts_with(install))
+            .filter(|(_, dir): &(u32, PathBuf)| dir.metadata().is_ok_and(|m| m.uid() == user))
+            .filter_map(|(pid, dir)| match fs::read_link(dir.join("exe")) {
+                Ok(exe) => Some((pid, Some(exe))),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Some((pid, None)),
+                // It ended.
+                Err(_) => None,
             })
-            .map(|(pid, _)| pid)
             .collect(),
     )
 }
 
 #[cfg(target_os = "macos")]
-fn running(install: &Path) -> Option<Vec<u32>> {
+fn processes() -> Option<Processes> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: every buffer is writable for the size passed with it, and only
     // what the system reports as filled is read.
@@ -1383,7 +1481,7 @@ fn running(install: &Path) -> Option<Vec<u32>> {
             return None;
         }
         pids.truncate(count as usize);
-        pids.retain(|&pid| {
+        let program = |pid: libc::pid_t| {
             let mut info: libc::proc_bsdinfo = std::mem::zeroed();
             let size = std::mem::size_of_val(&info) as i32;
             let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
@@ -1391,19 +1489,18 @@ fn running(install: &Path) -> Option<Vec<u32>> {
                 != size
                 || info.pbi_uid != user
             {
-                return false;
+                return None;
             }
             let len = libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32);
-            len > 0
-                && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize]))
-                    .starts_with(install)
-        });
-        Some(pids.into_iter().map(|pid| pid as u32).collect())
+            let exe = (len > 0).then(|| std::ffi::OsStr::from_bytes(&path[..len as usize]).into());
+            Some((pid as u32, exe))
+        };
+        Some(pids.into_iter().filter_map(program).collect())
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn running(_: &Path) -> Option<Vec<u32>> {
+fn processes() -> Option<Processes> {
     None
 }
 

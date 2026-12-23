@@ -574,10 +574,10 @@ impl Stopped {
     pub fn message(&self, config: &UpdateConfig, lang: Lang) -> String {
         let (app, ar) = (&config.app_name, &config.app_name_ar);
         match (self, lang) {
-            (Stopped::Cancelled, Lang::En) => "The update was cancelled.".into(),
+            (Stopped::Cancelled, Lang::En) => "The update was canceled.".into(),
             (Stopped::Cancelled, Lang::Ar) => "أُلغي التحديث.".into(),
             (Stopped::Refused, Lang::En) => {
-                format!("The update was cancelled in another {app} window. Nothing was closed.")
+                format!("The update was canceled in another {app} window. Nothing was closed.")
             }
             (Stopped::Refused, Lang::Ar) => {
                 format!("أُلغي التحديث من نافذة أخرى في «{ar}». لم تُغلق أي نافذة.")

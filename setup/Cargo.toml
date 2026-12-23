@@ -12,7 +12,7 @@
 # `MAKTAB_SETUP_*` variables at build time (see build.rs and docs/RELEASING.md).
 [package]
 name = "maktab-setup"
-version = "0.9.15"
+version = "0.9.16"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

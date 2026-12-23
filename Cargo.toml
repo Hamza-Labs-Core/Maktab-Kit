@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.15"
+version = "0.9.16"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
@@ -44,6 +44,11 @@ uninstall = [
     "dep:tempfile",
     "dep:windows-sys",
 ]
+# The Maktab-wide settings file (language, theme, dark page): read, write and
+# follow it. No Slint, so an app with its own Settings window can use it.
+shared = ["dep:libc", "dep:serde_json", "dep:windows-sys"]
+# The shared Settings window's Rust half, on top of `shared`.
+settings = ["shared", "slint"]
 # Test-only fault injection hook for `update::fs_ops` (off by default; zero
 # overhead in production builds).
 fault-injection = []
@@ -111,8 +116,16 @@ windows-sys = { version = "0.61", optional = true, features = [
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
+serde_json = "1"
+tempfile = "3"
 # The winit backend needs a renderer; apps bring their own, tests use this one.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
+
+# Without the test harness: it is about the end of a program's main thread.
+[[test]]
+name = "watch_at_exit"
+harness = false
+required-features = ["shared"]
 
 [workspace]
 members = ["examples/gallery", "install", "print", "setup", "suite-setup", "uninstaller"]

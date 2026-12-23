@@ -3477,6 +3477,19 @@ mod tests {
                 ("src/update/verify.rs", "remember_release"),
                 ["replace"].into(),
             ),
+            // Removes only the kit's own fixed file names, then the folder if
+            // empty; a linked folder is kept, not followed.
+            (
+                ("src/shared/mod.rs", "remove"),
+                ["remove_dir", "remove_file"].into(),
+            ),
+            // Swaps in one settings file whole; removes only its own new file.
+            (
+                ("src/shared/mod.rs", "swap_in"),
+                ["remove_file", "rename"].into(),
+            ),
+            // Under the lock, removes only unfinished `settings.json*.new` files.
+            (("src/shared/mod.rs", "sweep"), ["remove_file"].into()),
             // Per-user update window records, requests and answers only.
             // These operations never target the install tree or documents.
             (("src/update/reopen.rs", "store"), ["replace"].into()),
@@ -3707,7 +3720,7 @@ mod tests {
             ),
             // Versioned setup atomic swaps & macOS bundle exchange
             (
-                ("install/src/versioned.rs", "clean_or_park_dir"),
+                ("install/src/versioned.rs", "clean_or_park"),
                 ["rename"].into(),
             ),
             (

@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: MPL-2.0
+// The Settings window every document app shares: language, theme and dark
+// page under "Maktab" (one choice for all apps), then the app's own sections,
+// then updates.
+//
+// `maktab_kit::install_settings!` makes, fills and opens it. An app that has
+// settings of its own inherits it and gives that component to the macro:
+//
+//     export component AppSettings inherits SettingsWindow {
+//         in-out property <string> author;
+//         SettingsSection {
+//             title: "Nosos";
+//             SettingsRow {
+//                 label: "Autosave";
+//                 SettingsSwitch { label: "Autosave"; checked: true; }
+//             }
+//         }
+//     }
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { AppIcons } from "icons/app.slint";
+import { IconButton, StateIcon, StateKind } from "controls.slint";
+import { TooltipState, TooltipLayer } from "tooltip.slint";
+import { UpdatePhase } from "update.slint";
+import { MaktabSettings } from "settings-state.slint";
+import { ResizeFrame } from "titlebar.slint";
+
+/// The ring around the control that has the keyboard. It never takes a click.
+component Ring inherits Rectangle {
+    border-width: 2px;
+    border-color: Tokens.focus;
+}
+
+/// A group of rows under a heading, e.g. the app's own settings.
+export component SettingsSection inherits VerticalLayout {
+    in property <string> title;
+    /// One quiet line next to the title.
+    in property <string> hint;
+    alignment: start;
+    spacing: 6px;
+    padding-bottom: 18px;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    accessible-description: root.hint;
+    Rectangle {
+        height: 20px;
+        heading := Text {
+            x: Tokens.rtl ? parent.width - self.width : 0px;
+            text: root.title;
+            color: Tokens.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            x: Tokens.rtl ? 0px : heading.width + 10px;
+            width: parent.width - heading.width - 10px;
+            text: root.hint;
+            color: Tokens.ink-body;
+            font-size: 11.5px;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-role: none;
+        }
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Tokens.border-card;
+        background: Tokens.stack;
+        VerticalLayout {
+            padding: 4px;
+            padding-left: 14px;
+            padding-right: 14px;
+            @children
+        }
+    }
+}
+
+/// One setting: its name at the start, its control at the end.
+export component SettingsRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    /// Greyed, e.g. while another setting makes it pointless.
+    in property <bool> enabled: true;
+    height: max(44px, max(words.preferred-height + 14px, control.preferred-height + 12px));
+    opacity: root.enabled ? 1 : 0.5;
+    words := VerticalLayout {
+        x: Tokens.rtl ? parent.width - self.width : 0px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - control.width - 14px;
+        height: self.preferred-height;
+        spacing: 1px;
+        Text {
+            text: root.label;
+            color: Tokens.ink;
+            font-size: 12.5px;
+            wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Tokens.ink-body;
+            font-size: 11px;
+            wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+    }
+    control := HorizontalLayout {
+        x: Tokens.rtl ? 0px : parent.width - self.width;
+        y: (parent.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        @children
+    }
+}
+
+/// One of a few: a row of segments. Tab reaches the chosen one, the arrow
+/// keys move the choice.
+export component SettingsChoice inherits Rectangle {
+    /// The setting's name, for screen readers.
+    in property <string> label;
+    in property <[string]> options;
+    in property <int> current;
+    in property <length> option-width: 104px;
+    callback chosen(int);
+
+    /// The keyboard moved the choice, so the keyboard goes with it.
+    property <bool> by-key;
+    function step(by: int) {
+        root.by-key = true;
+        root.chosen(mod(root.current + by + root.options.length, root.options.length));
+    }
+
+    width: root.options.length * root.option-width + 4px;
+    height: 30px;
+    border-radius: Tokens.radius;
+    border-width: 1px;
+    border-color: Tokens.border-control;
+    background: Tokens.surface;
+    accessible-role: radio-group;
+    accessible-label: root.label;
+
+    // Over the count, not the words: new words (another language) then keep
+    // the segments, and with them the keyboard and the screen reader's place.
+    for i in root.options.length: Rectangle {
+        property <string> option: root.options[i];
+        property <bool> current: i == root.current;
+        x: 2px + (Tokens.rtl ? root.options.length - 1 - i : i) * root.option-width;
+        y: 2px;
+        width: root.option-width;
+        height: parent.height - 4px;
+        border-radius: 4px;
+        background: self.current ? Tokens.accent : area.has-hover ? Tokens.control : transparent;
+        accessible-role: radio-button;
+        accessible-label: self.option;
+        accessible-checkable: true;
+        accessible-checked: self.current;
+        accessible-action-default => { root.chosen(i); }
+        changed current => {
+            if self.current && root.by-key {
+                root.by-key = false;
+                keys.focus();
+            }
+        }
+        keys := FocusScope {
+            focus-on-click: false;
+            // A little around it scrolls into view with it.
+            y: -10px;
+            height: parent.height + 20px;
+            focus-on-tab-navigation: i == root.current;
+            key-pressed(e) => {
+                if e.text == Key.LeftArrow { root.step(Tokens.rtl ? 1 : -1); return accept; }
+                if e.text == Key.RightArrow { root.step(Tokens.rtl ? -1 : 1); return accept; }
+                if e.text == Key.UpArrow { root.step(-1); return accept; }
+                if e.text == Key.DownArrow { root.step(1); return accept; }
+                if e.text == Key.Return || e.text == " " { root.chosen(i); return accept; }
+                return reject;
+            }
+        }
+        Text {
+            width: parent.width - 8px;
+            height: parent.height;
+            text: parent.option;
+            color: i == root.current ? Tokens.on-accent : Tokens.ink-secondary;
+            font-size: 12px;
+            font-weight: i == root.current ? 600 : 400;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        area := TouchArea { clicked => { root.chosen(i); } }
+        if keys.has-focus: Ring { border-radius: 4px; border-color: Tokens.ink; }
+    }
+}
+
+/// On or off.
+export component SettingsSwitch inherits Rectangle {
+    /// The setting's name, for screen readers.
+    in property <string> label;
+    in property <string> description;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    function toggle() { if root.enabled { root.toggled(!root.checked); } }
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: root.checked ? 0px : 1px;
+    border-color: Tokens.ink-body;
+    background: root.checked ? Tokens.accent : Tokens.surface;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-description: root.description;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        // A little around it scrolls into view with it.
+        y: -10px;
+        height: parent.height + 20px;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.toggle(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        // On is at the end of the line, in both directions.
+        x: root.checked != Tokens.rtl ? parent.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? Tokens.on-accent : Tokens.ink-body;
+    }
+    TouchArea { enabled: root.enabled; clicked => { root.toggle(); } }
+    if keys.has-focus: Ring {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 14px;
+    }
+}
+
+/// The dark pages, each as a small piece of page.
+component PageChoice inherits Rectangle {
+    in property <bool> enabled: true;
+    property <int> current: abs(MaktabSettings.page) - 1;
+    property <int> count: MaktabSettings.pages.length;
+    property <length> card: 108px;
+    property <bool> by-key;
+    function choose(i: int) { if root.enabled { MaktabSettings.choose-page(i + 1); } }
+    function step(by: int) {
+        root.by-key = true;
+        root.choose(mod(root.current + by + root.count, root.count));
+    }
+
+    width: root.count * root.card - 8px;
+    height: 58px;
+    accessible-role: radio-group;
+    accessible-label: KitText.settings-dark-page;
+    accessible-enabled: root.enabled;
+
+    for page[i] in MaktabSettings.pages: Rectangle {
+        property <bool> current: i == root.current;
+        property <string> name: Tokens.rtl ? page.arabic : page.name;
+        x: (Tokens.rtl ? root.count - 1 - i : i) * root.card;
+        width: root.card - 8px;
+        height: parent.height;
+        border-radius: Tokens.radius;
+        border-width: self.current ? 2px : 1px;
+        border-color: self.current ? Tokens.accent : area.has-hover ? Tokens.border-strong : Tokens.border-control;
+        background: page.page;
+        accessible-role: radio-button;
+        accessible-label: self.name;
+        accessible-checkable: true;
+        accessible-checked: self.current;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { root.choose(i); }
+        changed current => {
+            if self.current && root.by-key {
+                root.by-key = false;
+                keys.focus();
+            }
+        }
+        keys := FocusScope {
+            enabled: root.enabled;
+            focus-on-click: false;
+            // A little around it scrolls into view with it.
+            y: -10px;
+            height: parent.height + 20px;
+            focus-on-tab-navigation: i == root.current;
+            key-pressed(e) => {
+                if e.text == Key.LeftArrow { root.step(Tokens.rtl ? 1 : -1); return accept; }
+                if e.text == Key.RightArrow { root.step(Tokens.rtl ? -1 : 1); return accept; }
+                if e.text == Key.UpArrow { root.step(-1); return accept; }
+                if e.text == Key.DownArrow { root.step(1); return accept; }
+                if e.text == Key.Return || e.text == " " { root.choose(i); return accept; }
+                return reject;
+            }
+        }
+        Text {
+            y: 8px;
+            text: Tokens.rtl ? "أبجد" : "Aa";
+            color: page.ink;
+            font-size: 15px;
+            font-weight: 600;
+            accessible-role: none;
+        }
+        Text {
+            y: parent.height - self.height - 7px;
+            text: name;
+            color: page.ink;
+            font-size: 11px;
+            accessible-role: none;
+        }
+        area := TouchArea { enabled: root.enabled; clicked => { root.choose(i); } }
+        if keys.has-focus: Ring {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: Tokens.radius + 3px;
+        }
+    }
+}
+
+/// A button with words, for actions inside Settings.
+component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: words.preferred-width + 24px;
+    height: 30px;
+    border-radius: Tokens.radius;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Tokens.border-control;
+    background: root.primary ? (area.has-hover ? Tokens.accent-hover : Tokens.accent)
+        : area.has-hover ? Tokens.control : Tokens.surface;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        // A little around it scrolls into view with it.
+        y: -10px;
+        height: parent.height + 20px;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    words := Text {
+        text: root.text;
+        color: root.primary ? Tokens.on-accent : Tokens.ink;
+        font-size: 12px;
+        font-weight: 500;
+        accessible-role: none;
+    }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    if keys.has-focus: Ring { border-radius: root.border-radius; }
+}
+
+export component SettingsWindow inherits Window {
+    /// The updates section, for apps that update themselves (the `update`
+    /// feature): the same values as an `UpdateBanner`.
+    in property <bool> show-updates;
+    in property <string> version;
+    in property <UpdatePhase> update-phase: UpdatePhase.idle;
+    in property <string> update-message;
+    in property <string> available-version;
+    in property <bool> update-busy;
+    callback check-updates();
+    callback install-update();
+
+    title: KitText.settings;
+    no-frame: true;
+    min-width: 520px;
+    preferred-width: 580px;
+    min-height: 240px;
+    preferred-height: 41px + min(620px, page.preferred-height);
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if !TooltipState.hide() { MaktabSettings.frame("close"); }
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            Rectangle {
+                height: 40px;
+                background: Tokens.card;
+                TouchArea {
+                    property <bool> dragging;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { self.dragging = false; }
+                    }
+                    moved => {
+                        if self.pressed && !self.dragging && (abs(self.mouse-x - self.pressed-x) > 3px
+                            || abs(self.mouse-y - self.pressed-y) > 3px) {
+                            self.dragging = true;
+                            MaktabSettings.frame("drag");
+                        }
+                    }
+                }
+                Text {
+                    x: Tokens.rtl ? parent.width - self.width - 20px : 20px;
+                    text: KitText.settings;
+                    color: Tokens.ink;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+                    icon: AppIcons.close;
+                    text: KitText.close;
+                    clicked => { MaktabSettings.frame("close"); }
+                }
+            }
+            Rectangle { height: 1px; background: Tokens.border-card; }
+            view := Flickable {
+                content-width: self.width;
+                content-height: page.preferred-height;
+                page := VerticalLayout {
+                    width: view.width;
+                    alignment: start;
+                    padding: 20px;
+                    padding-top: 16px;
+                    padding-bottom: 2px;
+                    SettingsSection {
+                        title: KitText.settings-shared;
+                        hint: KitText.settings-shared-hint;
+                        SettingsRow {
+                            label: KitText.settings-language;
+                            SettingsChoice {
+                                label: KitText.settings-language;
+                                options: [KitText.settings-system, "العربية", "English"];
+                                current: MaktabSettings.language;
+                                chosen(i) => { MaktabSettings.choose-language(i); }
+                            }
+                        }
+                        SettingsRow {
+                            label: KitText.settings-theme;
+                            SettingsChoice {
+                                label: KitText.settings-theme;
+                                options: [KitText.settings-system, KitText.settings-light, KitText.settings-dark];
+                                current: MaktabSettings.theme;
+                                chosen(i) => { MaktabSettings.choose-theme(i); }
+                            }
+                        }
+                        SettingsRow {
+                            label: KitText.settings-dark-pages;
+                            hint: KitText.settings-dark-pages-hint;
+                            SettingsSwitch {
+                                label: KitText.settings-dark-pages;
+                                description: KitText.settings-dark-pages-hint;
+                                checked: MaktabSettings.page > 0;
+                                toggled => { MaktabSettings.choose-page(-MaktabSettings.page); }
+                            }
+                        }
+                        SettingsRow {
+                            label: KitText.settings-dark-page;
+                            enabled: MaktabSettings.page > 0;
+                            PageChoice { enabled: MaktabSettings.page > 0; }
+                        }
+                        if !MaktabSettings.saved: Rectangle {
+                            height: 34px;
+                            StateIcon {
+                                x: Tokens.rtl ? parent.width - self.width : 0px;
+                                state: StateKind.warning;
+                                text: KitText.settings-not-saved;
+                            }
+                            Text {
+                                x: Tokens.rtl ? 0px : 24px;
+                                width: parent.width - 24px;
+                                text: KitText.settings-not-saved;
+                                color: Tokens.warn-ink;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                horizontal-alignment: Tokens.rtl ? right : left;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                    @children
+                    if root.show-updates: SettingsSection {
+                        title: KitText.settings-updates;
+                        SettingsRow {
+                            label: KitText.settings-version + " \u{2068}" + root.version + "\u{2069}";
+                            hint: root.update-message;
+                            if root.update-phase != UpdatePhase.available: TextButton {
+                                text: KitText.check-for-updates;
+                                enabled: !root.update-busy;
+                                clicked => { root.check-updates(); }
+                            }
+                            if root.update-phase == UpdatePhase.available: TextButton {
+                                text: KitText.update-now;
+                                primary: true;
+                                enabled: !root.update-busy;
+                                clicked => { root.install-update(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ResizeFrame { chrome(action) => { MaktabSettings.frame(action); } }
+    TooltipLayer { width: 100%; height: 100%; }
+}

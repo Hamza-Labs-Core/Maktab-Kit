@@ -18,7 +18,7 @@ use std::{
 };
 
 /// Standard cancellation message returned when the user cancels while waiting.
-pub const CANCELLED: &str = "Installation cancelled";
+pub const CANCELLED: &str = "Installation canceled";
 
 /// How long a setup waits for another setup or uninstall of the same app.
 pub const SETUP_WAIT: Duration = Duration::from_secs(20);

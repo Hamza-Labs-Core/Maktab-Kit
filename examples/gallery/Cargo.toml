@@ -3,13 +3,13 @@
 # it with pointer and key events. It depends on the kit exactly as an app does.
 [package]
 name = "maktab-kit-gallery"
-version = "0.9.15"
+version = "0.9.16"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
 
 [dependencies]
-maktab-kit = { path = "../..", features = ["print"] }
+maktab-kit = { path = "../..", features = ["print", "settings"] }
 # The sample document of the print window.
 maktab-print = { path = "../../print" }
 rustybuzz = "0.20"

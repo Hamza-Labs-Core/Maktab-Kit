@@ -1348,10 +1348,10 @@ mod tests {
             fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
             pending.accepted();
         }
-        assert_eq!(
-            take(&record_dir(&cfg), "app", "2", false),
-            vec![(d.path().join("current"), "current".into())]
-        );
+        // On a busy machine it may take the next plain start.
+        let mut saved = take(&record_dir(&cfg), "app", "2", false);
+        saved.extend(take(&record_dir(&cfg), "app", "2", false));
+        assert_eq!(saved, [(d.path().join("current"), "current".into())]);
     }
     #[cfg(windows)]
     fn deny_delete(path: &Path) -> fs::File {

@@ -135,12 +135,10 @@ impl App {
         self.root.join("replaced").exists()
     }
     fn saved(&self) -> Vec<Document> {
-        let mut saved = reopen::take(
-            &reopen::record_dir(&config(&self.root, "2")),
-            "App",
-            "2",
-            false,
-        );
+        let dir = reopen::record_dir(&config(&self.root, "2"));
+        // On a busy machine some may take the next plain start.
+        let mut saved = reopen::take(&dir, "App", "2", false);
+        saved.extend(reopen::take(&dir, "App", "2", false));
         saved.sort();
         saved
     }

@@ -111,6 +111,12 @@ tempfile = "3"
 # The winit backend needs a renderer; apps bring their own, tests use this one.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
+# Without the test harness: it is about the end of a program's main thread.
+[[test]]
+name = "watch_at_exit"
+harness = false
+required-features = ["shared"]
+
 [workspace]
 members = ["examples/gallery", "install", "setup", "suite-setup", "uninstaller"]
 # The kit has no renderer of its own (apps choose theirs): build it together

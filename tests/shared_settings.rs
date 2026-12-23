@@ -8,7 +8,7 @@
 #![cfg(feature = "shared")]
 use maktab_kit::shared::{Choices, DarkPage, Language, NotRead, Removed, Store, Theme};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -58,11 +58,16 @@ fn start(role: &str, folder: &Path) -> Child {
 
 /// Wait until the other process says it is ready.
 fn ready(child: &mut Child) {
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
     assert!(
-        lines.any(|line| line.unwrap().contains("ready")),
+        output
+            .by_ref()
+            .lines()
+            .any(|line| line.unwrap().contains("ready")),
         "the other process got ready"
     );
+    // Kept open, or the last words of the other process are an error.
+    child.stdout = Some(output.into_inner());
 }
 
 /// Not a test: what the other processes do.

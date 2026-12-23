@@ -61,7 +61,9 @@ struct Hub {
     system_dark: bool,
     system_arabic: bool,
     saved: bool,
-    _watch: Option<Watch>,
+    /// Never dropped: it follows the file until the program ends, and the
+    /// end of the program must not wait for it.
+    _watch: ManuallyDrop<Option<Watch>>,
 }
 
 impl Hub {
@@ -126,7 +128,7 @@ pub fn start_in(store: Option<Store>, own: Choices) {
         choices,
         this_run: Choices::default(),
         saved: true,
-        _watch: watch,
+        _watch: ManuallyDrop::new(watch),
     }));
 }
 

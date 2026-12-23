@@ -109,6 +109,7 @@ impl Drop for Watch {
         // A watch can be dropped from its own callback.
         if let Some(thread) = self.thread.take()
             && thread.thread().id() != std::thread::current().id()
+            && imp::ended(&thread)
         {
             let _ = thread.join();
         }
@@ -131,6 +132,7 @@ mod imp {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::sync::Arc;
+    use std::thread::JoinHandle;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -144,9 +146,18 @@ mod imp {
         REG_NOTIFY_THREAD_AGNOSTIC, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
+        CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     };
     use windows_sys::w;
+
+    /// Wait for the thread, which was told to stop. False when the system
+    /// ended it: when a program ends, Windows stops its other threads before
+    /// the last values are dropped, and `join` panics on such a thread.
+    pub fn ended(thread: &JoinHandle<()>) -> bool {
+        // SAFETY: the handle is open for as long as `thread`.
+        unsafe { WaitForSingleObject(thread.as_raw_handle(), INFINITE) };
+        thread.is_finished()
+    }
 
     pub struct Stop(Arc<OwnedHandle>);
     pub type Stopped = Arc<OwnedHandle>;
@@ -310,7 +321,13 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
+    use std::thread::JoinHandle;
     use std::time::Duration;
+
+    /// The other threads run until the program has ended: `join` can wait.
+    pub fn ended(_: &JoinHandle<()>) -> bool {
+        true
+    }
 
     pub struct Stop(UnixStream);
     pub type Stopped = UnixStream;

@@ -250,6 +250,43 @@ impl Reader {
     }
 }
 
+/// Whether `text`, typed with Shift, comes from the 9 key: the page shortcut
+/// is Ctrl+Shift+9, and Slint only tells what was typed. Arabic keyboards, 101
+/// and 102, type ")" there and "(" with the 0; English ones the other way
+/// round. `rtl` is the language of the app, for systems that do not tell which
+/// key types a character.
+pub fn is_nine(text: &str, rtl: bool) -> bool {
+    is_nine_on(text, rtl, key_of)
+}
+
+fn is_nine_on(text: &str, rtl: bool, key_of: impl Fn(char) -> Option<u8>) -> bool {
+    match text {
+        "9" | "٩" => true,
+        "(" => key_of('(').is_none_or(|key| key == b'9'),
+        ")" => key_of(')').map_or(rtl, |key| key == b'9'),
+        _ => false,
+    }
+}
+
+/// The key that types `c` on the keyboard in use, as a Windows virtual key:
+/// the digit itself for the digit row.
+#[cfg(windows)]
+fn key_of(c: char) -> Option<u8> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn VkKeyScanW(ch: u16) -> i16;
+    }
+    // SAFETY: takes a character and only looks at this thread's layout.
+    let [key, _held] = unsafe { VkKeyScanW(u16::try_from(c).ok()?) }.to_le_bytes();
+    // Both bytes are 0xff when no key types it.
+    (key != 0xff).then_some(key)
+}
+
+#[cfg(not(windows))]
+fn key_of(_: char) -> Option<u8> {
+    None
+}
+
 /// Bind the generated Slint types from the host. Only the app window owns
 /// these settings. The host's document and export sessions never receive them.
 #[cfg(feature = "slint")]
@@ -289,6 +326,7 @@ macro_rules! install_page_view {
         let pdf = matches!(reader, Reader::Wathaeq);
         view.set_pdf(pdf);
         view.on_remember(move |id| reader.remember(id));
+        view.on_is_nine(|text, rtl| $crate::paper::is_nine(&text, rtl));
         view.on_commands(move |base, query, active| {
             let mut rows = base.iter().collect::<Vec<_>>();
             let mut add = |id, ar: &str, en: &str, keys: &str| {
@@ -336,6 +374,24 @@ mod tests {
                     assert!(a[i].abs_diff(b[i]) <= 3, "{n}: {a:?} {b:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_nine_key_is_known_on_every_keyboard() {
+        // What Shift types on the 9 and the 0, from the system's own tables.
+        let english = |c| Some(if c == '(' { b'9' } else { b'0' });
+        let arabic = |c| Some(if c == ')' { b'9' } else { b'0' });
+        for rtl in [false, true] {
+            for digit in ["9", "٩"] {
+                assert!(is_nine_on(digit, rtl, english) && is_nine_on(digit, rtl, arabic));
+            }
+            assert!(is_nine_on("(", rtl, english) && !is_nine_on(")", rtl, english));
+            assert!(is_nine_on(")", rtl, arabic) && !is_nine_on("(", rtl, arabic));
+            // A system that does not tell: "(" as always, ")" in Arabic.
+            assert!(is_nine_on("(", rtl, |_| None));
+            assert_eq!(is_nine_on(")", rtl, |_| None), rtl);
+            assert!(!is_nine_on("0", rtl, english) && !is_nine_on("", rtl, arabic));
         }
     }
 

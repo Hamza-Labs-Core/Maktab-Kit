@@ -54,6 +54,12 @@ export global PageView {
     in-out property <string> shortcut: "Ctrl+Shift+9";
     out property <string> action: Tokens.rtl ? (active > 0 ? "صفحة بيضاء" : "صفحة داكنة") : (active > 0 ? "White page" : "Dark page");
     callback remember(int);
+    /// The text that Ctrl+Shift with a key gave comes from the 9 key. An
+    /// Arabic keyboard types ")" there and "(" with the 0, the other way round
+    /// from an English one. `install_page_view!` asks the system about the
+    /// keyboard; without it the language of the app decides.
+    pure callback is-nine(string, bool) -> bool;
+    is-nine(text, rtl) => { return text == "9" || text == "٩" || text == "(" || (rtl && text == ")"); }
     pure callback commands([PaletteItem], string, bool) -> [PaletteItem];
     public function choose(id: int) {
         if !available { return; }
@@ -843,7 +849,7 @@ export component ChromeKeys inherits FocusScope {
     // K, and the letter on the same key in the Arabic layout.
     function handle(e: KeyEvent) -> EventResult {
         if PageView.available && e.modifiers.control && !e.modifiers.alt && e.modifiers.shift
-            && (e.text == "9" || e.text == "٩" || e.text == "(") {
+            && PageView.is-nine(e.text, Tokens.rtl) {
             PageView.choose(0); return accept;
         }
         if e.modifiers.control && !e.modifiers.alt

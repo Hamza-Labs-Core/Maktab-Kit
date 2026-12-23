@@ -2802,13 +2802,14 @@ mod tests {
                     "rtl {rtl}: {above} runs into {below}: {parts:?}"
                 );
             }
-            // A long one goes on below, whole; what does not fit scrolls.
+            // A long one goes on below, whole.
             let short = folder.size().height;
             let long = r"C:\Users\A rather long account name\AppData\Local\Demo and more";
             ui.set_data_folder(long.into());
             let _ = render_frame(&win, 520, 380, 1.0);
             let folder = find(long).unwrap();
             assert!(folder.size().height > short * 1.5);
+            assert!(box_of(&folder).1 <= 372., "{:?}", box_of(&folder));
 
             tick.invoke_accessible_default_action();
             assert!(ui.get_delete_data());

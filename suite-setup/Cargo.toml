@@ -6,7 +6,7 @@
 # Authenticode publisher, and runs each app's own setup quietly.
 [package]
 name = "maktab-suite-setup"
-version = "0.9.16"
+version = "0.9.17"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 ed25519-dalek = "3.0"
-maktab-kit = { path = "..", default-features = false, features = ["update"] }
+maktab-kit = { path = "..", default-features = false, features = ["settings", "update"] }
 semver = "1"
 sha2 = "0.10"
 serde_json = "1"
@@ -35,7 +35,6 @@ raw-window-handle = "0.6"
 tar = { version = "0.4", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",

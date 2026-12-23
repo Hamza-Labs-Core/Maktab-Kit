@@ -367,7 +367,7 @@ pub fn start(cli: &CliArgs, lang: Lang) -> Next {
 fn install_with_notice(home: &Home, lang: Lang) -> Result<Option<String>, VersionedError> {
     let failed = |e: slint::PlatformError| VersionedError::Other(e.to_string());
     let ui = SetupNotice::new().map_err(failed)?;
-    ui.set_dark(platform::system_dark());
+    ui.set_dark(crate::look::dark());
     ui.set_rtl(lang.is_rtl());
     let gate = Arc::new(CancelGate::new());
     let cancel = gate.clone();

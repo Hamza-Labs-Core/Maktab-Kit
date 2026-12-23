@@ -705,23 +705,53 @@ fn run_versioned_entry_point(
     }
 }
 
-fn assert_versioned_preserved(root: &Path, label: &str, expect_app_readme: bool) {
-    if expect_app_readme {
-        let kept_readme = !find_file_with_content(root, "README.md", EDITED_APP_README).is_empty()
-            || !find_file_with_content(root, "README (kept).md", EDITED_APP_README).is_empty();
-        assert!(
-            kept_readme,
-            "{label}: Q2/invariant (a) violated — edited app README.md lost!"
-        );
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn versioned_readme_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let action = VersionedAction::Update;
+    let (paths, current, worker) = seed_versioned(tmp.path(), action, true);
+    run_versioned_entry_point(
+        tmp.path(),
+        &paths,
+        &current,
+        &worker,
+        action,
+        &CancelGate::new(),
+    )
+    .unwrap();
+    assert_versioned_preserved(tmp.path(), "clean versioned update", true);
+    for (name, expected) in [
+        ("README.md", b"original-readme-0.6.59".as_slice()),
+        ("README (kept).md", EDITED_APP_README),
+        ("README (kept 2).md", EDITED_PREV_README),
+    ] {
+        assert_eq!(fs::read(current.join(name)).unwrap(), expected, "{name}");
     }
-    assert!(
-        !find_file_with_content(root, "README.md", EDITED_STAGE_README).is_empty(),
-        "{label}: Q1/invariant (a) violated — edited stage/app/README.md lost!"
-    );
-    assert!(
-        !find_file_with_content(root, "README.md", EDITED_PREV_README).is_empty(),
-        "{label}: invariant (a) violated — edited previous README.md lost!"
-    );
+}
+
+fn assert_versioned_preserved(root: &Path, label: &str, expect_app_readme: bool) {
+    // Retrying a rollback can change the order and number of collisions.
+    // Match each distinct edit exactly once, regardless of its kept suffix.
+    let files = tree_snapshot(root);
+    let assert_edit = |source: &str, expected: &[u8]| {
+        let copies = files
+            .iter()
+            .filter(|(path, contents)| {
+                let name = path.rsplit('/').next().unwrap();
+                name.starts_with("README") && name.ends_with(".md") && contents == expected
+            })
+            .count();
+        assert_eq!(
+            copies, 1,
+            "{label}: expected one intact {source} README edit"
+        );
+    };
+    if expect_app_readme {
+        assert_edit("app", EDITED_APP_README);
+    }
+    assert_edit("stage/app", EDITED_STAGE_README);
+    assert_edit("previous", EDITED_PREV_README);
     assert!(
         !find_file_with_content(root, "archive.db", UNKNOWN_ARCHIVE).is_empty(),
         "{label}: invariant (a) violated — unknown archive.db lost!"
@@ -747,6 +777,11 @@ fn assert_versioned_final(
 ) {
     assert_versioned_preserved(root, label, expect_app_readme);
     if let Some(ver) = expect_installed {
+        assert_eq!(
+            fs::read(current.join("README.md")).unwrap(),
+            format!("original-readme-{ver}").as_bytes(),
+            "{label}: installed README was overwritten"
+        );
         let want_exe = format!("bareed-exe-{ver}");
         let want_uninst = format!("bareed-uninst-{ver}");
         assert_eq!(

@@ -11,6 +11,11 @@ use std::time::Duration;
 const WIDTH: f32 = 1440.;
 const HEIGHT: f32 = 900.;
 
+/// An `IconLabelButton`: wide, and below the title bar.
+fn labelled(e: &ElementHandle) -> bool {
+    e.absolute_position().y > 40. && e.size().width > e.size().height * 1.5
+}
+
 struct Bed {
     ui: Gallery,
 }
@@ -43,9 +48,13 @@ impl Bed {
 
     fn element(&self, label: &str) -> ElementHandle {
         // Not the status line, which repeats what the last button did.
-        let found: Vec<_> = ElementHandle::find_by_accessible_label(&self.ui, label)
+        let mut found: Vec<_> = ElementHandle::find_by_accessible_label(&self.ui, label)
             .filter(|e| e.accessible_role() != Some(AccessibleRole::Text))
             .collect();
+        if found.len() > 1 {
+            // An icon button and a labelled one may have the same name.
+            found.retain(|e| !labelled(e));
+        }
         assert_eq!(found.len(), 1, "one control labelled {label:?}");
         found.into_iter().next().unwrap()
     }
@@ -136,12 +145,7 @@ impl Bed {
     }
 
     fn delete(&self) -> String {
-        if self.rtl() {
-            "حذف (Del)"
-        } else {
-            "Delete (Del)"
-        }
-        .into()
+        if self.rtl() { "حذف" } else { "Delete" }.into()
     }
 
     /// Press Tab until the tooltip shows `label` (focus reached it).
@@ -231,11 +235,7 @@ fn exactly_one_tooltip_shows_and_moving_between_buttons_needs_no_new_delay() {
     for rtl in [true, false] {
         bed.set_rtl(rtl);
         let delete = bed.delete();
-        let new = if rtl {
-            "جديد (Ctrl+N)"
-        } else {
-            "New (Ctrl+N)"
-        };
+        let new = if rtl { "جديد" } else { "New" };
         bed.hover(new);
         bed.wait(bed.delay() + 50);
         assert_eq!(bed.tip(), new);
@@ -263,9 +263,9 @@ fn every_icon_button_is_named_by_its_tooltip_and_a_click_hits_it() {
         let mut checked = 0;
         for button in buttons {
             let label = button.accessible_label().unwrap_or_default().to_string();
-            // The command field shows its text; labelled buttons describe
-            // their tooltip instead (checked below).
-            if label == field.as_str() || button.accessible_description().is_some() {
+            // The command field and the labelled buttons show their text
+            // (checked below).
+            if label == field.as_str() || labelled(&button) {
                 continue;
             }
             let (p, s) = (button.absolute_position(), button.size());
@@ -289,11 +289,7 @@ fn every_icon_button_is_named_by_its_tooltip_and_a_click_hits_it() {
         bed.tap(&bed.delete());
         assert_eq!(bed.status(), bed.delete(), "click, rtl={rtl}");
         // A toggle flips with each click and says so.
-        let bold = if rtl {
-            "غامق (Ctrl+B)"
-        } else {
-            "Bold (Ctrl+B)"
-        };
+        let bold = if rtl { "غامق" } else { "Bold" };
         let before = bed.element(bold).accessible_checked();
         assert_eq!(before, Some(true));
         assert_eq!(bed.element(bold).accessible_checkable(), Some(true));
@@ -325,31 +321,40 @@ fn every_icon_button_is_named_by_its_tooltip_and_a_click_hits_it() {
 }
 
 #[test]
-fn icon_label_buttons_keep_their_label_and_describe_their_tooltip() {
+fn icon_label_buttons_keep_their_label_and_tell_screen_readers_the_shortcut() {
     let bed = bed();
     for rtl in [true, false] {
         bed.set_rtl(rtl);
         let (present, tip) = if rtl {
-            ("عرض", "عرض الشرائح من البداية (F5)")
+            ("عرض", "عرض الشرائح من البداية")
         } else {
-            ("Present", "Present from the first slide (F5)")
+            ("Present", "Present from the first slide")
         };
         let button = bed.element(present);
-        assert_eq!(button.accessible_description().unwrap(), tip);
+        assert_eq!(
+            button.accessible_description().unwrap(),
+            format!("{tip} (F5)")
+        );
         bed.hover(present);
         bed.wait(bed.delay() + 50);
         assert_eq!(bed.tip(), tip);
         bed.tap(present);
         assert_eq!(bed.status(), present, "click, rtl={rtl}");
-        // A shortcut alone gives "New (Ctrl+N)".
+        // The label is the name: no tooltip repeats it.
         let new = if rtl { "جديد" } else { "New" };
         let found: Vec<_> = ElementHandle::find_by_accessible_label(&bed.ui, new)
-            .filter(|e| e.accessible_description().is_some_and(|d| !d.is_empty()))
+            .filter(labelled)
             .collect();
         assert_eq!(found.len(), 1);
+        assert_eq!(found[0].accessible_description().unwrap(), "Ctrl+N");
+        let (p, s) = (found[0].absolute_position(), found[0].size());
+        bed.move_to(p.x + s.width / 2., p.y + s.height / 2.);
+        bed.wait(bed.delay() + 50);
+        assert!(!bed.shown(), "rtl={rtl}");
+        // An icon button tells it too; its tooltip is the name alone.
         assert_eq!(
-            found[0].accessible_description().unwrap(),
-            format!("{new} (Ctrl+N)")
+            bed.element(&bed.delete()).accessible_description().unwrap(),
+            "Del"
         );
         bed.away();
     }

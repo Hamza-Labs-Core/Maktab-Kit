@@ -20,6 +20,9 @@
 //!   language, theme and dark page, one file for all apps of the user.
 //! - `settings` (behind the `settings` feature): the shared Settings window
 //!   and what it changes in the app's windows.
+//! - `guide`: an app's user guide, read from a small part of Markdown, with
+//!   the search over it and the build script's half. No dependencies.
+//! - `help` (behind the `help` feature): the shared help window's behaviour.
 //! - `update` (behind the `update` feature, off by default): signed in-app
 //!   self-update support matching Bareed's `release.json` format, with
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
@@ -27,12 +30,21 @@
 //! - `print` (behind the `print` feature, off by default): the print window
 //!   and "Save as PDF" of the document apps, on the `maktab-print` crate.
 //!
+//! - `recent` and `files` (behind the `files` feature, off by default): the
+//!   files this app opened last, and the system's own windows for opening
+//!   and saving files.
+//!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
 #[cfg(feature = "slint")]
 pub mod commands;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "files")]
+pub mod files;
+pub mod guide;
+#[cfg(feature = "help")]
+pub mod help;
 pub mod motion;
 #[cfg(feature = "ooxml")]
 pub mod ooxml;
@@ -40,6 +52,8 @@ pub mod paper;
 pub mod plural;
 #[cfg(feature = "print")]
 pub mod print;
+#[cfg(feature = "files")]
+pub mod recent;
 #[cfg(feature = "settings")]
 pub mod settings;
 #[cfg(feature = "shared")]

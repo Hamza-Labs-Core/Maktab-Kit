@@ -28,6 +28,8 @@ slint = ["dep:slint"]
 winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
 # The print window and "Save as PDF" of the document apps (`print/`).
 print = ["slint", "dep:maktab-print", "dep:rfd"]
+# The recent files of an app and the system's window for opening files.
+files = ["slint", "slint?/raw-window-handle-06", "dep:rfd", "dep:serde_json", "dep:tempfile"]
 # Attach a GUI-subsystem Windows binary to its parent terminal, detach before
 # showing the window, and fall back to a message box when stderr leads
 # nowhere. Pulls no external dependencies (no Slint).
@@ -49,6 +51,9 @@ uninstall = [
 shared = ["dep:libc", "dep:serde_json", "dep:windows-sys"]
 # The shared Settings window's Rust half, on top of `shared`.
 settings = ["shared", "slint"]
+# The shared help window's Rust half. The guide's reader and build helper
+# (`maktab_kit::guide`) need no feature.
+help = ["settings"]
 # Test-only fault injection hook for `update::fs_ops` (off by default; zero
 # overhead in production builds).
 fault-injection = []
@@ -75,7 +80,7 @@ flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
 maktab-print = { path = "print", version = "0.9.13", optional = true }
 # Without its own Wayland client, which needs a system library to build: the
-# dialogs come from the desktop portal either way.
+# window comes from the desktop portal either way.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
 semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

@@ -53,6 +53,13 @@ pub struct Look {
 type Follower = Rc<dyn Fn(&Look) -> bool>;
 type Visible = Rc<dyn Fn() -> bool>;
 
+/// A window that goes with the app's last one: Settings, help.
+struct Extra {
+    window: ManuallyDrop<Box<dyn Any>>,
+    visible: Visible,
+    hide: Rc<dyn Fn()>,
+}
+
 struct Hub {
     store: Option<Store>,
     /// What the shared file said last, or the choices kept in memory only.
@@ -144,7 +151,7 @@ thread_local! {
     static FOLLOWERS: RefCell<Vec<Follower>> = const { RefCell::new(Vec::new()) };
     static APP_WINDOWS: RefCell<Vec<Visible>> = const { RefCell::new(Vec::new()) };
     // Never dropped: a window must not go down with the thread's locals.
-    static WINDOW: RefCell<Option<ManuallyDrop<Box<dyn Any>>>> = const { RefCell::new(None) };
+    static WINDOWS: RefCell<Vec<Extra>> = const { RefCell::new(Vec::new()) };
     static LAST_WINDOW: slint::Timer = slint::Timer::default();
     static DELIVERING: Cell<bool> = const { Cell::new(false) };
 }
@@ -358,16 +365,17 @@ pub fn app_window(visible: impl Fn() -> bool + 'static) {
     APP_WINDOWS.with_borrow_mut(|all| all.push(Rc::new(visible)));
 }
 
-/// The Settings window, once it has been opened.
+/// The Settings window (or the help window), once it has been opened.
 pub fn window<W: ComponentHandle + 'static>() -> Option<W> {
-    WINDOW.with_borrow(|slot| {
-        slot.as_ref()
-            .and_then(|any| any.downcast_ref::<W>())
+    WINDOWS.with_borrow(|all| {
+        all.iter()
+            .find_map(|extra| extra.window.downcast_ref::<W>())
             .map(ComponentHandle::clone_strong)
     })
 }
 
-/// Show the one Settings window of this app, made by `make` the first time.
+/// Show the one window of this kind of this app (Settings, help), made by
+/// `make` the first time.
 #[doc(hidden)]
 pub fn open<W: slint::ComponentHandle + 'static>(
     make: impl FnOnce() -> Result<W, slint::PlatformError>,
@@ -376,7 +384,17 @@ pub fn open<W: slint::ComponentHandle + 'static>(
         Some(window) => window,
         None => {
             let Ok(window) = make() else { return };
-            WINDOW.set(Some(ManuallyDrop::new(Box::new(window.clone_strong()))));
+            let (shown, hidden) = (window.as_weak(), window.as_weak());
+            let extra = Extra {
+                window: ManuallyDrop::new(Box::new(window.clone_strong())),
+                visible: Rc::new(move || shown.upgrade().is_some_and(|w| w.window().is_visible())),
+                hide: Rc::new(move || {
+                    if let Some(window) = hidden.upgrade() {
+                        let _ = window.hide();
+                    }
+                }),
+            };
+            WINDOWS.with_borrow_mut(|all| all.push(extra));
             window
         }
     };
@@ -384,21 +402,26 @@ pub fn open<W: slint::ComponentHandle + 'static>(
         return;
     }
     front(window.window());
-    // The app's event loop ends with its last window. Settings must not keep
-    // it alive, so it goes when no window of the app is left. This runs only
-    // while Settings is open.
-    let weak = window.as_weak();
+    // The app's event loop ends with its last window. Settings and help must
+    // not keep it alive, so they go when no window of the app is left. This
+    // runs only while one of them is open.
     LAST_WINDOW.with(|timer| {
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(500),
             move || {
                 let alone = APP_WINDOWS.with_borrow(|all| !all.iter().any(|visible| visible()));
-                let open = weak.upgrade().filter(|w| w.window().is_visible());
-                if let Some(window) = open.as_ref().filter(|_| alone) {
-                    let _ = window.hide();
+                // Called outside the borrow.
+                let extras: Vec<_> = WINDOWS.with_borrow(|all| {
+                    all.iter()
+                        .map(|extra| (extra.visible.clone(), extra.hide.clone()))
+                        .collect()
+                });
+                let open = extras.iter().any(|(visible, _)| visible());
+                if alone {
+                    extras.iter().for_each(|(_, hide)| hide());
                 }
-                if alone || open.is_none() {
+                if alone || !open {
                     LAST_WINDOW.with(slint::Timer::stop);
                 }
             },

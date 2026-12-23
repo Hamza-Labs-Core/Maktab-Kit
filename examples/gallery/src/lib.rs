@@ -118,3 +118,19 @@ pub fn adopt_settings(ui: &Gallery) {
         opened: |settings: &GallerySettings| settings.set_autosave(true),
     }
 }
+
+/// The sample guide in `docs/guide`, checked and embedded by `build.rs`.
+pub static GUIDE: maktab_kit::guide::Source = include!(concat!(env!("OUT_DIR"), "/guide.rs"));
+
+/// Give the gallery the shared help window. `online` gets the address of
+/// "Open online"; an app gives its own way to open a link.
+pub fn adopt_help(ui: &Gallery, online: impl Fn(&str) + 'static) {
+    maktab_kit::install_help! {
+        ui: ui,
+        app: APP,
+        types: crate,
+        guide: &GUIDE,
+        site: "https://maktab.hamzalabs.dev",
+        online: online,
+    }
+}

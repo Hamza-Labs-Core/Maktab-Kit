@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: MPL-2.0
+// The help window every app shares: contents and search at the start side,
+// the page beside them. `maktab_kit::install_help!` makes, fills and opens it.
+//
+// The page is drawn from the app's own files. Nothing here opens a web page:
+// "Open online" only asks the app (`MaktabHelp.online`).
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { AppIcons } from "icons/app.slint";
+import { NavIcons } from "icons/navigation.slint";
+import { Icons } from "image-icons.slint";
+import { Field, IconButton } from "controls.slint";
+import { Tooltip, TooltipState, TooltipLayer } from "tooltip.slint";
+import { MaktabHelp, GuideBlock, GuideRow, GuideLink, GuideHit } from "help-state.slint";
+import { ResizeFrame } from "titlebar.slint";
+
+/// The ring around what has the keyboard. It never takes a click.
+component Ring inherits Rectangle {
+    border-width: 2px;
+    border-color: Tokens.focus;
+}
+
+/// One link for the keyboard and screen readers; the pointer uses the link in
+/// the text. Its words show as a tooltip while it has the keyboard.
+component LinkStop inherits Rectangle {
+    in property <GuideLink> link;
+    callback focused();
+    accessible-role: button;
+    accessible-label: root.link.text;
+    accessible-action-default => { MaktabHelp.follow(root.link.to); }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { MaktabHelp.follow(root.link.to); return accept; }
+            if e.text == Key.Escape && tip.dismiss() { return accept; }
+            return reject;
+        }
+        changed has-focus => { if self.has-focus { root.focused(); } }
+    }
+    tip := Tooltip {
+        width: 100%;
+        height: 100%;
+        text: root.link.text;
+        focused: keys.has-focus;
+    }
+    if keys.has-focus: Ring {
+        x: -5px;
+        y: -2px;
+        width: parent.width + 10px;
+        height: parent.height + 4px;
+        border-radius: 4px;
+    }
+}
+
+/// Words with bold, code, keys and links.
+component Words inherits StyledText {
+    default-color: Tokens.ink-secondary;
+    default-font-family: Tokens.font;
+    default-font-size: 13px;
+    link-color: Tokens.accent-ink;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    accessible-role: none;
+    link-clicked(to) => { MaktabHelp.follow(to); }
+}
+
+component GuideTable inherits Rectangle {
+    in property <[GuideRow]> rows;
+    border-radius: Tokens.radius;
+    border-width: 1px;
+    border-color: Tokens.border-card;
+    clip: true;
+    VerticalLayout {
+        for row[i] in root.rows: Rectangle {
+            background: i == 0 ? Tokens.surface : transparent;
+            accessible-role: text;
+            accessible-label: row.name;
+            if i > 0: Rectangle { y: 0px; height: 1px; background: Tokens.border-card; }
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 16px;
+                for cell in row.cells: Words {
+                    text: cell;
+                    horizontal-stretch: 1;
+                    preferred-width: 0px;
+                    min-width: 0px;
+                    default-font-size: 12.5px;
+                    default-color: i == 0 ? Tokens.ink : Tokens.ink-secondary;
+                }
+            }
+        }
+    }
+}
+
+component Marker inherits Text {
+    in property <string> number;
+    // The mark puts the dot after the number in Arabic too.
+    text: (Tokens.rtl ? "\u{200f}" : "") + root.number;
+    width: 24px;
+    color: Tokens.ink-body;
+    font-size: 13px;
+    horizontal-alignment: Tokens.rtl ? right : left;
+    accessible-role: none;
+}
+
+component Part inherits Rectangle {
+    in property <GuideBlock> block;
+    in property <bool> target;
+    /// Bring this part into view: at the top, or only if it is out of view.
+    callback reveal(bool);
+
+    private property <int> visited;
+    /// The space above.
+    private property <length> gap: root.block.kind == 2 ? 26px
+        : root.block.kind == 3 ? 18px
+        : root.block.kind == 1 ? 6px
+        : root.block.kind == 0 ? 10px
+        : 14px;
+    // The page is laid out first, then scrolled.
+    Timer {
+        interval: 1ms;
+        running: root.target && root.visited != MaktabHelp.visit;
+        triggered => {
+            root.visited = MaktabHelp.visit;
+            root.reveal(true);
+        }
+    }
+
+    for link in root.block.links: LinkStop {
+        link: link;
+        y: root.gap;
+        width: parent.width;
+        height: parent.height - root.gap;
+        focused => { root.reveal(false); }
+    }
+    VerticalLayout {
+        padding-top: root.gap;
+        if root.block.kind == 2 || root.block.kind == 3: Text {
+            text: root.block.plain;
+            color: Tokens.ink;
+            font-size: root.block.kind == 2 ? 16px : 13.5px;
+            font-weight: 600;
+            wrap: word-wrap;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        if root.block.kind == 0: Words {
+            text: root.block.text;
+            accessible-role: text;
+            accessible-label: root.block.plain;
+        }
+        if root.block.kind == 1 && !Tokens.rtl: HorizontalLayout {
+            Marker { number: root.block.marker; }
+            Words {
+                text: root.block.text;
+                horizontal-stretch: 1;
+                accessible-role: list-item;
+                accessible-label: root.block.marker + " " + root.block.plain;
+            }
+        }
+        if root.block.kind == 1 && Tokens.rtl: HorizontalLayout {
+            Words {
+                text: root.block.text;
+                horizontal-stretch: 1;
+                accessible-role: list-item;
+                accessible-label: root.block.marker + " " + root.block.plain;
+            }
+            Marker { number: root.block.marker; }
+        }
+        if root.block.kind == 4: GuideTable { rows: root.block.rows; }
+        if root.block.kind == 5: Rectangle {
+            private property <length> shown: min(root.block.picture-width, root.width);
+            height: root.block.picture-width > 0px
+                ? self.shown * (root.block.picture-height / root.block.picture-width) : 0px;
+            accessible-role: image;
+            accessible-label: root.block.plain;
+            Rectangle {
+                x: Tokens.rtl ? parent.width - self.width : 0px;
+                width: parent.shown;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Tokens.border-card;
+                clip: true;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.block.picture;
+                    image-fit: contain;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
+/// A page of the contents.
+component ContentsRow inherits Rectangle {
+    in property <string> title;
+    in property <bool> current;
+    callback clicked();
+    height: 30px;
+    border-radius: Tokens.radius;
+    background: root.current ? Tokens.accent-soft : area.has-hover ? Tokens.surface : transparent;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-checkable: true;
+    accessible-checked: root.current;
+    accessible-action-default => { root.clicked(); }
+    keys := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        text: root.title;
+        color: root.current ? Tokens.ink : Tokens.ink-secondary;
+        font-size: 12.5px;
+        font-weight: root.current ? 600 : 400;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        accessible-role: none;
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+    if keys.has-focus: Ring { border-radius: Tokens.radius; }
+}
+
+component HitRow inherits Rectangle {
+    in property <GuideHit> hit;
+    in property <bool> chosen;
+    callback clicked();
+    height: 70px;
+    border-radius: Tokens.radius;
+    background: root.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
+    accessible-role: button;
+    accessible-label: root.hit.heading;
+    accessible-description: root.hit.page + ". " + root.hit.text;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        padding-top: 6px;
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: start;
+        spacing: 1px;
+        Text {
+            text: root.hit.heading == root.hit.page ? root.hit.heading : root.hit.page + " · " + root.hit.heading;
+            color: Tokens.ink;
+            font-size: 12px;
+            font-weight: 600;
+            overflow: elide;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-role: none;
+        }
+        Text {
+            text: root.hit.text;
+            color: Tokens.ink-body;
+            font-size: 11.5px;
+            wrap: word-wrap;
+            overflow: elide;
+            // Two lines, and the rest is cut.
+            height: 41px;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-role: none;
+        }
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component HelpWindow inherits Window {
+    private property <int> chosen;
+    private property <bool> searching: MaktabHelp.query != "";
+    private property <length> pane: clamp(root.width * 0.3, 200px, 260px);
+
+    title: KitText.help;
+    no-frame: true;
+    min-width: 560px;
+    preferred-width: 940px;
+    min-height: 320px;
+    preferred-height: 660px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    forward-focus: keys;
+
+    function find() {
+        field.focus();
+        field.select-all();
+    }
+    function clear() {
+        field.text = "";
+        MaktabHelp.search("");
+        root.chosen = 0;
+        keys.focus();
+    }
+    function scroll-to(y: length) {
+        view.content-y = -max(0px, min(y, view.content-height - view.height));
+    }
+    function choose(row: int) {
+        root.chosen = max(0, min(row, MaktabHelp.hits.length - 1));
+        // Keep the chosen find inside the list.
+        list.content-y = min(-root.chosen * 72px + list.height - 72px, max(list.content-y, -root.chosen * 72px));
+        if list.content-y > 0px { list.content-y = 0px; }
+    }
+
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F" || e.text == "ب" || e.text == "\u{6}") {
+                root.find();
+                return accept;
+            }
+            // As in a browser: the same arrows in both reading directions.
+            if e.modifiers.alt && !e.modifiers.control && !field.has-focus && (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                MaktabHelp.step(e.text == Key.LeftArrow);
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "[" || e.text == "]") {
+                MaktabHelp.step(e.text == "[");
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if TooltipState.hide() { return accept; }
+                if root.searching { root.clear(); } else { MaktabHelp.frame("close"); }
+                return accept;
+            }
+            if e.text == Key.DownArrow { root.scroll-to(-view.content-y + 48px); return accept; }
+            if e.text == Key.UpArrow { root.scroll-to(-view.content-y - 48px); return accept; }
+            if e.text == Key.PageDown || (e.text == " " && !e.modifiers.shift) {
+                root.scroll-to(-view.content-y + view.height - 48px);
+                return accept;
+            }
+            if e.text == Key.PageUp || e.text == " " {
+                root.scroll-to(-view.content-y - view.height + 48px);
+                return accept;
+            }
+            if e.text == Key.Home { root.scroll-to(0px); return accept; }
+            if e.text == Key.End { root.scroll-to(view.content-height); return accept; }
+            return reject;
+        }
+
+        // The frame: back and forward, the name, the website, close.
+        Rectangle {
+            y: 0px;
+            height: 40px;
+            background: Tokens.card;
+            TouchArea {
+                property <bool> dragging;
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down { self.dragging = false; }
+                }
+                moved => {
+                    if self.pressed && !self.dragging && (abs(self.mouse-x - self.pressed-x) > 3px
+                        || abs(self.mouse-y - self.pressed-y) > 3px) {
+                        self.dragging = true;
+                        MaktabHelp.frame("drag");
+                    }
+                }
+            }
+            Text {
+                x: Tokens.rtl ? parent.width - self.width - 16px : 16px;
+                text: KitText.help;
+                color: Tokens.ink;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            IconButton {
+                x: Tokens.rtl ? parent.width - root.pane - self.width - 12px : root.pane + 12px;
+                icon: NavIcons.previous;
+                directional: true;
+                text: KitText.back;
+                enabled: MaktabHelp.can-go-back;
+                clicked => { MaktabHelp.step(true); }
+            }
+            IconButton {
+                x: Tokens.rtl ? parent.width - root.pane - self.width - 42px : root.pane + 42px;
+                icon: NavIcons.next;
+                directional: true;
+                text: KitText.forward;
+                enabled: MaktabHelp.can-go-forward;
+                clicked => { MaktabHelp.step(false); }
+            }
+            IconButton {
+                x: Tokens.rtl ? 36px : parent.width - self.width - 36px;
+                picture: Icons.open-outside;
+                text: KitText.open-online;
+                clicked => { MaktabHelp.online(); }
+            }
+            IconButton {
+                x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+                icon: AppIcons.close;
+                text: KitText.close;
+                clicked => { MaktabHelp.frame("close"); }
+            }
+        }
+        Rectangle { y: 40px; height: 1px; background: Tokens.border-card; }
+
+        // Contents, or what the search found.
+        Rectangle {
+            x: Tokens.rtl ? parent.width - self.width : 0px;
+            y: 41px;
+            width: root.pane;
+            height: parent.height - 41px;
+            background: Tokens.panel;
+            accessible-role: navigation;
+            accessible-label: KitText.contents;
+            Rectangle {
+                x: Tokens.rtl ? 0px : parent.width - 1px;
+                width: 1px;
+                background: Tokens.border-card;
+            }
+            Rectangle {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: 30px;
+                border-radius: Tokens.radius;
+                border-width: 1px;
+                border-color: field.has-focus ? Tokens.focus : Tokens.border-control;
+                background: Tokens.base;
+                Image {
+                    x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
+                    source: Icons.search;
+                    colorize: Tokens.ink-body;
+                    width: 14px;
+                    height: 14px;
+                    accessible-role: none;
+                }
+                Text {
+                    visible: !root.searching;
+                    x: Tokens.rtl ? 8px : 30px;
+                    width: parent.width - 38px;
+                    text: KitText.search-help;
+                    color: Tokens.ink-body;
+                    font-size: 12.5px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    accessible-role: none;
+                }
+                field := Field {
+                    x: Tokens.rtl ? 8px : 30px;
+                    width: parent.width - 38px;
+                    text <=> MaktabHelp.query;
+                    font-size: 12.5px;
+                    accessible-label: KitText.search-help;
+                    edited => {
+                        MaktabHelp.search(self.text);
+                        root.chosen = 0;
+                        list.content-y = 0px;
+                    }
+                    accepted => {
+                        if MaktabHelp.hits.length > 0 { MaktabHelp.go-to-hit(root.chosen); }
+                    }
+                    key-pressed(e) => {
+                        if root.searching && e.text == Key.DownArrow { root.choose(root.chosen + 1); return accept; }
+                        if root.searching && e.text == Key.UpArrow { root.choose(root.chosen - 1); return accept; }
+                        return reject;
+                    }
+                }
+            }
+            list := Flickable {
+                x: 10px;
+                y: 50px;
+                width: parent.width - 20px;
+                height: parent.height - 50px;
+                content-width: self.width;
+                content-height: root.searching ? max(1, MaktabHelp.hits.length) * 72px : MaktabHelp.contents.length * 32px + 10px;
+                if root.searching && MaktabHelp.hits.length == 0: Text {
+                    x: 0px;
+                    y: 8px;
+                    width: list.width;
+                    text: KitText.nothing-found;
+                    color: Tokens.ink-body;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                if root.searching: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: list.width;
+                    height: list.content-height;
+                    for hit[i] in MaktabHelp.hits: HitRow {
+                        y: i * 72px;
+                        hit: hit;
+                        chosen: i == root.chosen;
+                        clicked => {
+                            root.chosen = i;
+                            MaktabHelp.go-to-hit(i);
+                        }
+                    }
+                }
+                if !root.searching: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: list.width;
+                    height: list.content-height;
+                    for title[i] in MaktabHelp.contents: ContentsRow {
+                        y: i * 32px;
+                        title: title;
+                        current: i == MaktabHelp.page;
+                        clicked => { MaktabHelp.go(i); }
+                    }
+                }
+            }
+        }
+
+        // The page.
+        view := Flickable {
+            x: Tokens.rtl ? 0px : root.pane;
+            y: 41px;
+            width: parent.width - root.pane;
+            height: parent.height - 41px;
+            content-width: self.width;
+            content-height: page.preferred-height;
+            content-y <=> MaktabHelp.scroll;
+            page := VerticalLayout {
+                // Lines stay short enough to read in a wide window.
+                x: Tokens.rtl ? parent.width - self.width : 0px;
+                width: min(view.width, 720px);
+                alignment: start;
+                padding: 28px;
+                padding-top: 22px;
+                padding-bottom: 40px;
+                Text {
+                    text: MaktabHelp.page-title;
+                    color: Tokens.ink;
+                    font-size: 21px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                for block[i] in MaktabHelp.blocks: Part {
+                    block: block;
+                    target: i == MaktabHelp.target;
+                    reveal(top) => {
+                        if top || self.y < -view.content-y || self.y + self.height > -view.content-y + view.height {
+                            root.scroll-to(self.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ResizeFrame { chrome(action) => { MaktabHelp.frame(action); } }
+    TooltipLayer { width: 100%; height: 100%; }
+}

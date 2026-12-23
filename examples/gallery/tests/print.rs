@@ -61,7 +61,7 @@ fn bed(arabic: bool, path: Option<std::path::PathBuf>) -> Bed {
     print_window::open(
         &ui,
         config,
-        Arc::new(sample::Report { rtl: true }),
+        Arc::new(sample::Report),
         print_window::Hooks {
             save_as: Box::new(move |_, _| path.clone()),
             closed: Box::new(move |_, outcome| log.borrow_mut().push(outcome)),
@@ -292,7 +292,7 @@ fn turns_pages_and_can_be_opened_again() {
     print_window::open(
         &bed.ui,
         Config::new(false, "Again"),
-        Arc::new(sample::Report { rtl: true }),
+        Arc::new(sample::Report),
         print_window::Hooks {
             printers: bed.notes.clone(),
             ..Default::default()

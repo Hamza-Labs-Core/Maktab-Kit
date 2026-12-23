@@ -89,6 +89,7 @@ jobs:
           sudo lpadmin -p MaktabTest -E -v file:///var/spool/cups/maktab-test.ps -m drv:///sample.drv/generic.ppd
           MAKTAB_TEST_PRINTER=MaktabTest cargo test -p maktab-print --locked --test printer
           timeout 60 bash -c 'until [ -z "$(lpstat -o MaktabTest)" ] ; do sleep 1; done'
+          mkdir -p print-files
           sudo cp /var/spool/cups/maktab-test.ps print-files/printed-linux.ps
           sudo chmod 644 print-files/printed-linux.ps
           test -s print-files/printed-linux.ps || { sudo tail -50 /var/log/cups/error_log; exit 1; }
@@ -108,6 +109,7 @@ jobs:
             $printer = Get-Printer -Name 'Microsoft Print to PDF'
           }
           $env:MAKTAB_TEST_PRINTER = $printer.Name
+          New-Item -ItemType Directory -Force print-files | Out-Null
           $env:MAKTAB_TEST_PRINTER_OUT = "$PWD\print-files\printed-windows.pdf"
           cargo test -p maktab-print --locked --test printer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

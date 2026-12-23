@@ -121,7 +121,7 @@ fn main() {
         print_window::open(
             &ui,
             config,
-            Arc::new(sample::Report { rtl: true }),
+            Arc::new(sample::Report),
             print_window::Hooks {
                 printers: Arc::new(Office),
                 ..Default::default()

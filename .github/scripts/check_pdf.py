@@ -62,6 +62,35 @@ def same_letters(text, reader):
     return text
 
 
+def bare(text):
+    """Letters and digits only. Inside an Arabic line Poppler drops the space
+    after a number, and both readers move the signs beside numbers and Latin
+    words to the other side."""
+    return "".join(c for c in text if c.isalnum())
+
+
+def turned(word):
+    """The word, and the word with one or two pairs of neighbours turned round:
+    Poppler does that to the letters of a ligature, one glyph for two letters."""
+    once = {word[:i] + word[i + 1] + word[i] + word[i + 2:] for i in range(len(word) - 1)}
+    twice = {w[:i] + w[i + 1] + w[i] + w[i + 2:] for w in once for i in range(len(w) - 1)}
+    return {word} | once | twice
+
+
+def reads(line, text, reader):
+    """Whether a reader gives this line. Lines without Arabic must be exact."""
+    if line in text or not re.search("[\u0600-\u06ff]", line):
+        return line in text
+    if bare(line) in bare(text):
+        return True
+    words = [bare(word) for word in line.split()]
+    if reader == "poppler":
+        return all(any(way in bare(text) for way in turned(word)) for word in words)
+    # PDFium also puts Latin words inside an Arabic line in the opposite order.
+    latin = sum(bool(re.search("[A-Za-z]", word)) for word in words)
+    return reader == "pdfium" and latin > 1 and all(word in bare(text) for word in words)
+
+
 info = dict(
     (key.strip(), value.strip())
     for key, _, value in (line.partition(":") for line in run("pdfinfo", str(args.pdf)).splitlines())
@@ -113,12 +142,14 @@ if args.lines:
             text = same_letters(text, reader)
             for line in filter(None, map(plain, lines.splitlines())):
                 line = same_letters(line, reader)
-                found = text.find(line, 0 if args.any_order else at)
-                if found < 0:
-                    order = "out of order" if line in text else "missing"
-                    problems.append(f"{reader}, page {number + 1}, {order}: {line}\n    in: {text}")
-                else:
-                    at = found + len(line)
+                if not reads(line, text, reader):
+                    problems.append(f"{reader}, page {number + 1}, missing: {line}\n    in: {text}")
+                    continue
+                found = bare(text).find(bare(line), at)
+                if found >= 0:
+                    at = found + len(bare(line))
+                elif not args.any_order and bare(line) in bare(text):
+                    problems.append(f"{reader}, page {number + 1}, out of order: {line}\n    in: {text}")
 
 if args.png:
     args.png.mkdir(parents=True, exist_ok=True)

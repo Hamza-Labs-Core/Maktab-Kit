@@ -3218,7 +3218,7 @@ mod tests {
             std::process::exit(code.parse().unwrap());
         }
         for code in [1, 7, 42, -1073741819] {
-            let mut command = crate::update::command_without_console(&env::current_exe().unwrap());
+            let mut command = crate::update::command_without_console(env::current_exe().unwrap());
             command
                 .arg("launcher_returns_worker_failures_without_a_commit_signal")
                 .env(CODE, code.to_string());

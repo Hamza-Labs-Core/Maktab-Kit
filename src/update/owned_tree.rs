@@ -3707,7 +3707,7 @@ mod tests {
             ),
             // Versioned setup atomic swaps & macOS bundle exchange
             (
-                ("install/src/versioned.rs", "clean_or_park_dir"),
+                ("install/src/versioned.rs", "clean_or_park"),
                 ["rename"].into(),
             ),
             (

@@ -40,6 +40,8 @@ pub enum Error {
     Cancelled,
     /// The page range names no page of the document.
     NoPages,
+    /// So many pages that it must be a mistake.
+    TooManyPages,
     /// The document could not be drawn.
     Document(String),
     /// The file could not be written.
@@ -53,6 +55,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Cancelled => f.write_str("cancelled"),
             Self::NoPages => f.write_str("no pages in the range"),
+            Self::TooManyPages => f.write_str("too many pages"),
             Self::Document(why) | Self::File(why) | Self::Printer(why) => f.write_str(why),
         }
     }

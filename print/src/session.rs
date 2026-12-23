@@ -722,6 +722,13 @@ impl State {
             let (words, why): (Words, &str) = match error {
                 // Its own row says it.
                 Error::NoPages | Error::Cancelled => return (String::new(), false),
+                Error::TooManyPages => (
+                    (
+                        "These are too many pages. Print less, or make it smaller.",
+                        "عدد الصفحات كبير جدًا. اطبع جزءًا أصغر أو صغّر المقياس.",
+                    ),
+                    "",
+                ),
                 Error::Document(_) => (
                     (
                         "This document could not be prepared.",

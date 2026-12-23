@@ -62,6 +62,9 @@ mod inject {
     pub enum FaultMode {
         /// Count operations without injecting any fault.
         RecordOnly,
+        /// Both exchange and exclusive rename flags are unavailable.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        UnsupportedRenameFlags(i32),
         /// Trigger simulated power loss right BEFORE executing 1-based op `N`.
         PowerLossAt(usize),
         /// Return a generic I/O error instead of executing 1-based op `N`.
@@ -197,6 +200,24 @@ mod inject {
     pub enum PreOp {
         Proceed,
         PartialWriteThenStorageFull(io::Error),
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn rename_flag_error(path: &Path) -> Option<io::Error> {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.active
+                && st
+                    .scope_root
+                    .as_ref()
+                    .is_none_or(|root| path.starts_with(root))
+                && let Some(FaultMode::UnsupportedRenameFlags(code)) = st.mode
+            {
+                st.fired = true;
+                return Some(io::Error::from_raw_os_error(code));
+            }
+            None
+        })
     }
 
     /// Checks and records one mutating filesystem operation.
@@ -495,6 +516,10 @@ fn mutate_entry(
             use std::os::unix::ffi::OsStrExt;
             let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
             let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(error) = inject::rename_flag_error(from) {
+                return move_without_flags(from, to, &a, &b, error);
+            }
             #[cfg(target_os = "macos")]
             let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
             #[cfg(target_os = "linux")]
@@ -509,13 +534,57 @@ fn mutate_entry(
                 )
             };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                return move_without_flags(from, to, &a, &b, io::Error::last_os_error());
             }
             Ok(())
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+// On filesystems without exclusive rename, a directory move still cannot
+// replace a file, a symlink or a populated directory. Never use plain rename
+// for leaf entries: linkat with flags zero links the entry itself exclusively.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn move_without_flags(
+    from: &Path,
+    to: &Path,
+    a: &std::ffi::CStr,
+    b: &std::ffi::CStr,
+    error: io::Error,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !exchange_unsupported(&error) {
+        return Err(error);
+    }
+    pin_parents(from)?;
+    pin_parents(to)?;
+    let source = fs::symlink_metadata(from)?;
+    match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
+    if source.is_dir() {
+        // SAFETY: both paths are NUL-terminated and live through the call.
+        if unsafe { libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    // SAFETY: zero flags do not follow the source if it is a symlink.
+    if unsafe { libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A crash or concurrent change may leave an extra link, never a lost file.
+    for path in [from, to] {
+        let current = fs::symlink_metadata(path)?;
+        if (current.dev(), current.ino()) != (source.dev(), source.ino()) {
+            return Err(io::Error::other("Entry changed during move"));
+        }
+    }
+    fs::remove_file(from)
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -660,18 +729,154 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-/// Atomically exchanges two directories (`renamex_np(..., RENAME_SWAP)` on
-/// macOS; recorded as `"exchange_dirs"` through the fault layer).
-#[cfg(target_os = "macos")]
+/// Resolve only user-configured roots. Never canonicalize a managed child.
+/// Cache the physical bases for the entire run so retargeting a home link
+/// cannot redirect cleanup or recovery. An XDG folder may not exist yet.
+#[cfg(unix)]
+pub fn resolve_user_path(path: &Path) -> PathBuf {
+    use std::sync::OnceLock;
+    static BASES: OnceLock<Vec<(PathBuf, PathBuf)>> = OnceLock::new();
+    let bases = BASES.get_or_init(|| {
+        let mut bases: Vec<_> = [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(std::iter::once(std::env::temp_dir()))
+        .filter(|base| base.is_absolute())
+        .map(|base| {
+            let physical = resolve_base(&base).unwrap_or_else(|_| base.clone());
+            (base, physical)
+        })
+        .collect();
+        bases.sort_by_key(|(base, _)| std::cmp::Reverse(base.components().count()));
+        bases
+    });
+    resolve_under(path, bases)
+}
+
+#[cfg(unix)]
+fn resolve_under(path: &Path, bases: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (base, physical) in bases {
+        if let Ok(rest) = path.strip_prefix(base) {
+            return if rest.as_os_str().is_empty() {
+                physical.clone()
+            } else {
+                physical.join(rest)
+            };
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(unix)]
+fn resolve_base(base: &Path) -> io::Result<PathBuf> {
+    for ancestor in base.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let physical = ancestor.canonicalize()?;
+                return if ancestor == base {
+                    Ok(physical)
+                } else {
+                    Ok(physical.join(base.strip_prefix(ancestor).unwrap()))
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+/// Flush the verified staging tree, including its directory entry, before
+/// moving a working installation. Flush link entries via their parent, never their targets.
+#[cfg(unix)]
+pub fn sync_staged_tree(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    pin_parents(root)?;
+    let open_dir = |dir: &Path| {
+        fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+    };
+    let sync_dir = |file: fs::File| match file.sync_all() {
+        Err(e)
+            if e.raw_os_error().is_some_and(|code| {
+                [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            }) =>
+        {
+            Ok(())
+        }
+        result => result,
+    };
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let handle = open_dir(&dir)?;
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                pending.push(item.path())
+            } else if kind.is_file() {
+                fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(item.path())?
+                    .sync_all()?;
+            } else if !kind.is_symlink() {
+                return Err(io::Error::other("Unexpected special file in staged update"));
+            }
+        }
+        sync_dir(handle)?;
+    }
+    sync_dir(open_dir(root.parent().ok_or(io::ErrorKind::InvalidInput)?)?)
+}
+
+/// Only capability failures permit switching to a recoverable two-move
+/// commit. EPERM may be a genuine policy denial and must be propagated.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn exchange_unsupported(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code)
+    })
+}
+
+/// Exchange two directories atomically. The current install remains
+/// launchable before and after this single fault-injection boundary.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(any(test, feature = "fault-injection"))]
     inject::before_op("exchange_dirs", a)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(error) = inject::rename_flag_error(a) {
+        return Err(error);
+    }
     let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) } != 0 {
+    // SAFETY: both C strings remain valid throughout the exchange.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

@@ -22,20 +22,24 @@ on:
     types: [created, edited, published]
   workflow_dispatch:
     inputs:
+      unix_only:
+        description: Only build and test Unix (no signing or publishing)
+        type: boolean
+        default: false
       publish:
         description: Publish MaktabSetup-windows-x64.exe to the GitHub release for a v* tag (leave off for a signed dry run)
         type: boolean
         default: false
 permissions:
   contents: read
-concurrency:
-  group: certum-sign-${{ github.repository }}
-  cancel-in-progress: false
 
 jobs:
   build-and-sign:
+    concurrency:
+      group: certum-sign-${{ github.repository }}
+      cancel-in-progress: false
     name: Build & sign MaktabSetup-windows-x64.exe
-    if: github.event_name != 'release'
+    if: github.event_name != 'release' && !inputs.unix_only
     runs-on: windows-2025
     timeout-minutes: 45
     outputs:
@@ -162,6 +166,11 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Serialize the Latest comparison and promotion, independently of signing.
+    # publish_maktab_setup.sh sets --latest=false when a newer tag won the race.
+    concurrency:
+      group: maktab-setup-publish-${{ github.repository }}
+      cancel-in-progress: false
     name: Publish MaktabSetup-windows-x64.exe
     needs: build-and-sign
     # Z4: Publish ONLY for stable vX.Y.Z tags (never suffixed tags, even by hand).
@@ -233,3 +242,167 @@ jobs:
             exit 1
           fi
           echo "Verified $stage $TAG carries MaktabSetup-windows-x64.exe and MaktabSetup-SHA256SUMS.txt."
+
+  unix:
+    if: github.event_name != 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: macos-15
+            platform: macos-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64-no-webkit
+    runs-on: ${{ matrix.os }}
+    env:
+      MAKTAB_SUITE_SCREENSHOTS: ${{ github.workspace }}/captures
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: suite-${{ matrix.platform }}
+          cache-on-failure: true
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libgtk-3-0t64 libayatana-appindicator3-1 libxkbcommon-x11-0 xvfb
+      - if: matrix.platform == 'linux-x64'
+        run: sudo apt-get install -y libwebkit2gtk-4.1-0
+      - if: matrix.platform == 'linux-x64-no-webkit'
+        run: |
+          ! dpkg-query -W libwebkit2gtk-4.1-0
+          echo "TRIAL_NO_WEBKIT=1" >> "$GITHUB_ENV"
+      - run: cargo test --locked -p maktab-suite-setup -- --ignored --exact tests::screenshots
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: screenshots-${{ matrix.platform }}
+          path: captures
+          if-no-files-found: error
+      - run: cargo build --release --locked -p maktab-suite-setup
+      - name: Package and assess Setup
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          name=MaktabSetup-$PLATFORM
+          exe=target/release/maktab-suite-setup
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            install -m755 "$exe" "release/$name"
+            tar czf "release/$name.tar.gz" -C release "$name"
+            mkdir extracted
+            tar xzf "release/$name.tar.gz" -C extracted
+            echo "TRIAL_SETUP=$PWD/extracted/$name" >> "$GITHUB_ENV"
+          else
+            test "$(uname -m)" = arm64
+            app="Maktab Setup.app"
+            mkdir -p "$app/Contents/MacOS"
+            install -m755 "$exe" "$app/Contents/MacOS/MaktabSetup"
+            version=$(awk -F'"' '/^version =/{print $2; exit}' suite-setup/Cargo.toml)
+            cat > "$app/Contents/Info.plist" <<EOF
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>MaktabSetup</string>
+          <key>CFBundleName</key><string>Maktab Setup</string>
+          <key>CFBundleIdentifier</key><string>dev.hamzalabs.maktabsetup</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>$version</string>
+          <key>CFBundleVersion</key><string>$version</string>
+          </dict></plist>
+          EOF
+            plutil -lint "$app/Contents/Info.plist"
+            codesign --force --sign - "$app"
+            codesign --verify --strict "$app"
+            ditto -c -k --keepParent "$app" "release/$name.zip"
+            ditto -x -k "release/$name.zip" extracted
+            spctl --assess --type execute -vv "extracted/$app" || echo "Gatekeeper rejected Setup ($?)"
+            echo "TRIAL_SETUP=$PWD/extracted/$app/Contents/MacOS/MaktabSetup" >> "$GITHUB_ENV"
+          fi
+      - name: Trial the packaged installer against live signed releases
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export TRIAL_HOME="$(mktemp -d "$RUNNER_TEMP/trial.XXXXXXXX")"
+          TRIAL_HOME=$(cd "$TRIAL_HOME" && pwd -P)
+          touch "$TRIAL_HOME/.trial"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          # Exercise a linked home and temp root, including initially absent XDG bases.
+          ln -s "$TRIAL_HOME" "$TRIAL_HOME-alias"
+          export HOME="$TRIAL_HOME-alias" CFFIXED_USER_HOME="$TRIAL_HOME"
+          mkdir -m 700 "$HOME/tmp" "$HOME/run"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+          export XDG_RUNTIME_DIR="$HOME/run" XDG_CACHE_HOME="$HOME/.cache" TMPDIR="$HOME/tmp"
+          echo "TRIAL_HOME=$TRIAL_HOME" >> "$GITHUB_ENV"
+          cargo test --locked -p maktab-suite-setup -- --ignored --exact unix::trial::live --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.platform != 'linux-x64-no-webkit'
+        with:
+          name: installed-${{ matrix.platform }}
+          path: captures/installed-*.png
+          if-no-files-found: error
+      - if: runner.os == 'macOS'
+        name: Open the installed app and a document through Launch Services
+        run: |
+          if [[ "${{ inputs.unix_only }}" == true ]]; then
+            export EXEC_TRIAL="$TRIAL_HOME/Exec Trial.app"
+            mkdir -p "$EXEC_TRIAL/Contents/MacOS"
+            cp "$TRIAL_HOME/Applications/Shara2e7.app/Contents/Info.plist" "$EXEC_TRIAL/Contents/Info.plist"
+            plutil -replace CFBundleIdentifier -string dev.hamzalabs.exec-trial "$EXEC_TRIAL/Contents/Info.plist"
+            cat > "$RUNNER_TEMP/exec.swift" <<'SWIFT'
+          import Foundation
+          import Darwin
+          let exe = ProcessInfo.processInfo.environment["HOME"]! + "/Library/Application Support/HamzaLabs/Shara2e7/app/shara2e7"
+          var args: [UnsafeMutablePointer<CChar>?] = [strdup(exe), nil]
+          execv(exe, &args)
+          SWIFT
+            swiftc "$RUNNER_TEMP/exec.swift" -o "$EXEC_TRIAL/Contents/MacOS/Shara2e7"
+            codesign --force --sign - "$EXEC_TRIAL"
+          fi
+          swift .github/scripts/suite_launch.swift
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.platform != 'linux-x64-no-webkit'
+        with:
+          name: maktab-setup-${{ matrix.platform }}
+          path: release/
+          if-no-files-found: error
+
+  publish-unix:
+    needs: [publish, unix]
+    if: >-
+      !cancelled() && needs.unix.result == 'success' &&
+      (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && !inputs.publish))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: maktab-setup-{linux-x64,macos-arm64}
+          path: release
+          merge-multiple: true
+      - name: Check the three Unix downloads
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum --binary MaktabSetup-linux-x64{,.tar.gz} MaktabSetup-macos-arm64.zip > MaktabSetup-unix-SHA256SUMS.txt
+          sha256sum --check --strict MaktabSetup-unix-SHA256SUMS.txt
+      - name: Attach tested Unix downloads to the stable Windows release
+        if: needs.publish.result == 'success'
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          sums=MaktabSetup-unix-SHA256SUMS.txt
+          files=(MaktabSetup-linux-x64{,.tar.gz} MaktabSetup-macos-arm64.zip "$sums")
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${files[@]}"
+          for file in "${files[@]}"; do
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir downloaded
+          done
+          cmp "$sums" "downloaded/$sums"
+          (cd downloaded && sha256sum --check --strict "$sums")

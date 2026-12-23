@@ -1754,17 +1754,34 @@ fn remove_single_entry(path: &Path) -> io::Result<()> {
     }
 }
 
+// Report the target without traversing it. A relative link is interpreted
+// from its containing folder, even when its target no longer exists.
+fn kept_link_target(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        let target = fs::read_link(path)?;
+        Ok(path.parent().unwrap_or(Path::new("")).join(target))
+    }
+    #[cfg(windows)]
+    {
+        fs::canonicalize(path)
+    }
+}
+
 /// Bottom-up removal for non-install user-opt-in trees (explicitly requested
 /// profile deletion and Windows AppContainer package folders). Never follows
 /// symlinks/junctions at any depth, removes only the link entry itself, records
 /// every linked target in `kept`, and never calls `fs::remove_dir_all`.
-fn remove_non_install_tree_collecting_kept(path: &Path, kept: &mut Vec<PathBuf>) -> io::Result<()> {
+pub fn remove_non_install_tree_collecting_kept(
+    path: &Path,
+    kept: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
     if super::owned_tree::is_symlink_or_reparse(&meta) {
-        if let Ok(target) = fs::canonicalize(path) {
+        if let Ok(target) = kept_link_target(path) {
             kept.push(target);
         }
         return remove_single_entry(path);
@@ -1793,7 +1810,7 @@ fn remove_non_install_tree_collecting_kept(path: &Path, kept: &mut Vec<PathBuf>)
                 other => other?,
             };
             if super::owned_tree::is_symlink_or_reparse(&m) {
-                if let Ok(target) = fs::canonicalize(&p) {
+                if let Ok(target) = kept_link_target(&p) {
                     kept.push(target);
                 }
                 remove_single_entry(&p)?;

@@ -3,10 +3,7 @@
 //! can plug in cleanly without changing the engine or UI) and verified
 //! per-app installer execution.
 
-use crate::{
-    catalog::{AppSpec, InstallerCliStyle},
-    engine::log_suite_event,
-};
+use crate::{catalog::AppSpec, engine::log_suite_event};
 use maktab_kit::update::{
     closing::{CancelGate, EXIT_CLOSE_MANUALLY},
     handoff::{AuthenticodePolicy, StagedUpdate, verify_authenticode_with_publisher},
@@ -112,6 +109,8 @@ impl PackageSource for OnlinePackageSource {
 /// Outcome of attempting to run one app's quiet installer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunQuietError {
+    #[cfg(target_os = "linux")]
+    MissingLibrary(crate::unix::libraries::Missing),
     /// Cancelled atomically before `Command::status` via `CancelGate` (Z3).
     Cancelled,
     /// X6: The app's setup exited with `EXIT_CLOSE_MANUALLY` (7) because a
@@ -119,6 +118,13 @@ pub enum RunQuietError {
     MustCloseManually,
     /// Standard updater/verification/launch error.
     Update(UpdateError),
+}
+
+#[cfg(unix)]
+impl From<std::io::Error> for RunQuietError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Update(err.into())
+    }
 }
 
 impl From<UpdateError> for RunQuietError {
@@ -151,7 +157,7 @@ pub trait InstallerRunner: Send + Sync {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError>;
+    ) -> Result<Vec<PathBuf>, RunQuietError>;
 
     /// Launches an already-installed application safely outside its install dir.
     fn open_app(&self, app: &AppSpec, exe: &Path) -> Result<(), String>;
@@ -178,33 +184,41 @@ impl InstallerRunner for SystemInstallerRunner {
         let Ok(dir) = app.paths.destination() else {
             return false;
         };
-        if !dir.is_dir() {
-            return false;
+        #[cfg(unix)]
+        {
+            crate::unix::running(app, &dir)
         }
-        // Versioned apps (Bareed) hold an explicit shared install lock while running.
-        if app.cli_style == InstallerCliStyle::Bareed {
-            return app.paths.is_running(&dir);
-        }
-        // For flat kit apps, check the shared install lock if present and also
-        // check on Windows whether the executable is currently write-locked by a running copy.
         #[cfg(windows)]
-        let exe_locked = {
-            use std::os::windows::fs::OpenOptionsExt;
-            let exe = app.paths.executable(&dir);
-            exe.is_file()
-                && std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .share_mode(0)
-                    .open(&exe)
-                    .is_err_and(|err| matches!(err.raw_os_error(), Some(32 | 33)))
-        };
-        #[cfg(not(windows))]
-        let exe_locked = false;
-        app.paths.is_running(&dir) || exe_locked
+        {
+            if !dir.is_dir() {
+                return false;
+            }
+            // Versioned apps (Bareed) hold an explicit shared install lock while running.
+            if app.cli_style == crate::catalog::InstallerCliStyle::Bareed {
+                return app.paths.is_running(&dir);
+            }
+            // For flat kit apps, check the shared install lock if present and also
+            // check on Windows whether the executable is currently write-locked by a running copy.
+            #[cfg(windows)]
+            let exe_locked = {
+                use std::os::windows::fs::OpenOptionsExt;
+                let exe = app.paths.executable(&dir);
+                exe.is_file()
+                    && std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(0)
+                        .open(&exe)
+                        .is_err_and(|err| matches!(err.raw_os_error(), Some(32 | 33)))
+            };
+            app.paths.is_running(&dir) || exe_locked
+        }
     }
 
     fn verify_signature(&self, app: &AppSpec, exe: &Path) -> Result<(), UpdateError> {
+        if cfg!(unix) {
+            return Ok(());
+        }
         verify_authenticode_with_publisher(exe, self.authenticode, Some(&app.expected_publisher))
     }
 
@@ -215,7 +229,7 @@ impl InstallerRunner for SystemInstallerRunner {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         self.run_quiet_setup_inner(app, staged, lang, allow_close, gate, || {})
     }
 
@@ -242,7 +256,7 @@ impl SystemInstallerRunner {
         allow_close: bool,
         gate: &CancelGate,
         before_commit: impl FnOnce(),
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         let _span = tracing::info_span!(
             "suite_run_quiet_setup",
             app = app.id.slug(),
@@ -265,6 +279,14 @@ impl SystemInstallerRunner {
                 ),
             };
             return Err(RunQuietError::Update(UpdateError::LaunchFailed(msg)));
+        }
+        #[cfg(unix)]
+        if staged.target == SUITE_TARGET {
+            before_commit();
+            if !gate.begin_commit() {
+                return Err(UpdateError::Cancelled.into());
+            }
+            return crate::unix::install(app, staged);
         }
         let args = app.quiet_install_args(&target_ver, lang, allow_close);
         let res = staged.with_verified_image(|pinned_exe| {
@@ -305,7 +327,7 @@ impl SystemInstallerRunner {
             Ok(())
         });
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Vec::new()),
             Err(UpdateError::Cancelled) => Err(RunQuietError::Cancelled),
             Err(UpdateError::LaunchFailed(ref m)) if m == "__MAKTAB_EXIT_CLOSE_MANUALLY__" => {
                 Err(RunQuietError::MustCloseManually)

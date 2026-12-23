@@ -4,13 +4,17 @@
 //! install layout detection, and quiet-install flags for all six apps.
 
 use ed25519_dalek::VerifyingKey;
+#[cfg(any(windows, test))]
+use maktab_kit::update::install_paths::{InstalledVersion, OsLayout};
 use maktab_kit::update::{
-    install_paths::{AppPaths, InstallLayout, InstalledVersion, OsLayout},
+    install_paths::{AppPaths, InstallLayout},
     status::{Lang, UpdateError},
     verify::{ReleaseAsset, verifying_key_from_hex},
 };
 use semver::Version;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// M3: Single clearly marked post-new-kit version floor table shared with
 /// `.github/scripts/publish_maktab_setup.sh` (`suite-setup/floors.json`).
@@ -178,6 +182,7 @@ pub struct AppSpec {
     /// Per-user install paths & lock layout.
     pub paths: AppPaths,
     /// HKCU `Uninstall\<registry_key>` subkey name.
+    #[cfg(any(windows, test))]
     pub registry_key: String,
     /// Command-line style for quiet execution.
     pub cli_style: InstallerCliStyle,
@@ -316,6 +321,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: bareed_hosts,
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::bareed(),
+            #[cfg(any(windows, test))]
             registry_key: "Bareed".into(),
             cli_style: InstallerCliStyle::Bareed,
             min_version: catalog_floor_for("bareed"),
@@ -337,6 +343,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Nosos", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Nosos".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("nosos"),
@@ -359,6 +366,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Jadawel", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Jadawel".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("jadawel"),
@@ -381,6 +389,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Shara2e7", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Shara2e7".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("shara2e7"),
@@ -402,6 +411,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Rosoom", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Rosoom".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("rosoom"),
@@ -424,6 +434,7 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Wathaeq", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Wathaeq".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("wathaeq"),
@@ -452,6 +463,7 @@ pub trait InstallInspector: Send + Sync {
 
 /// M2: Single shared on-disk + weak-registry version inspection helper delegating
 /// directly to `maktab_kit::update::install_paths::AppPaths::read_installed_version_for`.
+#[cfg(any(windows, test))]
 pub fn inspect_dir_for(
     app: &AppSpec,
     dir: &Path,
@@ -471,6 +483,7 @@ pub fn inspect_dir_for(
 /// Inspects a Windows suite app installation directory via [`inspect_dir_for`]
 /// (`MaktabSetup-windows-x64.exe` targets Windows `<App>.exe` / `current\<App>.exe`
 /// on every host OS, including Linux/macOS CI tests).
+#[cfg(any(windows, test))]
 pub fn inspect_dir(app: &AppSpec, dir: &Path, registry_version: Option<&str>) -> InstalledState {
     inspect_dir_for(app, dir, registry_version, OsLayout::Windows)
 }
@@ -484,12 +497,26 @@ impl InstallInspector for SystemInspector {
         let Ok(dir) = app.paths.destination() else {
             return InstalledState::NotInstalled;
         };
-        let reg = crate::platform::read_installed_registry_version(&app.registry_key);
-        inspect_dir(app, &dir, reg.as_deref())
+        #[cfg(unix)]
+        {
+            crate::unix::inspect_and_recover(app, &dir)
+        }
+        #[cfg(not(unix))]
+        {
+            let reg = crate::platform::read_installed_registry_version(&app.registry_key);
+            inspect_dir(app, &dir, reg.as_deref())
+        }
     }
 
     fn executable_path(&self, app: &AppSpec) -> Option<PathBuf> {
         let dir = app.paths.destination().ok()?;
+        #[cfg(unix)]
+        if !matches!(
+            crate::unix::inspect(app, &dir),
+            InstalledState::Installed(_)
+        ) {
+            return None;
+        }
         let exe = app.paths.executable(&dir);
         exe.is_file().then_some(exe)
     }

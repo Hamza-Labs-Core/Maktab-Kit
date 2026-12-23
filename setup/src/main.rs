@@ -60,6 +60,8 @@ const VERSION: &str = env!("MAKTAB_SETUP_VERSION");
 #[allow(dead_code)]
 const URL: &str = env!("MAKTAB_SETUP_URL");
 const LAYOUT_MODE: &str = env!("MAKTAB_SETUP_LAYOUT");
+/// The uninstaller offers to delete `%LOCALAPPDATA%\<App>` too.
+const DELETES_DATA: &str = env!("MAKTAB_SETUP_DELETES_DATA");
 const REGISTRY_KEY: &str = env!("MAKTAB_SETUP_REGISTRY_KEY");
 const UNINSTALLER_NAME: &str = env!("MAKTAB_SETUP_UNINSTALLER_NAME");
 const FAILURE_FLAG_MIN_VERSION: &str = env!("MAKTAB_SETUP_FAILURE_FLAG_MIN_VERSION");
@@ -94,6 +96,10 @@ fn verify_setup_window_contract(ui: &Setup) {
     ui.set_version(slint::SharedString::default());
     let _: slint::SharedString = ui.get_location();
     ui.set_location(slint::SharedString::default());
+    let _: slint::SharedString = ui.get_data_folder();
+    ui.set_data_folder(slint::SharedString::default());
+    let _: bool = ui.get_delete_data();
+    ui.set_delete_data(false);
     let _: Phase = ui.get_phase();
     ui.set_phase(Phase::Ready);
     let _: bool = ui.get_app_open();
@@ -480,6 +486,32 @@ fn remove_flat_locked(
     Ok(kept_notice)
 }
 
+/// The app's own data folder, where the app lets its uninstaller delete it.
+fn data_folder() -> Option<PathBuf> {
+    if DELETES_DATA != "true" || is_versioned() {
+        return None;
+    }
+    Some(platform::programs().ok()?.parent()?.join(APP))
+}
+
+/// Deletes the data folder after the app is gone, as the user asked. Returns
+/// what to tell the user, together with what the removal already had to tell.
+fn delete_data(folder: &Path, notice: Option<String>) -> Option<String> {
+    let told = match maktab_kit::update::uninstall::delete_data_folder(folder) {
+        Ok(kept) if kept.is_empty() => None,
+        Ok(kept) => {
+            let kept: Vec<_> = kept.iter().map(|p| p.display().to_string()).collect();
+            Some(format!("Kept: {}", kept.join(", ")))
+        }
+        Err(e) => Some(format!(
+            "Unable to delete all data in {}: {e}",
+            folder.display()
+        )),
+    };
+    let lines: Vec<_> = notice.into_iter().chain(told).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// X9: Translates real runtime status/progress/error messages from `closing.rs`,
 /// `versioned.rs`, and `install.rs` into Arabic when `rtl` is true.
 fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> String {
@@ -539,6 +571,9 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     }
     if let Some(rest) = raw.strip_prefix("Kept: ") {
         return format!("تم الاحتفاظ بما يلي: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Unable to delete all data in ") {
+        return format!("تعذّر حذف كل البيانات في {rest}");
     }
     if let Some(rest) = raw.strip_prefix("Kept existing desktop entry ") {
         return format!("تم الاحتفاظ بأيقونة التشغيل التي عدّلتها كما هي: {rest}");
@@ -1744,6 +1779,10 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     ui.set_version(VERSION.into());
     ui.set_location(dir.display().to_string().into());
     ui.set_can_cancel(true);
+    let data = if uninstall { data_folder() } else { None };
+    if let Some(folder) = &data {
+        ui.set_data_folder(folder.display().to_string().into());
+    }
 
     let raw_msgs = Arc::new(Mutex::new(RawUiMessages::default()));
 
@@ -1834,6 +1873,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
         ui.set_notice("".into());
         ui.set_progress(-1.0);
         let weak = weak.clone();
+        let data = data.clone().filter(|_| ui.get_delete_data());
         let target = target_dir.clone();
         let gate_worker = gate_go.clone();
         let paths_worker = paths_go.clone();
@@ -1873,7 +1913,11 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                             &gate_worker,
                             &mut push_progress,
                             || {},
-                        ),
+                        )
+                        .map(|notice| match &data {
+                            Some(folder) => delete_data(folder, notice),
+                            None => notice,
+                        }),
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(Error::Other(e)),
@@ -2709,6 +2753,103 @@ mod tests {
         );
     }
 
+    #[cfg(maktab_default_setup_window)]
+    #[test]
+    fn delete_my_data_is_offered_off_and_says_what_it_deletes() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+        let (ui, win) = new_test_ui(520, 380);
+        ui.set_app(APP.into());
+        ui.set_app_ar(APP_AR.into());
+        for rtl in [false, true] {
+            ui.set_rtl(rtl);
+            ui.set_uninstall(true);
+            ui.set_data_folder("".into());
+            let _ = render_frame(&win, 520, 380, 1.0);
+            let label = if rtl {
+                "حذف بياناتي"
+            } else {
+                "Delete my data"
+            };
+            let find = |label: &str| ElementHandle::find_by_accessible_label(&ui, label).next();
+            assert!(find(label).is_none(), "an app without the choice");
+
+            ui.set_data_folder(r"C:\Users\Name\AppData\Local\Demo".into());
+            let _ = render_frame(&win, 520, 380, 1.0);
+            let tick = find(label).unwrap();
+            assert_eq!(tick.accessible_role(), Some(AccessibleRole::Checkbox));
+            assert_eq!(tick.accessible_checked(), Some(false));
+            assert!(!ui.get_delete_data(), "off until the user ticks it");
+            assert!(find(r"C:\Users\Name\AppData\Local\Demo").is_some());
+            let said = ElementHandle::query_from_root(&ui)
+                .match_accessible_role(AccessibleRole::Text)
+                .find_all()
+                .into_iter()
+                .filter_map(|e| Some((e.accessible_label()?, e)));
+            let whole = if rtl {
+                "كله وكل ما فيه"
+            } else {
+                "whole data folder and everything in it"
+            };
+            let said: Vec<_> = said.filter(|(text, _)| text.contains(whole)).collect();
+            assert_eq!(said.len(), 1);
+            // The text ends above the folder, and the tick above the button.
+            let folder = find(r"C:\Users\Name\AppData\Local\Demo").unwrap();
+            let bottom = |e: &ElementHandle| e.absolute_position().y + e.size().height;
+            assert!(bottom(&said[0].1) <= folder.absolute_position().y + 1.);
+            assert!(bottom(&tick) <= ui.get_layout_action_y());
+
+            tick.invoke_accessible_default_action();
+            assert!(ui.get_delete_data());
+            tick.invoke_accessible_default_action();
+            assert!(!ui.get_delete_data());
+            // Installing never offers it.
+            ui.set_uninstall(false);
+            let _ = render_frame(&win, 520, 380, 1.0);
+            assert!(find(label).is_none());
+        }
+    }
+
+    #[test]
+    fn deleting_data_takes_the_whole_folder_and_follows_no_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, outside) = (temp.path().join("Demo"), temp.path().join("outside"));
+        std::fs::create_dir_all(data.join("recovery")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(data.join("recent.json"), "{}").unwrap();
+        std::fs::write(data.join("recovery/1.docx"), "unsaved").unwrap();
+        std::fs::write(outside.join("mine.txt"), "mine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, data.join("link")).unwrap();
+        #[cfg(windows)]
+        {
+            let made = maktab_kit::update::command_without_console(Path::new("cmd"))
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(data.join("link"))
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        let notice = delete_data(&data, Some("Kept: a".into())).unwrap();
+        assert!(!data.exists());
+        assert_eq!(std::fs::read(outside.join("mine.txt")).unwrap(), b"mine");
+        let lines: Vec<_> = notice.lines().collect();
+        assert_eq!(lines.len(), 2, "{notice}");
+        assert!(
+            lines[1].starts_with("Kept: ") && lines[1].contains("outside"),
+            "{notice}"
+        );
+
+        // Nothing there: nothing to do, and nothing to tell.
+        assert_eq!(delete_data(&data, None), None);
+        // A file with the folder's name is not the app's data.
+        std::fs::write(&data, "mine").unwrap();
+        assert!(delete_data(&data, None).is_some_and(|told| told.contains("Demo")));
+        assert_eq!(std::fs::read(&data).unwrap(), b"mine");
+        let failed = "Unable to delete all data in X: busy";
+        assert!(!localize_runtime_message(failed, APP, APP_AR, true).contains("Unable"));
+    }
+
     /// W1: Every supported non-install state must render visually distinct pixels
     /// from the plain install state (in both EN/AR and light/dark where applicable).
     #[test]
@@ -3089,12 +3230,22 @@ mod tests {
                     ("error", Phase::Failed),
                     ("offline", Phase::Failed),
                     ("uninstall", Phase::Ready),
+                    ("uninstall-data", Phase::Ready),
+                    ("uninstall-data-ticked", Phase::Ready),
                     ("removed", Phase::Done),
                     ("compact", Phase::Busy),
                 ] {
                     let compact = state == "compact";
                     ui.set_compact(compact);
-                    ui.set_uninstall(matches!(state, "uninstall" | "removed"));
+                    ui.set_uninstall(state.starts_with("uninstall") || state == "removed");
+                    let data = format!(r"C:\Users\Name\AppData\Local\{APP}");
+                    let data = if state.starts_with("uninstall-data") {
+                        data
+                    } else {
+                        String::new()
+                    };
+                    ui.set_data_folder(data.into());
+                    ui.set_delete_data(state == "uninstall-data-ticked");
                     ui.set_updating(matches!(state, "update" | "confirm" | "compact"));
                     ui.set_confirm(state == "confirm");
                     ui.set_app_open(state == "error");

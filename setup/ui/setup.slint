@@ -76,6 +76,67 @@ component Action inherits Rectangle {
     }
 }
 
+/// A box to tick, with its label.
+component Tick inherits Rectangle {
+    in property <string> label;
+    in property <color> ink;
+    in property <color> fill;
+    in property <color> mark;
+    in-out property <bool> checked;
+    height: 22px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.checked = !root.checked; }
+
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.checked = !root.checked;
+                return accept;
+            }
+            return reject;
+        }
+    }
+    box := Rectangle {
+        x: Tokens.rtl ? parent.width - self.width - 2px : 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        border-width: root.checked ? 0px : 1px;
+        border-color: root.ink;
+        background: root.checked ? root.fill : transparent;
+        if root.checked: Icon {
+            width: 14px;
+            height: 14px;
+            icon: AppIcons.check;
+            color: root.mark;
+        }
+    }
+    Text {
+        x: Tokens.rtl ? 0px : 28px;
+        width: parent.width - 28px;
+        text: root.label;
+        color: root.ink;
+        font-size: 13px;
+        overflow: elide;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+    if focus.has-focus || area.has-hover: Rectangle {
+        border-width: focus.has-focus ? 2px : 1px;
+        border-color: root.ink;
+        border-radius: 4px;
+    }
+}
+
 component Meter inherits Rectangle {
     in property <float> fraction;
     in property <color> ink;
@@ -108,6 +169,11 @@ export component Setup inherits Window {
     in property <string> version;
     in property <int> package-mb: Brand.package-mb;
     in property <string> location;
+    /// The app's data folder, if the uninstaller can delete it too. Empty: it
+    /// does not offer that.
+    in property <string> data-folder;
+    /// The user asked for it. Off until they do.
+    in-out property <bool> delete-data;
     in-out property <Phase> phase: Phase.ready;
     /// The app was open and kept setup from finishing.
     in property <bool> app-open;
@@ -175,6 +241,7 @@ export component Setup inherits Window {
 
     property <bool> ready: root.phase == Phase.ready && !root.confirm;
     property <bool> done: root.phase == Phase.done;
+    property <bool> offers-data: root.ready && root.uninstall && root.data-folder != "";
     property <bool> success: root.done && !root.uninstall && root.notice == "";
     property <bool> failed: root.phase == Phase.failed;
     property <string> copyable-text: root.failed ? (root.app-open ? root.status : root.detail) : root.notice;
@@ -183,7 +250,9 @@ export component Setup inherits Window {
             : "Remove " + root.name + "? Your documents will stay on this PC.")
             : root.updating ? root.status : root.tagline)
         : root.done && root.notice == ""
-        ? (root.uninstall ? (root.rtl ? "تمت الإزالة. مستنداتك محفوظة." : "Removed. Your documents are still here.")
+        ? (root.uninstall && root.delete-data ? (root.rtl ? "تمت الإزالة، وحُذف مجلد البيانات. مستنداتك محفوظة."
+            : "Removed, and its data folder was deleted. Your documents are still here.")
+            : root.uninstall ? (root.rtl ? "تمت الإزالة. مستنداتك محفوظة." : "Removed. Your documents are still here.")
             : (root.rtl ? "تم التثبيت. يمكنك فتح التطبيق الآن." : "Installed and ready to open."))
         : root.status;
 
@@ -453,6 +522,34 @@ export component Setup inherits Window {
                 else if root.done { root.open-app(); }
                 else { root.go(); }
             }
+        }
+        if root.offers-data: Tick {
+            y: 224px;
+            width: parent.width;
+            label: root.rtl ? "حذف بياناتي" : "Delete my data";
+            ink: root.text-col;
+            fill: root.accent-fill;
+            mark: root.accent-ink;
+            checked <=> root.delete-data;
+        }
+        if root.offers-data: Para {
+            y: 303px;
+            width: parent.width;
+            text: root.rtl ? "يحذف «حذف بياناتي» مجلد البيانات كله وكل ما فيه: الإعدادات والملفات الأخيرة ونسخ استرداد العمل غير المحفوظ. لا يمكن التراجع عن ذلك."
+                : "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and recovery copies of unsaved work. This cannot be undone.";
+            font-size: 11px;
+            color: root.muted-col;
+            accessible-role: text;
+        }
+        if root.offers-data: Text {
+            y: 360px;
+            width: parent.width;
+            text: root.data-folder;
+            color: root.muted-col;
+            font-size: 10px;
+            overflow: elide;
+            horizontal-alignment: root.rtl ? right : left;
+            accessible-role: text;
         }
         if root.ready && !root.uninstall: Para {
             y: 313px;

@@ -224,8 +224,12 @@ The installing itself, without the window, is the `maktab-install` library in
   runs the supervised in-app update with the compact "Updating <App>..." window
   and relaunch guard; `--lang=ar|en` picks the language.
 - Uninstalling removes the folder, the shortcut and the entry. The user's
-  documents and the app's settings are never touched unless the user explicitly
-  opts in. The uninstaller runs from a copy in `%TEMP%`, which cannot delete
+  documents are never touched. Its settings stay too, unless the app sets
+  `delete-data: true` and the user ticks **Delete my data**, which is off by
+  default. That deletes the whole folder `%LOCALAPPDATA%\<App>`, so an app may
+  turn it on only if all its data is there and nothing of the user's documents
+  is. Links in the folder are not followed. A quiet uninstall never deletes it.
+  The uninstaller runs from a copy in `%TEMP%`, which cannot delete
   itself: it stays as `<App>Uninstall-<sha256>.exe` until the app's next setup or
   uninstall removes it (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
   `maktab_kit::update::uninstall` with zero UI-toolkit overhead).

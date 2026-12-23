@@ -2060,6 +2060,22 @@ pub fn remove_non_install_tree_collecting_kept(
     Ok(())
 }
 
+/// Deletes an app's whole data folder, once the user has asked for it. Links
+/// are not followed: only the link goes, and the place it leads to is returned.
+/// So is a file where the folder should be, which stays.
+pub fn delete_data_folder(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let meta = match fs::symlink_metadata(folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    if !meta.is_dir() && !super::owned_tree::is_symlink_or_reparse(&meta) {
+        return Ok(vec![folder.to_owned()]);
+    }
+    let mut kept = Vec::new();
+    remove_non_install_tree_collecting_kept(folder, &mut kept)?;
+    Ok(kept)
+}
+
 fn remove_non_install_tree(path: &Path) -> io::Result<()> {
     let mut unused = Vec::new();
     remove_non_install_tree_collecting_kept(path, &mut unused)

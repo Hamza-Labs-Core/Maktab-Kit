@@ -30,6 +30,7 @@
 //! | `MAKTAB_SETUP_FAILURE_FLAG_MIN_VERSION` | Min semver accepting `--update-failed` on relaunch | none (or `0.6.35` for `bareed`) |
 //! | `MAKTAB_SETUP_LINUX_DESKTOP_ID` | Linux `.desktop` file stem | `dev.hamzalabs.<stem>` |
 //! | `MAKTAB_SETUP_PAYLOAD_SUBDIR` | Optional prefix inside payload `.tgz` (e.g. `app`) | empty |
+//! | `MAKTAB_SETUP_DELETES_DATA` | `true`: the uninstaller can also delete `%LOCALAPPDATA%\<App>`, if the user ticks it (`flat` layout) | `false` |
 //! | `MAKTAB_SETUP_PAYLOAD` | `.tgz` of the app folder | none: build the uninstaller |
 
 #[path = "src/theme.rs"]
@@ -193,6 +194,15 @@ fn main() {
         matches!(layout_mode.as_str(), "flat" | "versioned"),
         "MAKTAB_SETUP_LAYOUT must be 'flat' or 'versioned'"
     );
+    let deletes_data = var("MAKTAB_SETUP_DELETES_DATA").unwrap_or_else(|| "false".into());
+    assert!(
+        matches!(deletes_data.as_str(), "true" | "false"),
+        "MAKTAB_SETUP_DELETES_DATA must be 'true' or 'false'"
+    );
+    assert!(
+        deletes_data == "false" || layout_mode == "flat" && !app.eq_ignore_ascii_case("Programs"),
+        "MAKTAB_SETUP_DELETES_DATA is only for the flat layout"
+    );
     let registry_key = var("MAKTAB_SETUP_REGISTRY_KEY").unwrap_or_else(|| {
         if is_bareed {
             "Bareed".into()
@@ -231,6 +241,7 @@ fn main() {
         ("VERSION", version.as_str()),
         ("URL", url.as_str()),
         ("LAYOUT", layout_mode.as_str()),
+        ("DELETES_DATA", deletes_data.as_str()),
         ("REGISTRY_KEY", registry_key.as_str()),
         ("UNINSTALLER_NAME", uninstaller_name.as_str()),
         ("FAILURE_FLAG_MIN_VERSION", failure_flag_min.as_str()),

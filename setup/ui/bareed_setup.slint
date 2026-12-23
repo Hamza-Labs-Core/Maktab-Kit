@@ -72,6 +72,9 @@ export component Setup inherits Window {
     in property <string> app-ar: "بريد";
     in property <string> version;
     in property <string> location;
+    // Bareed has an uninstaller of its own; the shared window uses these.
+    in property <string> data-folder;
+    in-out property <bool> delete-data;
     in-out property <Phase> phase: Phase.ready;
     in property <bool> app-open;
     in-out property <bool> confirm;

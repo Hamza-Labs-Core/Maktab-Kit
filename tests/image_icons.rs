@@ -3,7 +3,8 @@
 //! - every file is one icon, and the picture sheet of CI shows all of them;
 //! - an icon adapted from Tabler (`ui/icons/tabler.txt`) has the kit's grid,
 //!   line weight, ends and corners, and no colour or background of its own;
-//! - a right-to-left version is the exact mirror image of its icon.
+//! - a right-to-left version is the exact mirror image of its icon, except
+//!   for a check mark or the like, which moves to the other side upright.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -127,9 +128,23 @@ fn right_to_left_versions_of_adapted_icons_are_mirror_images() {
         }
         pairs += 1;
         let (left, right) = (svg(&name), svg(&rtl));
-        assert!(right.contains(MIRROR), "{rtl}: not mirrored");
         assert!(!left.contains("<g"), "{name}: already in a group");
-        assert_eq!(shapes(&left), shapes(&right), "{rtl}: another drawing");
+        // What comes before the mirrored group is only moved, not mirrored:
+        // the same shape from another starting point.
+        let (upright, mirrored) = right.split_once(MIRROR).expect("a mirrored group");
+        let (upright, mirrored) = (shapes(upright), shapes(mirrored));
+        let mut rest = shapes(&left);
+        for shape in &mirrored {
+            let same = rest.iter().position(|s| s == shape);
+            rest.remove(same.unwrap_or_else(|| panic!("{rtl}: another drawing: {shape}")));
+        }
+        let outline = |s: &str| s.split_once('l').map(|(_, rest)| rest.to_string());
+        assert_eq!(
+            rest.iter().map(|s| outline(s)).collect::<Vec<_>>(),
+            upright.iter().map(|s| outline(s)).collect::<Vec<_>>(),
+            "{rtl}: another drawing"
+        );
+        assert!(rest.iter().all(|s| outline(s).is_some()), "{rtl}: {rest:?}");
     }
     assert!(pairs > 0);
 }

@@ -20,6 +20,8 @@
 //!   self-update support matching Bareed's `release.json` format, with
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
 //!   bilingual Arabic/English status formatting, and safe install handoff.
+//! - `print` (behind the `print` feature, off by default): the print window
+//!   and "Save as PDF" of the document apps, on the `maktab-print` crate.
 //!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
@@ -30,6 +32,8 @@ pub mod console;
 pub mod motion;
 pub mod paper;
 pub mod plural;
+#[cfg(feature = "print")]
+pub mod print;
 #[cfg(feature = "slint")]
 pub mod snap;
 #[cfg(feature = "slint")]

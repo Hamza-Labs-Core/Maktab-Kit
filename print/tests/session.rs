@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The state behind the print window, with printers that only take notes.
+mod sample;
+
+use maktab_print::session::{Config, Extra, Outcome, Printers, Row, Session, View, save};
+use maktab_print::system::{JobOptions, Printer, Sides};
+use maktab_print::{Cancel, Error, Printout, Result, Setup, Source};
+use sample::Report;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Fake {
+    printers: Vec<Printer>,
+    jobs: Mutex<Vec<(usize, JobOptions)>>,
+    refuse: bool,
+}
+
+impl Printers for Fake {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Ok(self.printers.clone())
+    }
+    fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
+        if self.refuse {
+            return Err(Error::Printer("Out of paper".into()));
+        }
+        self.jobs
+            .lock()
+            .unwrap()
+            .push((job.sheets.len(), options.clone()));
+        Ok(())
+    }
+}
+
+fn office() -> Vec<Printer> {
+    vec![
+        Printer {
+            name: "Laser".into(),
+            title: "Laser".into(),
+            duplex: true,
+            ..Printer::default()
+        },
+        Printer {
+            name: "Studio".into(),
+            title: "Studio".into(),
+            default: true,
+            color: true,
+            duplex: true,
+        },
+    ]
+}
+
+struct Bed {
+    session: Session,
+    printers: Arc<Fake>,
+    changed: mpsc::Receiver<()>,
+}
+
+fn bed(config: Config, source: impl Source + 'static, printers: Fake) -> Bed {
+    let printers = Arc::new(printers);
+    let (tx, changed) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let session = Session::open(config, Arc::new(source), printers.clone(), move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    Bed {
+        session,
+        printers,
+        changed,
+    }
+}
+
+impl Bed {
+    /// Waits for the window to show what it should.
+    fn until(&self, what: &str, ready: impl Fn(&View) -> bool) -> View {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let view = self.session.view();
+            if ready(&view) {
+                return view;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "never {what}: {view:?}");
+            let _ = self.changed.recv_timeout(left);
+        }
+    }
+    fn ready(&self) -> View {
+        self.until("ready", |v| {
+            !v.busy && v.pages > 0 && v.rows[0].options.len() == self.printers.printers.len()
+        })
+    }
+}
+
+fn row<'a>(view: &'a View, id: &str) -> &'a Row {
+    view.rows.iter().find(|r| r.id == id).unwrap()
+}
+
+#[test]
+fn prints_what_was_chosen() {
+    let bed = bed(
+        Config::new(false, "Report"),
+        Report { rtl: true },
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    let view = bed.ready();
+    assert_eq!(view.position, "1 of 3");
+    assert_eq!(row(&view, "printer").index, 1, "the default printer");
+    assert!(view.can_print && view.can_save);
+
+    bed.session.write("copies", "٣");
+    bed.session.step("copies", true);
+    bed.session.choose("sides", 1);
+    bed.session.write("pages", "2-");
+    bed.session.print();
+    bed.until("printed", |v| v.outcome == Outcome::Printed);
+    let jobs = bed.printers.jobs.lock().unwrap();
+    assert_eq!(
+        *jobs,
+        [(
+            2,
+            JobOptions {
+                printer: "Studio".into(),
+                title: "Report".into(),
+                copies: 4,
+                sides: Sides::LongEdge,
+                color: true,
+                output: None,
+            }
+        )]
+    );
+}
+
+#[test]
+fn a_black_and_white_printer_has_no_colours_to_choose() {
+    let bed = bed(
+        Config::new(false, "Report"),
+        Report { rtl: true },
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    bed.session.resize(300, 400);
+    let colored = bed.until("drawn", |v| {
+        v.preview.is_some() && !v.rows[0].options.is_empty() && v.rows[0].enabled
+    });
+    let is_gray = |v: &View| {
+        v.preview.as_ref().is_some_and(|p| {
+            p.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        })
+    };
+    assert!(!is_gray(&colored));
+    bed.session.choose("printer", 0);
+    let view = bed.until("gray", is_gray);
+    assert!(!row(&view, "color").enabled);
+    assert_eq!(row(&view, "color").index, 1);
+    // Back to colours with the other printer: the choice was not lost.
+    bed.session.choose("printer", 1);
+    bed.until("coloured", |v| v.preview.is_some() && !is_gray(v));
+}
+
+#[test]
+fn says_what_is_wrong_and_goes_on() {
+    let bed = bed(
+        Config::new(true, "تقرير"),
+        Report { rtl: true },
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    bed.ready();
+    bed.session.write("pages", "12");
+    let view = bed.until("refused", |v| !row(v, "pages").error.is_empty());
+    assert_eq!(row(&view, "pages").error, "لا توجد هذه الصفحات");
+    assert!(!view.can_print && !view.can_save);
+    assert_eq!(view.pages, 3, "the last pages stay in the preview");
+    bed.session.write("pages", "٢");
+    let view = bed.until("right again", |v| v.pages == 1 && !v.busy);
+    assert_eq!(view.position, "1 من 1");
+
+    bed.session.write("copies", "0");
+    let view = bed.session.view();
+    assert!(!view.can_print && view.can_save);
+    assert_eq!(row(&view, "copies").error, "من 1 إلى 999");
+
+    bed.session.choose("scale", 2);
+    bed.session.write("percent", "5");
+    let view = bed.session.view();
+    assert!(!view.can_save && !row(&view, "percent").error.is_empty());
+}
+
+#[test]
+fn a_printer_that_refuses() {
+    let bed = bed(
+        Config::new(false, "Report"),
+        Report { rtl: true },
+        Fake {
+            printers: office(),
+            refuse: true,
+            ..Fake::default()
+        },
+    );
+    bed.ready();
+    bed.session.print();
+    let view = bed.until("failed", |v| v.failed);
+    assert_eq!(
+        view.message,
+        "The printer did not take the job. Out of paper"
+    );
+    assert!(view.can_print, "it can be tried again");
+}
+
+#[test]
+fn without_a_printer_there_is_still_a_pdf() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("تقرير.pdf");
+    std::fs::write(&path, "old").unwrap();
+    let bed = bed(
+        Config::new(false, "Report"),
+        Report { rtl: true },
+        Fake::default(),
+    );
+    let view = bed.until("ready", |v| {
+        !v.busy && v.pages == 3 && v.rows[0].options == ["No printer found"]
+    });
+    assert!(!view.can_print && view.can_save && !row(&view, "sides").shown);
+    bed.session.save(path.clone());
+    bed.until("saved", |v| v.outcome == Outcome::Saved(path.clone()));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    // Nothing else is left in the folder.
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_written_leaves_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("no such folder").join("a.pdf");
+    assert!(matches!(save(&missing, b"%PDF-"), Err(Error::File(_))));
+    // A folder with the name of the file stays, and so does what is in it.
+    let taken = folder.path().join("taken.pdf");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("in it"), "").unwrap();
+    assert!(matches!(save(&taken, b"%PDF-"), Err(Error::File(_))));
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    assert!(taken.join("in it").exists());
+}
+
+/// Breaks on one choice, waits for ever on another until it is cancelled.
+struct Trouble;
+impl Source for Trouble {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        match setup.option("trouble") {
+            1 => panic!("a damaged document"),
+            2 => loop {
+                cancel.check()?;
+                std::thread::yield_now();
+            },
+            _ => Report { rtl: true }.build(setup, cancel),
+        }
+    }
+}
+
+#[test]
+fn a_crash_or_a_slow_document_does_not_stop_the_window() {
+    let mut config = Config::new(false, "Report");
+    config.extras.push(Extra {
+        id: "trouble",
+        label: ("Trouble", "مشكلة"),
+        choices: vec![("None", "بلا"), ("Crash", "عطل"), ("Slow", "بطيء")],
+    });
+    let bed = bed(
+        config,
+        Trouble,
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    bed.ready();
+    bed.session.choose("trouble", 1);
+    let view = bed.until("failed", |v| v.failed);
+    assert_eq!(view.message, "This document could not be prepared.");
+    assert!(!view.can_save);
+    bed.session.choose("trouble", 2);
+    bed.until("busy", |v| v.busy);
+    bed.session.choose("trouble", 0);
+    let view = bed.ready();
+    assert!(view.can_print && !view.failed);
+}
+
+#[test]
+fn turns_the_pages_of_the_preview() {
+    let bed = bed(
+        Config::new(false, "Report"),
+        Report { rtl: true },
+        Fake::default(),
+    );
+    bed.session.resize(400, 400);
+    let first = bed.until("drawn", |v| v.preview.is_some());
+    let size = first.preview.as_ref().map(|p| (p.width, p.height)).unwrap();
+    assert_eq!(size, (283, 400), "as large as the room allows");
+    bed.session.go_to(99);
+    let last = bed.until("turned", |v| {
+        v.preview
+            .as_ref()
+            .is_some_and(|p| !Arc::ptr_eq(p, first.preview.as_ref().unwrap()))
+    });
+    assert_eq!((last.page, last.position.as_str()), (2, "3 of 3"));
+    bed.session.write("pages", "1");
+    bed.until("fewer pages", |v| v.pages == 1 && v.page == 0 && !v.busy);
+}

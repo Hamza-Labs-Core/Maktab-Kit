@@ -58,6 +58,72 @@ jobs:
             exit 1
           }
       - run: cargo test --workspace --locked
+        env:
+          MAKTAB_PRINT_OUT: ${{ github.workspace }}/print-files
+      # The PDF writer alone, as the wasm32 crates of the apps use it.
+      - if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo clippy -p maktab-print --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
+      # Printers that write files, so the real way to a printer is tested
+      # without one. See print/tests/printer.rs.
+      - name: Print to a file through CUPS
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y cups cups-client cups-filters ghostscript poppler-utils
+          echo 'FileDevice Yes' | sudo tee -a /etc/cups/cups-files.conf
+          sudo systemctl restart cups
+          out=$(mktemp -d)
+          sudo touch "$out/job.ps" && sudo chmod 666 "$out/job.ps" && chmod 755 "$out"
+          sudo cp "$out/job.ps" /var/spool/cups/maktab-test.ps && sudo chmod 666 /var/spool/cups/maktab-test.ps
+          sudo lpadmin -p MaktabTest -E -v file:///var/spool/cups/maktab-test.ps -m drv:///sample.drv/generic.ppd
+          MAKTAB_TEST_PRINTER=MaktabTest cargo test -p maktab-print --locked --test printer
+          timeout 60 bash -c 'until [ -z "$(lpstat -o MaktabTest)" ] ; do sleep 1; done'
+          sudo cp /var/spool/cups/maktab-test.ps print-files/printed-linux.ps
+          sudo chmod 644 print-files/printed-linux.ps
+          test -s print-files/printed-linux.ps || { sudo tail -50 /var/log/cups/error_log; exit 1; }
+      - name: Print to a file on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $printer = Get-Printer | Where-Object DriverName -eq 'Microsoft Print To PDF' | Select-Object -First 1
+          if (-not $printer) {
+            Add-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue
+            if (-not (Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)) {
+              Enable-WindowsOptionalFeature -Online -FeatureName Printing-PrintToPDFServices-Features -NoRestart | Out-Null
+            }
+            if (-not (Get-Printer -Name 'Microsoft Print to PDF' -ErrorAction SilentlyContinue)) {
+              Add-Printer -Name 'Microsoft Print to PDF' -DriverName 'Microsoft Print To PDF' -PortName 'PORTPROMPT:'
+            }
+            $printer = Get-Printer -Name 'Microsoft Print to PDF'
+          }
+          $env:MAKTAB_TEST_PRINTER = $printer.Name
+          $env:MAKTAB_TEST_PRINTER_OUT = "$PWD\print-files\printed-windows.pdf"
+          cargo test -p maktab-print --locked --test printer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The queue writes the file after the program is done with it.
+          for ($i = 0; $i -lt 60 -and (Get-PrintJob -PrinterName $printer.Name); $i++) { Start-Sleep 1 }
+          if ((Get-Item $env:MAKTAB_TEST_PRINTER_OUT).Length -lt 10000) { throw 'nothing was printed' }
+      # Text, order, fonts and page size as other programs read them.
+      - name: Read the PDFs with Poppler and PDFium
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pdf"
+          "$RUNNER_TEMP/pdf/bin/pip" install --quiet pypdfium2==4.30.0 pillow==11.0.0
+          check="$RUNNER_TEMP/pdf/bin/python .github/scripts/check_pdf.py"
+          $check print-files/document.pdf --lines print-files/expected.txt --size 595.28 841.89 --pages 3 \
+            --title 'تقرير المبيعات Q3' --language ar --links 1 --outline 3 --png print-files/pages
+          $check print-files/letter-landscape.pdf --size 792 612 --pages 2 --links 1 --outline 2 --png print-files/pages
+          ps2pdf print-files/printed-linux.ps print-files/printed-linux.pdf
+          test "$(pdfinfo print-files/printed-linux.pdf | awk '/^Pages/ {print $2}')" -ge 3
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: print-files-${{ runner.os }}
+          path: print-files/
+          if-no-files-found: ignore
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
       - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
@@ -189,6 +255,8 @@ jobs:
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # The print window with the sample document.
+      - run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

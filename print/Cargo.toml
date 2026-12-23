@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MPL-2.0
+# Printing and PDF for the Maktab document apps. No Slint here: the PDF writer
+# alone (no default features) also builds for wasm32.
+[package]
+name = "maktab-print"
+version = "0.9.13"
+edition = "2024"
+rust-version = "1.95"
+license = "MPL-2.0"
+description = "PDF writer with real text, and the system print path, shared by the Maktab document apps."
+repository = "https://github.com/Hamza-Labs-Core/Maktab-Kit"
+publish = false
+
+[features]
+default = ["system"]
+# Draw the finished PDF, for the preview and for Windows printers.
+preview = ["dep:hayro"]
+# Printers, the print job and the state behind the print window.
+system = ["preview", "dep:tempfile", "dep:windows-sys"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+krilla = { version = "0.8.2", default-features = false, features = ["raster-images"] }
+tiny-skia-path = "0.12"
+ttf-parser = "0.25"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+hayro = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps",
+] }
+
+[dev-dependencies]
+rustybuzz = "0.20"

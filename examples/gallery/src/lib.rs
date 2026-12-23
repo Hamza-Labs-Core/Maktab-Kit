@@ -2,6 +2,8 @@
 //! The gallery window, wired the way an app wires the kit.
 slint::include_modules!();
 
+maktab_kit::print_window!(PrintSample);
+
 use maktab_kit::{App, commands, snap, suite, window};
 use slint::{ComponentHandle, ModelRc, VecModel};
 

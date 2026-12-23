@@ -381,6 +381,56 @@ directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks th
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 
+## Printing and "Save as PDF"
+
+`print/` is the crate `maktab-print`: a PDF writer that keeps text as text, the printers of
+Windows, macOS and Linux, and the state behind the print window. The kit's `print` feature joins
+it to `ui/print.slint`. It lives here, and not in one of the apps, because all five document
+apps need the same three parts; it is a crate of its own, without Slint, so that the wasm32 crates
+of the apps can use the writer (`default-features = false`).
+
+One PDF is what is saved, previewed and printed, so the three cannot differ. An app draws its
+pages on a `Canvas`, with the glyphs it already shaped and the letters each stands for:
+
+```rust
+use maktab_kit::print::{Cancel, Pages, Printout, Result, Setup, Source, compose, pdf::Canvas};
+
+maktab_kit::print_window!(EditorWindow); // beside slint::include_modules!()
+
+struct Paper(Document); // the document as it was when the window opened
+impl Source for Paper {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        // Lay out for setup.margins and setup.options, then:
+        compose(&info, &pages, setup, cancel)
+    }
+}
+
+// Ctrl+P
+print_window::open(&ui, Config::new(arabic, title), Arc::new(Paper(document)), print_window::Hooks {
+    suggest: Box::new(|ui| folder.join("Report.pdf")),
+    closed: Box::new(|ui, outcome| { /* focus the document, tell what was done */ }),
+    ..Default::default()
+});
+```
+
+```slint
+export { PrintState, PrintRow, PrintRowKind }
+// Over the document, before the TooltipLayer:
+if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.height - 40px; }
+```
+
+- **Text** is written in reading order for search and copy, Arabic too: each glyph has its letters
+  (ToUnicode, or ActualText), and right-to-left runs are marked. Fonts are embedded as subsets; one
+  whose licence forbids it is drawn as shapes.
+- **Links** are only `http`, `https` and `mailto`.
+- **Windows** gets each page as a picture at up to 600 dots to the inch, since its printers take no
+  PDF. **macOS and Linux** get the PDF itself, through CUPS.
+- **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
+  `Setup::options`.
+- **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
+  `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
+- PDF files are not tagged for screen readers yet.
+
 ## Upgrading to 0.5
 
 Nothing was removed and no default changed: an app moves to 0.5 by changing the tag, and looks

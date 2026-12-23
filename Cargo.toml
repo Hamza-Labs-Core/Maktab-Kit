@@ -24,6 +24,8 @@ slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
 winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
+# The print window and "Save as PDF" of the document apps (`print/`).
+print = ["slint", "dep:maktab-print", "dep:rfd"]
 # Attach a GUI-subsystem Windows binary to its parent terminal, detach before
 # showing the window, and fall back to a message box when stderr leads
 # nowhere. Pulls no external dependencies (no Slint).
@@ -62,6 +64,8 @@ update = [
 ed25519-dalek = { version = "3.0", optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
+maktab-print = { path = "print", version = "0.9.13", optional = true }
+rfd = { version = "0.18", optional = true }
 semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -105,7 +109,7 @@ i-slint-backend-testing = "=1.19.1"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [workspace]
-members = ["examples/gallery", "setup", "suite-setup", "uninstaller"]
+members = ["examples/gallery", "print", "setup", "suite-setup", "uninstaller"]
 # The kit has no renderer of its own (apps choose theirs): build it together
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]

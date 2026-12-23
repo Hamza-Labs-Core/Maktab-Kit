@@ -75,14 +75,14 @@ component PaperMenu inherits Rectangle {
         border-color: PageView.active > 0 ? Tokens.focus : Tokens.border-control;
         label: PageView.action;
         shortcut: PageView.shortcut;
-        icon: PageView.active > 0 ? AppIcons.sun : AppIcons.moon;
+        icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
         accessible-checkable: true;
         accessible-checked: PageView.active > 0;
         clicked => { PageView.choose(0); }
     }
     if root.compact: IconButton {
         x: Tokens.rtl ? 32px : 0px;
-        icon: PageView.active > 0 ? AppIcons.sun : AppIcons.moon;
+        icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
         text: PageView.action; shortcut: PageView.shortcut;
         accessible-checkable: true;
         accessible-checked: PageView.active > 0;

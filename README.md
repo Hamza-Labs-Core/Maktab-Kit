@@ -10,7 +10,7 @@ Everything that is the same in every app lives here once:
 | The Bareed model's title bar (`PlainTitleBar`, `WindowButtons`): app icon and name, the app's own controls, window buttons | `ui/caption.slint` |
 | The Bareed model's button and tooltip (`Action`, `Label`, `Tips`, `TipBubble`, `Modal`, `ActionMetrics`) | `ui/action.slint` |
 | The Bareed model's menu (`DropMenu`, `MenuRow`) and state mark (`StatusIcon`, `StatusButton`) | `ui/menu.slint`, `ui/status.slint` |
-| The image icons (`Icons`): 146 SVGs on a 24×24 grid, tinted by the control | `ui/image-icons.slint`, `ui/icons/svg/` |
+| The image icons (`Icons`): SVGs on a 24×24 grid, tinted by the control | `ui/image-icons.slint`, `ui/icons/svg/` |
 | The 40px title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
 | Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
@@ -273,7 +273,7 @@ export component AppWindow inherits Window {
 - **`StatusIcon`** and **`StatusButton`** draw a state by name (`kind`: `on`, `off`,
   `loading`, `error`, `reconnect`, `conflict`, `unsupported`, `app-password`, `local`,
   `server`, `locked`) in the colour of its kind, with `tip` as tooltip and accessible name.
-- **`Icons`** has the 146 image icons, e.g. `Icons.reply`, `Icons.archive`, `Icons.settings`.
+- **`Icons`** has the image icons, e.g. `Icons.reply`, `Icons.archive`, `Icons.settings`.
   The ones that point along the reading direction come in pairs the app picks from
   (`reply` and `forward`, `sent` and `sent-rtl`, `undo` and `undo-rtl`, `previous` and `next`).
   `align-left` and `align-right` name a side of the page, so they are the same in every language.

@@ -85,9 +85,7 @@ export component SettingsRow inherits Rectangle {
     in property <string> hint;
     /// Greyed, e.g. while another setting makes it pointless.
     in property <bool> enabled: true;
-    min-height: 44px;
-    preferred-height: max(44px, max(words.preferred-height + 14px, control.preferred-height + 12px));
-    height: self.preferred-height;
+    height: max(44px, max(words.preferred-height + 14px, control.preferred-height + 12px));
     opacity: root.enabled ? 1 : 0.5;
     words := VerticalLayout {
         x: Tokens.rtl ? parent.width - self.width : 0px;

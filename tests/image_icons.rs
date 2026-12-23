@@ -94,7 +94,10 @@ fn adapted_icons_are_drawn_like_the_kit() {
 
     let all = files();
     for (name, _) in &icons {
-        assert!(!name.ends_with("-rtl"), "{name}: list only the icon itself");
+        // `paragraph-rtl` is an icon of its own: there is no `paragraph`.
+        if let Some(icon) = name.strip_suffix("-rtl") {
+            assert!(!all.contains(icon), "{name}: list only the icon itself");
+        }
         let source = svg(name);
         assert!(source.starts_with(HEAD), "{name}: not the kit's root");
         assert!(!shapes(&source).is_empty(), "{name}: empty");

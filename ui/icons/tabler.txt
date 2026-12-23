@@ -3,6 +3,7 @@
 # a "-rtl" file beside it has a direction; that file is the same drawing mirrored.
 # Kit name, Tabler name.
 accessibility accessible
+add-point point
 address-book address-book
 advanced-filter filter-search
 alert alert-circle
@@ -11,6 +12,7 @@ align-left align-left
 align-objects layout-align-left
 align-right align-right
 alt-text alt
+arrange-diagram hierarchy
 automatic settings-automation
 axis-options axis-x
 bibliography book
@@ -19,6 +21,7 @@ borders border-all
 branch git-branch
 bring-forward stack-front
 calculator calculator
+callout message-2
 caption text-caption
 cell-alignment layout-align-middle
 cell-margins box-model
@@ -39,12 +42,17 @@ citation-style school
 clear-filter filter-off
 clear-formatting clear-formatting
 click-action hand-click
+cloud cloud
 columns columns-2
 comment message-plus
 compare arrows-diff
 compress-pictures photo-down
+connection-points circle-plus
 connections plug-connected
+connector line
+connector-style route
 consolidate stack-2
+container box-model-2
 contents list-details
 convert transform
 corrections brightness-half
@@ -77,6 +85,7 @@ fill-down arrow-bar-to-down
 financial coins
 find-recipient user-search
 finish checks
+fit-contents arrow-autofit-content
 fold fold
 font typography
 font-size text-size
@@ -92,6 +101,10 @@ greeting message-circle
 grid grid-dots
 gridlines grid-4x4
 group box-multiple
+group-frame box-align-top-left
+grow arrows-maximize
+guides grid-goldenratio
+hand-drawn scribble
 header layout-navbar
 header-row table-row
 heading heading
@@ -115,7 +128,11 @@ keep-toolbar layout-navbar-expand
 language language
 layout layout
 letter letter-a
+line-end arrow-right
+line-jumps arrow-bounce
 line-spacing line-height
+line-start arrow-left
+line-style line-dashed
 lock lock
 margins box-margin
 mark-index-entry bookmark-plus
@@ -137,10 +154,12 @@ numbered-page file-digit
 open folder-open
 orientation file-orientation
 outline border-style-2
+overview map
 page-border border-outer
 page-break page-break
 page-color paint
 page-number number
+pan hand-stop
 paper-size dimensions
 paragraph-ltr text-direction-ltr
 paragraph-rtl text-direction-rtl
@@ -188,6 +207,7 @@ slide-master layout-board
 slide-size aspect-ratio
 slide-sorter layout-grid
 slide-zoom zoom-in-area
+snap magnet
 sort-ascending sort-ascending
 sort-descending sort-descending
 sort-letters sort-ascending-letters

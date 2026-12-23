@@ -286,7 +286,7 @@ impl UpdateError {
                 "يوجد تحديث جاهز للتنزيل. اختر «التحقق من وجود تحديثات» للحصول عليه.".to_owned()
             }
 
-            (UpdateError::Cancelled, Lang::En) => "Update check was cancelled.".to_owned(),
+            (UpdateError::Cancelled, Lang::En) => "Update check was canceled.".to_owned(),
             (UpdateError::Cancelled, Lang::Ar) => "أُلغي التحقق من التحديث.".to_owned(),
 
             (UpdateError::AuthenticodeFailed(_), Lang::En) => {

@@ -2722,6 +2722,7 @@ dependencies = [
  "png 0.17.16",
  "slint",
  "slint-build",
+ "tempfile",
 ]
 
 [[package]]

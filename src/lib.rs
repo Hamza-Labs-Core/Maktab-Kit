@@ -16,6 +16,10 @@
 //!   and no Slint): attach a GUI-subsystem Windows binary to its parent
 //!   terminal, detach before showing the window, and fall back to a message
 //!   box when standard error leads nowhere.
+//! - `shared` (behind the `shared` feature; no Slint): the Maktab-wide
+//!   language, theme and dark page, one file for all apps of the user.
+//! - `settings` (behind the `settings` feature): the shared Settings window
+//!   and what it changes in the app's windows.
 //! - `update` (behind the `update` feature, off by default): signed in-app
 //!   self-update support matching Bareed's `release.json` format, with
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
@@ -32,6 +36,10 @@ pub mod motion;
 pub mod ooxml;
 pub mod paper;
 pub mod plural;
+#[cfg(feature = "settings")]
+pub mod settings;
+#[cfg(feature = "shared")]
+pub mod shared;
 #[cfg(feature = "slint")]
 pub mod snap;
 #[cfg(feature = "save")]

@@ -664,3 +664,68 @@ fn paper_is_opt_in_and_light_always_uses_the_source() {
         }
     }
 }
+
+/// WCAG contrast of two opaque colours.
+fn contrast(a: slint::Color, b: slint::Color) -> f64 {
+    let luminance = |c: slint::Color| {
+        let linear = |x: u8| {
+            let v = f64::from(x) / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.red()) + 0.7152 * linear(c.green()) + 0.0722 * linear(c.blue())
+    };
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+#[test]
+fn words_on_the_accent_and_selected_words_are_readable_in_every_app() {
+    let bed = bed();
+    let t = bed.ui.global::<Tokens>();
+    let a = bed.ui.global::<maktab_kit_gallery::Accents>();
+    for (dark, document) in [(true, true), (true, false), (false, true), (false, false)] {
+        t.set_dark(dark);
+        t.set_document_chrome(document);
+        for accent in [
+            a.get_maktab(),
+            a.get_nosos(),
+            a.get_jadawel(),
+            a.get_shara2e7(),
+            a.get_wathaeq(),
+            a.get_rosoom(),
+            a.get_bareed(),
+        ] {
+            t.set_accent(accent);
+            for bg in [accent, t.get_accent_hover()] {
+                let ratio = contrast(t.get_on_accent(), bg);
+                assert!(ratio >= 4.5, "{accent:?} on {bg:?}: {ratio:.2}");
+            }
+        }
+        let selected = t.get_selection_background();
+        let ratio = contrast(t.get_selection_ink(), selected);
+        assert!(ratio >= 4.5, "selected text, dark {dark}: {ratio:.2}");
+        // The words before and after the selection look different from it.
+        for bg in [t.get_base(), t.get_surface(), t.get_popover()] {
+            assert!(contrast(selected, bg) >= 1.3, "the selection shows");
+        }
+    }
+}
+
+/// A bare `TextInput` takes the colours of a selection from the widget style,
+/// which can be white on light blue.
+#[test]
+fn every_input_of_the_kit_is_a_field() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| e == "slint") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains(": TextInput {"), "{}", path.display());
+            assert!(!text.contains(":= TextInput"), "{}", path.display());
+        }
+    }
+}

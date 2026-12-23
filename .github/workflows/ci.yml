@@ -38,6 +38,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
       # The lightweight uninstaller core alone, without HTTP/TLS or Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features uninstall --all-targets --locked -- -D warnings
+      # The Maktab-wide settings file alone, without Slint.
+      - run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
@@ -79,6 +81,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Building Maktab Setup failed' }
           python .github/scripts/check_icons.py target/debug/maktab-suite-setup.exe
           if ($LASTEXITCODE) { throw 'Maktab Setup has no proper icon' }
+      # Several real processes write the shared settings at once, on each system.
+      - run: cargo test -p maktab-kit --no-default-features --features shared --locked --no-fail-fast
       - name: Exercise installed and recovery uninstallers on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -213,6 +217,8 @@ jobs:
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # The shared Settings window, and the title bar with the gear in it.
+      - run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
       # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
       - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: runner.os == 'Linux'
@@ -274,6 +280,13 @@ jobs:
             "baseline" "$(git -C head rev-parse HEAD)" || status=$?
           cat kit-unchanged/report.md >> "$GITHUB_STEP_SUMMARY"
           exit "${status:-0}"
+      # The one approved change of the look: an app that adopts the shared
+      # Settings gets the gear where its theme and language buttons were. The
+      # tool draws both and fails when any other pixel differs.
+      - name: Adopting Settings changes only the two title bar buttons
+        if: always()
+        working-directory: head
+        run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- "$GITHUB_WORKSPACE/kit-unchanged/settings"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

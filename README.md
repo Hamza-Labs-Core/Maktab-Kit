@@ -28,6 +28,8 @@ Everything that is the same in every app lives here once:
 | Its install, update and removal code, without a window (`maktab-install`) | `install/` |
 | Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
 | The release workflow every app calls | `.github/workflows/release.yml` |
+| The Settings window (`SettingsWindow`): language, theme and dark page for all Maktab apps, room for the app's own sections, updates | `ui/settings.slint`, `src/settings.rs` (`settings` feature) |
+| The Maktab-wide settings file, for any app or setup program (no Slint) | `src/shared/` (`shared` feature) |
 | The system's reduce-motion setting | `src/motion.rs` |
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
@@ -202,6 +204,113 @@ snap::install(&ui, snap::Hooks {
   `%LOCALAPPDATA%\Programs\<App>\`. Otherwise it is shown as not installed and the pick opens
   https://maktab.hamzalabs.dev.
 
+## Settings: language, theme and dark page
+
+Language, theme and the dark page are one choice for all Maktab apps, made in one Settings
+window that every document app shares. An app adopts it in one step:
+
+1. `Cargo.toml`: add `"settings"` to the features of `maktab-kit`.
+2. The app's `.slint`: export what the macro fills.
+
+   ```slint
+   import { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem } from "@maktab-kit/kit.slint";
+   export { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem }
+   ```
+
+3. After making the window, once for each window with a title bar:
+
+   ```rust
+   maktab_kit::install_settings! {
+       ui: ui, app: App::Rosoom, types: crate, window: SettingsWindow,
+       // Optional: what the window keeps besides `Tokens`.
+       applied: |ui: &AppWindow, look: &maktab_kit::settings::Look| {
+           ui.set_dark(look.dark);
+           ui.set_rtl(look.rtl);
+       },
+   }
+   ```
+
+From then on the kit's `TitleBar` shows a gear where its theme and language buttons were, and
+the gear, `Ctrl+,` (`Cmd+,` on a Mac, needs `ChromeKeys`) and the command field's "Settings"
+open the window. **Until an app calls the macro its title bar keeps both buttons**, so no app is
+ever without a way to change language or theme. For a menu item, call `MaktabSettings.open()`.
+
+An app with a title bar of its own does the same with the kit's flag:
+
+```slint
+if MaktabSettings.ready: SettingsButton { }
+if !MaktabSettings.ready: IconButton { /* the old theme button */ }
+```
+
+- **Choices apply at once** in every window of the app, and in the other running Maktab apps
+  within a moment. Only colours, texts and direction change: the app's document, selection and
+  undo are not touched. `applied` runs at once and after every change.
+- **Nothing chosen**: the app follows the system's language and theme.
+- **The app's own commands** ("Switch appearance") call `settings::toggle_theme()` and
+  `settings::toggle_language()`; setting `Tokens.dark` alone would not be kept.
+- **`--lang` and the like**: `settings::for_this_run(choices)`, after the macro. Only for what the
+  user typed: such a window does not follow the language again until the user picks one in
+  Settings. An app that opens its new windows with `--lang=` drops that argument when it adopts
+  Settings; every window reads the shared choice by itself.
+- **The system's theme**, while that is the choice, is followed while the app runs: at once on
+  Windows, within ten seconds on macOS and Linux, where the kit has to ask for it. An app that
+  hears about it sooner calls `settings::refresh()`.
+- **A choice that could not be kept** (the file is held or cannot be written) applies in this app,
+  Settings says so, and it is kept with the next change that works.
+- **Dark page**: `install_page_view!` reads and writes the shared choice once Settings is in
+  use, so the button that flips the page to white and "Dark pages" are the same setting.
+- **An app that kept a choice of its own** calls `settings::start(own)` before the macro. The
+  `page-view` files of Nosos, Wathaeq and Shara2e7 are handed over by the macro, also after such
+  a call. Remove the app's own reading and writing of that file, and above all any code that sets
+  the page when the file is missing: it would overrule a white page chosen in another app.
+- **Tests and captures**: call `settings::start_in(None, choices)` before the macro, or set
+  `MAKTAB_SETTINGS_DIR` to an empty folder, so they never read or change the user's settings.
+
+### The app's own sections
+
+Inherit the window and give that component to the macro as `window:`. `opened:` runs once when it
+is made, to fill and wire it. The app's component declares the properties it sets from Rust;
+those of `SettingsWindow` are set in `.slint`.
+
+```slint
+export component AppSettings inherits SettingsWindow {
+    in-out property <bool> autosave;
+    in property <string> app-version;
+    callback check();
+    show-updates: true;                       // the update section, last
+    version: root.app-version;
+    check-updates => { root.check(); }
+    SettingsSection {
+        title: "Nosos";
+        SettingsRow {
+            label: "Autosave";
+            hint: "Every two minutes";
+            SettingsSwitch { label: "Autosave"; checked: root.autosave; toggled(on) => { root.autosave = on; } }
+        }
+    }
+}
+```
+
+`SettingsRow` takes any control; `SettingsChoice` is one of a few, `SettingsSwitch` on or off.
+Both work with the keyboard and screen readers.
+
+### An app with its own Settings window
+
+`maktab_kit::shared` (feature `shared`, no Slint) is the file alone: `Store::user()`, then
+`adopt(own)` at start, `change(..)` when the user picks something, and `watch(..)` to follow the
+other apps. Show these choices under a "Maktab" heading with "Applies to all Maktab apps".
+`shared::system` says what the system's theme and language are. A setup program uses the same
+calls.
+
+The file is `%APPDATA%\Maktab\Shared\settings.json` (macOS
+`~/Library/Application Support/Maktab/Shared/`, Linux `~/.config/Maktab/Shared/`). It is written
+whole to a new file and swapped in, under a lock, changing only the picked fields; fields of a
+newer version stay. Missing, damaged or locked, it never stops an app: the last known choices
+stay in use. Watching sleeps in the system until the folder changes and needs no background
+process. An app that has a choice where the file has none adds it at start; a choice in the file
+always wins. The uninstaller of the last Maktab app calls `Store::remove()` when the user asks to
+delete their data; the others leave the file.
+
 ## The Bareed model
 
 **The Bareed theme is opt-in; the defaults are unchanged.** `Tokens` and every part of the kit
@@ -313,7 +422,8 @@ near the far side, and always stays inside the window. Long text wraps at
 280px. The title bar follows the same rule: save, theme and language are
 `IconButton`s ("Save (Ctrl+S)", "Switch dark and light appearance", "Switch to
 English"/"التبديل إلى العربية"), the theme icon shows the sun in dark mode and
-the moon in light mode, and the saved state is a `StateIcon` whose tooltip and
+the moon in light mode (both buttons give way to the gear once the app adopts Settings), and
+the saved state is a `StateIcon` whose tooltip and
 accessible name are "Saved on this device" or "Unsaved changes". The app
 name, switcher, file name and command field keep their text.
 
@@ -348,6 +458,9 @@ HorizontalLayout {
   Return and Space press it, the focus ring shows on focus. Its focus scope lies under its
   `TouchArea`, so a click always lands. Out: `tooltip`, `has-focus`, `hovered`, `tooltip-showing`,
   `drawn` (the path drawn now). `focus-button()` moves focus to it.
+- **`Field`**: a line of text to type in (a `TextInput` without a frame). Selected text is
+  readable in both themes. An app with an input of its own can use `Tokens.selection-ink` and
+  `Tokens.selection-background`, and for words on the accent `Tokens.on-accent`.
 - **`IconLabelButton`**: `icon`, `label`, optional `tooltip` and `shortcut`, `primary`, `destructive`,
   `enabled`, `directional`, `size`. The accessible name is the label; the tooltip is its
   accessible description.
@@ -435,6 +548,7 @@ the snippet above).
 cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
+cargo run -p maktab-kit-gallery --bin settings_shots -- out  # Settings, and the title bar with the gear
 cargo test --workspace
 ```
 
@@ -450,6 +564,13 @@ edge flipping in all four corners in both directions, wrapping, state icons, the
 reduced motion, and mirroring. `tests/icons.rs` checks the icon files.
 `titlebar.rs` also checks that save, theme, language and the saved state are icons whose
 tooltip is their accessible name.
+
+`examples/gallery/tests/settings.rs` drives the adopted Settings: the gear, `Ctrl+,`, the command,
+each choice in every window, the keyboard in both directions, a change by another app, and a file
+that cannot be written. `tests/shared_settings.rs` runs several real processes on the shared file:
+writing at once, one that ends in the middle, a damaged, a locked and a newer file, and an older
+app beside it. `settings_shots` also fails when adopting Settings changes any pixel but the two
+title bar buttons.
 
 The screenshots include each tooltip near each window edge, in Arabic and English, dark and
 light, the title bar's save, theme, language and saved-state tooltips, and the gallery at

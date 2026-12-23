@@ -62,7 +62,7 @@ component RowText inherits Text {
 export component FileMenu inherits Rectangle {
     in property <[FileCommand]> commands;
     /// The most it takes; a longer list scrolls.
-    in property <length> max-height: 560px;
+    in property <length> most-height: 560px;
     in property <length> menu-width: 340px;
     callback command(int);
     /// It closed without running anything.
@@ -110,7 +110,7 @@ export component FileMenu inherits Rectangle {
         x: Tokens.rtl ? 28px - self.width : 0px;
         y: 0px;
         width: root.menu-width;
-        height: min(root.max-height, root.full + 10px);
+        height: min(root.most-height, root.full + 10px);
         close-policy: close-on-click-outside;
         Rectangle {
             background: Tokens.popover;
@@ -193,12 +193,12 @@ export component FileMenu inherits Rectangle {
                     accessible-role: text;
                 }
                 for file[i] in RecentFiles.files: Row {
-                    property <int> row: root.count + i;
+                    property <int> place: root.count + i;
                     property <bool> pin-chosen: self.chosen && root.on-pin;
                     y: root.files-top + i * 44px; width: list.width; height: 44px;
-                    chosen: root.chosen == self.row;
-                    hover => { root.chosen = self.row; root.on-pin = false; }
-                    clicked => { root.on-pin = false; root.run(self.row); }
+                    chosen: root.chosen == self.place;
+                    hover => { root.chosen = self.place; root.on-pin = false; }
+                    clicked => { root.on-pin = false; root.run(self.place); }
                     accessible-label: file.name + ", " + file.folder;
                     RowText {
                         x: Tokens.rtl ? 38px : 10px; y: 4px;
@@ -229,12 +229,12 @@ export component FileMenu inherits Rectangle {
                         Icon {
                             icon: MailIcons.pin;
                             color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
-                            opacity: file.pinned || row == root.chosen ? 1 : 0.55;
+                            opacity: file.pinned || place == root.chosen ? 1 : 0.55;
                         }
                         TouchArea {
                             changed has-hover => {
-                                if self.has-hover { root.chosen = row; root.on-pin = true; }
-                                else if root.chosen == row { root.on-pin = false; }
+                                if self.has-hover { root.chosen = place; root.on-pin = true; }
+                                else if root.chosen == place { root.on-pin = false; }
                             }
                             clicked => { RecentFiles.pin(i); }
                         }

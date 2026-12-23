@@ -3390,6 +3390,25 @@ mod tests {
         // Pinned by function (NOT count per file) so moving or adding a call in
         // ANY other production function immediately fails CI.
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
+            // Document saves clean up verified staging and rollback files.
+            // Retry only the identified backup left by a completed save.
+            (("src/store.rs", "publish"), ["remove_file"].into()),
+            (("src/store.rs", "pending_backup"), ["remove_file"].into()),
+            (
+                ("src/store.rs", "exchange"),
+                ["replace", "renameat2"].into(),
+            ),
+            (
+                ("src/store.rs", "move_new"),
+                ["MoveFileExW", "remove_file", "rename"].into(),
+            ),
+            // Unfinished files of crashed saves, by the document's own prefix
+            // and age, while no other window can be saving it.
+            (("src/store.rs", "sweep"), ["remove_file"].into()),
+            // A leftover with the same bytes as the document beside it.
+            (("src/store.rs", "take_recovery"), ["remove_file"].into()),
+            // The person asked, and the file is still the one offered.
+            (("src/store.rs", "discard"), ["remove_file"].into()),
             (
                 ("suite-setup/src/platform.rs", "cleanup_app_stage_dir"),
                 ["remove_dir"].into(),

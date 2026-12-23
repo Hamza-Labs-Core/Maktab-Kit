@@ -33,6 +33,7 @@ Everything that is the same in every app lives here once:
 | The system's reduce-motion setting | `src/motion.rs` |
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
+| Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
 parts to show, its own commands and the callbacks.

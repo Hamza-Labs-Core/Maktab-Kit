@@ -2,3 +2,4 @@
 *.svg -text
 *.ttf binary
 *.png binary
+*.cer binary

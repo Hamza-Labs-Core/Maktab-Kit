@@ -2761,6 +2761,25 @@ fn publisher_subject_matching_is_strict() {
     ));
 }
 
+/// The public certificate that signs the released setups. The publisher check
+/// once compared against a subject string Windows never returns, and so
+/// rejected every genuine release.
+#[cfg(windows)]
+#[test]
+fn the_real_signing_certificate_has_the_official_publisher_name() {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCreateCertificateContext, CertFreeCertificateContext, X509_ASN_ENCODING,
+    };
+    let cert = include_bytes!("testdata/publisher.cer");
+    let ctx = unsafe {
+        CertCreateCertificateContext(X509_ASN_ENCODING, cert.as_ptr(), cert.len() as u32)
+    };
+    assert!(!ctx.is_null());
+    let name = unsafe { super::install_paths::certificate_common_name(ctx) };
+    unsafe { CertFreeCertificateContext(ctx) };
+    assert_eq!(name, super::install_paths::OFFICIAL_SIGNING_PUBLISHER);
+}
+
 #[cfg(windows)]
 #[test]
 fn authenticode_publisher_check_rejects_unsigned_and_wrong_publisher() {

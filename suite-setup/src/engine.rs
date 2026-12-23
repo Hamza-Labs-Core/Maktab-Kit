@@ -1990,7 +1990,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         self.log_file.as_deref(),
                         "ERROR",
                         "suite_signature_failed",
-                        &format!("app={} err={err}", spec.id.slug()),
+                        &format!("app={} err={err:?}", spec.id.slug()),
                     );
                     cleanup_app_stage_dir(&app_stage);
                     self.entries[idx].run_state = AppRunState::Failed(SuiteReason::Update(err));

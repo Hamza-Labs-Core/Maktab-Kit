@@ -66,10 +66,11 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-      - run: cargo test --workspace --locked
-      - run: cargo test -p maktab-kit --no-default-features --features slint --locked
-      - run: cargo test -p maktab-kit --no-default-features --features console --locked
-      - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+      - run: cargo test --no-fail-fast --workspace --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
         if: runner.os == 'Windows'
         shell: pwsh
@@ -112,8 +113,8 @@ jobs:
             $detachScript | diskpart | Out-Host
             Remove-Item -Force -ErrorAction SilentlyContinue $vhd
           }
-      - run: cargo test -p maktab-kit --no-default-features --features update --locked
-      - run: cargo test -p maktab-kit --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater
         if: runner.os == 'Linux'
         shell: bash
@@ -150,7 +151,7 @@ jobs:
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The default setup window in its states, Arabic and English.
-      - run: cargo test -p maktab-setup --locked -- --ignored --exact tests::screenshots
+      - run: cargo test --no-fail-fast -p maktab-setup --locked -- --ignored --exact tests::screenshots
         env:
           MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup/maktab
       # Render all six suite apps' setup designs plus Maktab Setup (all 7 side by side,

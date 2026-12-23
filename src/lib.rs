@@ -28,10 +28,14 @@ pub mod commands;
 #[cfg(feature = "console")]
 pub mod console;
 pub mod motion;
+#[cfg(feature = "ooxml")]
+pub mod ooxml;
 pub mod paper;
 pub mod plural;
 #[cfg(feature = "slint")]
 pub mod snap;
+#[cfg(feature = "save")]
+pub mod store;
 #[cfg(feature = "slint")]
 pub mod suite;
 #[cfg(any(feature = "update", feature = "uninstall"))]

@@ -666,6 +666,70 @@ pub fn fit_and_center_window(window: &slint::Window, logical_w: f32, logical_h: 
     }
 }
 
+/// Free bytes this user may still write on the disk that holds `path`.
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` ends in NUL and `free` is writable for the whole call.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+/// Free bytes this user may still write on the disk that holds `path`.
+#[cfg(unix)]
+pub fn available_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends in NUL, and `statvfs` fills `stats` when it returns 0.
+    let stats = unsafe {
+        if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stats.assume_init()
+    };
+    // The field widths differ between Linux and macOS.
+    #[allow(clippy::unnecessary_cast)]
+    let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+    Some(free)
+}
+
+/// Whether both paths, which may not exist yet, are on the same disk.
+#[cfg(windows)]
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let drive = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    drive(a).is_some_and(|d| Some(d) == drive(b))
+}
+
+/// Whether both paths, which may not exist yet, are on the same disk.
+#[cfg(unix)]
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| {
+        p.ancestors()
+            .find_map(|dir| fs::metadata(dir).ok())
+            .map(|m| m.dev())
+    };
+    device(a).is_some_and(|d| Some(d) == device(b))
+}
+
 /// Picks a safe working directory outside `avoid_dir` before spawning an app.
 pub fn safe_working_dir(avoid_dir: &Path) -> PathBuf {
     let candidates = [

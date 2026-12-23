@@ -38,10 +38,10 @@ use catalog::{
     SystemInspector, official_catalog,
 };
 use engine::{
-    AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase, ProgressObserver,
-    QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine, SuiteExitCode,
-    SuitePresentation, default_log_path, entry_progress, evaluate_suite_state, format_entry_badge,
-    format_size, parse_newer_suite_version,
+    AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision, PresentationPhase,
+    ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
+    SuiteExitCode, SuitePresentation, default_log_path, entry_progress, evaluate_suite_state,
+    format_entry_badge, format_size, parse_newer_suite_version,
 };
 use maktab_kit::update::status::Lang;
 use semver::Version;
@@ -330,11 +330,7 @@ pub(crate) fn apply_cancel_or_close(snap: &mut UiSnapshot, lang: Lang) -> bool {
 #[derive(Clone, Debug)]
 enum OverallActivity {
     None,
-    RunningApp {
-        app_en: String,
-        app_ar: String,
-        state: AppRunState,
-    },
+    Running(BatchProgress),
     PartialFail,
     Done,
 }
@@ -497,6 +493,69 @@ fn build_row_models(
     ModelRc::new(VecModel::from(rows))
 }
 
+/// One line for what is happening now: the running setup first, then downloads.
+fn running_status(entries: &[AppEntry], rtl: bool) -> String {
+    let chosen: Vec<_> = entries.iter().filter(|e| e.selected).collect();
+    let name = |e: &AppEntry| {
+        if rtl {
+            e.spec.name_ar.clone()
+        } else {
+            e.spec.name_en.clone()
+        }
+    };
+    if let Some(app) = chosen
+        .iter()
+        .find(|e| e.run_state == AppRunState::Installing)
+    {
+        let finished = chosen
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.run_state,
+                    AppRunState::Done { .. }
+                        | AppRunState::AlreadyCurrent { .. }
+                        | AppRunState::Unconfirmed { .. }
+                        | AppRunState::Skipped(_)
+                        | AppRunState::Failed(_)
+                )
+            })
+            .count();
+        let (index, total, name) = (finished + 1, chosen.len(), name(app));
+        return if rtl {
+            format!("جارٍ التثبيت {index} من {total} — {name}")
+        } else {
+            format!("Installing {index} of {total} — {name}")
+        };
+    }
+    let downloading: Vec<_> = chosen
+        .iter()
+        .filter(|e| matches!(e.run_state, AppRunState::Downloading { .. }))
+        .collect();
+    match (downloading.as_slice(), rtl) {
+        ([], _) => {}
+        ([app], true) => return format!("جارٍ تنزيل {}", name(app)),
+        ([app], false) => return format!("Downloading {}", name(app)),
+        ([_, _], true) => return "جارٍ تنزيل تطبيقين".into(),
+        (apps, true) => return format!("جارٍ تنزيل {} تطبيقات", apps.len()),
+        (apps, false) => return format!("Downloading {} apps", apps.len()),
+    }
+    if let Some(app) = chosen
+        .iter()
+        .find(|e| e.run_state == AppRunState::Verifying)
+    {
+        return if rtl {
+            format!("جارٍ فحص التنزيل — {}", name(app))
+        } else {
+            format!("Checking the download — {}", name(app))
+        };
+    }
+    if rtl {
+        "جارٍ تثبيت التطبيقات المحددة…".into()
+    } else {
+        "Installing selected apps…".into()
+    }
+}
+
 fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     let rtl = lang.is_rtl();
     let pres = snap.presentation(lang);
@@ -540,78 +599,27 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         );
     }
     let overall_status = match &snap.activity {
-        OverallActivity::RunningApp {
-            app_en,
-            app_ar,
-            state,
-        } if matches!(
-            pres.phase,
-            PresentationPhase::Running
-                | PresentationPhase::OpenApp
-                | PresentationPhase::UnknownVersion
-        ) =>
+        OverallActivity::Running(progress)
+            if matches!(
+                pres.phase,
+                PresentationPhase::Running
+                    | PresentationPhase::OpenApp
+                    | PresentationPhase::UnknownVersion
+            ) =>
         {
-            let name = if rtl { app_ar } else { app_en };
-            let chosen: Vec<_> = snap.entries.iter().filter(|e| e.selected).collect();
-            let total = chosen.len();
-            let index = chosen
-                .iter()
-                .position(|e| e.spec.name_en == *app_en)
-                .unwrap_or_default()
-                + 1;
-            let bytes: u64 = chosen.iter().map(|e| e.download_bytes()).sum();
-            let received: u64 = chosen
-                .iter()
-                .map(|e| match e.run_state {
-                    AppRunState::Downloading { received, .. } => received,
-                    AppRunState::Installing | AppRunState::Verifying | AppRunState::Done { .. } => {
-                        e.download_bytes()
-                    }
-                    _ => 0,
-                })
-                .sum();
-            if bytes > 0 {
+            if progress.total > 0 {
                 let unit = if rtl { "م.ب" } else { "MB" };
                 ui.set_overall_pct_text(
                     format!(
                         "{:.0}% · {} / {} {unit}",
                         pct_clamped * 100.,
-                        received / 1048576,
-                        bytes / 1048576
+                        progress.received / 1048576,
+                        progress.total / 1048576
                     )
                     .into(),
                 );
             }
-            match state {
-                AppRunState::Downloading { .. } => {
-                    if rtl {
-                        format!("جارٍ التثبيت {index} من {total} — {name}")
-                    } else {
-                        format!("Installing {index} of {total} — {name}")
-                    }
-                }
-                AppRunState::Verifying => {
-                    if rtl {
-                        format!("جارٍ فحص التنزيل — {name}")
-                    } else {
-                        format!("Checking the download — {name}")
-                    }
-                }
-                AppRunState::Installing => {
-                    if rtl {
-                        format!("جارٍ التثبيت {index} من {total} — {name}")
-                    } else {
-                        format!("Installing {index} of {total} — {name}")
-                    }
-                }
-                _ => {
-                    if rtl {
-                        "جارٍ تثبيت التطبيقات المحددة…".into()
-                    } else {
-                        "Installing selected apps…".into()
-                    }
-                }
-            }
+            running_status(&snap.entries, rtl)
         }
         _ => pres.overall_status,
     };
@@ -991,7 +999,7 @@ impl UiObserver {
 }
 
 impl ProgressObserver for UiObserver {
-    fn on_app_update(&mut self, index: usize, entry: &AppEntry, overall_pct: f32) {
+    fn on_app_update(&self, index: usize, entry: &AppEntry, progress: BatchProgress) {
         if !self.active_run.is_current(self.run_id) {
             return;
         }
@@ -1001,12 +1009,10 @@ impl ProgressObserver for UiObserver {
                 snap.entries[index] = entry.clone();
                 snap.sync_row_auto_expand(index);
             }
-            snap.overall_progress = overall_pct.clamp(0.0, 1.0);
-            snap.activity = OverallActivity::RunningApp {
-                app_en: entry.spec.name_en.clone(),
-                app_ar: entry.spec.name_ar.clone(),
-                state: entry.run_state.clone(),
-            };
+            if progress.total > 0 {
+                snap.overall_progress = progress.received as f32 / progress.total as f32;
+            }
+            snap.activity = OverallActivity::Running(progress);
         }
         let snap_ref = self.snapshot.clone();
         let active_ref = self.active_run.clone();
@@ -1021,7 +1027,7 @@ impl ProgressObserver for UiObserver {
         });
     }
 
-    fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision {
+    fn on_open_app(&self, app: &AppSpec, supports_close: bool) -> OpenAppDecision {
         self.prompt(
             SessionMode::PromptOpenApp,
             ActiveBanner::OpenApp {
@@ -1032,7 +1038,7 @@ impl ProgressObserver for UiObserver {
         )
     }
 
-    fn on_unknown_version(&mut self, app: &AppSpec, target: &Version) -> OpenAppDecision {
+    fn on_unknown_version(&self, app: &AppSpec, target: &Version) -> OpenAppDecision {
         self.prompt(
             SessionMode::PromptUnknownVersion,
             ActiveBanner::UnknownVersion {
@@ -1251,12 +1257,6 @@ fn spawn_install(
                         .filter(|e| e.needs_batch_continue())
                         .count();
                     let done_count = bs.succeeded.len();
-                    let total = done_count + remaining;
-                    snap.overall_progress = if total > 0 {
-                        (done_count as f32 / total as f32).min(0.95)
-                    } else {
-                        0.0
-                    };
                     snap.banner = ActiveBanner::Cancelled {
                         succeeded: done_count,
                         remaining,
@@ -1269,14 +1269,6 @@ fn spawn_install(
                     snap.activity = OverallActivity::None;
                 }
                 PresentationPhase::PartialFail => {
-                    let done_count = bs.succeeded.len();
-                    let total =
-                        done_count + bs.failed.len() + bs.skipped.len() + bs.unconfirmed.len();
-                    snap.overall_progress = if total > 0 {
-                        (done_count as f32 / total as f32).min(0.95)
-                    } else {
-                        0.0
-                    };
                     snap.activity = OverallActivity::PartialFail;
                     snap.banner = ActiveBanner::PartialFail {
                         succeeded: bs.succeeded.len(),

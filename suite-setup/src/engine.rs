@@ -6,7 +6,7 @@
 //! verification, cancellation, partial failure isolation, retry-failed-only
 //! (including refetched feeds & skipped/unconfirmed apps), structured
 //! language-independent state for live EN/AR switching, CLI parsing, and clear
-//! exit codes.
+//! exit codes. Downloads and installs run in [`pipeline`].
 
 use crate::{
     catalog::{AppId, AppSpec, InstallInspector, InstalledState, SUITE_OFFICIAL_DOWNLOAD_URL},
@@ -16,6 +16,10 @@ use crate::{
     },
     source::{InstallerRunner, PackageSource, RunQuietError},
 };
+mod pipeline;
+pub use pipeline::BatchProgress;
+use pipeline::{Batch, BatchMeter};
+
 use maktab_kit::update::{
     closing::CancelGate,
     handoff::StagedUpdate,
@@ -222,6 +226,10 @@ pub enum SuiteReason {
         observed: InstalledState,
     },
     StagingIo(String),
+    /// The disk cannot hold this app even with nothing else in progress.
+    NoSpace {
+        needed: u64,
+    },
     /// Z8: Feed uses a rotated signing key or newer schema unsupported by this
     /// Maktab Setup binary; user should download the latest Maktab Setup.
     SuiteUpgradeRequired {
@@ -231,6 +239,9 @@ pub enum SuiteReason {
 
 impl SuiteReason {
     fn disk_full(&self) -> bool {
+        if matches!(self, Self::NoSpace { .. }) {
+            return true;
+        }
         let (Self::Update(UpdateError::Io(detail)) | Self::StagingIo(detail)) = self else {
             return false;
         };
@@ -329,6 +340,19 @@ impl SuiteReason {
                 Lang::En => format!("Could not prepare private staging folder: {msg}"),
                 Lang::Ar => format!("تعذّر تجهيز مجلد التجهيز المؤقت: {msg}"),
             },
+            SuiteReason::NoSpace { needed } => {
+                let size = format_size(*needed, lang.is_rtl());
+                match lang {
+                    Lang::En => {
+                        format!("This app needs {size} of free space. Make room and try again.")
+                    }
+                    Lang::Ar => {
+                        format!(
+                            "يحتاج هذا التطبيق إلى {size} من المساحة الحرة. وفّر مساحة ثم أعد المحاولة."
+                        )
+                    }
+                }
+            }
             SuiteReason::SuiteUpgradeRequired { detail } => match lang {
                 Lang::En => format!(
                     "This release feed requires a newer Maktab Setup ({detail}). Download the latest Maktab Setup from {SUITE_OFFICIAL_DOWNLOAD_URL}."
@@ -422,6 +446,8 @@ pub enum AppRunState {
         total: u64,
     },
     Verifying,
+    /// Downloaded and verified; waiting for its turn to install.
+    Ready,
     WaitingClose,
     WaitingUnknownConfirm,
     Installing,
@@ -441,6 +467,16 @@ pub enum AppRunState {
     Skipped(SuiteReason),
     Cancelled,
     Failed(SuiteReason),
+}
+
+impl AppRunState {
+    /// Part of a running batch, with no question open and no setup running.
+    fn is_in_progress(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Downloading { .. } | Self::Verifying | Self::Ready
+        )
+    }
 }
 
 /// Full tracked entry for one app in the suite installer.
@@ -491,6 +527,9 @@ impl AppEntry {
         };
         #[cfg(target_os = "linux")]
         if matches!(reason, SuiteReason::MissingLibrary(_)) {
+            return Some(reason.localize(lang));
+        }
+        if matches!(reason, SuiteReason::NoSpace { .. }) {
             return Some(reason.localize(lang));
         }
         if reason.disk_full() {
@@ -1241,19 +1280,20 @@ pub struct BatchSummary {
 }
 
 /// Callbacks emitted by [`SuiteEngine::run_batch`] for UI updates and prompts.
-pub trait ProgressObserver {
-    fn on_app_update(&mut self, index: usize, entry: &AppEntry, overall_pct: f32);
+/// Updates keep coming, from another thread, while a question is open.
+pub trait ProgressObserver: Sync {
+    fn on_app_update(&self, index: usize, entry: &AppEntry, progress: BatchProgress);
 
     /// Called when `app` is currently running.
     /// `supports_close` is `true` only when the target setup binary supports
     /// `--close`; when `false`, the user must
     /// close the app manually and the engine rechecks `is_running` before
     /// proceeding.
-    fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision;
+    fn on_open_app(&self, app: &AppSpec, supports_close: bool) -> OpenAppDecision;
 
     /// Called when `app` is already installed on disk but its version cannot be
     /// determined, asking before replacing it.
-    fn on_unknown_version(&mut self, app: &AppSpec, target: &Version) -> OpenAppDecision {
+    fn on_unknown_version(&self, app: &AppSpec, target: &Version) -> OpenAppDecision {
         let _ = (app, target);
         OpenAppDecision::Skip
     }
@@ -1265,9 +1305,9 @@ pub struct QuietObserver {
 }
 
 impl ProgressObserver for QuietObserver {
-    fn on_app_update(&mut self, _index: usize, _entry: &AppEntry, _overall_pct: f32) {}
+    fn on_app_update(&self, _index: usize, _entry: &AppEntry, _progress: BatchProgress) {}
 
-    fn on_open_app(&mut self, _app: &AppSpec, supports_close: bool) -> OpenAppDecision {
+    fn on_open_app(&self, _app: &AppSpec, supports_close: bool) -> OpenAppDecision {
         if self.allow_close && supports_close {
             OpenAppDecision::CloseAndContinue
         } else {
@@ -1275,29 +1315,39 @@ impl ProgressObserver for QuietObserver {
         }
     }
 
-    fn on_unknown_version(&mut self, _app: &AppSpec, _target: &Version) -> OpenAppDecision {
+    fn on_unknown_version(&self, _app: &AppSpec, _target: &Version) -> OpenAppDecision {
         // S7: quiet mode never overwrites an unknown installed version; skips as incomplete.
         OpenAppDecision::Skip
     }
 }
 
+/// Reads the free bytes on the disk that holds the private staging folders.
+pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
 type FeedFetchResults = Vec<(usize, Result<Vec<u8>, UpdateError>)>;
 
 /// Orchestrates feed checks, cryptographic verification, staging, and quiet
 /// installation for the Maktab suite.
-pub struct SuiteEngine<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> {
+pub struct SuiteEngine<
+    S: PackageSource + 'static,
+    R: InstallerRunner + 'static,
+    I: InstallInspector,
+> {
     pub entries: Vec<AppEntry>,
     pub target: String,
     pub source: Arc<S>,
-    pub runner: R,
+    pub runner: Arc<R>,
     pub inspector: I,
+    pub free_space: FreeSpace,
     pub log_file: Option<PathBuf>,
     /// Z9: Optional per-user watermark root directory storing newest verified
     /// `published` timestamp per app (`<watermark_root>/<app_slug>`).
     pub watermark_root: Option<PathBuf>,
 }
 
-impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteEngine<S, R, I> {
+impl<S: PackageSource + 'static, R: InstallerRunner + 'static, I: InstallInspector>
+    SuiteEngine<S, R, I>
+{
     pub fn new(
         catalog: Vec<AppSpec>,
         selected_filter: Option<&[AppId]>,
@@ -1318,8 +1368,9 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
             entries,
             target: target.into(),
             source: Arc::new(source),
-            runner,
+            runner: Arc::new(runner),
             inspector,
+            free_space: Box::new(|| crate::platform::available_space(&std::env::temp_dir())),
             log_file,
             watermark_root: None,
         }
@@ -1656,7 +1707,6 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
         let is_cancelled = || {
             cancel.is_cancelled() || legacy_cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
         };
-        let mut cancelled = false;
 
         // S4/M5: On continue/retry, refetch any selected app whose feed
         // previously failed in parallel, checking cancel before, during, and
@@ -1685,7 +1735,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                     let _ = self.apply_feed_result(idx, feed_res, lang, false);
                     refetched_indices.push(idx);
-                    observer.on_app_update(idx, &self.entries[idx], 0.0);
+                    observer.on_app_update(idx, &self.entries[idx], BatchProgress::default());
                 }
             }
         }
@@ -1695,7 +1745,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
             return self.summarize(lang, true);
         }
 
-        let queue: Vec<usize> = self
+        let mut queue: Vec<usize> = self
             .entries
             .iter()
             .enumerate()
@@ -1713,496 +1763,43 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
             })
             .collect();
 
-        if !queue.is_empty() {
-            for &idx in &queue {
-                self.entries[idx].run_state = AppRunState::Queued;
-                observer.on_app_update(idx, &self.entries[idx], 0.0);
+        // An app that updated itself since the check needs no download.
+        queue.retain(|&idx| {
+            let entry = &mut self.entries[idx];
+            let Some((latest, _)) = entry.verified_asset.clone() else {
+                return false;
+            };
+            match self.inspector.inspect(&entry.spec) {
+                InstalledState::Installed(cur) if cur >= latest => {
+                    pipeline::mark_current(entry, cur, latest);
+                    observer.on_app_update(idx, entry, BatchProgress::default());
+                    false
+                }
+                _ => true,
             }
+        });
 
-            let total_apps = queue.len() as f32;
-            for (pos, &idx) in queue.iter().enumerate() {
-                let base_pct = (pos as f32) / total_apps;
-                let step_span = 1.0 / total_apps;
-
-                if is_cancelled() {
-                    cancelled = true;
-                    for &rest in &queue[pos..] {
-                        self.entries[rest].run_state = AppRunState::Cancelled;
-                        observer.on_app_update(rest, &self.entries[rest], base_pct);
-                    }
-                    break;
-                }
-
-                let Some((target_version, asset)) = self.entries[idx].verified_asset.clone() else {
-                    continue;
-                };
-                let spec = self.entries[idx].spec.clone();
-
-                // S7: Recheck installed version right before starting this app so a
-                // self-update in the meantime is never downgraded, and an unknown
-                // (or weak-registry-only) installed version asks before replacing.
-                let fresh_installed = self.inspector.inspect(&spec);
-                let mut unknown_version_confirmed = false;
-                let was_update = match fresh_installed {
-                    InstalledState::Installed(cur) if cur >= target_version => {
-                        self.entries[idx].availability = if cur == target_version {
-                            AppAvailability::UpToDate {
-                                installed: cur.clone(),
-                            }
-                        } else {
-                            AppAvailability::UnknownNewer {
-                                installed: cur.clone(),
-                                feed_latest: target_version,
-                            }
-                        };
-                        self.entries[idx].verified_asset = None;
-                        // Minor: Show the version actually found and say nothing was needed.
-                        self.entries[idx].run_state = AppRunState::AlreadyCurrent { version: cur };
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                        continue;
-                    }
-                    InstalledState::Installed(_) => true,
-                    InstalledState::NotInstalled => false,
-                    InstalledState::InstalledUnknownVersion => {
-                        self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
-                        observer.on_app_update(idx, &self.entries[idx], base_pct);
-                        match observer.on_unknown_version(&spec, &target_version) {
-                            OpenAppDecision::CloseAndContinue => {
-                                unknown_version_confirmed = true;
-                                true
-                            }
-                            OpenAppDecision::Skip => {
-                                self.entries[idx].run_state =
-                                    AppRunState::Skipped(SuiteReason::UnknownVersionSkipped {
-                                        app_en: spec.name_en.clone(),
-                                        app_ar: spec.name_ar.clone(),
-                                    });
-                                observer.on_app_update(
-                                    idx,
-                                    &self.entries[idx],
-                                    base_pct + step_span,
-                                );
-                                continue;
-                            }
-                            OpenAppDecision::Cancel => {
-                                cancel.request_cancel();
-                                cancelled = true;
-                                for &rest in &queue[pos..] {
-                                    self.entries[rest].run_state = AppRunState::Cancelled;
-                                    observer.on_app_update(rest, &self.entries[rest], base_pct);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                };
-
-                // Setups before `close_flag_since` reject `--close`: the person
-                // closes the app, and it is checked again before going on.
-                let supports_close = spec.supports_close(&target_version);
-                let mut allow_close = false;
-                let mut skip_app = false;
-                while self.runner.is_running(&spec) {
-                    self.entries[idx].run_state = AppRunState::WaitingClose;
-                    observer.on_app_update(idx, &self.entries[idx], base_pct);
-                    match observer.on_open_app(&spec, supports_close) {
-                        OpenAppDecision::CloseAndContinue => {
-                            if supports_close {
-                                allow_close = true;
-                                break;
-                            }
-                        }
-                        OpenAppDecision::Skip => {
-                            self.entries[idx].run_state =
-                                AppRunState::Skipped(SuiteReason::OpenAppSkipped {
-                                    app_en: spec.name_en.clone(),
-                                    app_ar: spec.name_ar.clone(),
-                                });
-                            observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                            skip_app = true;
-                        }
-                        OpenAppDecision::Cancel => {
-                            cancel.request_cancel();
-                            cancelled = true;
-                            for &rest in &queue[pos..] {
-                                self.entries[rest].run_state = AppRunState::Cancelled;
-                                observer.on_app_update(rest, &self.entries[rest], base_pct);
-                            }
-                        }
-                    }
-                    if skip_app || cancelled {
-                        break;
-                    }
-                }
-                if cancelled {
-                    break;
-                }
-                if skip_app {
-                    continue;
-                }
-
-                // O1: Each download gets its OWN PrivateStagingDir and runs on
-                // a detached worker thread polled every 20 ms so Cancel responds
-                // in < 1s even when connecting or reading stalls! If abandoned,
-                // the background thread drops its result and cleans up its own
-                // staging folder without ever touching a newer run or spawning a child.
-                let app_staging = match PrivateStagingDir::create_in(&std::env::temp_dir()) {
-                    Ok(dir) => dir,
-                    Err(err) => {
-                        self.entries[idx].run_state =
-                            AppRunState::Failed(SuiteReason::StagingIo(err.to_string()));
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                        continue;
-                    }
-                };
-                self.entries[idx].run_state = AppRunState::Downloading {
-                    received: 0,
-                    total: asset.size,
-                };
-                observer.on_app_update(idx, &self.entries[idx], base_pct);
-
-                enum DownloadMsg {
-                    Progress(u64, u64),
-                    Done(Result<PathBuf, UpdateError>, PrivateStagingDir),
-                }
-
-                let local_cancel = Arc::new(AtomicBool::new(is_cancelled()));
-                let abandoned = Arc::new(AtomicBool::new(false));
-                let (dl_tx, dl_rx) = mpsc::channel::<DownloadMsg>();
-                {
-                    let source = Arc::clone(&self.source);
-                    let spec_bg = spec.clone();
-                    let version_bg = target_version.to_string();
-                    let target_bg = self.target.clone();
-                    let asset_bg = asset.clone();
-                    let local_cancel_bg = Arc::clone(&local_cancel);
-                    let abandoned_bg = Arc::clone(&abandoned);
-                    std::thread::spawn(move || {
-                        let app_stage = app_staging.path().join(spec_bg.id.slug());
-                        // Capture only this transfer's output in the new, locked stage.
-                        // A stale stage never gets this proof from a filename alone.
-                        let mut transfer =
-                            LiveTransfer::new(&app_stage, &spec_bg.name_en, &target_bg);
-                        let res = source.fetch_installer(
-                            &spec_bg,
-                            &version_bg,
-                            &target_bg,
-                            &asset_bg,
-                            &app_stage,
-                            &local_cancel_bg,
-                            &mut |received, total| {
-                                transfer.observe(received);
-                                if !abandoned_bg.load(Ordering::Acquire) {
-                                    let _ = dl_tx.send(DownloadMsg::Progress(received, total));
-                                }
-                            },
-                        );
-                        if res.is_err() {
-                            transfer.discard(&version_bg, &asset_bg.sha256);
-                        }
-                        if abandoned_bg.load(Ordering::Acquire) {
-                            cleanup_app_stage_dir(&app_stage);
-                            drop(app_staging);
-                            return;
-                        }
-                        if dl_tx.send(DownloadMsg::Done(res, app_staging)).is_err() {
-                            cleanup_app_stage_dir(&app_stage);
-                        }
-                    });
-                }
-
-                let mut dl_outcome: Option<(Result<PathBuf, UpdateError>, PrivateStagingDir)> =
-                    None;
-                loop {
-                    if is_cancelled() {
-                        local_cancel.store(true, Ordering::Release);
-                        abandoned.store(true, Ordering::Release);
-                        drop(dl_rx);
-                        break;
-                    }
-                    match dl_rx.recv_timeout(Duration::from_millis(20)) {
-                        Ok(DownloadMsg::Progress(received, total)) => {
-                            if is_cancelled() {
-                                local_cancel.store(true, Ordering::Release);
-                                abandoned.store(true, Ordering::Release);
-                                drop(dl_rx);
-                                break;
-                            }
-                            let frac = if total > 0 {
-                                (received as f32 / total as f32).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            self.entries[idx].run_state =
-                                AppRunState::Downloading { received, total };
-                            observer.on_app_update(
-                                idx,
-                                &self.entries[idx],
-                                base_pct + step_span * (frac * 0.7),
-                            );
-                        }
-                        Ok(DownloadMsg::Done(res, staging)) => {
-                            dl_outcome = Some((res, staging));
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-
-                let (download_res, _app_staging_guard) = match dl_outcome {
-                    Some(pair) => pair,
-                    None => {
-                        cancelled = true;
-                        for &rest in &queue[pos..] {
-                            self.entries[rest].run_state = AppRunState::Cancelled;
-                            observer.on_app_update(rest, &self.entries[rest], base_pct);
-                        }
-                        break;
-                    }
-                };
-                let app_stage = _app_staging_guard.path().join(spec.id.slug());
-
-                let staged_path = match download_res {
-                    Ok(p) => p,
-                    Err(UpdateError::Cancelled) => {
-                        cleanup_app_stage_dir(&app_stage);
-                        cancelled = true;
-                        for &rest in &queue[pos..] {
-                            self.entries[rest].run_state = AppRunState::Cancelled;
-                            observer.on_app_update(rest, &self.entries[rest], base_pct);
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        cleanup_app_stage_dir(&app_stage);
-                        log_suite_event(
-                            self.log_file.as_deref(),
-                            "ERROR",
-                            "suite_download_failed",
-                            &format!("app={} err={err}", spec.id.slug()),
-                        );
-                        self.entries[idx].run_state = AppRunState::Failed(SuiteReason::Update(err));
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                        continue;
-                    }
-                };
-
-                if is_cancelled() {
-                    cleanup_app_stage_dir(&app_stage);
-                    cancelled = true;
-                    for &rest in &queue[pos..] {
-                        self.entries[rest].run_state = AppRunState::Cancelled;
-                        observer.on_app_update(rest, &self.entries[rest], base_pct);
-                    }
-                    break;
-                }
-
-                // 3. Re-verify SHA-256 + Authenticode signature & publisher.
-                self.entries[idx].run_state = AppRunState::Verifying;
-                observer.on_app_update(idx, &self.entries[idx], base_pct + step_span * 0.75);
-
-                let staged = StagedUpdate {
-                    version: target_version.to_string(),
-                    target: self.target.clone(),
-                    path: staged_path,
-                    asset: asset.clone(),
-                };
-
-                if let Err(err) = self.runner.verify_signature(&spec, &staged.path) {
-                    log_suite_event(
-                        self.log_file.as_deref(),
-                        "ERROR",
-                        "suite_signature_failed",
-                        &format!("app={} err={err:?}", spec.id.slug()),
-                    );
-                    cleanup_app_stage_dir(&app_stage);
-                    self.entries[idx].run_state = AppRunState::Failed(SuiteReason::Update(err));
-                    observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                    continue;
-                }
-
-                // S6: Recheck cancel right BEFORE launching the child installer!
-                if is_cancelled() {
-                    cleanup_app_stage_dir(&app_stage);
-                    cancelled = true;
-                    for &rest in &queue[pos..] {
-                        self.entries[rest].run_state = AppRunState::Cancelled;
-                        observer.on_app_update(rest, &self.entries[rest], base_pct);
-                    }
-                    break;
-                }
-
-                // Z2: Final pre-launch full version decision across ALL states:
-                // concurrent self-update -> never downgrade and show actual version found;
-                // unreadable/weak-registry installed version -> ask interactively or skip!
-                match self.inspector.inspect(&spec) {
-                    InstalledState::Installed(cur) if cur >= target_version => {
-                        cleanup_app_stage_dir(&app_stage);
-                        self.entries[idx].availability = if cur == target_version {
-                            AppAvailability::UpToDate {
-                                installed: cur.clone(),
-                            }
-                        } else {
-                            AppAvailability::UnknownNewer {
-                                installed: cur.clone(),
-                                feed_latest: target_version,
-                            }
-                        };
-                        self.entries[idx].verified_asset = None;
-                        self.entries[idx].run_state = AppRunState::AlreadyCurrent { version: cur };
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                        continue;
-                    }
-                    InstalledState::InstalledUnknownVersion if !unknown_version_confirmed => {
-                        self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span * 0.8);
-                        match observer.on_unknown_version(&spec, &target_version) {
-                            OpenAppDecision::CloseAndContinue => {}
-                            OpenAppDecision::Skip => {
-                                cleanup_app_stage_dir(&app_stage);
-                                self.entries[idx].run_state =
-                                    AppRunState::Skipped(SuiteReason::UnknownVersionSkipped {
-                                        app_en: spec.name_en.clone(),
-                                        app_ar: spec.name_ar.clone(),
-                                    });
-                                observer.on_app_update(
-                                    idx,
-                                    &self.entries[idx],
-                                    base_pct + step_span,
-                                );
-                                continue;
-                            }
-                            OpenAppDecision::Cancel => {
-                                cleanup_app_stage_dir(&app_stage);
-                                cancel.request_cancel();
-                                cancelled = true;
-                                for &rest in &queue[pos..] {
-                                    self.entries[rest].run_state = AppRunState::Cancelled;
-                                    observer.on_app_update(rest, &self.entries[rest], base_pct);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    InstalledState::Installed(_)
-                    | InstalledState::NotInstalled
-                    | InstalledState::InstalledUnknownVersion => {}
-                }
-
-                // Z3: Per-app Preparing -> Committing/Cancelled gate checked right
-                // before Command::status inside `run_quiet_setup`.
-                let app_gate = cancel.begin_app_gate();
-                if is_cancelled() {
-                    let _ = app_gate.request_cancel();
-                }
-                self.entries[idx].run_state = AppRunState::Installing;
-                observer.on_app_update(idx, &self.entries[idx], base_pct + step_span * 0.85);
-
-                let install_res =
-                    self.runner
-                        .run_quiet_setup(&spec, &staged, lang, allow_close, &app_gate);
-                cancel.clear_app_gate();
-                cleanup_app_stage_dir(&app_stage);
-
-                match install_res {
-                    Ok(kept) => {
-                        self.entries[idx].kept = kept;
-                        // S5/M2: Reinspect installed version after child exits 0. Only
-                        // report Installed/Updated when confirmed on disk (never weak registry)!
-                        let observed = self.inspector.inspect(&spec);
-                        let confirmed = matches!(
-                            &observed,
-                            InstalledState::Installed(v) if *v >= target_version
-                        );
-                        if confirmed {
-                            let installed_ver = match observed {
-                                InstalledState::Installed(v) => v,
-                                _ => target_version.clone(),
-                            };
-                            log_suite_event(
-                                self.log_file.as_deref(),
-                                "INFO",
-                                "suite_install_succeeded",
-                                &format!("app={} version={installed_ver}", spec.id.slug()),
-                            );
-                            self.entries[idx].availability = AppAvailability::UpToDate {
-                                installed: installed_ver.clone(),
-                            };
-                            self.entries[idx].verified_asset = None;
-                            self.entries[idx].run_state = AppRunState::Done {
-                                version: installed_ver,
-                                was_update,
-                            };
-                        } else {
-                            log_suite_event(
-                                self.log_file.as_deref(),
-                                "WARN",
-                                "suite_install_unconfirmed",
-                                &format!(
-                                    "app={} expected={target_version} observed={observed:?}",
-                                    spec.id.slug()
-                                ),
-                            );
-                            self.entries[idx].run_state = AppRunState::Unconfirmed {
-                                expected: target_version,
-                                observed,
-                            };
-                        }
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                    }
-                    Err(RunQuietError::Cancelled) => {
-                        cancelled = true;
-                        for &rest in &queue[pos..] {
-                            self.entries[rest].run_state = AppRunState::Cancelled;
-                            observer.on_app_update(rest, &self.entries[rest], base_pct);
-                        }
-                        break;
-                    }
-                    Err(RunQuietError::MustCloseManually) => {
-                        // X6: Running app does not support cooperative `--close`
-                        // (exit code 7); record as skipped/incomplete so the user
-                        // is told to close it by hand and Retry is offered.
-                        self.entries[idx].run_state =
-                            AppRunState::Skipped(SuiteReason::OpenAppSkipped {
-                                app_en: spec.name_en.clone(),
-                                app_ar: spec.name_ar.clone(),
-                            });
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                    }
-                    #[cfg(target_os = "linux")]
-                    Err(RunQuietError::MissingLibrary(lib)) => {
-                        self.entries[idx].run_state =
-                            AppRunState::Failed(SuiteReason::MissingLibrary(lib));
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                    }
-                    Err(RunQuietError::Update(err)) => {
-                        log_suite_event(
-                            self.log_file.as_deref(),
-                            "ERROR",
-                            "suite_install_failed",
-                            &format!("app={} err={err}", spec.id.slug()),
-                        );
-                        self.entries[idx].run_state = AppRunState::Failed(SuiteReason::Update(err));
-                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
-                    }
-                }
-
-                // S6: Check cancel immediately AFTER the child finishes so no
-                // subsequent apps start when the user cancelled mid-child!
-                if is_cancelled() {
-                    cancelled = true;
-                    for &rest in &queue[pos + 1..] {
-                        self.entries[rest].run_state = AppRunState::Cancelled;
-                        observer.on_app_update(rest, &self.entries[rest], base_pct + step_span);
-                    }
-                    break;
-                }
-            }
+        let meter = BatchMeter::new(&queue, &self.entries, observer);
+        for &idx in &queue {
+            self.entries[idx].run_state = AppRunState::Queued;
+            meter.report(idx, &self.entries[idx]);
         }
+        Batch {
+            source: &self.source,
+            runner: &self.runner,
+            inspector: &self.inspector,
+            target: &self.target,
+            free_space: &self.free_space,
+            lang,
+            cancel,
+            is_cancelled: &is_cancelled,
+            meter: &meter,
+            log_file: self.log_file.as_deref(),
+        }
+        .run(&mut self.entries, &queue);
 
         // S3 & S4 & Z1 & M6: Compute the final summary from EVERY selected app's final state.
-        self.summarize(lang, cancelled)
+        self.summarize(lang, is_cancelled())
     }
 
     /// Computes [`BatchSummary`] across all selected entries' current states
@@ -2500,7 +2097,7 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
     match &entry.run_state {
         AppRunState::Queued => (
             match lang {
-                Lang::En => "Queued".into(),
+                Lang::En => "Waiting".into(),
                 Lang::Ar => "في الانتظار".into(),
             },
             0,
@@ -2525,6 +2122,13 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
             match lang {
                 Lang::En => "Checking the download".into(),
                 Lang::Ar => "جارٍ التحقق…".into(),
+            },
+            0,
+        ),
+        AppRunState::Ready => (
+            match lang {
+                Lang::En => "Ready to install".into(),
+                Lang::Ar => "جاهز للتثبيت".into(),
             },
             0,
         ),
@@ -2670,6 +2274,8 @@ pub fn format_entry_badge(entry: &AppEntry, lang: Lang) -> (String, i32) {
 /// streamed metadata. Failed / unconfirmed rows never show an invented progress
 /// bar (S9); their full reason is shown via [`AppEntry::detail_reason`] (S12).
 pub fn entry_progress(entry: &AppEntry, lang: Lang) -> (bool, f32, String) {
+    // The window hides a bar at 1.0; a downloaded app keeps a full one until it is done.
+    const FULL: f32 = 0.999;
     let rtl = lang.is_rtl();
     match &entry.run_state {
         AppRunState::Queued => (true, 0.0, String::new()),
@@ -2681,24 +2287,25 @@ pub fn entry_progress(entry: &AppEntry, lang: Lang) -> (bool, f32, String) {
             };
             (
                 true,
-                frac * 0.7,
+                frac.min(FULL),
                 format_transfer_progress(*received, *total, rtl),
             )
         }
         AppRunState::Verifying => (
             true,
-            0.78,
+            FULL,
             match lang {
                 Lang::En => "Checking the download".into(),
                 Lang::Ar => "جارٍ فحص التنزيل".into(),
             },
         ),
+        AppRunState::Ready => (true, FULL, String::new()),
         AppRunState::WaitingClose | AppRunState::WaitingUnknownConfirm => {
             (false, 0.0, String::new())
         }
         AppRunState::Installing => (
             true,
-            0.90,
+            FULL,
             match lang {
                 Lang::En => "Running setup…".into(),
                 Lang::Ar => "جارٍ تشغيل المثبّت…".into(),

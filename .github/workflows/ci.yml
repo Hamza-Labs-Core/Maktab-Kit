@@ -57,7 +57,7 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         env:
           MAKTAB_PRINT_OUT: ${{ github.workspace }}/print-files
       # The PDF writer alone, as the wasm32 crates of the apps use it.

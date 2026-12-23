@@ -802,10 +802,11 @@ fn decode(data: &Arc<[u8]>, decoded: &mut u64) -> Option<krilla::image::Image> {
     // Decoded even when it goes in as it is: one damaged picture would
     // otherwise spoil the whole file at the end.
     let picture = image::DynamicImage::from_decoder(decoder).ok()?;
-    if format == Some(ImageFormat::Jpeg) && plain {
-        if let Ok(image) = krilla::image::Image::from_jpeg(data.to_vec().into(), true) {
-            return Some(image);
-        }
+    if format == Some(ImageFormat::Jpeg)
+        && plain
+        && let Ok(image) = krilla::image::Image::from_jpeg(data.to_vec().into(), true)
+    {
+        return Some(image);
     }
     let picture = picture.into_rgba8();
     Some(krilla::image::Image::from_rgba8(picture.into_raw(), w, h))

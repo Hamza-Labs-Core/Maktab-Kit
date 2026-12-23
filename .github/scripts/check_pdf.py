@@ -4,10 +4,11 @@
 
     check_pdf.py FILE.pdf [--lines expected.txt] [--size W H] [--pages N]
                  [--title T] [--language L] [--links N] [--outline N]
-                 [--png FOLDER]
+                 [--png FOLDER] [--any-order]
 
 `expected.txt` has the lines of each page in reading order, with a form feed
-between pages. Every font must be embedded, as a subset, with its letters.
+between pages; with --any-order the lines may come in another order, as the
+cells of a table do. Every font must be embedded, as a subset, with its letters.
 """
 import argparse
 import pathlib
@@ -26,6 +27,7 @@ parser.add_argument("--language")
 parser.add_argument("--links", type=int)
 parser.add_argument("--outline", type=int)
 parser.add_argument("--png", type=pathlib.Path)
+parser.add_argument("--any-order", action="store_true")
 args = parser.parse_args()
 problems = []
 
@@ -95,7 +97,7 @@ if args.lines:
         for reader, text in readers.items():
             at = 0
             for line in filter(None, map(plain, lines.splitlines())):
-                found = text.find(line, at)
+                found = text.find(line, 0 if args.any_order else at)
                 if found < 0:
                     order = "out of order" if line in text else "missing"
                     problems.append(f"{reader}, page {number + 1}, {order}: {line}\n    in: {text}")

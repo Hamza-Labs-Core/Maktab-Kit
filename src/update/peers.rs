@@ -177,6 +177,7 @@ pub struct Window {
     joined: RefCell<Option<Joined>>,
     slot: RefCell<Option<Rc<RefCell<Option<Reply>>>>>,
     own: Arc<Mutex<Own>>,
+    carried: Carried,
     polling: Cell<bool>,
 }
 
@@ -197,6 +198,7 @@ impl Window {
             joined: RefCell::new(None),
             slot: RefCell::new(None),
             own: Arc::new(Mutex::new(Own::Idle)),
+            carried: Arc::default(),
             polling: Cell::new(false),
         }
     }
@@ -208,7 +210,7 @@ impl Window {
             own: self.own.clone(),
             limits: Limits::default(),
             launch: reopen::launch_window,
-            carried: Arc::default(),
+            carried: self.carried.clone(),
         }
     }
 
@@ -520,6 +522,8 @@ impl Default for Limits {
 }
 
 type Attempt = Option<[u8; 16]>;
+/// Records of windows that closed before a restart that failed.
+type Carried = Arc<Mutex<Option<(String, Attempt)>>>;
 
 /// Updates the app from one window. Use it on a worker thread, while the
 /// window's own thread keeps polling.
@@ -529,8 +533,7 @@ pub struct Initiator {
     own: Arc<Mutex<Own>>,
     limits: Limits,
     launch: fn(&str) -> io::Result<()>,
-    /// Records of windows that closed before a restart that failed.
-    carried: Arc<Mutex<Option<(String, Attempt)>>>,
+    carried: Carried,
 }
 
 impl Initiator {

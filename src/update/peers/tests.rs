@@ -558,9 +558,9 @@ fn a_second_try_keeps_the_windows_closed_for_the_first() {
     let window = saving_window(root);
     let records = reopen::record_dir(&cfg);
     let other = (root.join("B"), "view B".to_owned());
-    let initiator = window.initiator();
+    // Apps ask for a new handle on every click.
     let fails = |save: Option<Document>| {
-        let (initiator, records) = (initiator.clone(), records.clone());
+        let (initiator, records) = (window.initiator(), records.clone());
         beside(&window, move || {
             initiator
                 .update(
@@ -580,7 +580,7 @@ fn a_second_try_keeps_the_windows_closed_for_the_first() {
     };
     assert!(fails(Some(other.clone())).is_err());
     assert!(fails(None).is_err());
-    let again = initiator.clone();
+    let again = window.initiator();
     beside(&window, move || {
         again
             .update(

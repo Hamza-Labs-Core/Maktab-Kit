@@ -2776,13 +2776,32 @@ mod tests {
                 "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and any recovery copies of unsaved work. This cannot be undone."
             };
             let said = find(whole).unwrap();
-            // The text ends above the folder, and the tick above the button.
+            // From top to bottom, each ends above the next, with some room
+            // left at the end.
             let folder = find(r"C:\Users\Name\AppData\Local\Demo").unwrap();
-            let bottom = |e: &ElementHandle| e.absolute_position().y + e.size().height;
-            assert!(bottom(&said) <= folder.absolute_position().y + 1.);
-            assert!(bottom(&tick) <= ui.get_layout_action_y());
-            assert!(said.absolute_position().y >= ui.get_layout_action_y() + 44.);
-            assert!(bottom(&folder) <= 378., "{} is cut", bottom(&folder));
+            let box_of = |e: &ElementHandle| {
+                let top = e.absolute_position().y;
+                (top, top + e.size().height)
+            };
+            let message = ui.get_layout_text_y();
+            let action = ui.get_layout_action_y();
+            let parts = [
+                ("message", (message, message + ui.get_layout_text_height())),
+                ("box", box_of(&tick)),
+                ("button", (action, action + 44.)),
+                ("explanation", box_of(&said)),
+                ("folder", box_of(&folder)),
+                ("window", (380. - 8., 380.)),
+            ];
+            for pair in parts.windows(2) {
+                let [(above, (_, bottom)), (below, (top, _))] = pair else {
+                    unreachable!()
+                };
+                assert!(
+                    *bottom <= top + 0.5,
+                    "rtl {rtl}: {above} runs into {below}: {parts:?}"
+                );
+            }
             // A long one goes on below, whole; what does not fit scrolls.
             let short = folder.size().height;
             let long = r"C:\Users\A rather long account name\AppData\Local\Demo and more";

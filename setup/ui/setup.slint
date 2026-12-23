@@ -241,6 +241,10 @@ export component Setup inherits Window {
 
     property <bool> ready: root.phase == Phase.ready && !root.confirm;
     property <bool> done: root.phase == Phase.done;
+    // An uninstall with the choice needs room for its text: a smaller logo, and
+    // all below it higher up. The same in every phase, so nothing jumps.
+    property <bool> roomy: root.uninstall && root.data-folder != "";
+    property <length> raise: root.roomy ? 42px : 0px;
     property <bool> offers-data: root.ready && root.uninstall && root.data-folder != "";
     property <bool> success: root.done && !root.uninstall && root.notice == "";
     property <bool> failed: root.phase == Phase.failed;
@@ -412,15 +416,15 @@ export component Setup inherits Window {
         }
         Image {
             x: root.rtl ? parent.width - self.width : 0px;
-            y: 68px;
-            width: 54px;
-            height: 54px;
+            y: root.roomy ? 50px : 68px;
+            width: root.roomy ? 36px : 54px;
+            height: self.width;
             source: Brand.logo;
         }
         title-text := Text {
             visible: !root.hide-header-text;
             x: 0px;
-            y: 130px;
+            y: 130px - root.raise;
             width: parent.width;
             height: 43px;
             text: root.name;
@@ -443,7 +447,7 @@ export component Setup inherits Window {
             visible: !root.hide-header-text && !root.busy;
             property <length> inset: root.success ? 24px : 0px;
             x: root.rtl ? 0px : self.inset;
-            y: 179px;
+            y: 179px - root.raise;
             width: parent.width - self.inset;
             font-size: root.confirm || root.notice != "" ? 12px : 14px;
             text: root.message;
@@ -478,7 +482,7 @@ export component Setup inherits Window {
             color: root.accent-fill;
         }
         if root.busy: Meter {
-            y: max(215px, busy-text.y + busy-text.height + 6px);
+            y: max(215px - root.raise, busy-text.y + busy-text.height + 6px);
             width: parent.width;
             fraction: root.progress;
             rtl: root.rtl;
@@ -503,7 +507,7 @@ export component Setup inherits Window {
             visible: !root.busy || root.can-cancel;
             enabled: !root.busy || root.can-cancel;
             x: (parent.width - self.width) / 2;
-            y: 254px;
+            y: 254px - root.raise;
             height: 44px;
             width: root.busy ? 106px : parent.width;
             primary: !root.busy;
@@ -526,7 +530,7 @@ export component Setup inherits Window {
             }
         }
         if root.offers-data: Tick {
-            y: 224px;
+            y: 224px - root.raise;
             width: parent.width;
             label: root.rtl ? "حذف بياناتي" : "Delete my data";
             ink: root.text-col;
@@ -536,9 +540,9 @@ export component Setup inherits Window {
         }
         // The whole path is shown, however long; only then does it scroll.
         if root.offers-data: Flickable {
-            y: 300px;
+            y: action.y + action.height + 6px;
             width: parent.width;
-            height: 78px;
+            height: parent.height - self.y - 4px;
             mouse-drag-pan-enabled: false;
             content-width: self.width;
             content-height: folder.y + folder.height;
@@ -581,9 +585,9 @@ export component Setup inherits Window {
         }
         Flickable {
             visible: root.copyable-text != "" && !root.app-open;
-            y: 310px;
+            y: 310px - root.raise;
             width: parent.width;
-            height: 60px;
+            height: 60px + root.raise;
             mouse-drag-pan-enabled: false;
             content-width: self.width;
             content-height: max(self.height, details.preferred-height);

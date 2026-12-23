@@ -735,6 +735,17 @@ impl Claim {
     }
 }
 
+/// A program started during the save has a copy of the open file for a moment.
+/// Closing ours would leave the lock with that copy, so let go of it by name.
+#[cfg(unix)]
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
 #[cfg(windows)]
 fn claim(path: &Path) -> io::Result<Claim> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1321,6 +1332,21 @@ mod tests {
             assert!(!offer.discard());
             assert!(offer.path().exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_save_is_not_busy_while_a_new_program_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let held = claim(&path).unwrap();
+        // What a program has between its start and its first instruction.
+        let copy = held.0.as_ref().unwrap().try_clone().unwrap();
+        assert!(claim(&path).is_err());
+        drop(held);
+        assert!(claim(&path).unwrap().exclusive());
+        drop(copy);
     }
 
     #[test]

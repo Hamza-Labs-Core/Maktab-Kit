@@ -38,6 +38,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
       # The lightweight uninstaller core alone, without HTTP/TLS or Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features uninstall --all-targets --locked -- -D warnings
+      # The recent files and the open window, without the native window parts.
+      - run: cargo clippy -p maktab-kit --no-default-features --features files --all-targets --locked -- -D warnings
       # The Maktab-wide settings file alone, without Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
@@ -72,6 +74,7 @@ jobs:
       - run: cargo test --no-fail-fast --workspace --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features files --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
         if: runner.os == 'Windows'
@@ -217,6 +220,8 @@ jobs:
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # The File menu with its recent files, and the question about a missing one.
+      - run: cargo run -p maktab-kit-gallery --bin file_menu_shots --locked -- screenshots/file-menu
       # The shared Settings window, and the title bar with the gear in it.
       - run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
       # The shared help window with the sample guide.

@@ -11,11 +11,13 @@ import {
     MaktabHelp, HelpWindow,
     MaktabSettings, SettingsWindow, SettingsSection, SettingsRow, SettingsSwitch,
     SaveDialog, SaveQuestion,
+    FileCommand, FileMenu, MissingFile, RecentFile, RecentFiles,
 } from "@maktab-kit/kit.slint";
 import { IconSheet } from "icon-sheet.slint";
 
 export { MaktabHelp, HelpWindow, MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
 export { IconSheet }
+export { RecentFile, RecentFiles }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
@@ -592,5 +594,49 @@ export component SaveDialogPreview inherits Window {
         open-recovered => { root.answer("open"); }
         delete-recovered => { root.answer("delete"); }
         dismissed => { root.answer("dismissed"); }
+    }
+}
+
+/// A window with the File menu, for its test and its pictures.
+export component FileMenuPreview inherits Window {
+    in property <bool> read-only;
+    in property <length> menu-height: 560px;
+    callback command(int);
+    callback closed();
+    callback answered();
+    pure callback filter([PaletteItem], string) -> [PaletteItem];
+    public function open-menu() { menu.show(); }
+    public function open-palette() { bar.open-palette(); }
+    title: "Nosos";
+    background: Tokens.surface;
+    VerticalLayout {
+        bar := TitleBar {
+            commands: [{ id: 1, ar: "مستند جديد", en: "New document", keys: "Ctrl+N" }];
+            filter(items, query) => { return root.filter(items, query); }
+            command(id) => { root.command(id); }
+        }
+        Rectangle {
+            IconButton {
+                x: Tokens.rtl ? parent.width - self.width - 12px : 12px; y: 8px;
+                icon: AppIcons.file;
+                text: KitText.file-menu;
+                clicked => { menu.show(); }
+                menu := FileMenu {
+                    y: 32px;
+                    most-height: root.menu-height;
+                    commands: [
+                        { id: 1, ar: "مستند جديد", en: "New document", keys: "Ctrl+N", enabled: true },
+                        { id: 2, ar: "فتح…", en: "Open…", keys: "Ctrl+O", enabled: true },
+                        { id: 3, ar: "حفظ", en: "Save", keys: "Ctrl+S", enabled: !root.read-only },
+                    ];
+                    command(id) => { root.command(id); }
+                    closed => { root.closed(); }
+                }
+            }
+        }
+    }
+    if RecentFiles.missing != "": MissingFile {
+        width: 100%; height: 100%;
+        answered => { root.answered(); }
     }
 }

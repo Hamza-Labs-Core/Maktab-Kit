@@ -118,7 +118,7 @@ pub struct AppUninstallConfig {
 }
 
 /// Exact SHA-256 digests of the program files in every published Bareed setup
-/// before `.maktab-manifest` existed (`v0.6.0`..`v0.6.62`; `v0.6.51` was never
+/// before `.maktab-manifest` existed (`v0.6.0`..`v0.6.64`; `v0.6.51` was never
 /// published). Linux builds and early Windows builds are unsigned, so the
 /// digest is the only proof that such a file is ours. The list is closed:
 /// later releases carry their own manifest.
@@ -186,6 +186,8 @@ pub const BAREED_RELEASED_PROGRAM_HASHES: &[(&str, &str)] = &[
     ("bareed", "477629992b41cd45c393d7f09274c7e3997ffb7fc5d0a5a4cdcca896255f0b75"),
     ("bareed", "3bbdef67dab8d4855beba253d52e1d6b132ec626ac132bf031b8c6bda500f56c"),
     ("bareed", "5fc9ff024afe67e32be5544b3dc18e5ad9626811860205d09d6ecea13ce35067"),
+    ("bareed", "742c24ca8175525f7efbeafa11f4e30317c68f98931eb4a5b717ca1ee9103ccb"),
+    ("bareed", "1a35219e47ccbcf4a031f38d2e6e1fe7e3682ede71bdb1f7b33b00d4d1182f52"),
     // linux-x64 logo.png, oldest release first
     ("logo.png", "c90db80c3e1f0e194821f302dd2f33acff5be9122e38b2ecc360471853003abd"),
     ("logo.png", "54eb5820da0ebbd6ba5ed443fd2dbefd954fd4f1f36e7087e415a84c09b125b1"),
@@ -251,6 +253,8 @@ pub const BAREED_RELEASED_PROGRAM_HASHES: &[(&str, &str)] = &[
     ("bareed.exe", "a8d3a1f80cd8a2fa32ba4624b841e3ae7eef118299fa96d0f9ef676f96d2cc4a"),
     ("bareed.exe", "64cfa35d0d545b39ccdbd7e5613f545a4f8ddcd9cef1370fd14f558efef40e51"),
     ("bareed.exe", "ee997d58aa6dde372ecf1f75d7cedfd70abccf3c4704792fa0d6425286c54298"),
+    ("bareed.exe", "15f0e706ac645d2140498ab6e1bde242f9a4375b62160bf2916a96d9b4154597"),
+    ("bareed.exe", "a5345ebc8f168b97889cca6cb35152866c6d1ab8cba773ffb795875baf2f39e1"),
     // windows-x64 BareedUninstall.exe, oldest release first
     ("bareeduninstall.exe", "7d4a947e9724614f08939921693a376e39046b8de99010a66b52646ac2a433da"),
     ("bareeduninstall.exe", "1169d24361e77b7f0dbc6b5fa2d7907adfa58abae044c01e782f2d4067b5eae6"),
@@ -260,6 +264,8 @@ pub const BAREED_RELEASED_PROGRAM_HASHES: &[(&str, &str)] = &[
     ("bareeduninstall.exe", "5c0d303e18280461962bf43a02af6ec953d31f11aaea8286a12fbad9c0859d6c"),
     ("bareeduninstall.exe", "8690e606c71a00bf5195b363d8b86a49c99df7354342f2aecb52e006118bffb1"),
     ("bareeduninstall.exe", "4fa62aea55c1ebf4f2edfa218ebf3dde56fd4240bae5939068fd72888a4da984"),
+    ("bareeduninstall.exe", "09889b895677bdd198b1c30bf281da4a8bbdaa3f5265055ee2c28ec6b792de00"),
+    ("bareeduninstall.exe", "6300a355aba4fb8833bdee198d5615f83e38966fbdec53e9a5e9fe380846da7a"),
 ];
 
 /// Q2: Exact LF and CRLF SHA-256 digests of user-editable documents shipped
@@ -378,6 +384,10 @@ pub const BAREED_RELEASED_DOC_HASHES: &[(&str, &str)] = &[
     (
         "third-party-notices.txt",
         "37de9a099f0467a1824a494444d4db0ba05aaceb67abed056227caff4753a499",
+    ),
+    (
+        "third-party-notices.txt",
+        "6ad83b270f4584f2f9fb0d73c5411d8d3b1ccc29af72d8262b44ccec70878a54",
     ),
     (
         "third-party-notices.txt",

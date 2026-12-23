@@ -147,6 +147,59 @@ fn the_button_and_f1_open_help_in_the_apps_language() {
 }
 
 #[test]
+fn the_command_field_finds_settings_help_and_recent_files() {
+    let bed = bed(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Budget.docx");
+    std::fs::write(&path, "x").unwrap();
+    let files = Rc::new(RefCell::new(Vec::new()));
+    let sink = files.clone();
+    let recent = maktab_kit::install_recent_files!(
+        &bed.ui,
+        maktab_kit_gallery,
+        Some(dir.path().join("Data")),
+        move |_: &Gallery, path: std::path::PathBuf| sink.borrow_mut().push(path)
+    );
+    recent.opened(&path);
+    // Each says where it is: two files may have one name.
+    let rows = bed.ui.global::<maktab_kit_gallery::RecentFiles>();
+    rows.invoke_refresh();
+    let found = rows.invoke_commands(Default::default(), "budget".into(), 0);
+    let row = slint::Model::row_data(&found, 0).unwrap();
+    let line = recent.rows()[0].line();
+    assert!(
+        line.contains("Budget.docx") && line.contains(" · "),
+        "{line}"
+    );
+    assert_eq!(row.en, format!("Open {line}"));
+    assert_eq!(row.ar, format!("فتح {line}"));
+    let find = |text: &str| {
+        with(&bed.ui, Key::Control, "k");
+        for c in text.chars() {
+            key(&bed.ui, c);
+        }
+        key(&bed.ui, Key::Return);
+        wait(20);
+    };
+    find("help");
+    let help = window();
+    assert!(help.window().is_visible());
+    key(&help, Key::Escape);
+    find("budget");
+    for _ in 0..100 {
+        if !files.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        wait(60);
+    }
+    assert_eq!(*files.borrow(), [path]);
+    find("settings");
+    let settings = settings::window::<maktab_kit_gallery::GallerySettings>();
+    assert!(settings.expect("settings are open").window().is_visible());
+}
+
+#[test]
 fn an_open_page_follows_language_and_theme() {
     let bed = bed(true);
     bed.ui.global::<MaktabHelp>().invoke_open("find".into());

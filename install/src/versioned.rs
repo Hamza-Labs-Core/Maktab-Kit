@@ -1413,12 +1413,12 @@ pub mod tests {
                 assert_eq!(fs::read(current.join("logo.png")).unwrap(), logo);
             }
         }
-        // All 61 published releases, for both platforms that need a digest.
+        // All 63 published releases, for both platforms that need a digest.
         for (name, count) in [
-            ("bareed", 61),
-            ("bareed.exe", 61),
+            ("bareed", 63),
+            ("bareed.exe", 63),
             ("logo.png", 2),
-            ("bareeduninstall.exe", 8),
+            ("bareeduninstall.exe", 10),
         ] {
             let digests: std::collections::BTreeSet<_> = BAREED_RELEASED_PROGRAM_HASHES
                 .iter()

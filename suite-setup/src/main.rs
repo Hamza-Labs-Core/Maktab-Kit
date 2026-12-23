@@ -184,6 +184,13 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         summary.cancelled,
         lang,
     );
+    for entry in &engine.entries {
+        if !entry.kept.is_empty()
+            && let Some(message) = entry.recovery_message(lang)
+        {
+            eprintln!("{} — {message}", entry.spec.name_en);
+        }
+    }
     for (id, reason) in &final_pres.batch_summary.failed {
         eprintln!("Maktab Setup: {} failed: {reason}", id.slug());
     }
@@ -377,8 +384,8 @@ fn build_row_models(
     let rtl = lang.is_rtl();
     #[cfg(unix)]
     {
-        ui.set_destination(unix::destination_label(rtl).into());
-        ui.set_second_destination(unix::bareed_label().into());
+        ui.set_destination(unix::bareed_label(rtl).into());
+        ui.set_second_destination(unix::destination_label(rtl).into());
     }
     #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
@@ -404,7 +411,18 @@ fn build_row_models(
                     | AppRunState::Unconfirmed { .. }
                     | AppRunState::Skipped(_)
             );
-            let error_detail = entry.detail_reason(lang).unwrap_or_default();
+            let kept =
+                !entry.kept.is_empty() && matches!(entry.run_state, AppRunState::Done { .. });
+            let error_detail = if kept {
+                entry
+                    .kept
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                entry.detail_reason(lang).unwrap_or_default()
+            };
             #[cfg(not(target_os = "linux"))]
             let command = "";
             #[cfg(target_os = "linux")]
@@ -469,7 +487,7 @@ fn build_row_models(
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
                 copy_command: command.into(),
-                expanded: is_expanded || !command.is_empty(),
+                expanded: is_expanded || !command.is_empty() || kept,
             }
         })
         .collect();
@@ -490,7 +508,10 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_total_size_text(format_size(pres.total_download_bytes, rtl).into());
     ui.set_selection_summary(pres.selection_summary.into());
     ui.set_primary_button_label(pres.primary_button_label.into());
-    ui.set_primary_enabled(pres.primary_enabled);
+    ui.set_close_only(
+        cfg!(unix) && pres.phase == PresentationPhase::Ready && pres.all_confirmed_current,
+    );
+    ui.set_primary_enabled(pres.primary_enabled || ui.get_close_only());
     ui.set_secondary_button_label(pres.secondary_button_label.into());
     ui.set_retry_button_label(pres.retry_button_label.into());
     ui.set_has_retryable(pres.retry_action != RetryAction::None);

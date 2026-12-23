@@ -87,6 +87,13 @@ fn live() {
         inspect(nosos, &dir),
         InstalledState::Installed(old.version.parse().unwrap())
     );
+    #[cfg(target_os = "linux")]
+    let (menu, original) = {
+        let menu = home.join(".local/share/applications/dev.hamzalabs.nosos.desktop");
+        let original = fs::read_to_string(&menu).unwrap();
+        fs::write(&menu, format!("{original}NoDisplay=true\n")).unwrap();
+        (menu, original)
+    };
     let note = dir.join("my notes.txt");
     fs::write(&note, b"personal").unwrap();
     let run = |args: &[&str]| {
@@ -112,6 +119,14 @@ fn live() {
         run(&["--quiet", "--lang=en"]);
     }
     assert_eq!(fs::read(&note).unwrap(), b"personal");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            fs::read_to_string(&menu).unwrap(),
+            format!("{original}NoDisplay=true\n")
+        );
+        fs::write(&menu, original).unwrap();
+    }
     let mut before = Vec::new();
     for app in &apps {
         let folder = app.paths.destination().unwrap();
@@ -214,6 +229,18 @@ fn live() {
                 fs::read_to_string(data.join("applications/mimeinfo.cache")).unwrap_or_default();
             assert!(!cache.contains(&format!("dev.hamzalabs.{slug}.desktop")));
         }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let custom = home.join(".local/share/applications/dev.hamzalabs.jadawel.desktop");
+        fs::write(&custom, "NoDisplay=true").unwrap();
+        let output = Command::new(&setup)
+            .args(["--quiet", "--uninstall", "--apps=jadawel", "--lang=en"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(fs::read(&custom).unwrap(), b"NoDisplay=true");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("dev.hamzalabs.jadawel.desktop"));
     }
     #[cfg(target_os = "macos")]
     assert!(!home.join("Applications/Nosos.app").exists());

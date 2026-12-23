@@ -40,7 +40,7 @@ pub(super) fn home() -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<()> {
+fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<Vec<PathBuf>> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -79,38 +79,21 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<()> {
         dir.parent().unwrap().display(),
         dir.display()
     );
+    let mut kept = Vec::new();
     for (file, bytes) in files {
-        ensure_dir(file.parent().unwrap())?;
-        if app.id == AppId::Bareed
-            && file.extension().is_some_and(|s| s == "desktop")
-            && regular(&file).is_ok()
-            && owned_tree::sha256_regular_file(&file)?
-                == owned_tree::sha256_bytes(legacy.as_bytes())
-        {
-            if remove {
-                fs_ops::remove_verified(&file, owned_tree::sha256_bytes(legacy.as_bytes()))?;
-            }
-            continue;
-        }
-        match fs::symlink_metadata(&file) {
-            Ok(m)
-                if m.is_file()
-                    && owned_tree::sha256_regular_file(&file)?
-                        == owned_tree::sha256_bytes(bytes) =>
+        let prior = (app.id == AppId::Bareed && file.extension().is_some_and(|s| s == "desktop"))
+            .then_some(legacy.as_bytes());
+        if let Err(error) = update_entry(&file, bytes, prior, remove) {
+            // A custom entry, a link or a file changed while removing it
+            // must never block installing or removing the program itself.
+            if remove
+                || error.kind() == io::ErrorKind::AlreadyExists
+                || (fs_ops::pin_parents(&file).is_ok() && fs::symlink_metadata(&file).is_ok())
             {
-                if remove {
-                    fs_ops::remove_verified(&file, owned_tree::sha256_bytes(bytes))?;
-                }
+                kept.push(file);
+            } else {
+                return Err(error);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !remove {
-                    use std::io::Write;
-                    let mut temp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
-                    temp.write_all(bytes)?;
-                    temp.persist_noclobber(&file).map_err(|e| e.error)?;
-                }
-            }
-            _ => return Err(io::Error::other("Kept a different desktop file")),
         }
     }
     let _ = Command::new("update-desktop-database")
@@ -121,28 +104,61 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<()> {
             .arg(data.join("mime"))
             .status();
     }
+    Ok(kept)
+}
+
+#[cfg(target_os = "linux")]
+fn update_entry(file: &Path, bytes: &[u8], prior: Option<&[u8]>, remove: bool) -> io::Result<()> {
+    if remove {
+        match fs_ops::pin_parents(file) {
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    } else {
+        ensure_dir(file.parent().unwrap())?;
+    }
+    match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() => {
+            let hash = owned_tree::sha256_regular_file(file)?;
+            if hash != owned_tree::sha256_bytes(bytes)
+                && !prior.is_some_and(|p| owned_tree::sha256_bytes(p) == hash)
+            {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if remove {
+                fs_ops::remove_verified(file, hash)?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !remove {
+                use std::io::Write;
+                let mut temp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
+                temp.write_all(bytes)?;
+                temp.persist_noclobber(file).map_err(|e| e.error)?;
+            }
+        }
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<()> {
+fn launcher_path(home: &Path, name: &str) -> PathBuf {
+    home.join("Applications").join(format!("{name}.app"))
+}
+
+#[cfg(target_os = "macos")]
+fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<Vec<PathBuf>> {
     use std::os::unix::fs::PermissionsExt;
     if app.id == AppId::Bareed {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let name = &app.name_en;
-    let filename = format!("{name}.app");
-    let system = Path::new("/Applications").join(&filename);
-    let parent = if fs::symlink_metadata(&system)
-        .is_ok_and(|m| m.is_dir() && !m.permissions().readonly())
-        && tempfile::NamedTempFile::new_in("/Applications").is_ok()
-    {
-        PathBuf::from("/Applications")
-    } else {
-        home()?.join("Applications")
-    };
-    ensure_dir(&parent)?;
-    let dest = parent.join(filename);
+    let dest = launcher_path(&home()?, name);
+    let parent = dest.parent().unwrap();
+    ensure_dir(parent)?;
     let exe = format!("Contents/MacOS/{name}");
     let existing = match fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -158,18 +174,18 @@ fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<()> {
         {
             true
         }
-        _ => return Err(io::Error::other("Kept a different application bundle")),
+        _ => return Ok(vec![dest]),
     };
     let Some(version) = version else {
         if existing {
             owned_tree::remove_owned_tree(&dest, &policy())
                 .map_err(|e| io::Error::other(format!("{e:?}")))?;
         }
-        return Ok(());
+        return Ok(Vec::new());
     };
     let work = tempfile::Builder::new()
         .prefix(".maktab-launcher-")
-        .tempdir_in(&parent)?;
+        .tempdir_in(parent)?;
     let next = work.path().join(format!("{name}.app"));
     fs::create_dir_all(next.join("Contents/MacOS"))?;
     fs::create_dir_all(next.join("Contents/Resources"))?;
@@ -226,10 +242,10 @@ fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<()> {
     } else {
         fs_ops::rename(&next, &dest)?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-pub(super) fn register(app: &AppSpec, _dir: &Path, _version: &str) -> io::Result<()> {
+pub(super) fn register(app: &AppSpec, _dir: &Path, _version: &str) -> io::Result<Vec<PathBuf>> {
     #[cfg(target_os = "linux")]
     {
         entries(app, _dir, false)
@@ -240,7 +256,7 @@ pub(super) fn register(app: &AppSpec, _dir: &Path, _version: &str) -> io::Result
     }
 }
 
-pub(super) fn unregister(app: &AppSpec, _dir: &Path) -> io::Result<()> {
+pub(super) fn unregister(app: &AppSpec, _dir: &Path) -> io::Result<Vec<PathBuf>> {
     #[cfg(target_os = "linux")]
     {
         entries(app, _dir, true)
@@ -249,4 +265,43 @@ pub(super) fn unregister(app: &AppSpec, _dir: &Path) -> io::Result<()> {
     {
         bundle(app, None)
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn launcher_is_always_in_the_users_applications() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user");
+    let shared = launcher_path(root.path(), "Nosos");
+    fs::create_dir_all(&shared).unwrap();
+    assert_eq!(
+        launcher_path(&user, "Nosos"),
+        user.join("Applications/Nosos.app")
+    );
+    assert!(shared.is_dir());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn edited_desktop_resources_and_links_are_preserved() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    for file in ["app.desktop", "app.png", "app.xml"] {
+        let path = temp.path().join(file);
+        update_entry(&path, b"official", None, false).unwrap();
+        fs::write(&path, b"NoDisplay=true").unwrap();
+        for remove in [false, true] {
+            assert_eq!(
+                update_entry(&path, b"official", None, remove)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"NoDisplay=true");
+        }
+    }
+    let link = temp.path().join("link");
+    symlink(temp.path().join("app.png"), &link).unwrap();
+    assert!(update_entry(&link, b"NoDisplay=true", None, true).is_err());
+    assert!(link.is_symlink());
 }

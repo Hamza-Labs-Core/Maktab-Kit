@@ -33,7 +33,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: certum-sign-${{ github.repository }}
+  group: ${{ inputs.unix_only && format('unix-setup-{0}', github.ref) || format('certum-sign-{0}', github.repository) }}
   cancel-in-progress: false
 
 jobs:

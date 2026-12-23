@@ -224,6 +224,7 @@ export component SuiteSetup inherits Window {
     in-out property <int> selected-count: 5;
     in-out property <int> selectable-count: 5;
     in-out property <int> actionable-count: 5;
+    in-out property <bool> close-only: false;
     in-out property <string> second-destination;
     in-out property <bool> delete-data: false;
     in-out property <string> removal-details;
@@ -1365,7 +1366,7 @@ export component SuiteSetup inherits Window {
 
                             cancel-btn := SuiteButton {
                                 dark: root.dark;
-                                visible: root.phase != SuitePhase.Done;
+                                visible: !root.close-only && root.phase != SuitePhase.Done;
                                 min-width: self.visible ? 80px : 0px;
                                 max-width: self.visible ? 240px : 0px;
                                 disabled: !self.visible || (root.is-busy && !root.can-cancel);
@@ -1401,13 +1402,13 @@ export component SuiteSetup inherits Window {
                                 min-width: self.visible ? 80px : 0px;
                                 max-width: self.visible ? 280px : 0px;
                                 disabled: !self.visible || !root.primary-enabled;
-                                label: root.phase == SuitePhase.Done ? (root.rtl ? "تم" : "Done") : root.effective-primary-label;
+                                label: root.close-only ? (root.rtl ? "إغلاق" : "Close") : root.phase == SuitePhase.Done ? (root.rtl ? "تم" : "Done") : root.effective-primary-label;
                                 bg: root.maktab-btn;
                                 bg-hover: root.maktab-btn-hover;
                                 border-col: transparent;
                                 fg: root.maktab-btn-text;
                                 clicked => {
-                                    if root.phase == SuitePhase.Done {
+                                    if root.close-only || root.phase == SuitePhase.Done {
                                         root.cancel-or-close();
                                     } else if root.is-finished {
                                         root.open-installed-apps();

@@ -157,7 +157,7 @@ pub trait InstallerRunner: Send + Sync {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError>;
+    ) -> Result<Vec<PathBuf>, RunQuietError>;
 
     /// Launches an already-installed application safely outside its install dir.
     fn open_app(&self, app: &AppSpec, exe: &Path) -> Result<(), String>;
@@ -229,7 +229,7 @@ impl InstallerRunner for SystemInstallerRunner {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         self.run_quiet_setup_inner(app, staged, lang, allow_close, gate, || {})
     }
 
@@ -256,7 +256,7 @@ impl SystemInstallerRunner {
         allow_close: bool,
         gate: &CancelGate,
         before_commit: impl FnOnce(),
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         let _span = tracing::info_span!(
             "suite_run_quiet_setup",
             app = app.id.slug(),
@@ -327,7 +327,7 @@ impl SystemInstallerRunner {
             Ok(())
         });
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(Vec::new()),
             Err(UpdateError::Cancelled) => Err(RunQuietError::Cancelled),
             Err(UpdateError::LaunchFailed(ref m)) if m == "__MAKTAB_EXIT_CLOSE_MANUALLY__" => {
                 Err(RunQuietError::MustCloseManually)

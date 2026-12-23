@@ -109,19 +109,21 @@ pub fn destination_label(rtl: bool) -> String {
         }
     };
     let label = if rtl {
-        "تطبيقات مكتب الخمسة"
+        "التطبيقات الأخرى"
     } else {
-        "Five Kit apps"
+        "Other apps"
     };
     format!("{label} · \u{2066}{base}\u{2069}")
 }
 
-pub fn bareed_label() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Bareed · ~/Applications/Bareed.app"
+pub fn bareed_label(rtl: bool) -> String {
+    let path = if cfg!(target_os = "macos") {
+        "~/Applications/Bareed.app"
     } else {
-        "Bareed · ~/.local/opt/Bareed/current"
-    }
+        "~/.local/opt/Bareed/current"
+    };
+    let label = if rtl { "بريد" } else { "Bareed" };
+    format!("{label} · \u{2066}{path}\u{2069}")
 }
 
 pub(crate) fn ensure_dir(path: &Path) -> io::Result<()> {
@@ -245,7 +247,10 @@ fn finish_previous(previous: &Path, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source::RunQuietError> {
+pub fn install(
+    app: &AppSpec,
+    staged: &StagedUpdate,
+) -> Result<Vec<PathBuf>, crate::source::RunQuietError> {
     let dir = app.paths.destination()?;
     let parent = dir.parent().unwrap();
     let _lock = lock(app, &dir)?;
@@ -317,7 +322,7 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source
     }
     #[cfg(target_os = "linux")]
     libraries::check(&app.paths.executable(&next))?;
-    desktop::register(app, &dir, &staged.version)?;
+    let kept = desktop::register(app, &dir, &staged.version)?;
     if existing {
         let swap = tempfile::Builder::new()
             .prefix(".maktab-swap-")
@@ -334,7 +339,7 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source
     } else {
         fs_ops::rename(&next, &dir)?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 fn profile(app: &AppSpec) -> io::Result<PathBuf> {
@@ -381,7 +386,7 @@ fn delete_profile(path: &Path) -> io::Result<()> {
     }
 }
 
-pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Option<PathBuf>> {
+pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Vec<PathBuf>> {
     let dir = app.paths.destination()?;
     let _lock = lock(app, &dir)?;
     recover(app, &dir)?;
@@ -394,19 +399,32 @@ pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Option<PathBuf>
     }
     let result = owned_tree::remove_owned_tree(&dir, &policy())
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
-    desktop::unregister(app, &dir)?;
+    let mut kept = desktop::unregister(app, &dir)?;
     if delete_data {
         delete_profile(&profile(app)?)?;
     }
-    Ok((!result.kept.is_empty()).then_some(dir))
+    if !result.kept.is_empty() {
+        kept.push(dir)
+    }
+    Ok(kept)
 }
 
-pub fn removal_message(result: &io::Result<Option<PathBuf>>, rtl: bool) -> String {
+pub fn removal_message(result: &io::Result<Vec<PathBuf>>, rtl: bool) -> String {
     match result {
-        Ok(Some(dir)) if rtl => format!("بقيت ملفاتك في {}", dir.display()),
-        Ok(Some(dir)) => format!("Your files are in {}", dir.display()),
-        Ok(None) if rtl => "تمت إزالة التطبيق.".into(),
-        Ok(None) => "The app was uninstalled.".into(),
+        Ok(paths) if !paths.is_empty() => {
+            let files = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if rtl {
+                format!("تمت الإزالة. احتفظنا بملفاتك في\n{files}")
+            } else {
+                format!("Uninstalled. We kept your files here\n{files}")
+            }
+        }
+        Ok(_) if rtl => "تمت إزالة التطبيق.".into(),
+        Ok(_) => "The app was uninstalled.".into(),
         Err(_) if rtl => "تعذّرت الإزالة بأمان. أغلق التطبيق وحاول مجدداً.".into(),
         Err(_) => "Couldn’t uninstall safely. Close the app and try again.".into(),
     }

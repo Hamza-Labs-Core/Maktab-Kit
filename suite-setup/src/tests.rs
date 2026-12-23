@@ -241,7 +241,7 @@ impl InstallerRunner for FakeRunner {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         // Z3: Run hook simulating cancel arriving AFTER "Installing" / hash+signature
         // verification and RIGHT BEFORE `gate.begin_commit()` / `Command::status`.
         if let Some(hook) = self.on_before_commit.lock().unwrap().as_ref() {
@@ -276,7 +276,7 @@ impl InstallerRunner for FakeRunner {
                 .unwrap()
                 .insert(app.id, InstalledState::Installed(target_ver));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn open_app(&self, app: &AppSpec, _exe: &Path) -> Result<(), String> {
@@ -3650,8 +3650,8 @@ fn screenshots() {
         ui.set_total_size_text(if rtl { "207 م.ب" } else { "207 MB" }.into());
         #[cfg(unix)]
         {
-            ui.set_destination(crate::unix::destination_label(rtl).into());
-            ui.set_second_destination(crate::unix::bareed_label().into());
+            ui.set_destination(crate::unix::bareed_label(rtl).into());
+            ui.set_second_destination(crate::unix::destination_label(rtl).into());
         }
         #[cfg(windows)]
         ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
@@ -4138,6 +4138,7 @@ fn m6_single_presentation_function_table_covers_all_state_combinations() {
                       has_asset: bool| {
         let spec = base_catalog.iter().find(|s| s.id == id).unwrap().clone();
         AppEntry {
+            kept: Vec::new(),
             spec,
             selected,
             availability,

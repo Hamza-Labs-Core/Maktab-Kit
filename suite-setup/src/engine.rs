@@ -432,6 +432,7 @@ pub enum AppRunState {
 /// Full tracked entry for one app in the suite installer.
 #[derive(Clone, Debug)]
 pub struct AppEntry {
+    pub kept: Vec<PathBuf>,
     pub spec: AppSpec,
     pub selected: bool,
     pub availability: AppAvailability,
@@ -444,6 +445,7 @@ impl AppEntry {
         Self {
             spec,
             selected,
+            kept: Vec::new(),
             availability: AppAvailability::Checking,
             verified_asset: None,
             run_state: AppRunState::Idle,
@@ -452,6 +454,19 @@ impl AppEntry {
 
     /// Actionable guidance without the underlying system or server text.
     pub fn recovery_message(&self, lang: Lang) -> Option<String> {
+        if !self.kept.is_empty() && matches!(self.run_state, AppRunState::Done { .. }) {
+            let files = self
+                .kept
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(match lang {
+                Lang::En => format!("We kept your customized files ({files})."),
+                Lang::Ar => format!("احتفظنا بملفاتك المعدّلة ({files})."),
+            });
+        }
         let reason = match &self.run_state {
             AppRunState::Failed(reason) => reason,
             AppRunState::Idle => match &self.availability {
@@ -2077,7 +2092,8 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                 cleanup_app_stage_dir(&app_stage);
 
                 match install_res {
-                    Ok(()) => {
+                    Ok(kept) => {
+                        self.entries[idx].kept = kept;
                         // S5/M2: Reinspect installed version after child exits 0. Only
                         // report Installed/Updated when confirmed on disk (never weak registry)!
                         let observed = self.inspector.inspect(&spec);

@@ -134,45 +134,108 @@ fn launcher_entries(
     })
 }
 
-/// Puts the stable launcher in place. The previous one is a second name for
-/// an earlier release's program: retire it when a release digest or the
-/// manifest of a retained backup proves that. Returns the path of a kept file.
+/// Whether the launcher with this digest is a second name for the program of
+/// an earlier release. A backup that is still there proves it, by its manifest
+/// or by holding the same bytes, so new releases need no entry in the list.
+/// A program the user changed is not lost: setup keeps that one and says so.
 #[cfg(target_os = "linux")]
-fn publish_recover_launcher(paths: &AppPaths, dir: &Path) -> Result<Option<PathBuf>, String> {
+fn is_earlier_program(paths: &AppPaths, dir: &Path, digest: [u8; 32]) -> bool {
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let exe = paths.executable(Path::new(""));
+    (paths.stem == "bareed" && BAREED_RELEASED_PROGRAM_HASHES.contains(&("bareed", &hex)))
+        || paths.pending_backups(dir).iter().any(|old| {
+            exe.to_str()
+                .and_then(|exe| owned_tree::manifest_expected_digest(old, exe))
+                == Some(digest)
+                || paths.is_managed_folder(old).is_ok()
+                    && owned_tree::sha256_regular_file(&paths.executable(old)).ok() == Some(digest)
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn launcher_digest(recover: &Path) -> Option<[u8; 32]> {
+    plain(recover, false)
+        .then(|| owned_tree::sha256_regular_file(recover).ok())
+        .flatten()
+}
+
+/// Whether the launcher is the installed program.
+#[cfg(target_os = "linux")]
+pub(crate) fn launcher_is_current(paths: &AppPaths, dir: &Path) -> bool {
+    launcher_digest(&paths.recover_launcher(dir)).is_some_and(|digest| {
+        owned_tree::sha256_regular_file(&paths.executable(dir)).ok() == Some(digest)
+    })
+}
+
+/// Replaces an existing launcher that is provably an earlier release's
+/// program, and leaves any other for registration to report. Setup calls this
+/// before it retires the backups, which are the proof. A launcher that could
+/// not be removed is set aside and its new path added to `kept`.
+#[cfg(target_os = "linux")]
+pub(crate) fn refresh_recover_launcher(
+    paths: &AppPaths,
+    dir: &Path,
+    kept: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    match launcher_digest(&paths.recover_launcher(dir)) {
+        Some(digest)
+            if !launcher_is_current(paths, dir) && is_earlier_program(paths, dir, digest) =>
+        {
+            swap_launcher(paths, dir, Some(digest), kept)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Puts the stable launcher in place and retires the previous one if it is an
+/// earlier release's program. Returns the path of a kept file.
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_recover_launcher(
+    paths: &AppPaths,
+    dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if launcher_is_current(paths, dir) {
+        return Ok(None);
+    }
+    let owned = launcher_digest(&paths.recover_launcher(dir))
+        .filter(|digest| is_earlier_program(paths, dir, *digest));
+    let mut kept = Vec::new();
+    let result = swap_launcher(paths, dir, owned, &mut kept);
+    let kept = kept.pop();
+    match (result, kept) {
+        (Ok(()), kept) => Ok(kept),
+        (Err(e), Some(aside)) => Err(format!("Kept: {}. {e}", aside.display())),
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Replaces the launcher. The old one is removed only if it still has the
+/// `owned` digest; otherwise it is set aside and added to `kept`.
+#[cfg(target_os = "linux")]
+fn swap_launcher(
+    paths: &AppPaths,
+    dir: &Path,
+    owned: Option<[u8; 32]>,
+    kept: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let base = dir.parent().ok_or("Missing install parent directory")?;
     let exe = paths.executable(dir);
     let recover = paths.recover_launcher(dir);
-    let mut kept = None;
-    if std::fs::symlink_metadata(&recover).is_ok() {
-        let digest = plain(&recover, false)
-            .then(|| owned_tree::sha256_regular_file(&recover).ok())
-            .flatten();
-        if digest.is_some() && digest == owned_tree::sha256_regular_file(&exe).ok() {
-            return Ok(None);
-        }
-        let relative = paths.executable(Path::new(""));
-        let relative = relative.to_str().ok_or("Invalid installation path")?;
-        let owned = digest.filter(|digest| {
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            (paths.stem == "bareed" && BAREED_RELEASED_PROGRAM_HASHES.contains(&("bareed", &hex)))
-                || paths
-                    .pending_backups(dir)
-                    .iter()
-                    .any(|old| owned_tree::manifest_expected_digest(old, relative) == Some(*digest))
-        });
-        if owned.is_none_or(|digest| fs_ops::remove_verified(&recover, digest).is_err()) {
-            let aside = owned_tree::collision_free_path(&recover);
-            fs_ops::rename(&recover, &aside).map_err(|e| e.to_string())?;
-            kept = Some(aside);
-        }
-    }
+    // Have the new one ready first: the menu entry starts the old one until
+    // then, even if the disk is full.
     let scratch = tempfile::tempdir_in(base).map_err(|e| e.to_string())?;
     let launcher = scratch.path().join("launcher");
     if std::fs::hard_link(&exe, &launcher).is_err() {
         std::fs::copy(&exe, &launcher).map_err(|e| e.to_string())?;
     }
-    fs_ops::rename(&launcher, &recover).map_err(|e| e.to_string())?;
-    Ok(kept)
+    if std::fs::symlink_metadata(&recover).is_ok()
+        && owned.is_none_or(|digest| fs_ops::remove_verified(&recover, digest).is_err())
+    {
+        let aside = owned_tree::collision_free_path(&recover);
+        fs_ops::rename(&recover, &aside).map_err(|e| e.to_string())?;
+        kept.push(aside);
+    }
+    fs_ops::rename(&launcher, &recover).map_err(|e| e.to_string())
 }
 
 /// Writes the menu entry. An entry an official setup wrote is replaced; any
@@ -466,5 +529,178 @@ mod tests {
         );
         assert_eq!(std::fs::read(&aside).unwrap(), b"mine");
         assert_eq!(std::fs::read(&recover).unwrap(), b"two");
+    }
+
+    /// An install of "two" whose backup holds "one" with its file record.
+    #[cfg(target_os = "linux")]
+    fn updated_install() -> (tempfile::TempDir, AppPaths, PathBuf, PathBuf) {
+        let (temp, paths, dir, _) = linux_install("one");
+        owned_tree::write_manifest(&dir, 1 << 20).unwrap();
+        std::fs::rename(&dir, paths.previous(&dir)).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(paths.executable(&dir), "two").unwrap();
+        let recover = paths.recover_launcher(&dir);
+        (temp, paths, dir, recover)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_with_a_damaged_or_wrong_record_needs_another_proof() {
+        for damaged in [true, false] {
+            for (launcher, ours) in [("one", true), ("other", false)] {
+                let (_temp, paths, dir, recover) = updated_install();
+                let old = paths.previous(&dir);
+                if damaged {
+                    // The backup's program itself still proves "one".
+                    std::fs::write(old.join(owned_tree::INSTALL_MANIFEST), "damaged").unwrap();
+                } else {
+                    // The record still proves "one", not the changed program.
+                    std::fs::write(paths.executable(&old), "my build").unwrap();
+                }
+                std::fs::write(&recover, launcher).unwrap();
+                let aside = owned_tree::collision_free_path(&recover);
+                refresh_recover_launcher(&paths, &dir, &mut Vec::new()).unwrap();
+                let early = std::fs::read_to_string(&recover).unwrap();
+                assert_eq!(early, if ours { "two" } else { launcher });
+                let kept = publish_recover_launcher(&paths, &dir).unwrap();
+                assert_eq!(kept, (!ours).then(|| aside.clone()), "{damaged} {launcher}");
+                assert_eq!(std::fs::read(&recover).unwrap(), b"two");
+                if !ours {
+                    assert_eq!(std::fs::read_to_string(&aside).unwrap(), launcher);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linked_launcher_is_set_aside_and_its_target_untouched() {
+        let (temp, paths, dir, recover) = updated_install();
+        let target = temp.path().join("target");
+        std::fs::write(&target, "one").unwrap();
+        std::os::unix::fs::symlink(&target, &recover).unwrap();
+        let aside = owned_tree::collision_free_path(&recover);
+        refresh_recover_launcher(&paths, &dir, &mut Vec::new()).unwrap();
+        assert!(recover.is_symlink());
+        assert_eq!(
+            publish_recover_launcher(&paths, &dir).unwrap().as_ref(),
+            Some(&aside)
+        );
+        assert_eq!(std::fs::read_link(&aside).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+        assert!(plain(&recover, false));
+        assert_eq!(std::fs::read(&recover).unwrap(), b"two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_that_changes_after_the_check_is_kept_and_reported() {
+        let (_temp, paths, dir, recover) = updated_install();
+        std::fs::write(&recover, "one").unwrap();
+        let checked = launcher_digest(&recover);
+        assert!(checked.is_some_and(|digest| is_earlier_program(&paths, &dir, digest)));
+        std::fs::write(&recover, "mine").unwrap();
+        let aside = owned_tree::collision_free_path(&recover);
+        let mut kept = Vec::new();
+        swap_launcher(&paths, &dir, checked, &mut kept).unwrap();
+        assert_eq!(kept, std::slice::from_ref(&aside));
+        assert_eq!(std::fs::read(&aside).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&recover).unwrap(), b"two");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_launcher_stays_until_the_new_one_is_ready() {
+        let (_temp, paths, dir, recover) = updated_install();
+        std::fs::write(&recover, "one").unwrap();
+        std::fs::remove_file(paths.executable(&dir)).unwrap();
+        let mut kept = Vec::new();
+        assert!(swap_launcher(&paths, &dir, launcher_digest(&recover), &mut kept).is_err());
+        assert!(kept.is_empty());
+        assert_eq!(std::fs::read(&recover).unwrap(), b"one");
+    }
+
+    /// Runs the menu entry's own command. The stand-in program hands
+    /// `--launch` to the Kit as Bareed does. Runs in CI only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_menu_entry_starts_the_new_version_after_an_update() {
+        use std::os::unix::fs::PermissionsExt;
+        const STEP: &str = "MAKTAB_TEST_LAUNCHER_STEP";
+        const RUNNER: &str = "MAKTAB_TEST_LAUNCHER_RUNNER";
+        const NAME: &str = "platform::tests::the_menu_entry_starts_the_new_version_after_an_update";
+        const ID: &str = "dev.hamzalabs.bareed";
+        let paths = AppPaths::bareed();
+        if let Some(step) = std::env::var_os(STEP) {
+            let dir = paths.destination().unwrap();
+            if step == "register" {
+                register_linux_desktop(&paths, &dir, ID).unwrap();
+            } else {
+                paths.launch_managed(&dir).unwrap();
+            }
+            return;
+        }
+        if std::env::var_os("CI").is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let data = home.join(".local/share");
+        let runner = std::env::current_exe().unwrap();
+        let run = |mut command: Command, step: &str| {
+            let status = command
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &data)
+                .env(RUNNER, &runner)
+                .env(STEP, step)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{step}: {status}");
+        };
+        let register = || {
+            let mut command = maktab_kit::update::command_without_console(&runner);
+            command.args(["--exact", NAME]);
+            run(command, "register");
+        };
+        let dir = home.join(".local/opt/Bareed/current");
+        let install = |version: &str| {
+            let exe = paths.executable(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                &exe,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = --launch ]; then exec \"${RUNNER}\" --exact {NAME}; fi\necho {version} > \"$HOME/part\" && mv \"$HOME/part\" \"$HOME/opened\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(paths.marker(&dir), version).unwrap();
+            owned_tree::write_manifest(&dir, 1 << 20).unwrap();
+        };
+        install("1.0.0");
+        register();
+        std::fs::rename(&dir, paths.previous(&dir)).unwrap();
+        install("1.1.0");
+        register();
+        assert_eq!(
+            std::fs::read(paths.recover_launcher(&dir)).unwrap(),
+            std::fs::read(paths.executable(&dir)).unwrap()
+        );
+        let entry =
+            std::fs::read_to_string(data.join(format!("applications/{ID}.desktop"))).unwrap();
+        let exec = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("Exec="))
+            .unwrap();
+        assert!(exec.contains(".bareed-recover") && exec.ends_with(" --launch"));
+        let mut command = maktab_kit::update::command_without_console("sh");
+        command.args(["-c", exec]);
+        run(command, "launch");
+        let opened = home.join("opened");
+        let start = std::time::Instant::now();
+        while !opened.exists() && start.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&opened).unwrap().trim(), "1.1.0");
     }
 }

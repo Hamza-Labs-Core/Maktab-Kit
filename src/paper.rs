@@ -202,23 +202,14 @@ impl Reader {
 
     /// The choice this app kept by itself, if the user ever made one.
     fn kept(self) -> Option<i32> {
-        self.path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| s.trim().parse::<i32>().ok())
-            .filter(|i| i.checked_abs().and_then(theme).is_some())
+        self.path().and_then(|file| read_choice(&file))
     }
 
     /// What `app` kept by itself, to hand over to the Maktab-wide settings.
     /// The file stays for an older version of the app.
     #[cfg(feature = "settings")]
     pub fn kept_by(app: crate::App) -> crate::shared::Choices {
-        let kept = match app {
-            crate::App::Nosos => Self::Nosos.kept(),
-            crate::App::Wathaeq => Self::Wathaeq.kept(),
-            crate::App::Shara2e7 => Self::Shara2e7.kept(),
-            // Jadawel and Rosoom never kept one.
-            _ => None,
-        };
+        let kept = kept_in(app.title(), |name| std::env::var_os(name));
         crate::shared::Choices {
             dark_page: kept.and_then(|i| crate::shared::DarkPage::from_number(i.abs())),
             dark_pages: kept.map(|i| i > 0),
@@ -248,6 +239,44 @@ impl Reader {
             let _ = std::fs::write(path, choice.to_string());
         }
     }
+}
+
+fn read_choice(file: &std::path::Path) -> Option<i32> {
+    let choice: i32 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
+    choice.checked_abs().and_then(theme).map(|_| choice)
+}
+
+/// The page choice an app kept by itself. Apps that delete their data with one
+/// folder keep it in that folder, others where [`Reader::remember`] does. The
+/// app's folder comes first: a file left in the other one is older.
+#[cfg(feature = "settings")]
+fn kept_in(app: &str, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<i32> {
+    let var = |name: &str| {
+        var(name)
+            .map(std::path::PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+    };
+    let home = |inside: &str| var("HOME").map(|home| home.join(inside));
+    let old = if cfg!(windows) {
+        var("APPDATA")
+    } else {
+        var("XDG_CONFIG_HOME").or_else(|| home(".config"))
+    };
+    let own = if cfg!(windows) {
+        [var("LOCALAPPDATA"), None]
+    } else if cfg!(target_os = "macos") {
+        [home("Library/Application Support"), None]
+    } else {
+        // Jadawel and Shara2e7 keep their data in the first, Nosos in the second.
+        [
+            var("XDG_DATA_HOME").or_else(|| home(".local/share")),
+            var("XDG_STATE_HOME").or_else(|| home(".local/state")),
+        ]
+    };
+    own.into_iter()
+        .chain([old.map(|folder| folder.join("Maktab"))])
+        .flatten()
+        .find_map(|folder| read_choice(&folder.join(app).join("page-view")))
 }
 
 /// Whether `text`, typed with Shift, comes from the 9 key: the page shortcut
@@ -375,6 +404,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A profile with nothing in it, for one test.
+    #[cfg(feature = "settings")]
+    struct Profile(std::path::PathBuf);
+
+    #[cfg(feature = "settings")]
+    impl Profile {
+        fn new(name: &str) -> Self {
+            let id = std::process::id();
+            let root = std::env::temp_dir().join(format!("maktab-page-kept-{name}-{id}"));
+            let _ = std::fs::remove_dir_all(&root);
+            Self(root)
+        }
+
+        fn write(&self, folder: &str, text: &str) {
+            let folder = self.0.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("page-view"), text).unwrap();
+        }
+
+        /// The folders an app has without the variables of Linux.
+        fn var(&self, name: &str) -> Option<std::ffi::OsString> {
+            let inside = match name {
+                "HOME" => "",
+                "APPDATA" => ".config",
+                "LOCALAPPDATA" => "local",
+                _ => return None,
+            };
+            Some(self.0.join(inside).into_os_string())
+        }
+    }
+
+    #[cfg(feature = "settings")]
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The page `app` kept is found in the old place and in its own folder,
+    /// and the one in its own folder is newer.
+    #[cfg(feature = "settings")]
+    fn found_in_both_places_newer_first(app: crate::App) {
+        let app = app.title();
+        let profile = Profile::new(app);
+        let kept = || kept_in(app, |name| profile.var(name));
+        let own: &[&str] = if cfg!(windows) {
+            &["local"]
+        } else if cfg!(target_os = "macos") {
+            &["Library/Application Support"]
+        } else {
+            &[".local/state", ".local/share"]
+        };
+        assert_eq!(kept(), None, "{app}: nothing kept");
+        for folder in own {
+            let folder = format!("{folder}/{app}");
+            profile.write(&folder, "3");
+            assert_eq!(kept(), Some(3), "{app}: only in {folder}");
+            std::fs::remove_dir_all(profile.0.join(folder)).unwrap();
+        }
+        profile.write(&format!(".config/Maktab/{app}"), "-2");
+        assert_eq!(kept(), Some(-2), "{app}: only in the old place");
+        for (folder, choice) in own.iter().zip([3, -1]) {
+            let folder = format!("{folder}/{app}");
+            let before = kept();
+            profile.write(&folder, "?");
+            assert_eq!(kept(), before, "{app}: a damaged file is no choice");
+            profile.write(&folder, &choice.to_string());
+            assert_eq!(kept(), Some(choice), "{app}: {folder} first");
+        }
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn the_page_nosos_kept_is_found() {
+        found_in_both_places_newer_first(crate::App::Nosos);
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn the_page_jadawel_kept_is_found() {
+        found_in_both_places_newer_first(crate::App::Jadawel);
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn the_page_shara2e7_kept_is_found() {
+        found_in_both_places_newer_first(crate::App::Shara2e7);
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn the_page_wathaeq_kept_is_found() {
+        found_in_both_places_newer_first(crate::App::Wathaeq);
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn the_page_rosoom_kept_is_found() {
+        found_in_both_places_newer_first(crate::App::Rosoom);
+    }
+
+    #[cfg(feature = "settings")]
+    #[test]
+    fn only_the_apps_own_page_in_a_real_folder_counts() {
+        let profile = Profile::new("folders");
+        if cfg!(all(unix, not(target_os = "macos"))) {
+            for (name, folder, choice) in
+                [("XDG_DATA_HOME", "data", 2), ("XDG_STATE_HOME", "state", 1)]
+            {
+                profile.write(&format!("{folder}/Nosos"), &choice.to_string());
+                let set = |var: &str| (var == name).then(|| profile.0.join(folder).into());
+                assert_eq!(kept_in("Nosos", set), Some(choice), "{name}");
+            }
+        }
+        // Another app's file, a relative folder and no folder at all are no choice.
+        profile.write(".config/Maktab/Nosos", "2");
+        assert_eq!(kept_in("Shara2e7", |name| profile.var(name)), None);
+        assert_eq!(kept_in("Nosos", |_| Some("relative".into())), None);
+        assert_eq!(kept_in("Nosos", |_| None), None);
     }
 
     #[test]

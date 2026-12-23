@@ -21,6 +21,11 @@ struct Bed {
 
 fn bed(with_settings: bool) -> Bed {
     i_slint_backend_testing::init_no_event_loop();
+    another(with_settings)
+}
+
+/// One more window of the same app.
+fn another(with_settings: bool) -> Bed {
     let ui = Gallery::new().unwrap();
     wire(&ui);
     ui.on_launch(|_| {});
@@ -310,6 +315,28 @@ fn search_finds_arabic_without_marks_and_enter_opens_it() {
     assert!(open.window().is_visible());
     key(&open, Key::Escape);
     assert!(!open.window().is_visible());
+}
+
+#[test]
+fn open_online_asks_in_the_window_help_was_opened_from() {
+    let first = bed(true);
+    let second = another(true);
+    let online = |from: &Bed| {
+        key(&from.ui, Key::F1);
+        window().global::<MaktabHelp>().invoke_online();
+        (first.opened.take().len(), second.opened.take().len())
+    };
+    assert_eq!(online(&first), (1, 0));
+    assert_eq!(online(&second), (0, 1));
+    assert_eq!(online(&first), (1, 0));
+
+    // Help stays open when that window closes. The other one asks then.
+    first.ui.hide().unwrap();
+    window().global::<MaktabHelp>().invoke_online();
+    assert_eq!(
+        (first.opened.take().len(), second.opened.take().len()),
+        (0, 1)
+    );
 }
 
 #[test]

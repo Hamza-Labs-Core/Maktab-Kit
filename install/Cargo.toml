@@ -3,7 +3,7 @@
 # a window, so that other programs of the suite can use it too.
 [package]
 name = "maktab-install"
-version = "0.9.19"
+version = "0.9.21"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

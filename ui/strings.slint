@@ -28,6 +28,27 @@ export global KitText {
     out property <string> close: Tokens.rtl ? "إغلاق" : "Close";
     out property <string> window-controls: Tokens.rtl ? "أزرار التحكم بالنافذة" : "Window controls";
 
+    // The Settings window. Each language is written in its own name, so it
+    // can be found from the wrong one.
+    out property <string> settings: Tokens.rtl ? "الإعدادات" : "Settings";
+    out property <string> settings-shared: Tokens.rtl ? "مكتب" : "Maktab";
+    out property <string> settings-shared-hint: Tokens.rtl ? "تسري على جميع تطبيقات مكتب" : "Applies to all Maktab apps";
+    out property <string> settings-language: Tokens.rtl ? "اللغة" : "Language";
+    out property <string> settings-theme: Tokens.rtl ? "المظهر" : "Theme";
+    out property <string> settings-system: Tokens.rtl ? "حسب النظام" : "Same as system";
+    out property <string> settings-light: Tokens.rtl ? "فاتح" : "Light";
+    out property <string> settings-dark: Tokens.rtl ? "داكن" : "Dark";
+    out property <string> settings-dark-pages: Tokens.rtl ? "الصفحات الداكنة" : "Dark pages";
+    out property <string> settings-dark-pages-hint: Tokens.rtl
+        ? "في المظهر الداكن. لا تتغير ألوان الملف ولا الطباعة ولا التصدير."
+        : "In the dark theme. Files, print and export keep their real colours.";
+    out property <string> settings-dark-page: Tokens.rtl ? "لون الصفحة الداكنة" : "Dark page colour";
+    out property <string> settings-not-saved: Tokens.rtl
+        ? "تغيّر في هذا التطبيق فقط. تعذّر حفظه لباقي تطبيقات مكتب."
+        : "Changed in this app only. It could not be saved for the other Maktab apps.";
+    out property <string> settings-updates: Tokens.rtl ? "التحديثات" : "Updates";
+    out property <string> settings-version: Tokens.rtl ? "الإصدار" : "Version";
+
     // State icons: the default tooltip of each `StateIcon` state.
     out property <string> state-enabled: Tokens.rtl ? "مفعّل" : "Enabled";
     out property <string> state-disabled: Tokens.rtl ? "معطّل" : "Disabled";

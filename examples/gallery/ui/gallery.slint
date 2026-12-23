@@ -8,9 +8,10 @@ import {
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
     UpdatePhase, UpdateBanner,
+    MaktabSettings, SettingsWindow, SettingsSection, SettingsRow, SettingsSwitch,
 } from "@maktab-kit/kit.slint";
 
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase }
+export { MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase }
 
 component Swatch inherits VerticalLayout {
     in property <color> color;
@@ -119,6 +120,8 @@ export component Gallery inherits Window {
     out property <length> tip-height: tips.bubble-height;
     /// The last command the palette ran, for the status line.
     in-out property <string> status;
+    /// The dark page the shared settings gave the app, for the tests.
+    in-out property <int> followed-page;
 
     callback chrome(string);
     callback save();
@@ -548,4 +551,24 @@ export component UpdateBannerPreview inherits Window {
         Rectangle { vertical-stretch: 1; }
     }
     TooltipLayer { width: 100%; height: 100%; }
+}
+
+/// Settings with a section of the app's own, as an app adds it.
+export component GallerySettings inherits SettingsWindow {
+    in-out property <bool> autosave: true;
+    show-updates: true;
+    version: "0.9.0";
+    update-phase: UpdatePhase.latest;
+    update-message: KitText.update-latest;
+    SettingsSection {
+        title: Tokens.rtl ? "معرض العدة" : "Kit gallery";
+        SettingsRow {
+            label: Tokens.rtl ? "الحفظ التلقائي" : "Autosave";
+            SettingsSwitch {
+                label: Tokens.rtl ? "الحفظ التلقائي" : "Autosave";
+                checked: root.autosave;
+                toggled(on) => { root.autosave = on; }
+            }
+        }
+    }
 }

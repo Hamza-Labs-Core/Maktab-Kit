@@ -40,6 +40,11 @@ uninstall = [
     "dep:tempfile",
     "dep:windows-sys",
 ]
+# The Maktab-wide settings file (language, theme, dark page): read, write and
+# follow it. No Slint, so an app with its own Settings window can use it.
+shared = ["dep:libc", "dep:serde_json", "dep:windows-sys"]
+# The shared Settings window's Rust half, on top of `shared`.
+settings = ["shared", "slint"]
 # Test-only fault injection hook for `update::fs_ops` (off by default; zero
 # overhead in production builds).
 fault-injection = []
@@ -101,6 +106,8 @@ windows-sys = { version = "0.61", optional = true, features = [
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
+serde_json = "1"
+tempfile = "3"
 # The winit backend needs a renderer; apps bring their own, tests use this one.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 

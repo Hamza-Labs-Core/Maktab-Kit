@@ -198,15 +198,45 @@ impl Reader {
         )
     }
 
-    pub fn load(self) -> i32 {
+    /// The choice this app kept by itself, if the user ever made one.
+    fn kept(self) -> Option<i32> {
         self.path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|i| i.checked_abs().and_then(theme).is_some())
-            .unwrap_or(-1)
+    }
+
+    /// What `app` kept by itself, to hand over to the Maktab-wide settings.
+    /// The file stays for an older version of the app.
+    #[cfg(feature = "settings")]
+    pub fn kept_by(app: crate::App) -> crate::shared::Choices {
+        let kept = match app {
+            crate::App::Nosos => Self::Nosos.kept(),
+            crate::App::Wathaeq => Self::Wathaeq.kept(),
+            _ => None,
+        };
+        crate::shared::Choices {
+            dark_page: kept.and_then(|i| crate::shared::DarkPage::from_number(i.abs())),
+            dark_pages: kept.map(|i| i > 0),
+            ..Default::default()
+        }
+    }
+
+    /// The Maktab-wide choice where the app uses the shared settings.
+    pub fn load(self) -> i32 {
+        #[cfg(feature = "settings")]
+        if let Some(look) = crate::settings::look() {
+            return look.page;
+        }
+        self.kept().unwrap_or(-1)
     }
 
     pub fn remember(self, choice: i32) {
+        #[cfg(feature = "settings")]
+        if crate::settings::active() {
+            crate::settings::choose_page(choice);
+            return;
+        }
         if let Some(path) = self.path()
             && let Some(dir) = path.parent()
         {

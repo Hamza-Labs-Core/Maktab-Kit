@@ -8,7 +8,8 @@
 //!   (logical px), the scale factor and the window position to FILE.
 //!
 //! `screenshots.rs` renders the pictures without a window.
-use maktab_kit_gallery::{Gallery, wire};
+use maktab_kit::shared::{Choices, Language};
+use maktab_kit_gallery::{Gallery, adopt_settings, wire};
 use slint::ComponentHandle;
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -40,7 +41,13 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let ui = Gallery::new()?;
     wire(&ui);
-    ui.global::<maktab_kit_gallery::Tokens>().set_rtl(!english);
+    adopt_settings(&ui);
+    if english {
+        maktab_kit::settings::for_this_run(Choices {
+            language: Some(Language::English),
+            ..Choices::default()
+        });
+    }
     // Rewritten twice a second, so it follows moves and resizes.
     let timer = slint::Timer::default();
     if let Some(path) = report {

@@ -3447,7 +3447,15 @@ mod tests {
             // These operations never target the install tree or documents.
             (("src/update/reopen.rs", "store"), ["replace"].into()),
             (("src/update/reopen.rs", "put_back"), ["rename"].into()),
-            (("src/update/peers.rs", "withdraw"), ["remove_file"].into()),
+            (
+                ("src/update/peers.rs", "delete_request"),
+                ["remove_file"].into(),
+            ),
+            (("src/update/reopen.rs", "cancel"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "restore_child"),
+                ["remove_file"].into(),
+            ),
             (
                 ("src/update/peers.rs", "new"),
                 ["remove_file", "rename"].into(),

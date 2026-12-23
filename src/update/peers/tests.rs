@@ -150,6 +150,37 @@ impl App {
         saved.sort();
         saved
     }
+    /// Every record and reservation on disk.
+    fn records(&self) -> Vec<PathBuf> {
+        reopen::record_dir(&config(&self.root, "1"))
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect()
+    }
+    /// Whether the document of a window that is gone is on disk for sure.
+    fn has_record(&self, name: &str) -> bool {
+        let view = format!("\"view {name}\"");
+        self.records()
+            .iter()
+            .any(|p| fs::read_to_string(p).is_ok_and(|text| text.contains(&view)))
+    }
+    /// Make every reservation look as old as one that nobody claimed.
+    fn abandon(&self) {
+        let then = std::time::SystemTime::now() - Duration::from_secs(90);
+        for path in self.records() {
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("child-"))
+                && let Ok(file) = fs::File::options().write(true).open(path)
+            {
+                let _ = file.set_modified(then);
+            }
+        }
+    }
     /// Either opened again by the updating window or by the next plain start.
     fn came_back_once(&self, name: &str) {
         let mut opened = Vec::new();
@@ -227,7 +258,9 @@ fn worker() {
     let end = Instant::now() + Duration::from_secs(90);
     if let Some(version) = role.strip_prefix("start") {
         let version = if version.is_empty() { "1" } else { version };
+        let begin = Instant::now();
         let found = reopen::startup(&config(&root, version), false);
+        fs::write(file("took"), begin.elapsed().as_millis().to_string()).unwrap();
         append(
             &file("log"),
             &found.map_or("none".into(), |(path, view)| {
@@ -259,6 +292,7 @@ fn worker() {
                         "refuse" => answer.refuse(),
                         "thinking" => *kept.borrow_mut() = Some(answer),
                         "empty" => answer.ready(None),
+                        "offline" => answer.ready(Some((offline(), format!("view {name}")))),
                         _ => answer.ready(Some((root.join(&name), format!("view {name}")))),
                     }
                 }
@@ -276,7 +310,8 @@ fn worker() {
         let mut initiator = window.initiator();
         initiator.limits = limits();
         initiator.launch = launch_reopened;
-        let (root, role, ended) = (root.clone(), role.clone(), ended.clone());
+        let (root, role, name) = (root.clone(), role.clone(), name.clone());
+        let ended = ended.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         thread::spawn({
             let (cancel, file) = (cancel.clone(), root.join("cancel"));
@@ -291,7 +326,7 @@ fn worker() {
             let result = initiator.update(
                 "2",
                 &cancel,
-                &mut |p| append(&root.join("A.progress"), &format!("{p:?}")),
+                &mut |p| append(&root.join(format!("{name}.progress")), &format!("{p:?}")),
                 || {
                     let left = running(&root.join("install")).unwrap();
                     assert_eq!(left, [std::process::id()]);
@@ -329,17 +364,18 @@ fn worker() {
                 }
                 Err(e) => format!("{e:?}"),
             };
-            fs::write(root.join("A.part"), text).unwrap();
-            fs::rename(root.join("A.part"), root.join("A.result")).unwrap();
+            let part = root.join(format!("{name}.part"));
+            fs::write(&part, text).unwrap();
+            fs::rename(part, root.join(format!("{name}.result"))).unwrap();
         });
     }
     fs::write(file("up"), "").unwrap();
     while !closed.get() && !file("quit").exists() && Instant::now() < end {
         let stalled = role == "stalled" && file("log").exists() && !file("go").exists();
-        if role != "silent" && !stalled {
+        if role != "silent" && !stalled && !file("stall").exists() {
             window.poll();
         }
-        if ended.load(Ordering::Acquire) && root.join("A.result").exists() {
+        if ended.load(Ordering::Acquire) && file("result").exists() {
             break;
         }
         thread::sleep(Duration::from_millis(20));
@@ -566,6 +602,436 @@ fn a_busy_record_outlives_a_failed_update() {
     assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
 }
 
+/// A document on a drive that is not there.
+fn offline() -> PathBuf {
+    if cfg!(windows) {
+        ('D'..='Z')
+            .rev()
+            .map(|c| PathBuf::from(format!(r"{c}:\doc")))
+            .find(|p| p.ancestors().last().unwrap().metadata().is_err())
+            .unwrap()
+    } else {
+        PathBuf::from("/media/maktab-kit-no-such-drive/doc")
+    }
+}
+
+/// The user cancels because C hangs, then ends C in the task manager.
+#[test]
+fn a_stalled_window_killed_after_a_cancel_loses_no_document() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    until("C to be asked", || app.log("C") == ["prepare"]);
+    fs::write(app.root.join("cancel"), "").unwrap();
+    assert_eq!(app.result(), "Cancelled");
+    until("B to come back", || !app.log("reopened").is_empty());
+    app.child("C").kill().unwrap();
+    app.child("C").wait().unwrap();
+    assert_eq!(app.saved_for("1"), [app.document("C")]);
+}
+
+/// B cannot come back yet, and C, which stays, still has a record.
+#[test]
+fn a_cancel_keeps_the_record_of_an_offline_document() {
+    let mut app = App::new();
+    app.open("offline", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    fs::write(app.root.join("cancel"), "").unwrap();
+    assert_eq!(app.result(), "Cancelled");
+    until("B to be tried", || app.log("reopened") == ["none"]);
+    fs::write(app.root.join("C.go"), "").unwrap();
+    until("C to be released", || {
+        app.log("C") == ["prepare", "release"]
+    });
+    assert!(app.saved_for("1").is_empty());
+    assert_eq!(app.records().len(), 1);
+}
+
+#[test]
+fn everyone_killed_while_closing_comes_back() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    for name in ["A", "C"] {
+        app.child(name).kill().unwrap();
+        app.child(name).wait().unwrap();
+    }
+    assert_eq!(
+        app.saved_for("1"),
+        ["A", "B", "C"].map(|name| app.document(name))
+    );
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+/// Something is in the way of the records for a while.
+#[test]
+fn nobody_closes_before_records_can_be_saved() {
+    let mut app = App::new();
+    app.open("window", "B");
+    let dir = reopen::record_dir(&config(&app.root, "1"));
+    fs::write(&dir, "occupied").unwrap();
+    app.open("update", "A");
+    thread::sleep(Duration::from_millis(1500));
+    assert!(app.log("B").is_empty() && app.running("B"));
+    fs::remove_file(&dir).unwrap();
+    assert_eq!(app.result(), "done");
+    assert_eq!(app.saved(), [app.document("A"), app.document("B")]);
+}
+
+/// Records can never be saved. The update goes through, but by hand.
+#[test]
+fn without_records_the_user_closes_the_windows() {
+    let mut app = App::new();
+    app.open("window", "B");
+    fs::write(reopen::record_dir(&config(&app.root, "1")), "occupied").unwrap();
+    app.open("update", "A");
+    let progress = app.root.join("A.progress");
+    until("the notice", || lines(&progress) == ["CloseOthers"]);
+    assert!(app.log("B").is_empty() && app.running("B"));
+    fs::write(app.root.join("B.quit"), "").unwrap();
+    assert_eq!(app.result(), "done");
+    assert!(app.replaced());
+}
+
+/// The file that decides whether B leaves cannot be made, so B seems stuck
+/// and the user closes it.
+#[test]
+fn a_window_closed_by_hand_while_leaving_keeps_its_record() {
+    let mut app = App::new();
+    app.open("window", "C");
+    app.open("stalled", "B");
+    app.open("update", "A");
+    until("C to close", || app.log("C") == ["prepare", "close"]);
+    // B still has not looked. It exits normally, without having decided.
+    fs::write(app.root.join("B.quit"), "").unwrap();
+    assert_eq!(app.result(), "done");
+    assert_eq!(app.log("B"), ["prepare"]);
+    assert_eq!(app.saved(), ["A", "B", "C"].map(|name| app.document(name)));
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+}
+
+/// Keep a file busy. Dropping it lets go.
+struct Block(#[allow(dead_code)] fs::File);
+
+#[cfg(windows)]
+fn block(path: &Path, random: &mut Random) -> Option<Block> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Nothing shared, reading only, everything but deleting, only deleting.
+    let share = [0, 1, 3, 4][random.below(4) as usize];
+    let mut options = fs::File::options();
+    options.read(true).share_mode(share);
+    options.open(path).ok().map(Block)
+}
+
+#[cfg(unix)]
+fn block(path: &Path, _: &mut Random) -> Option<Block> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = fs::File::open(path).ok()?;
+    file.set_permissions(fs::Permissions::from_mode(0o000))
+        .ok()?;
+    Some(Block(file))
+}
+
+#[cfg(unix)]
+impl Drop for Block {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = self.0.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Three windows, an update, and anything going wrong at any time: windows
+/// are killed or hang, files are busy, the user cancels or starts the app
+/// again. Every document must come back exactly once.
+///
+/// `MAKTAB_PEER_ROUNDS` sets the number of rounds, `MAKTAB_PEER_SEED` repeats
+/// the round that a failure names.
+#[test]
+fn no_document_is_lost_or_doubled_whatever_happens() {
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let seed = number("MAKTAB_PEER_SEED");
+    let rounds = seed.map_or(number("MAKTAB_PEER_ROUNDS").unwrap_or(6), |_| 1);
+    for _ in 0..rounds {
+        // Zero would stay zero.
+        random_round(seed.unwrap_or_else(|| reopen::new_session() | 1));
+    }
+    eprintln!("{rounds} random rounds passed");
+}
+
+struct Round {
+    seed: u64,
+    random: Random,
+    app: App,
+    roles: HashMap<&'static str, &'static str>,
+    /// Windows that were killed, and whether their record was on disk then.
+    dead: HashMap<&'static str, bool>,
+    /// Restored by plain starts.
+    back: Vec<Document>,
+    blocks: Vec<(Instant, Block)>,
+    events: Vec<String>,
+}
+
+fn random_round(seed: u64) {
+    let mut random = Random(seed);
+    for _ in 0..8 {
+        random.below(2);
+    }
+    let mut round = Round {
+        seed,
+        random,
+        app: App::new(),
+        roles: HashMap::new(),
+        dead: HashMap::new(),
+        back: Vec::new(),
+        blocks: Vec::new(),
+        events: Vec::new(),
+    };
+    for name in ["B", "C"] {
+        let roles = ["window", "window", "slow", "stalled", "stalled", "offline"];
+        round.open(name, &roles);
+    }
+    let updates = ["update", "update", "update-cannot-replace", "update-hangs"];
+    round.open("A", &updates);
+    round.strike("A", 12);
+    // Often another window tries again, while anything may be left over.
+    if round.random.below(2) == 0 {
+        for file in ["cancel", "alone", "replaced"] {
+            let _ = fs::remove_file(round.app.root.join(file));
+        }
+        round.open("D", &updates);
+        round.strike("D", 8);
+    }
+    round.check();
+}
+
+impl Round {
+    fn open(&mut self, name: &'static str, roles: &[&'static str]) {
+        let role = roles[self.random.below(roles.len() as u64) as usize];
+        self.app.open(role, name);
+        self.roles.insert(name, role);
+        self.events.push(format!("{name} {role}"));
+    }
+
+    fn kill(&mut self, name: &'static str) {
+        self.app.child(name).kill().unwrap();
+        self.app.child(name).wait().unwrap();
+        // Without a record it was an ordinary crash.
+        let saved = self.app.has_record(name);
+        self.dead.insert(name, saved);
+        self.events.push(format!("kill {name} {saved}"));
+    }
+
+    fn files(&self, dir: &str) -> Vec<PathBuf> {
+        let dir = self.app.root.join("staging").join(dir);
+        dir.read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// Wait for a moment at which something is about to change hands.
+    fn moment(&mut self, updating: &str) {
+        let end = Instant::now() + Duration::from_millis(1500);
+        let moment = self.random.below(7);
+        let named = |files: Vec<PathBuf>, part: &str| {
+            files
+                .iter()
+                .any(|p| p.file_name().unwrap().to_string_lossy().contains(part))
+        };
+        let logged = |app: &App, line: &str| {
+            ["A", "B", "C"]
+                .iter()
+                .any(|n| app.log(n).last().is_some_and(|l| l == line))
+        };
+        let reached = |round: &Self| match moment {
+            0 => logged(&round.app, "prepare"),
+            1 => logged(&round.app, "close"),
+            2 => named(round.files("windows"), ".commit"),
+            3 => named(round.files("windows"), ".left"),
+            4 => named(round.files("reopen"), "child-"),
+            5 => round.app.root.join(format!("{updating}.result")).exists(),
+            _ => true,
+        };
+        while !reached(self) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if self.random.below(2) == 0 {
+            thread::sleep(Duration::from_millis(self.random.below(200)));
+        }
+        self.events.push(format!("at {moment}"));
+    }
+
+    /// Up to `most` things go wrong. Then the update comes to an end.
+    fn strike(&mut self, updating: &'static str, most: u64) {
+        let mut names = vec!["A", "B", "C"];
+        if updating == "D" {
+            names.push("D");
+        }
+        for _ in 0..self.random.below(most) {
+            self.moment(updating);
+            let name = names[self.random.below(names.len() as u64) as usize];
+            let stall = self.app.root.join(format!("{name}.stall"));
+            match self.random.below(12) {
+                0..=2 if self.app.running(name) => self.kill(name),
+                3 | 4 => {
+                    fs::write(stall, "").unwrap();
+                    self.events.push(format!("stall {name}"));
+                }
+                5 => self.go_on(name),
+                6 | 7 => {
+                    fs::write(self.app.root.join("cancel"), "").unwrap();
+                    self.events.push("cancel".into());
+                }
+                8 => {
+                    let back = self.app.saved_for("1");
+                    self.events.push(format!("plain start {}", back.len()));
+                    self.back.extend(back);
+                }
+                9..=11 => {
+                    let mut files = self.files("windows");
+                    files.extend(self.files("reopen"));
+                    if !files.is_empty() {
+                        let file = &files[self.random.below(files.len() as u64) as usize];
+                        let until = Instant::now() + Duration::from_millis(self.random.below(2500));
+                        let name = file.file_name().unwrap().to_string_lossy();
+                        self.events.push(format!("block {name}"));
+                        let block = block(file, &mut self.random);
+                        self.blocks.extend(block.map(|b| (until, b)));
+                    }
+                }
+                _ => {}
+            }
+            self.blocks.retain(|(until, _)| Instant::now() < *until);
+        }
+        self.blocks.clear();
+        // Sometimes a window hangs until after the end.
+        let hangs = self.random.below(3) == 0;
+        if !hangs {
+            names.iter().for_each(|name| self.go_on(name));
+        }
+        self.go_on(updating);
+        let begin = Instant::now();
+        let result = self.app.root.join(format!("{updating}.result"));
+        while self.app.running(updating) && !result.exists() {
+            if self.app.root.join("alone").exists() && self.random.below(20) == 0 {
+                self.kill(updating);
+            }
+            // It may be waiting for the user to close the others by hand.
+            if begin.elapsed() > Duration::from_secs(8) {
+                fs::write(self.app.root.join("cancel"), "").unwrap();
+            }
+            assert!(
+                begin.elapsed() < Duration::from_secs(60),
+                "{}: the update does not end {:?}",
+                self.seed,
+                self.events
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        if fs::read_to_string(&result).is_ok_and(|r| r == "done") {
+            until("the updated window to exit", || !self.app.running(updating));
+        }
+        if hangs {
+            let name = names[self.random.below(names.len() as u64) as usize];
+            if self.app.running(name) {
+                self.kill(name);
+            }
+            names.iter().for_each(|name| self.go_on(name));
+        }
+    }
+
+    fn go_on(&mut self, name: &str) {
+        let _ = fs::remove_file(self.app.root.join(format!("{name}.stall")));
+        fs::write(self.app.root.join(format!("{name}.go")), "").unwrap();
+    }
+
+    fn check(&mut self) {
+        let names: Vec<_> = ["A", "B", "C", "D"]
+            .into_iter()
+            .filter(|name| self.roles.contains_key(name))
+            .collect();
+        // Windows that stay are released, the others leave.
+        let what = format!("everyone to settle {} {:?}", self.seed, self.events);
+        until(&what, || {
+            names.iter().all(|name| {
+                let log = self.app.log(name);
+                !self.app.running(name)
+                    || log.is_empty()
+                    || log.last().is_some_and(|l| l == "release")
+            })
+        });
+        let begin = Instant::now();
+        loop {
+            // A new window that never came up gives up its reservation in time.
+            if begin.elapsed() > Duration::from_secs(4) {
+                self.app.abandon();
+            }
+            self.back.extend(self.app.saved_for("1"));
+            let wrong: Vec<_> = names
+                .iter()
+                .filter_map(|name| Some(format!("{name}: {}", self.wrong(name)?)))
+                .collect();
+            // Late doubles need a moment to show.
+            if wrong.is_empty() && begin.elapsed() > Duration::from_millis(1200) {
+                return;
+            }
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "seed {}: {wrong:?}\n{:?}\nlogs {:?}\nback {:?}\nreopened {:?}\nfiles {:?}",
+                self.seed,
+                self.events,
+                names
+                    .iter()
+                    .map(|n| (n, self.app.log(n)))
+                    .collect::<Vec<_>>(),
+                self.back,
+                self.app.log("reopened"),
+                self.app.records()
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wrong(&mut self, name: &str) -> Option<String> {
+        let (path, view) = self.app.document(name);
+        let line = format!("{} {view}", path.display());
+        let count = self.back.iter().filter(|d| d.1 == view).count()
+            + (self.app.log("reopened").iter())
+                .filter(|l| **l == line)
+                .count();
+        let left = self.app.log(name).last().is_some_and(|l| l == "close");
+        let result = self.app.root.join(format!("{name}.result"));
+        let updated = fs::read_to_string(result).is_ok_and(|r| r == "done");
+        let due = left || updated || self.dead.get(name) == Some(&true);
+        if self.app.running(name) {
+            (count > 0).then(|| format!("open and restored {count} times"))
+        } else if self.roles[name] == "offline" {
+            // Nothing can open it, so its record has to stay.
+            (count > 0 || due && !self.app.has_record(name)).then(|| "offline record lost".into())
+        } else {
+            (count > 1 || due && count == 0).then(|| format!("restored {count} times"))
+        }
+    }
+}
+
 #[test]
 fn a_crash_of_the_updating_window_releases_the_others() {
     let mut app = App::new();
@@ -604,17 +1070,18 @@ fn a_held_record_waits_for_the_next_start() {
         .unwrap();
     let exe = app.root.join("install").join(EXE);
     let next = |root: &Path| {
-        let begin = Instant::now();
         assert!(
             start(&exe, root, "start2", "next")
                 .wait()
                 .unwrap()
                 .success()
         );
-        begin.elapsed()
+        let took = fs::read_to_string(root.join("next.took")).unwrap();
+        took.parse::<u64>().unwrap()
     };
+    // Without the time it takes to start a process on a busy machine.
     let took = next(&app.root);
-    assert!((1..10).contains(&took.as_secs()), "{took:?}");
+    assert!((900..5000).contains(&took), "{took} ms");
     drop(held);
     next(&app.root);
     next(&app.root);

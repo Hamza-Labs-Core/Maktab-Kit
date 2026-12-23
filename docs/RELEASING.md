@@ -353,6 +353,14 @@ match initiator.install(&staged, lang, Path::new("nosos"), &cancel,
   the next plain start of either version brings the documents back.
 - A document that cannot be reached, or a record that is busy, waits for a
   later plain start, for up to 24 hours.
+- Starting the app with one file drops a waiting record of that document, so it
+  does not open twice. Call `reopen::opened(&config, path)` to do the same for
+  a document opened from inside the app.
+- If records cannot be saved, nobody is told to close. The user closes the
+  other windows by hand and the update goes on.
+- `cargo test --features update --lib whatever_happens` runs random kills,
+  hangs and busy files. `MAKTAB_PEER_ROUNDS` sets the number of rounds and
+  `MAKTAB_PEER_SEED` repeats the kind of round a failure names; timing differs.
 - Setup started with `--relaunch` also waits while the app is open instead of
   failing. This covers updates started by versions without this code.
 

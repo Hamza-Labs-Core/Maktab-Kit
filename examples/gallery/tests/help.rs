@@ -21,6 +21,11 @@ struct Bed {
 
 fn bed(with_settings: bool) -> Bed {
     i_slint_backend_testing::init_no_event_loop();
+    another(with_settings)
+}
+
+/// One more window of the same app.
+fn another(with_settings: bool) -> Bed {
     let ui = Gallery::new().unwrap();
     wire(&ui);
     ui.on_launch(|_| {});
@@ -267,6 +272,22 @@ fn links_and_contents_move_and_back_and_forward_return() {
         .expect("the page in the contents");
     click(&open, &first);
     assert_eq!(title(&open), "Start here");
+    // The brackets go back and forward, also on an Arabic keyboard, where the
+    // same keys type letters. Shift with the F types "[" there and is not one.
+    for (back, forward) in [("[", "]"), ("ج", "د")] {
+        with(&open, Key::Control, back);
+        assert_eq!(title(&open), "Find and replace", "Ctrl+{back}");
+        with(&open, Key::Control, forward);
+        assert_eq!(title(&open), "Start here", "Ctrl+{forward}");
+    }
+    let shift = SharedString::from(Key::Shift);
+    let window = open.window();
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    with(&open, Key::Control, "[");
+    window.dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(title(&open), "Start here", "Ctrl+Shift+F in Arabic");
 }
 
 #[test]
@@ -294,6 +315,28 @@ fn search_finds_arabic_without_marks_and_enter_opens_it() {
     assert!(open.window().is_visible());
     key(&open, Key::Escape);
     assert!(!open.window().is_visible());
+}
+
+#[test]
+fn open_online_asks_in_the_window_help_was_opened_from() {
+    let first = bed(true);
+    let second = another(true);
+    let online = |from: &Bed| {
+        key(&from.ui, Key::F1);
+        window().global::<MaktabHelp>().invoke_online();
+        (first.opened.take().len(), second.opened.take().len())
+    };
+    assert_eq!(online(&first), (1, 0));
+    assert_eq!(online(&second), (0, 1));
+    assert_eq!(online(&first), (1, 0));
+
+    // Help stays open when that window closes. The other one asks then.
+    first.ui.hide().unwrap();
+    window().global::<MaktabHelp>().invoke_online();
+    assert_eq!(
+        (first.opened.take().len(), second.opened.take().len()),
+        (0, 1)
+    );
 }
 
 #[test]

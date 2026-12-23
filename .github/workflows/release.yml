@@ -101,6 +101,10 @@ on:
         description: Optional path in the caller repo to a custom .slint file replacing setup/ui/setup.slint (compile-time checked)
         type: string
         default: ''
+      delete-data:
+        description: Let the Windows uninstaller also delete the app's whole data folder, %LOCALAPPDATA%\<App>, when the user ticks "Delete my data"
+        type: boolean
+        default: false
       font:
         description: Optional setup UI font family (default Alexandria)
         type: string
@@ -160,7 +164,7 @@ on:
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
-        default: v0.9.17
+        default: v0.9.20
     secrets:
       CERTUM_USERNAME:
         required: false
@@ -345,6 +349,7 @@ jobs:
           MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
           MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
           MAKTAB_SETUP_BRAND: ${{ inputs.brand }}
+          MAKTAB_SETUP_DELETES_DATA: ${{ inputs.delete-data }}
           MAKTAB_SETUP_TAGLINE: ${{ inputs.tagline }}
           MAKTAB_SETUP_TAGLINE_AR: ${{ inputs.tagline-ar }}
           MAKTAB_SETUP_FONT: ${{ inputs.font }}
@@ -418,6 +423,7 @@ jobs:
           MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
           MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
           MAKTAB_SETUP_BRAND: ${{ inputs.brand }}
+          MAKTAB_SETUP_DELETES_DATA: ${{ inputs.delete-data }}
           MAKTAB_SETUP_TAGLINE: ${{ inputs.tagline }}
           MAKTAB_SETUP_TAGLINE_AR: ${{ inputs.tagline-ar }}
           MAKTAB_SETUP_FONT: ${{ inputs.font }}

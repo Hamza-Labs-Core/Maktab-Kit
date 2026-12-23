@@ -349,6 +349,11 @@ maktab-kit = { /* the same tag */, default-features = false }
 maktab_kit::guide::embed("docs/guide");
 ```
 
+If the crate turns on a feature of the kit in its own `[features]` (`winit = ["maktab-kit/winit"]`),
+Cargo turns it on for the build dependency too, and the build stops in Slint's winit backend. Put
+the build dependency in a small crate instead, `guide-build`, with `maktab-kit` without features
+and one line, `pub use maktab_kit::guide::embed;`, and use that crate in `build.rs`.
+
 The build stops, with the file and the line, at anything the list above does not have, a link to a
 page or heading that is not there, a missing picture, and a page in one language only.
 

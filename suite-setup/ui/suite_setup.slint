@@ -241,6 +241,8 @@ export component SuiteSetup inherits Window {
     in-out property <string> banner-primary-label: "";
     in-out property <string> all-errors-text: "";
     in-out property <bool> is-cancelling: false;
+    // What Cancel does in the current state, in the window's language.
+    in-out property <string> cancel-note: "";
     in-out property <bool> show-download-latest: false;
 
     in-out property <bool> can-cancel: true;
@@ -359,7 +361,7 @@ export component SuiteSetup inherits Window {
                 ? (root.rtl ? "جارٍ الإلغاء…" : "Cancelling…")
                 : (root.rtl ? "جارٍ التثبيت…" : "Installing…")) :
         root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion ?
-            (root.rtl ? "متوقف مؤقتاً" : "Paused") :
+            (root.rtl ? "بانتظار ردّك" : "Waiting for your answer") :
         root.phase == SuitePhase.Checking ?
             (root.rtl ? "جارٍ التحقق…" : "Checking…") :
             (root.rtl ?
@@ -385,7 +387,7 @@ export component SuiteSetup inherits Window {
     // S13: Live status announcement exposed for screen readers.
     out property <string> live-announcement:
         root.is-cancelling ?
-            (root.rtl ? "جارٍ الإلغاء — سيكتمل التطبيق الحالي ولن تبدأ بقية التطبيقات." : "Cancelling — the current app will finish and the remaining apps will not start.") :
+            ((root.rtl ? "جارٍ الإلغاء — " : "Cancelling — ") + root.cancel-note) :
         root.banner-title != "" && root.show-banner ?
             (root.banner-title + " " + root.banner-desc) :
         root.overall-status != "" ?
@@ -871,9 +873,7 @@ export component SuiteSetup inherits Window {
 
                                 Text {
                                     text: root.is-cancelling
-                                        ? (root.rtl
-                                            ? "سيكتمل التطبيق الحالي ولن تبدأ بقية التطبيقات."
-                                            : "This app will finish and the remaining apps won't start.")
+                                        ? root.cancel-note
                                         : root.banner-desc;
                                     color: root.win-muted;
                                     font-size: 11px;

@@ -11,10 +11,10 @@
 use crate::{
     catalog::{AppId, AppSpec, InstallInspector, InstalledState, SUITE_OFFICIAL_DOWNLOAD_URL},
     platform::{
-        STAGE_LOCK_FILE, STAGE_MARKER_FILE, cleanup_app_stage_dir, generate_stage_dir_name,
-        write_stage_marker_to,
+        STAGE_LOCK_FILE, STAGE_MARKER_FILE, generate_stage_dir_name, write_stage_marker_to,
     },
     source::{InstallerRunner, PackageSource, RunQuietError},
+    stage::{Note, download_paths, open_plain},
 };
 mod pipeline;
 pub use pipeline::BatchProgress;
@@ -33,7 +33,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -228,7 +228,9 @@ pub enum SuiteReason {
     StagingIo(String),
     /// The disk cannot hold this app even with nothing else in progress.
     NoSpace {
+        /// Estimate of the download and the installed app together.
         needed: u64,
+        disk: String,
     },
     /// Z8: Feed uses a rotated signing key or newer schema unsupported by this
     /// Maktab Setup binary; user should download the latest Maktab Setup.
@@ -340,15 +342,22 @@ impl SuiteReason {
                 Lang::En => format!("Could not prepare private staging folder: {msg}"),
                 Lang::Ar => format!("تعذّر تجهيز مجلد التجهيز المؤقت: {msg}"),
             },
-            SuiteReason::NoSpace { needed } => {
+            SuiteReason::NoSpace { needed, disk } => {
                 let size = format_size(*needed, lang.is_rtl());
                 match lang {
                     Lang::En => {
-                        format!("This app needs {size} of free space. Make room and try again.")
+                        let disk = if disk.len() == 1 && disk != "/" {
+                            format!("drive {disk}")
+                        } else {
+                            format!("the disk at {disk}")
+                        };
+                        format!(
+                            "This app needs about {size} of free space on {disk}. Make room and try again."
+                        )
                     }
                     Lang::Ar => {
                         format!(
-                            "يحتاج هذا التطبيق إلى {size} من المساحة الحرة. وفّر مساحة ثم أعد المحاولة."
+                            "يحتاج هذا التطبيق إلى نحو {size} من المساحة الحرة على القرص \u{200e}{disk}. وفّر مساحة ثم أعد المحاولة."
                         )
                     }
                 }
@@ -1110,9 +1119,9 @@ pub fn evaluate_suite_presentation(
         ),
         PresentationPhase::OpenApp | PresentationPhase::UnknownVersion => (
             if rtl {
-                "متوقف مؤقتاً".into()
+                "بانتظار ردّك".into()
             } else {
-                "Paused".into()
+                "Waiting for your answer".into()
             },
             false,
         ),
@@ -1840,7 +1849,38 @@ impl<S: PackageSource + 'static, R: InstallerRunner + 'static, I: InstallInspect
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Private download folders of this process that are still on the disk.
+static OPEN_STAGES: Mutex<usize> = Mutex::new(0);
+static STAGE_CLOSED: Condvar = Condvar::new();
+
+struct OpenStage;
+
+impl OpenStage {
+    fn new() -> Self {
+        *OPEN_STAGES.lock().unwrap() += 1;
+        Self
+    }
+}
+
+impl Drop for OpenStage {
+    fn drop(&mut self) {
+        *OPEN_STAGES.lock().unwrap() -= 1;
+        STAGE_CLOSED.notify_all();
+    }
+}
+
+/// Lets cancelled downloads clear their folders before the process ends. One
+/// that is stuck in a read is cleared at the next start instead.
+pub fn wait_for_stages(limit: Duration) -> bool {
+    let open = OPEN_STAGES.lock().unwrap();
+    let (_open, wait) = STAGE_CLOSED
+        .wait_timeout_while(open, limit, |open| *open > 0)
+        .unwrap();
+    !wait.timed_out()
+}
+
 struct LiveTransfer {
+    note: Note,
     path: PathBuf,
     record: PathBuf,
     output: Option<fs::File>,
@@ -1848,44 +1888,28 @@ struct LiveTransfer {
 }
 
 impl LiveTransfer {
-    fn new(stage: &Path, name: &str, target: &str) -> Self {
+    fn new(stage: &Path, name: &str, target: &str, note: Note) -> Self {
+        let (path, record) = download_paths(stage, name, target);
         Self {
-            path: stage.join(if target.starts_with("windows-") {
-                format!("{name}Setup-partial.exe")
-            } else {
-                format!("{name}-partial.tar.gz")
-            }),
-            record: stage.join(format!("{name}-partial.json")),
+            note,
+            path,
+            record,
             output: None,
             created_here: matches!(fs::symlink_metadata(stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
         }
     }
 
     fn observe(&mut self, received: u64) {
-        use maktab_kit::update::{fs_ops, install_paths::plain};
         if !self.created_here || self.output.is_some() {
             return;
         }
-        let Ok(_pins) = fs_ops::pin_parents(&self.path) else {
+        let Ok(_pins) = maktab_kit::update::fs_ops::pin_parents(&self.path) else {
             return;
         };
-        if !plain(&self.path, false) {
-            return;
-        }
-        let mut options = fs::File::options();
-        options.read(true);
-        #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x00200000);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(
-            &mut options,
-            libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        );
-        if let Ok(file) = options.open(&self.path)
-            && file
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == received)
+        if let Some(file) = open_plain(&self.path)
+            && file.metadata().is_ok_and(|m| m.len() == received)
         {
+            self.note.add_file(&file);
             self.output = Some(file);
         }
     }
@@ -1920,7 +1944,12 @@ impl LiveTransfer {
 fn failed_transfer_preserves_same_content_replacement() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("nosos");
-    let mut transfer = LiveTransfer::new(&stage, "Nosos", "windows-x64");
+    let mut transfer = LiveTransfer::new(
+        &stage,
+        "Nosos",
+        "windows-x64",
+        Note::start(tmp.path(), "Nosos", "windows-x64", "1", "hash", 7),
+    );
     fs::create_dir(&stage).unwrap();
     let path = transfer.path.clone();
     fs::write(&path, b"partial").unwrap();
@@ -1938,6 +1967,8 @@ fn failed_transfer_preserves_same_content_replacement() {
 pub(crate) struct PrivateStagingDir {
     path: PathBuf,
     lock: Option<fs::File>,
+    // Dropped last, once the folder is cleaned.
+    _open: OpenStage,
 }
 
 fn create_private_dir_once(path: &Path) -> std::io::Result<()> {
@@ -1981,6 +2012,7 @@ impl PrivateStagingDir {
                     return Ok(Self {
                         path: dir_path,
                         lock: Some(lock_file),
+                        _open: OpenStage::new(),
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2008,25 +2040,8 @@ impl Drop for PrivateStagingDir {
         if maktab_kit::update::fs_ops::pin_parents(&self.path.join(STAGE_LOCK_FILE)).is_err() {
             return;
         }
-        for slug in [
-            "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7",
-        ] {
-            cleanup_app_stage_dir(&self.path.join(slug));
-        }
-        let only_control = fs::read_dir(&self.path).is_ok_and(|rd| {
-            rd.filter_map(Result::ok).all(|e| {
-                let n = e.file_name();
-                let s = n.to_string_lossy();
-                s == STAGE_MARKER_FILE || s == STAGE_LOCK_FILE
-            })
-        });
-        if only_control {
-            if let Some(lock) = self.lock.take() {
-                crate::platform::remove_stage_controls(&self.path, lock);
-            }
-        } else if let Some(lock) = self.lock.take() {
-            let _ = lock.unlock();
-            drop(lock);
+        if let Some(lock) = self.lock.take() {
+            crate::stage::clean(&self.path, lock);
         }
     }
 }

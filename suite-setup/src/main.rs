@@ -27,6 +27,7 @@ mod catalog;
 mod engine;
 mod platform;
 mod source;
+mod stage;
 #[cfg(unix)]
 mod unix;
 
@@ -181,6 +182,7 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         allow_close: cli.close,
     };
     let summary = engine.run_batch_with_cancel(lang, false, &cancel, &mut observer);
+    engine::wait_for_stages(std::time::Duration::from_secs(1));
     let final_pres = engine::quiet_result(
         &engine.entries,
         cli.apps.as_deref(),
@@ -493,6 +495,32 @@ fn build_row_models(
     ModelRc::new(VecModel::from(rows))
 }
 
+fn downloaded_percent(part: f32, rtl: bool) -> String {
+    // Only the last byte makes it 100%.
+    let percent = (part * 100.0).floor();
+    if rtl {
+        format!("تم تنزيل {percent}%")
+    } else {
+        format!("{percent}% downloaded")
+    }
+}
+
+/// What happens after Cancel: a running setup is left to finish.
+fn cancel_note(entries: &[AppEntry], rtl: bool) -> String {
+    let running = entries
+        .iter()
+        .find(|e| e.run_state == AppRunState::Installing);
+    match (running, rtl) {
+        (Some(app), false) => format!(
+            "{} will finish installing. Nothing else will start.",
+            app.spec.name_en
+        ),
+        (Some(app), true) => format!("سيكتمل تثبيت {}، ولن يبدأ غيره.", app.spec.name_ar),
+        (None, false) => "Stopping now. Nothing more will be installed.".into(),
+        (None, true) => "يجري الإيقاف الآن، ولن يُثبَّت شيء آخر.".into(),
+    }
+}
+
 /// One line for what is happening now: the running setup first, then downloads.
 fn running_status(entries: &[AppEntry], rtl: bool) -> String {
     let chosen: Vec<_> = entries.iter().filter(|e| e.selected).collect();
@@ -549,6 +577,19 @@ fn running_status(entries: &[AppEntry], rtl: bool) -> String {
             format!("Checking the download — {}", name(app))
         };
     }
+    let asking = |e: &&AppEntry| {
+        matches!(
+            e.run_state,
+            AppRunState::WaitingClose | AppRunState::WaitingUnknownConfirm
+        )
+    };
+    if chosen.iter().any(asking) {
+        return if rtl {
+            "بانتظار ردّك".into()
+        } else {
+            "Waiting for your answer".into()
+        };
+    }
     if rtl {
         "جارٍ تثبيت التطبيقات المحددة…".into()
     } else {
@@ -580,10 +621,30 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_has_installed_to_open(pres.has_installed_to_open);
     ui.set_selection_locked(pres.selection_locked);
     ui.set_is_cancelling(snap.cancelling);
+    ui.set_cancel_note(cancel_note(&snap.entries, rtl).into());
 
     let pct_clamped = snap.overall_progress.clamp(0.0, 1.0);
     ui.set_overall_progress(pct_clamped);
     ui.set_overall_pct_text(format!("{:.0}%", pct_clamped * 100.0).into());
+
+    // A run that stopped early is measured in installed apps: its downloads may
+    // all have arrived, and a full bar would read as finished.
+    if matches!(
+        pres.phase,
+        PresentationPhase::PartialFail | PresentationPhase::Cancelled
+    ) {
+        let done = pres.batch_summary.succeeded.len();
+        let total = snap.entries.iter().filter(|e| e.selected).count();
+        ui.set_overall_progress(done as f32 / total.max(1) as f32);
+        ui.set_overall_pct_text(
+            if rtl {
+                format!("اكتمل تثبيت {done} من {total}")
+            } else {
+                format!("{done} of {total} installed")
+            }
+            .into(),
+        );
+    }
 
     if pres.phase == PresentationPhase::Done
         && snap.entries.iter().all(AppEntry::is_confirmed_current)
@@ -611,8 +672,8 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
                 let unit = if rtl { "م.ب" } else { "MB" };
                 ui.set_overall_pct_text(
                     format!(
-                        "{:.0}% · {} / {} {unit}",
-                        pct_clamped * 100.,
+                        "{} · {} / {} {unit}",
+                        downloaded_percent(pct_clamped, rtl),
                         progress.received / 1048576,
                         progress.total / 1048576
                     )
@@ -1625,6 +1686,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         eprintln!("Maktab Setup window error: {e}");
         return ExitCode::FAILURE;
     }
+    engine::wait_for_stages(std::time::Duration::from_secs(1));
     // O5: Interactive window returns the authoritative exit code of its final
     // presentation state (including Cancelled=3 when closed while Checking).
     let final_lang = Lang::from_rtl(ui.get_rtl());

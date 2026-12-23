@@ -60,6 +60,7 @@ use std::{
     },
 };
 
+mod leftovers;
 mod parallel;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -3770,6 +3771,182 @@ fn screenshots() {
             ui.set_removal_index(-1);
         }
     }
+
+    ui.set_dark(true);
+    for lang in [Lang::En, Lang::Ar] {
+        ui.set_rtl(lang.is_rtl());
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            let first = snap.expanded.iter().position(|open| *open).unwrap_or(0);
+            ui.invoke_scroll_to_row(first as i32);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("{name}-{suffix}-dark"), w, h);
+        }
+    }
+}
+
+/// The moments of a run whose wording depends on what is going on, drawn by the
+/// same code as the window.
+fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
+    let set = |snap: &mut UiSnapshot, from: usize, state: AppRunState| {
+        for entry in &mut snap.entries[from..] {
+            entry.run_state = state.clone();
+        }
+    };
+    let everything = 245 * 1024 * 1024;
+    let all_in = |snap: &mut UiSnapshot| {
+        set(snap, 2, AppRunState::Ready);
+        snap.overall_progress = 1.0;
+        snap.activity = OverallActivity::Running(BatchProgress {
+            received: everything,
+            total: everything,
+        });
+    };
+
+    let mut downloaded = running_snapshot();
+    all_in(&mut downloaded);
+
+    let mut failed = running_snapshot();
+    all_in(&mut failed);
+    set(
+        &mut failed,
+        0,
+        AppRunState::Done {
+            version: Version::new(0, 2, 0),
+            was_update: false,
+        },
+    );
+    failed.entries[5].run_state = AppRunState::Failed(SuiteReason::Update(
+        maktab_kit::update::status::UpdateError::ChecksumMismatch,
+    ));
+    failed.mode = SessionMode::AfterBatch { cancelled: false };
+    failed.activity = OverallActivity::PartialFail;
+    failed.banner = ActiveBanner::PartialFail {
+        succeeded: 5,
+        failed: 1,
+        skipped: 0,
+        unconfirmed: 0,
+    };
+
+    let mut full_disk = failed.clone();
+    full_disk.entries[5].run_state = AppRunState::Failed(SuiteReason::NoSpace {
+        needed: 152 * 1024 * 1024,
+        disk: "C".into(),
+    });
+
+    let mut cancelled = running_snapshot();
+    all_in(&mut cancelled);
+    cancelled.entries[1].run_state = cancelled.entries[0].run_state.clone();
+    set(&mut cancelled, 2, AppRunState::Cancelled);
+    cancelled.mode = SessionMode::AfterBatch { cancelled: true };
+    cancelled.activity = OverallActivity::None;
+    cancelled.banner = ActiveBanner::Cancelled {
+        succeeded: 2,
+        remaining: 4,
+    };
+
+    let mut question = running_snapshot();
+    question.entries[1].run_state = AppRunState::WaitingClose;
+    question.mode = SessionMode::PromptOpenApp;
+    question.banner = ActiveBanner::OpenApp {
+        app_en: question.entries[1].spec.name_en.clone(),
+        app_ar: question.entries[1].spec.name_ar.clone(),
+        supports_close: true,
+    };
+
+    let mut stop_install = running_snapshot();
+    stop_install.cancelling = true;
+    let mut stop_download = running_snapshot();
+    stop_download.entries[1].run_state = AppRunState::Ready;
+    stop_download.cancelling = true;
+
+    let mut states = vec![
+        ("downloaded", downloaded),
+        ("failed", failed),
+        ("full-disk", full_disk),
+        ("cancelled", cancelled),
+        ("question", question),
+        ("cancelling-install", stop_install),
+        ("cancelling-download", stop_download),
+    ];
+    for (_, snap) in &mut states {
+        for i in 0..snap.entries.len() {
+            snap.sync_row_auto_expand(i);
+        }
+        assert!(!snap.presentation(lang).primary_button_label.is_empty());
+    }
+    states
+}
+
+#[test]
+fn the_window_never_says_more_than_what_is_true() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    for lang in [Lang::En, Lang::Ar] {
+        let rtl = lang.is_rtl();
+        ui.set_rtl(rtl);
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            let bar = ui.get_overall_progress();
+            let beside = ui.get_overall_pct_text().to_string();
+            let button = ui.get_primary_button_label().to_string();
+            let spoken = ui.get_live_announcement().to_string();
+            let word = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            match name {
+                "downloaded" => {
+                    let want = word(
+                        "100% downloaded · 245 / 245 MB",
+                        "تم تنزيل 100% · 245 / 245 م.ب",
+                    );
+                    assert_eq!(beside, want);
+                }
+                "failed" | "full-disk" => {
+                    assert!((bar - 5.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("5 of 6 installed", "اكتمل تثبيت 5 من 6"));
+                }
+                "cancelled" => {
+                    assert!((bar - 2.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("2 of 6 installed", "اكتمل تثبيت 2 من 6"));
+                }
+                "question" => {
+                    assert_eq!(button, word("Waiting for your answer", "بانتظار ردّك"));
+                }
+                "cancelling-install" => assert!(
+                    spoken.contains(word("Nosos will finish installing", "سيكتمل تثبيت نصوص")),
+                    "{spoken}"
+                ),
+                "cancelling-download" => assert!(
+                    spoken.contains(word("Nothing more will be installed", "لن يُثبَّت شيء آخر")),
+                    "{spoken}"
+                ),
+                other => panic!("unchecked state {other}"),
+            }
+            if name == "full-disk" {
+                let errors = ui.get_all_errors_text().to_string();
+                assert!(
+                    errors.contains(word("on drive C.", "على القرص \u{200e}C.")),
+                    "{errors}"
+                );
+            }
+        }
+    }
+
+    // One byte short of everything is not 100%.
+    let mut snap = running_snapshot();
+    snap.overall_progress = 0.999;
+    render_snapshot(&ui, &snap, Lang::En);
+    assert!(ui.get_overall_pct_text().starts_with("99% downloaded"));
+    // The question is the news once nothing else is going on.
+    let mut entries = running_snapshot().entries;
+    for entry in &mut entries[1..] {
+        entry.run_state = AppRunState::Ready;
+    }
+    entries[1].run_state = AppRunState::WaitingClose;
+    assert_eq!(
+        crate::running_status(&entries, false),
+        "Waiting for your answer"
+    );
 }
 
 /// A batch midway: one app done, one installing, one ready, two downloading and

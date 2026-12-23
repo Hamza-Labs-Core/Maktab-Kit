@@ -148,7 +148,15 @@ impl<S: PackageSource, R: InstallerRunner> Download<S, R> {
         let app_stage = stage.path().join(self.spec.id.slug());
         // Capture only this transfer's output in the new, locked stage.
         // A stale stage never gets this proof from a filename alone.
-        let mut transfer = LiveTransfer::new(&app_stage, &self.spec.name_en, &self.target);
+        let note = Note::start(
+            stage.path(),
+            &self.spec.name_en,
+            &self.target,
+            &self.version,
+            &self.asset.sha256,
+            self.asset.size,
+        );
+        let mut transfer = LiveTransfer::new(&app_stage, &self.spec.name_en, &self.target, note);
         let mut last_report: Option<Instant> = None;
         let fetched = self.source.fetch_installer(
             &self.spec,
@@ -212,8 +220,12 @@ pub(super) struct Batch<'a, S, R, I> {
     pub log_file: Option<&'a Path>,
 }
 
+/// How much larger than its download an unpacked app is taken to be. The feed
+/// does not say; released apps are between 1.3 and 3 times as large.
+const UNPACKED: u64 = 3;
+
 /// What an app will write: its download and, when it goes to the same disk, the
-/// unpacked copy. The feed has no unpacked size; it is at least the download.
+/// unpacked copy.
 fn space_needed(entry: &AppEntry) -> u64 {
     let download = entry.download_bytes();
     let same_disk = entry
@@ -222,7 +234,7 @@ fn space_needed(entry: &AppEntry) -> u64 {
         .destination()
         .is_ok_and(|dir| crate::platform::same_volume(&std::env::temp_dir(), &dir));
     if same_disk {
-        download.saturating_mul(2)
+        download.saturating_mul(1 + UNPACKED)
     } else {
         download
     }
@@ -329,9 +341,14 @@ where
                     waiting.retain(|&idx| {
                         let entry = &mut entries[idx];
                         let needed = needs[&idx];
+                        let download = entry.download_bytes();
                         let free = (self.free_space)().unwrap_or(u64::MAX);
                         let taken = promised.values().fold(0u64, |a, &b| a.saturating_add(b));
-                        if needed.saturating_add(taken) <= free {
+                        // Unpacked sizes are estimates. They decide how many apps
+                        // go side by side, and never refuse one that is alone.
+                        if needed.saturating_add(taken) <= free
+                            || (promised.is_empty() && download <= free)
+                        {
                             promised.insert(idx, needed);
                             downloading += 1;
                             self.start_download(idx, entry, &tx, &stop, true);
@@ -341,8 +358,11 @@ where
                         if !promised.is_empty() {
                             return true;
                         }
-                        self.log_failure(entry, "suite_disk_full", &format!("{needed} > {free}"));
-                        entry.run_state = AppRunState::Failed(SuiteReason::NoSpace { needed });
+                        self.log_failure(entry, "suite_disk_full", &format!("{download} > {free}"));
+                        entry.run_state = AppRunState::Failed(SuiteReason::NoSpace {
+                            needed,
+                            disk: crate::platform::disk_name(&std::env::temp_dir()),
+                        });
                         self.meter.report(idx, entry);
                         false
                     });

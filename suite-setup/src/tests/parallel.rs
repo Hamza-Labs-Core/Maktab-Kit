@@ -589,3 +589,54 @@ fn the_window_says_what_is_happening_in_both_languages() {
         format!("Installing 2 of 6 — {name}")
     );
 }
+
+#[test]
+fn a_disk_with_room_for_one_app_installs_them_all_in_turn() {
+    // Each fits by itself only when the unpacked size is not held against it.
+    let mut engine = engine(&six());
+    engine.free_space = Box::new(|| Some(1_000));
+    let mut quiet = QuietObserver { allow_close: false };
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
+    assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
+    assert_eq!(engine.source.downloads.most(), 1);
+
+    let mut engine = self::engine(&six());
+    engine.free_space = Box::new(|| Some(999));
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
+    assert_eq!(summary.failed.len(), 6);
+    assert!(engine.source.started().is_empty());
+}
+
+#[test]
+fn the_no_space_message_names_the_disk() {
+    let disk = platform::disk_name(&std::env::temp_dir());
+    #[cfg(windows)]
+    assert!(disk.len() == 1 && disk.chars().all(|c| c.is_ascii_uppercase()));
+    #[cfg(unix)]
+    assert!(Path::new(&disk).is_dir());
+    let reason = |disk: &str| SuiteReason::NoSpace {
+        needed: 1024 * 1024,
+        disk: disk.into(),
+    };
+    assert!(reason("D").localize(Lang::En).contains("on drive D."));
+    assert!(reason("/").localize(Lang::En).contains("on the disk at /."));
+    assert!(reason("D").localize(Lang::Ar).contains("القرص \u{200e}D."));
+}
+
+#[test]
+fn closing_waits_for_private_folders_to_be_cleared() {
+    let temp = tempfile::tempdir().unwrap();
+    let stage = crate::engine::PrivateStagingDir::create_in(temp.path()).unwrap();
+    assert!(!crate::engine::wait_for_stages(Duration::from_millis(20)));
+    let path = stage.path().to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(stage);
+    });
+    // Other tests have folders of their own, so only this one is certain.
+    assert!(eventually(|| {
+        let all_clear = crate::engine::wait_for_stages(Duration::from_millis(20));
+        assert!(!(all_clear && path.exists()));
+        !path.exists()
+    }));
+}

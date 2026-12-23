@@ -3470,6 +3470,10 @@ mod tests {
                 .into(),
             ),
             (
+                ("src/update/fs_ops.rs", "remove_read_only"),
+                ["SetFileInformationByHandle"].into(),
+            ),
+            (
                 ("src/update/fs_ops.rs", "exchange_dirs"),
                 ["renamex_np", "renameat2"].into(),
             ),
@@ -3637,6 +3641,11 @@ mod tests {
                     "remove_non_install_tree_collecting_kept",
                 ),
                 ["remove_dir"].into(),
+            ),
+            // Only the data folder the user ticked, entry by entry.
+            (
+                ("src/update/uninstall.rs", "delete_data_entry"),
+                ["remove_dir", "remove_file"].into(),
             ),
             (
                 ("src/update/uninstall.rs", "remove_single_entry"),

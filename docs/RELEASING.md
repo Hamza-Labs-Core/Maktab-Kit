@@ -59,11 +59,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.17
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.19
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.17                 # the same ref as in `uses:`
+      kit-ref: v0.9.19                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -164,7 +164,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.17
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.19
   with:
     files: |
       dist/app/App.exe
@@ -224,8 +224,19 @@ The installing itself, without the window, is the `maktab-install` library in
   runs the supervised in-app update with the compact "Updating <App>..." window
   and relaunch guard; `--lang=ar|en` picks the language.
 - Uninstalling removes the folder, the shortcut and the entry. The user's
-  documents and the app's settings are never touched unless the user explicitly
-  opts in. The uninstaller runs from a copy in `%TEMP%`, which cannot delete
+  documents are never touched. Its settings stay too, unless the app sets
+  `delete-data: true` and the user ticks **Delete my data**, which is off by
+  default. That deletes the whole folder `%LOCALAPPDATA%\<App>`, so an app may
+  turn it on only if all its data is there and nothing of the user's documents
+  is. Links in the folder are not followed. A quiet uninstall never deletes it.
+  The folder comes from Windows, not only from `%LOCALAPPDATA%`. The box is not
+  offered, and the data stays, if the two differ, if the folder is not apart
+  from the programs folder, or if the app is registered at another location.
+  This is checked again after the app is removed, and the data stays if it was
+  not. A custom setup window (`setup-window`) must have the properties
+  `data-folder` (string, in) and `delete-data` (bool, in-out), even if the app
+  does not offer this.
+  The uninstaller runs from a copy in `%TEMP%`, which cannot delete
   itself: it stays as `<App>Uninstall-<sha256>.exe` until the app's next setup or
   uninstall removes it (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
   `maktab_kit::update::uninstall` with zero UI-toolkit overhead).
@@ -279,7 +290,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.17", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.19", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**

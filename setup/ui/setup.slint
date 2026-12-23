@@ -76,6 +76,67 @@ component Action inherits Rectangle {
     }
 }
 
+/// A box to tick, with its label.
+component Tick inherits Rectangle {
+    in property <string> label;
+    in property <color> ink;
+    in property <color> fill;
+    in property <color> mark;
+    in-out property <bool> checked;
+    height: 22px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.checked = !root.checked; }
+
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.checked = !root.checked;
+                return accept;
+            }
+            return reject;
+        }
+    }
+    box := Rectangle {
+        x: Tokens.rtl ? parent.width - self.width - 2px : 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        border-width: root.checked ? 0px : 1px;
+        border-color: root.ink;
+        background: root.checked ? root.fill : transparent;
+        if root.checked: Icon {
+            width: 14px;
+            height: 14px;
+            icon: AppIcons.check;
+            color: root.mark;
+        }
+    }
+    Text {
+        x: Tokens.rtl ? 0px : 28px;
+        width: parent.width - 28px;
+        text: root.label;
+        color: root.ink;
+        font-size: 13px;
+        overflow: elide;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.checked = !root.checked; }
+    }
+    if focus.has-focus || area.has-hover: Rectangle {
+        border-width: focus.has-focus ? 2px : 1px;
+        border-color: root.ink;
+        border-radius: 4px;
+    }
+}
+
 component Meter inherits Rectangle {
     in property <float> fraction;
     in property <color> ink;
@@ -108,6 +169,11 @@ export component Setup inherits Window {
     in property <string> version;
     in property <int> package-mb: Brand.package-mb;
     in property <string> location;
+    /// The app's data folder, if the uninstaller can delete it too. Empty: it
+    /// does not offer that.
+    in property <string> data-folder;
+    /// The user asked for it. Off until they do.
+    in-out property <bool> delete-data;
     in-out property <Phase> phase: Phase.ready;
     /// The app was open and kept setup from finishing.
     in property <bool> app-open;
@@ -175,6 +241,13 @@ export component Setup inherits Window {
 
     property <bool> ready: root.phase == Phase.ready && !root.confirm;
     property <bool> done: root.phase == Phase.done;
+    // An uninstall with the choice needs room for its text: a small logo beside
+    // the name, and all below higher up. The same in every phase, so nothing
+    // jumps.
+    property <bool> roomy: root.uninstall && root.data-folder != "";
+    property <length> raise-text: root.roomy ? 74px : 0px;
+    property <length> raise: root.roomy ? 64px : 0px;
+    property <bool> offers-data: root.ready && root.uninstall && root.data-folder != "";
     property <bool> success: root.done && !root.uninstall && root.notice == "";
     property <bool> failed: root.phase == Phase.failed;
     property <string> copyable-text: root.failed ? (root.app-open ? root.status : root.detail) : root.notice;
@@ -183,7 +256,9 @@ export component Setup inherits Window {
             : "Remove " + root.name + "? Your documents will stay on this PC.")
             : root.updating ? root.status : root.tagline)
         : root.done && root.notice == ""
-        ? (root.uninstall ? (root.rtl ? "تمت الإزالة. مستنداتك محفوظة." : "Removed. Your documents are still here.")
+        ? (root.uninstall && root.delete-data ? (root.rtl ? "تمت الإزالة، وحُذف مجلد البيانات. مستنداتك محفوظة."
+            : "Removed, and its data folder was deleted. Your documents are still here.")
+            : root.uninstall ? (root.rtl ? "تمت الإزالة. مستنداتك محفوظة." : "Removed. Your documents are still here.")
             : (root.rtl ? "تم التثبيت. يمكنك فتح التطبيق الآن." : "Installed and ready to open."))
         : root.status;
 
@@ -343,16 +418,17 @@ export component Setup inherits Window {
         }
         Image {
             x: root.rtl ? parent.width - self.width : 0px;
-            y: 68px;
-            width: 54px;
-            height: 54px;
+            y: root.roomy ? 59px : 68px;
+            width: root.roomy ? 36px : 54px;
+            height: self.width;
             source: Brand.logo;
         }
         title-text := Text {
             visible: !root.hide-header-text;
-            x: 0px;
-            y: 130px;
-            width: parent.width;
+            property <length> beside: root.roomy ? 46px : 0px;
+            x: root.rtl ? 0px : self.beside;
+            y: 130px - root.raise-text;
+            width: parent.width - self.beside;
             height: 43px;
             text: root.name;
             color: root.text-col;
@@ -374,7 +450,7 @@ export component Setup inherits Window {
             visible: !root.hide-header-text && !root.busy;
             property <length> inset: root.success ? 24px : 0px;
             x: root.rtl ? 0px : self.inset;
-            y: 179px;
+            y: 179px - root.raise-text;
             width: parent.width - self.inset;
             font-size: root.confirm || root.notice != "" ? 12px : 14px;
             text: root.message;
@@ -409,7 +485,7 @@ export component Setup inherits Window {
             color: root.accent-fill;
         }
         if root.busy: Meter {
-            y: max(215px, busy-text.y + busy-text.height + 6px);
+            y: max(215px - root.raise, busy-text.y + busy-text.height + 6px);
             width: parent.width;
             fraction: root.progress;
             rtl: root.rtl;
@@ -434,7 +510,7 @@ export component Setup inherits Window {
             visible: !root.busy || root.can-cancel;
             enabled: !root.busy || root.can-cancel;
             x: (parent.width - self.width) / 2;
-            y: 254px;
+            y: 254px - root.raise;
             height: 44px;
             width: root.busy ? 106px : parent.width;
             primary: !root.busy;
@@ -451,7 +527,46 @@ export component Setup inherits Window {
             clicked => {
                 if root.busy || (root.done && root.uninstall) { root.quit(); }
                 else if root.done { root.open-app(); }
+                // Show the choice again first: it is off after a failure.
+                else if root.failed && root.uninstall && root.data-folder != "" { root.phase = Phase.ready; }
                 else { root.go(); }
+            }
+        }
+        if root.offers-data: Tick {
+            y: message.y + message.preferred-height + 7px;
+            width: parent.width;
+            label: root.rtl ? "حذف بياناتي" : "Delete my data";
+            ink: root.text-col;
+            fill: root.accent-fill;
+            mark: root.accent-ink;
+            checked <=> root.delete-data;
+        }
+        // The whole path is shown, however long; only then does it scroll.
+        if root.offers-data: Flickable {
+            y: action.y + action.height + 8px;
+            width: parent.width;
+            height: parent.height - self.y - 4px;
+            mouse-drag-pan-enabled: false;
+            content-width: self.width;
+            content-height: folder.y + folder.height;
+            explanation := Para {
+                y: 0px;
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.rtl ? "يحذف «حذف بياناتي» مجلد البيانات كله وكل ما فيه: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
+                    : "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and any recovery copies of unsaved work. This cannot be undone.";
+                font-size: 11px;
+                color: root.muted-col;
+                accessible-role: text;
+            }
+            folder := Para {
+                y: explanation.height + 2px;
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.data-folder;
+                font-size: 10px;
+                color: root.muted-col;
+                accessible-role: text;
             }
         }
         if root.ready && !root.uninstall: Para {
@@ -473,9 +588,9 @@ export component Setup inherits Window {
         }
         Flickable {
             visible: root.copyable-text != "" && !root.app-open;
-            y: 310px;
+            y: 310px - root.raise;
             width: parent.width;
-            height: 60px;
+            height: 60px + root.raise;
             mouse-drag-pan-enabled: false;
             content-width: self.width;
             content-height: max(self.height, details.preferred-height);

@@ -347,6 +347,40 @@ pub fn close_with_gate(
     close_app(paths, dir, gate, wait, limit, notify).map_err(CloseError::into_message)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Holder {
+    /// It was free, and now it is ours, alone.
+    Us,
+    /// Another setup or an uninstall has it alone.
+    Setup,
+    /// Windows of the app share it.
+    Windows,
+}
+
+/// Tells an open app from another setup. Being able to share the lock once is
+/// no proof of an open app: a setup may have ended after the first of the two
+/// tries, or another waiting setup may be trying too. So the app must be seen
+/// several times in a row. `between` runs between the two tries, for tests.
+fn who_has_it(lock: &fs::File, mut between: impl FnMut()) -> io::Result<Holder> {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(50));
+        }
+        match lock.try_lock() {
+            Ok(()) => return Ok(Holder::Us),
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        between();
+        match lock.try_lock_shared() {
+            Ok(()) => lock.unlock()?,
+            Err(fs::TryLockError::WouldBlock) => return Ok(Holder::Setup),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(Holder::Windows)
+}
+
 fn close_inner_typed(
     paths: &AppPaths,
     dir: &Path,
@@ -375,9 +409,18 @@ fn close_inner_typed(
                 paths.app_name
             )));
         }
-        // Windows of the app share the lock. Only another setup or an
-        // uninstall has it alone, and that one is about to end.
-        if !wait && matches!(lock.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+        if !wait {
+            match who_has_it(&lock, || {}).map_err(|e| CloseError::Other(e.to_string()))? {
+                Holder::Us => break,
+                Holder::Windows => {
+                    return Err(CloseError::AppOpen(format!(
+                        "Close {} before installing.",
+                        paths.app_name
+                    )));
+                }
+                // It is about to end.
+                Holder::Setup => {}
+            }
             if cancelled() {
                 return Err(CloseError::Cancelled);
             }
@@ -390,12 +433,6 @@ fn close_inner_typed(
             );
             thread::sleep(Duration::from_millis(100));
             continue;
-        }
-        if !wait {
-            return Err(CloseError::AppOpen(format!(
-                "Close {} before installing.",
-                paths.app_name
-            )));
         }
         if cancelled() {
             return Err(CloseError::Cancelled);
@@ -460,19 +497,49 @@ mod tests {
         fs::create_dir_all(&current).unwrap();
         let held = paths.lock(&current).unwrap();
         held.try_lock().unwrap();
-        let ending = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(400));
-            drop(held);
-        });
+        // The other setup ends once this one says that it waits.
+        let mut held = Some(held);
         let mut said = Vec::new();
         let gate = CancelGate::new();
         let lock = close_app(&paths, &current, &gate, false, None, &mut |text, _| {
             said.push(text.to_owned());
+            if let Some(held) = held.take() {
+                held.unlock().unwrap();
+            }
         });
         lock.unwrap();
-        ending.join().unwrap();
         said.dedup();
         assert_eq!(said, ["Waiting for another Bareed setup to finish..."]);
+    }
+
+    #[test]
+    fn a_setup_that_ends_between_the_two_tries_is_not_an_open_app() {
+        let paths = AppPaths::bareed();
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        let open = || paths.lock(&current).unwrap();
+
+        // It ends, and nobody has the lock.
+        let setup = open();
+        setup.try_lock().unwrap();
+        let ours = open();
+        let holder = who_has_it(&ours, || setup.unlock().unwrap()).unwrap();
+        assert_eq!(holder, Holder::Us);
+        assert!(matches!(
+            setup.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(ours);
+
+        // It goes on.
+        setup.try_lock().unwrap();
+        assert_eq!(who_has_it(&open(), || {}).unwrap(), Holder::Setup);
+        setup.unlock().unwrap();
+
+        // Windows of the app stay.
+        let window = open();
+        window.try_lock_shared().unwrap();
+        assert_eq!(who_has_it(&open(), || {}).unwrap(), Holder::Windows);
     }
 
     #[test]

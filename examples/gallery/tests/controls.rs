@@ -559,14 +559,55 @@ fn document_chrome_contrast_and_light_pixels() {
         let (x, y) = (luminance(fg), luminance(bg));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     };
+    // `tint` at `alpha` over `bg`, as a checked button is drawn.
+    let over = |tint: slint::Color, alpha: f64, bg: slint::Color| {
+        let mix = |t: u8, b: u8| (f64::from(t) * alpha + f64::from(b) * (1. - alpha)).round() as u8;
+        slint::Color::from_rgb_u8(
+            mix(tint.red(), bg.red()),
+            mix(tint.green(), bg.green()),
+            mix(tint.blue(), bg.blue()),
+        )
+    };
     for rtl in [false, true] {
         t.set_rtl(rtl);
         t.set_dark(false);
+        // An accent that is no document app's looks the same either way.
+        t.set_accent(a.get_maktab());
         t.set_document_chrome(false);
         let before = ui.window().take_snapshot().unwrap();
         t.set_document_chrome(true);
         let after = ui.window().take_snapshot().unwrap();
         assert!(before.as_bytes() == after.as_bytes());
+        for accent in [
+            a.get_nosos(),
+            a.get_jadawel(),
+            a.get_rosoom(),
+            a.get_shara2e7(),
+            a.get_wathaeq(),
+        ] {
+            t.set_accent(accent);
+            for bg in [accent, t.get_accent_hover()] {
+                assert!(ratio(t.get_primary_ink(), bg) >= 4.5);
+            }
+            // Plain, checked (12%), checked and hovered (28%), toolbar (30%).
+            for bg in [t.get_panel(), t.get_surface(), t.get_control()] {
+                for alpha in [0., 0.12, 0.28, 0.3] {
+                    assert!(ratio(t.get_accent_ink(), over(accent, alpha, bg)) >= 4.5);
+                }
+            }
+            assert!(ratio(t.get_ink(), t.get_toolbar_hover()) >= 4.5);
+            // Only document windows change.
+            t.set_document_chrome(false);
+            assert_eq!(
+                t.get_primary_ink(),
+                slint::Color::from_rgb_u8(255, 255, 255)
+            );
+            assert_eq!(t.get_accent_ink(), accent.darker(0.25));
+            t.set_document_chrome(true);
+        }
+        assert!(
+            ratio(t.get_toolbar_hover(), t.get_surface()) > ratio(t.get_control(), t.get_surface())
+        );
         t.set_dark(true);
         for accent in [
             a.get_nosos(),

@@ -25,6 +25,7 @@ Everything that is the same in every app lives here once:
 | The command field's filter | `src/commands.rs` |
 | Windows 11 Snap Layouts on the custom maximize button | `src/snap.rs` |
 | The per-user Windows setup program and uninstaller (`maktab-setup`) | `setup/` |
+| Its install, update and removal code, without a window (`maktab-install`) | `install/` |
 | Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
 | The release workflow every app calls | `.github/workflows/release.yml` |
 | The system's reduce-motion setting | `src/motion.rs` |
@@ -148,6 +149,8 @@ export component AppWindow inherits Window {
 
 `Tokens.rtl` is the chrome language (true: Arabic, right to left). Set it from the app's own
 language setting. `Tokens.dark` switches the whole chrome.
+`Tokens.document-chrome: true` is for document windows: darker or lighter ink where the default
+accent colours are too faint to read, in both themes. Without it nothing changes.
 
 ### 4. Wire it in Rust
 

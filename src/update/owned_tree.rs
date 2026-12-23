@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! G1: Single owned-tree verification and removal implementation shared by
-//! flat setup (`setup/src/install.rs`), versioned setup (`setup/src/versioned.rs`),
+//! flat setup (`install/src/install.rs`), versioned setup (`install/src/versioned.rs`),
 //! standalone uninstaller (`uninstaller/` -> `src/update/uninstall.rs`), and
 //! in-setup removal (`setup/src/main.rs`).
 //!
@@ -1352,7 +1352,7 @@ fn remove_macos_bundle_atomic(
     Ok(outcome)
 }
 
-/// Q1: THE single stage-wrapper cleanup function shared by `setup/src/versioned.rs`
+/// Q1: THE single stage-wrapper cleanup function shared by `install/src/versioned.rs`
 /// and `src/update/uninstall.rs`.
 ///
 /// Inspects `stage_dir` as a wrapper holding `ready` and `<payload_subdir>/`
@@ -3373,7 +3373,13 @@ mod tests {
 
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        for rel in ["src", "setup/src", "uninstaller/src", "suite-setup/src"] {
+        for rel in [
+            "src",
+            "install/src",
+            "setup/src",
+            "uninstaller/src",
+            "suite-setup/src",
+        ] {
             collect_rs_files(&workspace_root.join(rel), &mut files);
         }
         files.sort();
@@ -3629,50 +3635,53 @@ mod tests {
             ),
             (("src/update/uninstall.rs", "unpark"), ["remove_dir"].into()),
             (
-                ("setup/src/install.rs", "stage_recovery_copy"),
+                ("install/src/install.rs", "stage_recovery_copy"),
                 ["rename", "remove_dir"].into(),
             ),
             (
-                ("setup/src/install.rs", "finish_recovery"),
+                ("install/src/install.rs", "finish_recovery"),
                 ["remove_file"].into(),
             ),
             // Flat setup (install.rs): Real Ops delegates, VerifiedTempDir::drop,
             // atomic swaps, Q3 recovery reconciliation
             (
-                ("setup/src/install.rs", "drop"),
+                ("install/src/install.rs", "drop"),
                 ["remove_dir", "remove_file"].into(),
             ),
             (
-                ("setup/src/install.rs", "install_locked_inner"),
+                ("install/src/install.rs", "install_locked_inner"),
                 ["remove_dir", "rename"].into(),
             ),
             (
-                ("setup/src/install.rs", "park_kept_dir"),
+                ("install/src/install.rs", "park_kept_dir"),
                 ["remove_dir", "rename"].into(),
             ),
             (
-                ("setup/src/install.rs", "reconcile_recovery_uninstaller"),
+                ("install/src/install.rs", "reconcile_recovery_uninstaller"),
                 ["remove_file"].into(),
             ),
             (
-                ("setup/src/install.rs", "remove_dir"),
+                ("install/src/install.rs", "remove_dir"),
                 ["remove_dir"].into(),
             ),
             (
-                ("setup/src/install.rs", "remove_file"),
+                ("install/src/install.rs", "remove_file"),
                 ["remove_file"].into(),
             ),
             (
-                ("setup/src/install.rs", "remove_locked_inner"),
+                ("install/src/install.rs", "remove_locked_inner"),
                 ["remove_dir", "rename"].into(),
             ),
-            (("setup/src/install.rs", "rename"), ["rename"].into()),
+            (("install/src/install.rs", "rename"), ["rename"].into()),
             (
-                ("setup/src/install.rs", "set_aside"),
+                ("install/src/install.rs", "set_aside"),
                 ["remove_dir", "rename"].into(),
             ),
             (
-                ("setup/src/install.rs", "write_install_manifest_with_limits"),
+                (
+                    "install/src/install.rs",
+                    "write_install_manifest_with_limits",
+                ),
                 ["remove_file"].into(),
             ),
             // Setup worker cleanup & shortcuts
@@ -3681,37 +3690,37 @@ mod tests {
                 ["remove_dir", "remove_file"].into(),
             ),
             (
-                ("setup/src/other.rs", "delete_self_later"),
+                ("install/src/other.rs", "delete_self_later"),
                 ["remove_file"].into(),
             ),
             (
-                ("setup/src/other.rs", "publish_recover_launcher"),
+                ("install/src/other.rs", "publish_recover_launcher"),
                 ["rename", "remove_file"].into(),
             ),
             (
-                ("setup/src/other.rs", "publish_launcher_entry"),
+                ("install/src/other.rs", "publish_launcher_entry"),
                 ["remove_file"].into(),
             ),
             (
-                ("setup/src/versioned.rs", "finish_cleanup"),
+                ("install/src/versioned.rs", "finish_cleanup"),
                 ["remove_dir"].into(),
             ),
             // Versioned setup atomic swaps & macOS bundle exchange
             (
-                ("setup/src/versioned.rs", "clean_or_park_dir"),
+                ("install/src/versioned.rs", "clean_or_park_dir"),
                 ["rename"].into(),
             ),
             (
-                ("setup/src/versioned.rs", "replace"),
+                ("install/src/versioned.rs", "replace"),
                 ["exchange_dirs", "rename"].into(),
             ),
             (
-                ("setup/src/versioned.rs", "restore_aside"),
+                ("install/src/versioned.rs", "restore_aside"),
                 ["rename"].into(),
             ),
             // After commit, switch retires verified legacy Bareed receipts by digest.
             (
-                ("setup/src/versioned.rs", "switch"),
+                ("install/src/versioned.rs", "switch"),
                 ["rename", "remove_file"].into(),
             ),
             // The worker's own file and folder, the launcher's and earlier
@@ -3734,7 +3743,7 @@ mod tests {
             ),
             // Worker cleanup
             (
-                ("setup/src/windows.rs", "delete_self_later"),
+                ("install/src/windows.rs", "delete_self_later"),
                 ["remove_file"].into(),
             ),
         ]);

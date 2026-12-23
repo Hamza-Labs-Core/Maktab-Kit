@@ -207,6 +207,8 @@ jobs:
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
+      - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

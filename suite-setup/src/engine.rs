@@ -92,6 +92,12 @@ impl SuiteCancel {
 pub fn log_suite_event(log_file: Option<&Path>, level: &str, event: &str, detail: &str) {
     tracing::info!(level, event, detail);
     let Some(path) = log_file else { return };
+    #[cfg(unix)]
+    if let Err(error) = maktab_kit::update::fs_ops::pin_parents(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -102,7 +108,15 @@ pub fn log_suite_event(log_file: Option<&Path>, level: &str, event: &str, detail
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if let Ok(mut f) = opts.open(path) {
         let _ = writeln!(f, "{ts} [{level}] {event}: {clean}");
     }
 }
@@ -2345,6 +2359,10 @@ fn create_private_dir_once(path: &Path) -> std::io::Result<()> {
 
 impl PrivateStagingDir {
     pub(crate) fn create_in(parent: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let parent = &maktab_kit::update::fs_ops::resolve_user_path(parent);
+        #[cfg(unix)]
+        maktab_kit::update::fs_ops::pin_parents(&parent.join(STAGE_LOCK_FILE))?;
         let mut last_err = None;
         for _ in 0..16 {
             let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2389,6 +2407,10 @@ impl PrivateStagingDir {
 
 impl Drop for PrivateStagingDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if maktab_kit::update::fs_ops::pin_parents(&self.path.join(STAGE_LOCK_FILE)).is_err() {
+            return;
+        }
         for slug in [
             "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7",
         ] {
@@ -2466,7 +2488,10 @@ pub fn format_transfer_progress(received: u64, total: u64, rtl: bool) -> String 
 
 /// Default per-user diagnostic log path in `%TEMP%`.
 pub fn default_log_path() -> PathBuf {
-    std::env::temp_dir().join("maktab-suite-setup.log")
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = maktab_kit::update::fs_ops::resolve_user_path(&temp);
+    temp.join("maktab-suite-setup.log")
 }
 
 /// Formats a short human-readable status badge for one app entry in `lang`.

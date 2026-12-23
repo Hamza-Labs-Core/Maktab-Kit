@@ -51,15 +51,46 @@ fn download(app: &AppSpec, stage: &Path) -> StagedUpdate {
 #[ignore]
 fn live() {
     let setup = PathBuf::from(std::env::var_os("TRIAL_SETUP").unwrap());
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let alias = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let home = fs_ops::resolve_user_path(&alias);
+    assert_ne!(alias, home);
     assert_eq!(
         home,
         std::env::var_os("TRIAL_HOME").map(PathBuf::from).unwrap()
     );
     assert!(home.join(".trial").is_file());
+    let lock_path = crate::platform::SingleInstanceLock::default_path();
+    let lock = crate::platform::SingleInstanceLock::try_acquire(&lock_path)
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::platform::SingleInstanceLock::try_acquire(&fs_ops::resolve_user_path(&lock_path))
+            .unwrap()
+            .is_none()
+    );
+    drop(lock);
+    let outside = home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("below-base")).unwrap();
+    assert!(
+        crate::platform::SingleInstanceLock::try_acquire(&alias.join("below-base/lock")).is_err()
+    );
+    assert!(!outside.join("lock").exists());
+    let bad_stage = alias.join("below-base");
+    assert!(crate::engine::PrivateStagingDir::create_in(&bad_stage).is_err());
+    let stage = crate::engine::PrivateStagingDir::create_in(&std::env::temp_dir()).unwrap();
+    let path = stage.path().to_owned();
+    assert!(path.starts_with(&home));
+    drop(stage);
+    assert!(!path.exists());
     let apps = official_catalog();
     let nosos = apps.iter().find(|a| a.id == AppId::Nosos).unwrap();
     let dir = nosos.paths.destination().unwrap();
+    assert!(dir.starts_with(&home));
+    assert_eq!(
+        dir,
+        maktab_kit::update::default_install_dir("Nosos").unwrap()
+    );
     assert!(!dir.exists());
     let mut older = nosos.clone();
     older.feed_url = older
@@ -90,7 +121,11 @@ fn live() {
     #[cfg(target_os = "linux")]
     let (menu, original) = {
         let menu = home.join(".local/share/applications/dev.hamzalabs.nosos.desktop");
-        let original = fs::read_to_string(&menu).unwrap();
+        // Simulate a desktop entry saved by a version using the logical HOME.
+        let original = fs::read_to_string(&menu)
+            .unwrap()
+            .replace(home.to_str().unwrap(), alias.to_str().unwrap());
+        assert!(original.contains(alias.to_str().unwrap()));
         fs::write(&menu, format!("{original}NoDisplay=true\n")).unwrap();
         (menu, original)
     };

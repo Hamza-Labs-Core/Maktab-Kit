@@ -409,11 +409,13 @@ fn profile(app: &AppSpec) -> io::Result<PathBuf> {
             .filter(|p| p.is_absolute())
             .unwrap_or(home.join(".local/share"))
     };
-    Ok(base.join(if app.id == AppId::Bareed {
-        "Bareed/Desktop"
-    } else {
-        &app.name_en
-    }))
+    Ok(
+        fs_ops::resolve_user_path(&base).join(if app.id == AppId::Bareed {
+            "Bareed/Desktop"
+        } else {
+            &app.name_en
+        }),
+    )
 }
 
 fn delete_profile(path: &Path, kept: &mut Vec<PathBuf>) {

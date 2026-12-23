@@ -105,6 +105,8 @@ impl SingleInstanceLock {
     /// and in cross-platform unit tests). Never unlinks the lock file on drop.
     #[cfg(any(not(windows), test))]
     pub fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
+        let path = &maktab_kit::update::fs_ops::resolve_user_path(path);
         if let Some(parent) = path.parent() {
             #[cfg(unix)]
             crate::unix::ensure_dir(parent)?;
@@ -152,13 +154,16 @@ impl SingleInstanceLock {
 /// Z9: Per-user root folder for Maktab Setup feed watermarks (stores the
 /// newest verified `published` timestamp seen per app).
 pub fn default_watermark_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    let root = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share").into()))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("MaktabSetup")
-        .join("watermarks")
+        .join("watermarks");
+    #[cfg(unix)]
+    let root = maktab_kit::update::fs_ops::resolve_user_path(&root);
+    root
 }
 
 /// Z7/M1: Marker lock file held inside an active `maktab-suite-stage-<16hex>` folder.
@@ -298,6 +303,12 @@ fn has_valid_stage_marker(dir: &Path) -> bool {
 /// - Deletes ONLY known staged download file names inside the known app slug
 ///   subdirectories, then removes empty directories — NO recursive delete.
 pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
+    #[cfg(unix)]
+    let temp_root = &maktab_kit::update::fs_ops::resolve_user_path(temp_root);
+    #[cfg(unix)]
+    if maktab_kit::update::fs_ops::pin_parents(&temp_root.join(STAGE_LOCK_FILE)).is_err() {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(temp_root) else {
         return 0;
     };

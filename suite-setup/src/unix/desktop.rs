@@ -36,6 +36,7 @@ pub(super) fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .map(|p| fs_ops::resolve_user_path(&p))
         .ok_or_else(|| io::Error::other("Missing home folder"))
 }
 
@@ -44,6 +45,7 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<Vec<PathBuf>> 
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+        .map(|p| fs_ops::resolve_user_path(&p))
         .unwrap_or(home()?.join(".local/share"));
     let id = format!("dev.hamzalabs.{}", app.id.slug());
     let exe = app.paths.executable(dir);
@@ -79,11 +81,30 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<Vec<PathBuf>> 
         dir.parent().unwrap().display(),
         dir.display()
     );
+    // Legacy entries contain the configured spelling of the executable path.
+    // Compare exact bytes for both spellings; never resolve arbitrary Exec text.
+    let logical = app.paths.logical_destination()?;
+    let old_entry = entry.replace(
+        &path,
+        &app.paths
+            .executable(&logical)
+            .to_string_lossy()
+            .replace('%', "%%"),
+    );
+    let old_legacy = legacy.replace(
+        dir.parent().unwrap().to_string_lossy().as_ref(),
+        &logical.parent().unwrap().to_string_lossy(),
+    );
     let mut kept = Vec::new();
     for (file, bytes) in files {
-        let prior = (app.id == AppId::Bareed && file.extension().is_some_and(|s| s == "desktop"))
-            .then_some(legacy.as_bytes());
-        if let Err(error) = update_entry(&file, bytes, prior, remove) {
+        let mut prior = Vec::new();
+        if file.extension().is_some_and(|s| s == "desktop") {
+            prior.push(old_entry.as_bytes());
+            if app.id == AppId::Bareed {
+                prior.extend([legacy.as_bytes(), old_legacy.as_bytes()]);
+            }
+        }
+        if let Err(error) = update_entry(&file, bytes, &prior, remove) {
             // A custom entry, a link or a file changed while removing it
             // must never block installing or removing the program itself.
             if remove
@@ -108,7 +129,7 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<Vec<PathBuf>> 
 }
 
 #[cfg(target_os = "linux")]
-fn update_entry(file: &Path, bytes: &[u8], prior: Option<&[u8]>, remove: bool) -> io::Result<()> {
+fn update_entry(file: &Path, bytes: &[u8], prior: &[&[u8]], remove: bool) -> io::Result<()> {
     if remove {
         match fs_ops::pin_parents(file) {
             Ok(_) => (),
@@ -122,7 +143,7 @@ fn update_entry(file: &Path, bytes: &[u8], prior: Option<&[u8]>, remove: bool) -
         Ok(meta) if meta.is_file() => {
             let hash = owned_tree::sha256_regular_file(file)?;
             if hash != owned_tree::sha256_bytes(bytes)
-                && !prior.is_some_and(|p| owned_tree::sha256_bytes(p) == hash)
+                && !prior.iter().any(|p| owned_tree::sha256_bytes(p) == hash)
             {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
@@ -284,11 +305,11 @@ fn edited_desktop_resources_and_links_are_preserved() {
     let temp = tempfile::tempdir().unwrap();
     for file in ["app.desktop", "app.png", "app.xml"] {
         let path = temp.path().join(file);
-        update_entry(&path, b"official", None, false).unwrap();
+        update_entry(&path, b"official", &[], false).unwrap();
         fs::write(&path, b"NoDisplay=true").unwrap();
         for remove in [false, true] {
             assert_eq!(
-                update_entry(&path, b"official", None, remove)
+                update_entry(&path, b"official", &[], remove)
                     .unwrap_err()
                     .kind(),
                 io::ErrorKind::AlreadyExists
@@ -298,6 +319,6 @@ fn edited_desktop_resources_and_links_are_preserved() {
     }
     let link = temp.path().join("link");
     symlink(temp.path().join("app.png"), &link).unwrap();
-    assert!(update_entry(&link, b"NoDisplay=true", None, true).is_err());
+    assert!(update_entry(&link, b"NoDisplay=true", &[], true).is_err());
     assert!(link.is_symlink());
 }

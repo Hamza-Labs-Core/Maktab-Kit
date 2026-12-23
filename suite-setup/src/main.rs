@@ -67,7 +67,10 @@ const DEFAULT_WIN_H: f32 = 650.0;
 
 fn main() -> ExitCode {
     platform::restrict_dll_search();
-    let _ = env::set_current_dir(env::temp_dir());
+    let temp = env::temp_dir();
+    #[cfg(unix)]
+    let temp = maktab_kit::update::fs_ops::resolve_user_path(&temp);
+    let _ = env::set_current_dir(&temp);
 
     let mut args = env::args_os().skip(1).collect::<Vec<_>>();
     let uninstall = cfg!(unix) && args.iter().any(|arg| arg == "--uninstall");
@@ -113,7 +116,7 @@ fn main() -> ExitCode {
 
     // Z7: Clean up orphaned `maktab-suite-stage-*` folders from prior crashes
     // (skipping symlinks/junctions and any locked active staging directory).
-    let _ = platform::cleanup_stale_staging_dirs(&std::env::temp_dir());
+    let _ = platform::cleanup_stale_staging_dirs(&temp);
 
     #[cfg(unix)]
     if uninstall {

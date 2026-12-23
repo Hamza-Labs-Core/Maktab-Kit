@@ -729,6 +729,70 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Resolve only user-configured roots. Never canonicalize a managed child.
+/// Cache the physical bases for the entire run so retargeting a home link
+/// cannot redirect cleanup or recovery. An XDG folder may not exist yet.
+#[cfg(unix)]
+pub fn resolve_user_path(path: &Path) -> PathBuf {
+    use std::sync::OnceLock;
+    static BASES: OnceLock<Vec<(PathBuf, PathBuf)>> = OnceLock::new();
+    let bases = BASES.get_or_init(|| {
+        let mut bases: Vec<_> = [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(std::iter::once(std::env::temp_dir()))
+        .filter(|base| base.is_absolute())
+        .map(|base| {
+            let physical = resolve_base(&base).unwrap_or_else(|_| base.clone());
+            (base, physical)
+        })
+        .collect();
+        bases.sort_by_key(|(base, _)| std::cmp::Reverse(base.components().count()));
+        bases
+    });
+    resolve_under(path, bases)
+}
+
+#[cfg(unix)]
+fn resolve_under(path: &Path, bases: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (base, physical) in bases {
+        if let Ok(rest) = path.strip_prefix(base) {
+            return if rest.as_os_str().is_empty() {
+                physical.clone()
+            } else {
+                physical.join(rest)
+            };
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(unix)]
+fn resolve_base(base: &Path) -> io::Result<PathBuf> {
+    for ancestor in base.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let physical = ancestor.canonicalize()?;
+                return if ancestor == base {
+                    Ok(physical)
+                } else {
+                    Ok(physical.join(base.strip_prefix(ancestor).unwrap()))
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 /// Flush the verified staging tree, including its directory entry, before
 /// moving a working installation. Flush link entries via their parent, never their targets.
 #[cfg(unix)]

@@ -330,8 +330,12 @@ jobs:
           TRIAL_HOME=$(cd "$TRIAL_HOME" && pwd -P)
           touch "$TRIAL_HOME/.trial"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          export HOME="$TRIAL_HOME" XDG_DATA_HOME="$TRIAL_HOME/.local/share" XDG_STATE_HOME="$TRIAL_HOME/.local/state"
-          export CFFIXED_USER_HOME="$TRIAL_HOME"
+          # Exercise a linked home and temp root, including initially absent XDG bases.
+          ln -s "$TRIAL_HOME" "$TRIAL_HOME-alias"
+          export HOME="$TRIAL_HOME-alias" CFFIXED_USER_HOME="$TRIAL_HOME"
+          mkdir -m 700 "$HOME/tmp" "$HOME/run"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+          export XDG_RUNTIME_DIR="$HOME/run" XDG_CACHE_HOME="$HOME/.cache" TMPDIR="$HOME/tmp"
           echo "TRIAL_HOME=$TRIAL_HOME" >> "$GITHUB_ENV"
           cargo test --locked -p maktab-suite-setup -- --ignored --exact unix::trial::live --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

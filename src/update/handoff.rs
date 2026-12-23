@@ -114,10 +114,13 @@ pub struct StagedUpdate {
 }
 
 fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
-    env::var_os(var)
+    let path = env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))
+        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))?;
+    #[cfg(unix)]
+    let path = super::fs_ops::resolve_user_path(&path);
+    Ok(path)
 }
 
 /// Marker written inside managed Unix/archive installation directories so an

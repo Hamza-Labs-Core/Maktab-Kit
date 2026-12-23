@@ -3140,14 +3140,15 @@ mod tests {
         // Pinned by function (NOT count per file) so moving or adding a call in
         // ANY other production function immediately fails CI.
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
-            // User document saves only. publish cleans up verified staging and
-            // rollback files. exchange transfers metadata on a private link
-            // and atomically installs the new file (or restores a backup).
+            // Document saves clean up verified staging and rollback files.
+            // Retry only the identified backup left by a completed save.
             (("src/store.rs", "publish"), ["remove_file"].into()),
+            (("src/store.rs", "pending_backup"), ["remove_file"].into()),
             (
                 ("src/store.rs", "exchange"),
-                ["remove_file", "rename", "replace", "renameat2"].into(),
+                ["replace", "renameat2"].into(),
             ),
+            (("src/store.rs", "move_new"), ["MoveFileExW"].into()),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "mutate_entry"),

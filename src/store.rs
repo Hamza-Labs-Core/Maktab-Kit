@@ -47,6 +47,63 @@ fn recovery_prefix(path: &Path) -> String {
     format!("Maktab-recovery-{id:016x}-")
 }
 
+// Never clean up a name alone. A sync client can reuse a staging or
+// backup name while the editor is validating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId(u64, u64, u64);
+
+fn identity(file: &fs::File) -> io::Result<FileId> {
+    #[cfg(windows)]
+    {
+        let info = file_info(file)?;
+        Ok(FileId(
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(FileId(m.dev(), m.ino(), m.len()))
+    }
+}
+
+// Only backups already verified as the previous version qualify. A lock
+// held by an indexer must not turn a successful save into crash recovery.
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, FileId>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn pending_backup(path: &Path) -> bool {
+    let Ok(mut pending) = PENDING.lock() else {
+        return false;
+    };
+    let Some(id) = pending.get(path) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return true;
+    };
+    if identity(&file).ok() != Some(*id) {
+        pending.remove(path);
+        return false;
+    }
+    if fs::remove_file(path).is_ok() {
+        pending.remove(path);
+    }
+    true
+}
+
+#[derive(Debug)]
+struct Displaced(PathBuf);
+impl std::fmt::Display for Displaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another version saved at {}", self.0.display())
+    }
+}
+impl std::error::Error for Displaced {}
+
 impl Document {
     pub fn recovery_files(&self) -> Vec<PathBuf> {
         let Some(current) = &self.current else {
@@ -56,7 +113,7 @@ impl Document {
             return Vec::new();
         };
         let prefix = recovery_prefix(&current.path);
-        fs::read_dir(folder)
+        let mut files: Vec<_> = fs::read_dir(folder)
             .into_iter()
             .flatten()
             .flatten()
@@ -65,7 +122,14 @@ impl Document {
                     && e.file_type().is_ok_and(|t| t.is_file())
             })
             .map(|e| e.path())
-            .collect()
+            .filter(|p| !pending_backup(p))
+            .collect();
+        files.sort_by_key(|p| match p.extension().and_then(|s| s.to_str()) {
+            Some("transfer") => 0,
+            Some("previous") => 2,
+            _ => 1,
+        });
+        files
     }
 
     /// A surgical save kept source-only parts. Retain the new baseline for
@@ -156,6 +220,18 @@ impl Document {
             }
         }
         if let Err(error) = publish(&now, &bytes, verify, |_| Ok(())) {
+            if let Some(other) = error.get_ref().and_then(|e| e.downcast_ref::<Displaced>()) {
+                let name = other.0.file_name().unwrap_or_default().to_string_lossy();
+                return Err(Stop::Copy(if rtl {
+                    format!(
+                        "حُفظ عملك. تغيّر الملف أثناء الحفظ، فاحتفظنا بالتغييرات الأخرى بجواره في \u{2068}{name}\u{2069}."
+                    )
+                } else {
+                    format!(
+                        "Your work was saved. The file changed during saving. The other version is beside it in {name}."
+                    )
+                }));
+            }
             if error.kind() == io::ErrorKind::NotFound
                 && let Some(copy) = self.recovery_files().first()
             {
@@ -272,6 +348,7 @@ fn publish(
         recovery_prefix(path),
         suffix.trim_start_matches("Maktab-working-")
     ));
+    let staged_id = identity(tmp.as_file())?;
     drop(tmp.persist_noclobber(&staged).map_err(|e| e.error)?);
     let (file, backup) = match (|| -> io::Result<_> {
         prepare(path, &fs::File::open(&staged)?)?;
@@ -299,7 +376,9 @@ fn publish(
             if matches!(path.try_exists(), Ok(false)) {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            let _ = fs::remove_file(staged);
+            if fs::File::open(&staged).and_then(|f| identity(&f)).ok() == Some(staged_id) {
+                let _ = fs::remove_file(staged);
+            }
             return Err(e);
         }
     };
@@ -340,26 +419,36 @@ fn publish(
         }
         return Err(io::ErrorKind::NotFound.into());
     }
-    if installed.as_deref().ok() != Some(bytes) {
-        return Err(io::Error::other("recovery copy retained"));
-    }
-    if linked || displaced.as_deref().ok() != Some(old.bytes.as_slice()) {
+    if installed.as_deref().ok() != Some(bytes) || linked {
+        // Never leave an unverified installation in place. Keep unexpected
+        // bytes under a recovery name rather than deleting a third party edit.
         drop(displaced_guard);
         drop(file);
-        let replaced = exchange(path, &backup).map_err(|_| io::Error::other("rollback failed"))?;
-        if displaced.is_ok()
-            && fs::read(path).ok() == displaced.ok()
-            && fs::read(&replaced).as_deref().ok() == Some(bytes)
-        {
-            let _ = fs::remove_file(replaced);
-            if linked {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            return Err(io::ErrorKind::AlreadyExists.into());
+        let rejected = exchange(path, &backup).map_err(|_| io::Error::other("rollback failed"))?;
+        if displaced.is_err() || fs::read(path).ok() != displaced.ok() {
+            return Err(io::Error::other("verify recovery copy"));
         }
-        return Err(io::Error::other("verify recovery copy"));
+        if fs::File::open(&rejected).and_then(|f| identity(&f)).ok() == Some(staged_id)
+            && fs::read(&rejected).as_deref().ok() == Some(bytes)
+        {
+            let _ = fs::remove_file(rejected);
+        }
+        return Err(if linked {
+            io::ErrorKind::Unsupported.into()
+        } else {
+            io::Error::other("verification failed; original restored")
+        });
     }
-    let _ = fs::remove_file(backup);
+    if displaced.as_deref().ok() != Some(old.bytes.as_slice()) {
+        return Err(io::Error::other(Displaced(backup)));
+    }
+    let previous = identity(&displaced_guard)?;
+    if fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
+        && fs::remove_file(&backup).is_err()
+        && let Ok(mut pending) = PENDING.lock()
+    {
+        pending.insert(backup, previous);
+    }
     #[cfg(unix)]
     let _ = fs::File::open(folder).and_then(|f| f.sync_all());
     Ok(())
@@ -409,7 +498,9 @@ fn single_link(file: &fs::File) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn single_link(old: &fs::File) -> io::Result<()> {
+fn file_info(
+    old: &fs::File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::*;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -417,7 +508,12 @@ fn single_link(old: &fs::File) -> io::Result<()> {
     if unsafe { GetFileInformationByHandle(old.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.nNumberOfLinks != 1 {
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn single_link(old: &fs::File) -> io::Result<()> {
+    if file_info(old)?.nNumberOfLinks != 1 {
         return Err(io::ErrorKind::Unsupported.into());
     }
     Ok(())
@@ -425,54 +521,86 @@ fn single_link(old: &fs::File) -> io::Result<()> {
 
 #[cfg(windows)]
 fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::*;
+    exchange_with(path, staged, |backup| {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let flags = path.metadata()?.file_attributes()
+            & (FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+                | FILE_ATTRIBUTE_ARCHIVE);
+        // A link made ahead of time is not the displaced version if a sync
+        // client replaces the target between linking and renaming. Ask Windows
+        // for the displaced file in the same operation, including on SMB.
+        let new = wide(staged);
+        // SAFETY: the terminated names live for each call. Reserved pointers are null.
+        unsafe {
+            if flags != 0 && SetFileAttributesW(new.as_ptr(), flags) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if ReplaceFileW(
+                wide(path).as_ptr(),
+                new.as_ptr(),
+                wide(backup).as_ptr(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    // SAFETY: both names are terminated. Zero flags forbid replacing a
+    // destination created by another writer during recovery.
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn exchange_with(
+    path: &Path,
+    staged: &Path,
+    replace: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    if path.parent() != staged.parent() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut name = staged.as_os_str().to_owned();
     name.push(".previous");
     let backup = PathBuf::from(name);
     if backup.try_exists()? {
         return Err(io::Error::other("backup already exists"));
     }
-    let flags = path.metadata()?.file_attributes()
-        & (FILE_ATTRIBUTE_HIDDEN
-            | FILE_ATTRIBUTE_SYSTEM
-            | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
-            | FILE_ATTRIBUTE_ARCHIVE);
-    // ReplaceFileW with a backup can move the original out of the way
-    // before installing the new file. Transfer streams and security on a
-    // private link instead. Only a single replacing rename touches the name.
-    let transfer = staged.with_extension("transfer");
-    let new = wide(staged);
-    // SAFETY: new is live and nul terminated.
-    if flags != 0 && unsafe { SetFileAttributesW(new.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    fs::hard_link(path, &backup)?;
-    let result = (|| {
-        fs::hard_link(path, &transfer)?;
-        // SAFETY: both names are live and terminated. Optional pointers are null.
-        if unsafe {
-            ReplaceFileW(
-                wide(&transfer).as_ptr(),
-                new.as_ptr(),
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        } == 0
+    if let Err(error) = replace(&backup) {
+        // With a backup, 1175 and 1176 retain both names. On 1177 the
+        // original is at the backup name. Never overwrite a newcomer.
+        if error.raw_os_error() == Some(1177)
+            || (backup.exists() && matches!(path.try_exists(), Ok(false)))
         {
-            let error = io::Error::last_os_error();
-            let _ = fs::remove_file(&transfer);
+            move_new(&backup, path)?;
             return Err(error);
         }
-        fs::rename(&transfer, path).inspect_err(|_| {
-            let _ = fs::rename(&transfer, staged);
-        })
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&backup);
-        return Err(error);
+        if !matches!(error.raw_os_error(), Some(1 | 50 | 120)) {
+            // Includes ACL and named stream merge failures.
+            return Err(error);
+        }
+        // A few shares lack native replacement. Two same-directory moves
+        // keep the actual old file, but cannot guarantee continuous name
+        // visibility or merge Windows metadata like ReplaceFileW.
+        move_new(path, &backup)?;
+        if let Err(failure) = move_new(staged, path) {
+            let _ = move_new(&backup, path);
+            return Err(failure);
+        }
     }
     Ok(backup)
 }
@@ -541,6 +669,201 @@ fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_partial_failures_restore_document_name() {
+        for code in [1175, 1176, 1177] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            let staged = dir.path().join("new");
+            fs::write(&path, b"original").unwrap();
+            fs::write(&staged, b"updated").unwrap();
+            let err = exchange_with(&path, &staged, |backup| {
+                if code == 1177 {
+                    move_new(&path, backup)?;
+                }
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(code));
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+            assert_eq!(fs::read(&staged).unwrap(), b"updated");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsupported_share_uses_unique_backup_and_no_clobber() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let staged = dir.path().join("stage");
+        fs::write(&staged, b"updated").unwrap();
+        // A newcomer wins even when it appears after the existence check.
+        assert!(!path.exists());
+        fs::write(&path, b"newcomer").unwrap();
+        assert!(move_new(&staged, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"newcomer");
+        let backup =
+            exchange_with(&path, &staged, |_| Err(io::Error::from_raw_os_error(50))).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"updated");
+        assert_eq!(fs::read(&backup).unwrap(), b"newcomer");
+        let next = dir.path().join("second");
+        fs::write(&next, b"last").unwrap();
+        let previous =
+            exchange_with(&path, &next, |_| Err(io::Error::from_raw_os_error(50))).unwrap();
+        assert_ne!(previous, backup);
+        assert_eq!(fs::read(previous).unwrap(), b"updated");
+        assert_eq!(fs::read(backup).unwrap(), b"newcomer");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().to_string_lossy();
+        let Some((drive, tail)) = local.split_once(":\\") else {
+            eprintln!("skipped loopback save: temporary folder has no drive letter");
+            return;
+        };
+        let path = PathBuf::from(format!(r"\\127.0.0.1\{drive}$\{tail}\file.xlsx"));
+        if let Err(e) = fs::write(&path, b"old") {
+            eprintln!("skipped loopback save: administrative share unavailable ({e})");
+            return;
+        }
+        let mut doc = Document::from_input(&path, b"old".to_vec());
+        doc.save(&path, b"new".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delayed_backup_cleanup_does_not_block_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let mut doc = Document::from_input(&path, b"old".to_vec());
+        let mut hold = None;
+        publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    let backup = doc.recovery_files().pop().unwrap();
+                    hold = Some(
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(3)
+                            .open(backup)?,
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        doc.saved(path.clone(), b"new".to_vec());
+        doc.keep_source();
+        assert!(doc.recovery_notice(false).is_none());
+        drop(hold);
+        doc.save(&path, b"later".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"later");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_final_check_restores_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let doc = Document::from_input(&path, b"old".to_vec());
+        let result = publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "staged" {
+                    fs::write(&doc.recovery_files()[0], b"bad")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
+    fn sync_after_last_check_keeps_the_actual_displaced_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let other = dir.path().join("sync");
+        fs::write(&other, b"external").unwrap();
+        let err = publish(
+            &Version::read(&path).unwrap(),
+            b"local",
+            |_| true,
+            |phase| {
+                if phase == "staged" {
+                    fs::rename(&other, &path)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let copy = err.get_ref().unwrap().downcast_ref::<Displaced>().unwrap();
+        assert_eq!(fs::read(&copy.0).unwrap(), b"external");
+        assert_eq!(fs::read(&path).unwrap(), b"local");
+    }
+
+    #[test]
+    fn failed_save_does_not_remove_another_file_at_staging_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let doc = Document::from_input(&path, b"old".to_vec());
+        let result = publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "replace" {
+                    let incoming = dir.path().join("incoming");
+                    fs::write(&incoming, b"alt")?;
+                    fs::rename(incoming, &doc.recovery_files()[0])?;
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&doc.recovery_files()[0]).unwrap(), b"alt");
+    }
+
+    #[test]
+    fn recovery_prefers_unfinished_transfer_over_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let doc = Document::from_input(&path, b"old".to_vec());
+        for ext in ["previous", "transfer"] {
+            fs::write(
+                dir.path()
+                    .join(format!("{}test.{ext}", recovery_prefix(&path))),
+                ext,
+            )
+            .unwrap();
+        }
+        assert!(
+            doc.recovery_notice(false)
+                .unwrap()
+                .contains("test.transfer")
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn shared_writer_cannot_be_displaced() {
@@ -797,6 +1120,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("file");
         fs::write(&p, b"one").unwrap();
+        let created = p.metadata().unwrap().creation_time();
         let stream = dir.path().join("file:review");
         fs::write(&stream, b"annotation").unwrap();
         // SAFETY: wide returns a live nul-terminated path.
@@ -808,6 +1132,7 @@ mod tests {
         );
         publish(&Version::read(&p).unwrap(), b"new", |_| true, |_| Ok(())).unwrap();
         assert_eq!(fs::read(stream).unwrap(), b"annotation");
+        assert_eq!(p.metadata().unwrap().creation_time(), created);
         assert_ne!(p.metadata().unwrap().file_attributes() & 2, 0);
     }
 

@@ -122,7 +122,7 @@ export component FileMenu inherits Rectangle {
             drop-shadow-color: #0000004d;
         }
         keys := FocusScope {
-            accessible-role: list;
+            accessible-role: AccessibleRole.list;
             accessible-label: KitText.file-menu;
             init => { self.focus(); }
             function go(row: int) {

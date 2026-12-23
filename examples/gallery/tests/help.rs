@@ -267,6 +267,22 @@ fn links_and_contents_move_and_back_and_forward_return() {
         .expect("the page in the contents");
     click(&open, &first);
     assert_eq!(title(&open), "Start here");
+    // The brackets go back and forward, also on an Arabic keyboard, where the
+    // same keys type letters. Shift with the F types "[" there and is not one.
+    for (back, forward) in [("[", "]"), ("ج", "د")] {
+        with(&open, Key::Control, back);
+        assert_eq!(title(&open), "Find and replace", "Ctrl+{back}");
+        with(&open, Key::Control, forward);
+        assert_eq!(title(&open), "Start here", "Ctrl+{forward}");
+    }
+    let shift = SharedString::from(Key::Shift);
+    let window = open.window();
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    with(&open, Key::Control, "[");
+    window.dispatch_event(WindowEvent::KeyReleased { text: shift });
+    assert_eq!(title(&open), "Start here", "Ctrl+Shift+F in Arabic");
 }
 
 #[test]

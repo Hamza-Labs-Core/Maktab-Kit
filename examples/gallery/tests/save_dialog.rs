@@ -2,32 +2,12 @@
 //! Answer the save dialog with the keyboard and the pointer, in Arabic and
 //! English, and check what a screen reader is told.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit_gallery::{SaveDialogPreview, SaveQuestion, Tokens};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::{cell::RefCell, rc::Rc};
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { SaveDialog, SaveQuestion, Tokens } from "../../../ui/kit.slint";
-    export { Tokens, SaveQuestion }
-    export component Bed inherits Window {
-        in property <string> text;
-        in property <SaveQuestion> question;
-        callback answer(string);
-        public function open() { dialog.take-focus(); }
-        dialog := SaveDialog {
-            text: root.text;
-            question: root.question;
-            copy => { root.answer("copy"); }
-            replace => { root.answer("replace"); }
-            open-recovered => { root.answer("open"); }
-            delete-recovered => { root.answer("delete"); }
-            dismissed => { root.answer("dismissed"); }
-        }
-    }
-}
-
-fn press(ui: &Bed, key: impl Into<SharedString>) {
+fn press(ui: &SaveDialogPreview, key: impl Into<SharedString>) {
     let text = key.into();
     for event in [
         WindowEvent::KeyPressed { text: text.clone() },
@@ -52,7 +32,7 @@ fn label(question: SaveQuestion, answer: &str, rtl: bool) -> &'static str {
 #[test]
 fn every_answer_by_keyboard_and_pointer() {
     i_slint_backend_testing::init_no_event_loop();
-    let ui = Bed::new().unwrap();
+    let ui = SaveDialogPreview::new().unwrap();
     ui.show().unwrap();
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let sink = log.clone();

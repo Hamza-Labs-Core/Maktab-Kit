@@ -3720,7 +3720,7 @@ mod tests {
                 ["remove_file"].into(),
             ),
             (
-                ("install/src/other.rs", "publish_recover_launcher"),
+                ("install/src/other.rs", "swap_launcher"),
                 ["rename", "remove_file"].into(),
             ),
             (

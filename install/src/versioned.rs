@@ -463,6 +463,11 @@ fn replaceable(paths: &AppPaths, current: &Path) -> Result<(), String> {
     paths.is_managed_folder(current)
 }
 
+/// Starts the report of a launcher that `switch` could not renew. Registration
+/// tries again, and the report is dropped if that worked.
+#[cfg(target_os = "linux")]
+const START_FILE_ERROR: &str = "Could not renew the start file: ";
+
 fn switch(
     paths: &AppPaths,
     expected_version: &str,
@@ -651,8 +656,16 @@ fn switch(
         }
     }
     result?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if std::env::var_os("BAREED_TEST_SWAP_CRASH_AFTER_SWAP").is_some() {
+        std::process::exit(9);
+    }
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::platform::refresh_recover_launcher(paths, current, &mut kept) {
+            sweep_errors.push(format!("{START_FILE_ERROR}{e}"));
+        }
         // Capture all receipts before retiring any. Multiple backups may
         // share the same executable hash. Only act after registration succeeds.
         let backups: Vec<_> = upgrade
@@ -993,8 +1006,12 @@ pub fn run_bounded_typed(
     stage.finish_cleanup(&mut kept, &mut sweep_errors);
     kept.sort();
     kept.dedup();
-    let kept_notice = format_kept_notice(&kept, &sweep_errors);
     let post_notice = post_register(dir);
+    #[cfg(target_os = "linux")]
+    if crate::platform::launcher_is_current(paths, dir) {
+        sweep_errors.retain(|e| !e.starts_with(START_FILE_ERROR));
+    }
+    let kept_notice = format_kept_notice(&kept, &sweep_errors);
     let combined = match (kept_notice, post_notice) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
         (Some(a), None) => Some(a),
@@ -1288,6 +1305,160 @@ pub mod tests {
                     if case == "changed" { "edited" } else { "old" }.as_bytes()
                 );
                 assert!(notice.unwrap().contains("BareedUninstall (kept).exe"));
+            }
+        }
+    }
+
+    /// None of these versions is in the list of released files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_of_an_unlisted_release_is_replaced_silently_and_others_reported() {
+        let paths = AppPaths::bareed();
+        if let Some(dir) = std::env::var_os("BAREED_TEST_SWAP_ROOT") {
+            maintenance_setup(Path::new(&dir), "0.6.66", |_| None);
+            unreachable!("setup stops right after the swap");
+        }
+        let register = |dir: &Path| {
+            crate::platform::publish_recover_launcher(&AppPaths::bareed(), dir)
+                .unwrap()
+                .map(|kept| format!("Kept: {}.", kept.display()))
+        };
+        for case in [
+            "manifest",
+            "receipt",
+            "interrupted",
+            "edited",
+            "damaged record",
+            "removal fails",
+            "personal",
+        ] {
+            let reported = matches!(case, "removal fails" | "personal");
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let recover = paths.recover_launcher(&current);
+            let aside = owned_tree::collision_free_path(&recover);
+            if case == "receipt" {
+                // Bareed 0.6.61 to 0.6.64: a receipt beside the folder. Setup
+                // retires this backup before it registers the new version.
+                fixture(&paths, &current, "0.6.65");
+                let hex = |bytes: &[u8]| {
+                    owned_tree::sha256_bytes(bytes)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                };
+                let hash = hex(b"0.6.65");
+                let exe = paths.executable(Path::new(""));
+                let body = format!("{}:{hash};.bareed-version:{hash};", exe.display());
+                fs::write(
+                    tmp.path().join(format!(".bareed-files-{hash}")),
+                    format!("{}\n{body}", hex(body.as_bytes())),
+                )
+                .unwrap();
+                fs::write(&recover, "0.6.65").unwrap();
+            } else {
+                assert_eq!(maintenance_setup(&current, "0.6.65", register), None);
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
+            }
+            // The launcher is a hard link: writing to it would change the program.
+            let replace_launcher = |text: &str| {
+                fs::remove_file(&recover).unwrap();
+                fs::write(&recover, text).unwrap();
+            };
+            match case {
+                // Setup stopped after the swap, before it renewed the launcher.
+                "interrupted" => {
+                    let status = maktab_kit::update::command_without_console(
+                        std::env::current_exe().unwrap(),
+                    )
+                    .args([
+                        "--exact",
+                        "versioned::tests::launcher_of_an_unlisted_release_is_replaced_silently_and_others_reported",
+                    ])
+                    .env("BAREED_TEST_SWAP_ROOT", &current)
+                    .env("BAREED_TEST_SWAP_CRASH_AFTER_SWAP", "1")
+                    .status()
+                    .unwrap();
+                    assert_eq!(status.code(), Some(9));
+                    assert_eq!(fs::read(paths.executable(&current)).unwrap(), b"0.6.66");
+                    assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
+                }
+                "edited" => {
+                    fs::write(paths.executable(&current), "my build").unwrap();
+                    replace_launcher("my build");
+                }
+                "damaged record" => {
+                    fs::write(current.join(owned_tree::INSTALL_MANIFEST), "damaged").unwrap();
+                }
+                "personal" => replace_launcher("mine"),
+                _ => {}
+            }
+            // The first change to the launcher is its removal.
+            let fault = (case == "removal fails").then(|| {
+                fs_ops::FaultGuard::install(Some(recover.clone()), fs_ops::FaultMode::ErrorAt(1))
+            });
+            let notice = maintenance_setup(&current, "0.6.67", register).unwrap_or_default();
+            assert!(fault.is_none_or(|fault| fault.fired()));
+            assert_eq!(fs::read(&recover).unwrap(), b"0.6.67", "{case}");
+            assert_eq!(aside.exists(), reported, "{case}: {notice}");
+            assert_eq!(
+                notice.contains(".bareed-recover"),
+                reported,
+                "{case}: {notice}"
+            );
+            if case == "receipt" {
+                assert!(!paths.previous(&current).exists());
+            }
+            if case == "edited" {
+                let exe = paths.executable(&current);
+                let copy = exe.with_file_name("Bareed (kept)");
+                assert_eq!(fs::read(copy).unwrap(), b"my build");
+                assert!(notice.contains("Bareed (kept)"), "{notice}");
+            }
+            if reported {
+                let old: &[u8] = if case == "personal" {
+                    b"mine"
+                } else {
+                    b"0.6.65"
+                };
+                assert_eq!(fs::read(&aside).unwrap(), old);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_that_could_not_be_renewed_is_reported_only_if_registration_fails_too() {
+        let paths = AppPaths::bareed();
+        for renewed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let recover = paths.recover_launcher(&current);
+            let register = |dir: &Path| {
+                crate::platform::publish_recover_launcher(&AppPaths::bareed(), dir)
+                    .unwrap()
+                    .map(|kept| kept.display().to_string())
+            };
+            maintenance_setup(&current, "0.6.65", register);
+            let fault = fs_ops::FaultGuard::install(
+                Some(recover.clone()),
+                fs_ops::FaultMode::ErrorKindAt(
+                    1,
+                    fs_ops::InjectedErrorKind::PersistentAccessDenied,
+                ),
+            );
+            let notice = maintenance_setup(&current, "0.6.66", |dir| {
+                assert!(fault.fired());
+                drop(fault);
+                if renewed { register(dir) } else { None }
+            });
+            if renewed {
+                assert_eq!(notice, None);
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.66");
+            } else {
+                let notice = notice.unwrap();
+                assert!(notice.starts_with(START_FILE_ERROR), "{notice}");
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
             }
         }
     }

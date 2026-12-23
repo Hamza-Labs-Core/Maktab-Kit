@@ -3488,6 +3488,10 @@ mod tests {
                 ("src/shared/mod.rs", "swap_in"),
                 ["remove_file", "rename"].into(),
             ),
+            // Replaces only `recent.json` in the app's own data folder: the
+            // name is fixed, never a path from the list, and a link of that
+            // name is itself replaced, not what it leads to.
+            (("src/recent.rs", "swap_in"), ["replace"].into()),
             // Under the lock, removes only unfinished `settings.json*.new` files.
             (("src/shared/mod.rs", "sweep"), ["remove_file"].into()),
             // Per-user update window records, requests and answers only.

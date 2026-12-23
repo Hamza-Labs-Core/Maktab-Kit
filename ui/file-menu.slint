@@ -104,6 +104,8 @@ export component FileMenu inherits Rectangle {
         }
     }
 
+    // Without a place of its own it would hang from the middle of the button.
+    x: 0px;
     width: 0px;
     height: 0px;
     popup := PopupWindow {

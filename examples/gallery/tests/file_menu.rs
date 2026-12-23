@@ -17,9 +17,9 @@ struct Bed {
     dir: tempfile::TempDir,
 }
 
-/// The window with three files opened, `c.docx` last.
+/// The window with three files opened, `c.docx` last. The test sets up the
+/// platform first, once.
 fn bed(rtl: bool) -> Bed {
-    i_slint_backend_testing::init_no_event_loop();
     let dir = tempfile::tempdir().unwrap();
     let ui = FileMenuPreview::new().unwrap();
     ui.global::<Tokens>().set_rtl(rtl);
@@ -73,16 +73,36 @@ impl Bed {
     fn times(&self, count: usize, key: Key) {
         (0..count).for_each(|_| self.press(key));
     }
-    fn button(&self, label: &str) -> ElementHandle {
+    /// The button with this label, unless it is not there or scrolled away.
+    fn find(&self, label: &str) -> Option<ElementHandle> {
         ElementHandle::find_by_accessible_label(&self.ui, label)
             .find(|b| b.accessible_role() == Some(AccessibleRole::Button))
+    }
+    fn button(&self, label: &str) -> ElementHandle {
+        self.find(label)
             .unwrap_or_else(|| panic!("no button {label:?}"))
     }
-    /// Press the middle of the button, wherever it is drawn.
+    /// Where the open menu is in the window. What is in it reports its place
+    /// inside the menu.
+    fn menu(&self) -> LogicalPosition {
+        let file = self.button(&self.ui.global::<KitText>().get_file_menu());
+        let (p, s) = (file.absolute_position(), file.size());
+        let rtl = self.ui.global::<Tokens>().get_rtl();
+        LogicalPosition::new(if rtl { p.x + s.width - 340. } else { p.x }, p.y + 32.)
+    }
+    /// Press the middle of a button of the window.
     fn click(&self, label: &str) {
+        self.click_from(LogicalPosition::default(), label);
+    }
+    /// Press the middle of a button of the open menu.
+    fn choose(&self, label: &str) {
+        self.click_from(self.menu(), label);
+    }
+    fn click_from(&self, from: LogicalPosition, label: &str) {
         let button = self.button(label);
         let (p, s) = (button.absolute_position(), button.size());
-        let position = LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+        let position =
+            LogicalPosition::new(from.x + p.x + s.width / 2., from.y + p.y + s.height / 2.);
         let left = PointerEventButton::Left;
         for event in [
             WindowEvent::PointerMoved { position },
@@ -129,6 +149,7 @@ impl Bed {
 
 #[test]
 fn the_whole_menu_by_keyboard() {
+    i_slint_backend_testing::init_no_event_loop();
     for rtl in [true, false] {
         let bed = bed(rtl);
         let (to_pin, from_pin) = if rtl {
@@ -184,24 +205,26 @@ fn the_whole_menu_by_keyboard() {
 
 #[test]
 fn the_menu_by_pointer_and_what_a_screen_reader_is_told() {
+    i_slint_backend_testing::init_no_event_loop();
     for rtl in [true, false] {
         let bed = bed(rtl);
         let text = bed.ui.global::<KitText>();
         bed.click(&text.get_file_menu());
         let pin = format!("{}: b.docx", text.get_pin());
         assert_eq!(bed.button(&pin).accessible_checked(), Some(false));
-        bed.click(&pin);
+        bed.choose(&pin);
         assert_eq!(bed.kept(), ["*b.docx", "c.docx", "a.docx"]);
         let unpin = format!("{}: b.docx", text.get_unpin());
         assert_eq!(bed.button(&unpin).accessible_checked(), Some(true));
         // Every row lies inside the window, on the side the language reads from.
         let row = bed.button(&bed.row("c.docx"));
         let (p, s) = (row.absolute_position(), row.size());
-        assert!(p.x >= 0. && p.x + s.width <= 1000.);
-        assert_eq!(p.x > 500., rtl);
+        let left = bed.menu().x + p.x;
+        assert!(left >= 0. && left + s.width <= 1000.);
+        assert_eq!(left > 500., rtl);
         let pin = bed.button(&format!("{}: c.docx", text.get_pin()));
         assert_eq!(pin.absolute_position().x < p.x + s.width / 2., rtl);
-        bed.click(&bed.row("c.docx"));
+        bed.choose(&bed.row("c.docx"));
         assert_eq!(bed.took(), ["open c.docx"]);
 
         // A command that cannot be used now does nothing and says so.
@@ -213,39 +236,43 @@ fn the_menu_by_pointer_and_what_a_screen_reader_is_told() {
             "Save (Ctrl+S)"
         };
         assert_eq!(bed.button(save).accessible_enabled(), Some(false));
-        bed.click(save);
+        bed.choose(save);
         let new = if rtl {
             "مستند جديد (Ctrl+N)"
         } else {
             "New document (Ctrl+N)"
         };
-        bed.click(new);
+        bed.choose(new);
         assert_eq!(bed.took(), ["command 1"]);
         bed.click(&text.get_file_menu());
-        bed.click(&text.get_clear_list());
+        bed.choose(&text.get_clear_list());
         assert!(bed.kept().is_empty());
     }
 }
 
 #[test]
 fn a_menu_taller_than_its_window_scrolls_to_the_chosen_row() {
+    i_slint_backend_testing::init_no_event_loop();
     let bed = bed(true);
     bed.ui.set_menu_height(150.);
     bed.ui.invoke_open_menu();
-    let bottom = |label: &str| {
-        let row = bed.button(label);
-        row.absolute_position().y + row.size().height
-    };
-    let clear = bed.ui.global::<KitText>().get_clear_list();
-    let before = bottom(&clear);
+    let (first, last) = (
+        "مستند جديد (Ctrl+N)",
+        bed.ui.global::<KitText>().get_clear_list(),
+    );
+    assert!(bed.find(first).is_some() && bed.find(&last).is_none());
     bed.press(Key::End);
-    assert!(bottom(&clear) < before);
+    let row = bed.button(&last);
+    assert!(row.absolute_position().y + row.size().height <= 150.);
+    assert!(bed.find(first).is_none());
     bed.press(Key::Home);
-    assert_eq!(bottom(&clear), before);
+    assert_eq!(bed.button(first).absolute_position().y, 5.);
+    assert!(bed.find(&last).is_none());
 }
 
 #[test]
 fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
+    i_slint_backend_testing::init_no_event_loop();
     for rtl in [true, false] {
         let bed = bed(rtl);
         let text = bed.ui.global::<KitText>();
@@ -281,6 +308,7 @@ fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
 
 #[test]
 fn the_command_field_finds_the_files() {
+    i_slint_backend_testing::init_no_event_loop();
     for rtl in [true, false] {
         let bed = bed(rtl);
         // Another window opened one more.
@@ -304,6 +332,7 @@ fn the_command_field_finds_the_files() {
 
 #[test]
 fn a_test_answers_for_the_systems_window() {
+    i_slint_backend_testing::init_no_event_loop();
     let bed = bed(false);
     let asked = Rc::new(RefCell::new(Vec::<Ask>::new()));
     let chosen = vec![bed.dir.path().join("a.docx"), bed.dir.path().join("b.docx")];

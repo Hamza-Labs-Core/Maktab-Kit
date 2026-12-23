@@ -83,7 +83,7 @@ pub(super) fn index(pages: &[Page]) -> Vec<Entry> {
                     .chain(rows)
                     .map(|row| row.iter().map(|c| plain(c)).collect::<Vec<_>>().join(" · "))
                     .collect::<Vec<_>>()
-                    .join("; "),
+                    .join(". "),
             };
             let entry = entries.last_mut().expect("the page's own entry");
             if !entry.text.is_empty() {
@@ -172,6 +172,7 @@ fn around(text: &str, words: &[&str]) -> String {
     }
     part.push_str(&text[start..end]);
     if end < text.len() {
+        part.truncate(part.trim_end_matches([' ', '·']).len());
         part.push('…');
     }
     part

@@ -94,6 +94,9 @@ component GuideTable inherits Rectangle {
 }
 
 component Marker inherits Text {
+    in property <string> number;
+    // The mark puts the dot after the number in Arabic too.
+    text: (Tokens.rtl ? "\u{200f}" : "") + root.number;
     width: 24px;
     color: Tokens.ink-body;
     font-size: 13px;
@@ -147,7 +150,7 @@ component Part inherits Rectangle {
             accessible-label: root.block.plain;
         }
         if root.block.kind == 1 && !Tokens.rtl: HorizontalLayout {
-            Marker { text: root.block.marker; }
+            Marker { number: root.block.marker; }
             Words {
                 text: root.block.text;
                 horizontal-stretch: 1;
@@ -162,7 +165,7 @@ component Part inherits Rectangle {
                 accessible-role: list-item;
                 accessible-label: root.block.marker + " " + root.block.plain;
             }
-            Marker { text: root.block.marker; }
+            Marker { number: root.block.marker; }
         }
         if root.block.kind == 4: GuideTable { rows: root.block.rows; }
         if root.block.kind == 5: Rectangle {
@@ -230,7 +233,7 @@ component HitRow inherits Rectangle {
     in property <GuideHit> hit;
     in property <bool> chosen;
     callback clicked();
-    height: 68px;
+    height: 70px;
     border-radius: Tokens.radius;
     background: root.chosen ? Tokens.control : area.has-hover ? Tokens.surface : transparent;
     accessible-role: button;
@@ -238,9 +241,10 @@ component HitRow inherits Rectangle {
     accessible-description: root.hit.page + ". " + root.hit.text;
     accessible-action-default => { root.clicked(); }
     VerticalLayout {
-        padding: 6px;
+        padding-top: 6px;
         padding-left: 10px;
         padding-right: 10px;
+        alignment: start;
         spacing: 1px;
         Text {
             text: root.hit.heading == root.hit.page ? root.hit.heading : root.hit.page + " · " + root.hit.heading;
@@ -257,7 +261,8 @@ component HitRow inherits Rectangle {
             font-size: 11.5px;
             wrap: word-wrap;
             overflow: elide;
-            vertical-stretch: 1;
+            // Two lines, and the rest is cut.
+            height: 41px;
             horizontal-alignment: Tokens.rtl ? right : left;
             accessible-role: none;
         }
@@ -296,7 +301,7 @@ export component HelpWindow inherits Window {
     function choose(row: int) {
         root.chosen = max(0, min(row, MaktabHelp.hits.length - 1));
         // Keep the chosen find inside the list.
-        list.content-y = min(-root.chosen * 70px + list.height - 70px, max(list.content-y, -root.chosen * 70px));
+        list.content-y = min(-root.chosen * 72px + list.height - 72px, max(list.content-y, -root.chosen * 72px));
         if list.content-y > 0px { list.content-y = 0px; }
     }
 
@@ -466,7 +471,7 @@ export component HelpWindow inherits Window {
                 width: parent.width - 20px;
                 height: parent.height - 50px;
                 content-width: self.width;
-                content-height: root.searching ? max(1, MaktabHelp.hits.length) * 70px : MaktabHelp.contents.length * 32px + 10px;
+                content-height: root.searching ? max(1, MaktabHelp.hits.length) * 72px : MaktabHelp.contents.length * 32px + 10px;
                 if root.searching && MaktabHelp.hits.length == 0: Text {
                     x: 0px;
                     y: 8px;
@@ -483,7 +488,7 @@ export component HelpWindow inherits Window {
                     width: list.width;
                     height: list.content-height;
                     for hit[i] in MaktabHelp.hits: HitRow {
-                        y: i * 70px;
+                        y: i * 72px;
                         hit: hit;
                         chosen: i == root.chosen;
                         clicked => {

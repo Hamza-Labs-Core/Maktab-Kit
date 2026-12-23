@@ -142,6 +142,30 @@ impl Bed {
     }
 }
 
+/// Closed and opened before a frame is drawn, the panel stays the same one and
+/// has no new size to tell.
+#[test]
+fn it_opens_again_in_the_same_frame() {
+    let mut bed = bed(false, None);
+    bed.state().invoke_close();
+    assert!(!bed.state().get_open());
+    bed.notes = Arc::new(Notes::default());
+    print_window::open(
+        &bed.ui,
+        Config::new(false, "Again"),
+        Arc::new(sample::Report),
+        print_window::Hooks {
+            printers: bed.notes.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(bed.state().get_preview().size().width, 0);
+    bed.settle();
+    bed.state().invoke_print();
+    bed.wait(|s| !s.get_open());
+    assert_eq!(bed.notes.0.lock().unwrap()[0].title, "Again");
+}
+
 #[test]
 fn every_choice_has_a_name_and_a_role() {
     for (arabic, names) in [

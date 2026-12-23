@@ -8,9 +8,12 @@ import {
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
     UpdatePhase, UpdateBanner,
+    SaveDialog, SaveQuestion,
 } from "@maktab-kit/kit.slint";
+import { IconSheet } from "icon-sheet.slint";
 
-export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase }
+export { IconSheet }
+export { PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
 export { PrintSample, PrintState, PrintRow, PrintRowKind } from "print.slint";
 
 component Swatch inherits VerticalLayout {
@@ -549,4 +552,22 @@ export component UpdateBannerPreview inherits Window {
         Rectangle { vertical-stretch: 1; }
     }
     TooltipLayer { width: 100%; height: 100%; }
+}
+
+/// The save dialog alone, for its test.
+export component SaveDialogPreview inherits Window {
+    in property <string> text;
+    in property <SaveQuestion> question;
+    callback answer(string);
+    out property <length> scrolled: dialog.scrolled;
+    public function open() { dialog.take-focus(); }
+    dialog := SaveDialog {
+        text: root.text;
+        question: root.question;
+        copy => { root.answer("copy"); }
+        replace => { root.answer("replace"); }
+        open-recovered => { root.answer("open"); }
+        delete-recovered => { root.answer("delete"); }
+        dismissed => { root.answer("dismissed"); }
+    }
 }

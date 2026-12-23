@@ -56,6 +56,10 @@ export global PrintState {
     callback go-to(page: int);
     /// The room for the preview in physical pixels.
     callback resize(width: int, height: int);
+    /// The last room told. A window opened again in the same frame keeps its
+    /// panel, which then has no news to tell.
+    in-out property <int> room-width;
+    in-out property <int> room-height;
     callback print();
     callback save();
     callback close();
@@ -563,7 +567,11 @@ export component PrintPanel inherits Rectangle {
             clip: true;
             property <length> room-width: max(0px, self.width - 56px);
             property <length> room-height: max(0px, self.height - root.foot - 44px);
-            function tell() { PrintState.resize(self.room-width / 1phx, self.room-height / 1phx); }
+            function tell() {
+                PrintState.room-width = self.room-width / 1phx;
+                PrintState.room-height = self.room-height / 1phx;
+                PrintState.resize(PrintState.room-width, PrintState.room-height);
+            }
             init => { self.tell(); }
             changed room-width => { self.tell(); }
             changed room-height => { self.tell(); }

@@ -1402,7 +1402,7 @@ fn workflow_sign_feed_py_output_verifies_with_rust_updater() {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn create_windows_junction(target: &Path, link: &Path) {
+pub(super) fn create_windows_junction(target: &Path, link: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new("cmd.exe")

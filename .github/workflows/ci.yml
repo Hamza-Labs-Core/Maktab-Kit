@@ -66,7 +66,8 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+      - run: cargo test --no-fail-fast --workspace --locked
         env:
           MAKTAB_PRINT_OUT: ${{ github.workspace }}/print-files
       # The PDF writer alone, as the wasm32 crates of the apps use it.
@@ -127,7 +128,10 @@ jobs:
           $check print-files/document.pdf --lines print-files/expected.txt --size 595.28 841.89 --pages 3 \
             --title 'تقرير المبيعات Q3' --language ar --links 1 --outline 3 --png print-files/pages
           $check print-files/letter-landscape.pdf --size 792 612 --pages 2 --links 1 --outline 2 --png print-files/pages
-          ps2pdf print-files/printed-linux.ps print-files/printed-linux.pdf
+          # Through pipes: Ghostscript is confined on the runner and may not
+          # open files here.
+          cat print-files/printed-linux.ps | ps2pdf - - | cat > print-files/printed-linux.pdf \
+            || { sudo dmesg | grep -i denied | tail -5; head -c 300 print-files/printed-linux.ps; exit 1; }
           test "$(pdfinfo print-files/printed-linux.pdf | awk '/^Pages/ {print $2}')" -ge 3
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -135,9 +139,9 @@ jobs:
           name: print-files-${{ runner.os }}
           path: print-files/
           if-no-files-found: ignore
-      - run: cargo test -p maktab-kit --no-default-features --features slint --locked
-      - run: cargo test -p maktab-kit --no-default-features --features console --locked
-      - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
         if: runner.os == 'Windows'
         shell: pwsh
@@ -180,8 +184,8 @@ jobs:
             $detachScript | diskpart | Out-Host
             Remove-Item -Force -ErrorAction SilentlyContinue $vhd
           }
-      - run: cargo test -p maktab-kit --no-default-features --features update --locked
-      - run: cargo test -p maktab-kit --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features update --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater
         if: runner.os == 'Linux'
         shell: bash
@@ -218,7 +222,7 @@ jobs:
       # Render the gallery with the software renderer; no window is opened.
       - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The default setup window in its states, Arabic and English.
-      - run: cargo test -p maktab-setup --locked -- --ignored --exact tests::screenshots
+      - run: cargo test --no-fail-fast -p maktab-setup --locked -- --ignored --exact tests::screenshots
         env:
           MAKTAB_SETUP_SCREENSHOTS: ${{ github.workspace }}/screenshots/setup/maktab
       # Render all six suite apps' setup designs plus Maktab Setup (all 7 side by side,
@@ -277,6 +281,8 @@ jobs:
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       # The print window with the sample document.
       - run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
+      # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
+      - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -170,6 +170,7 @@ macro_rules! print_window {
                         refresh(&ui, &o, arabic);
                     }
                 });
+                state.invoke_resize(state.get_room_width(), state.get_room_height());
                 refresh(ui, &open, arabic);
                 state.set_open(true);
             }

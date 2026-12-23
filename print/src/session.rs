@@ -669,13 +669,16 @@ impl State {
 
     /// The preview to draw next, and its scale, if the one shown is old.
     fn stale_preview(&self, open: Option<&(u64, Preview)>) -> Option<(Drawn, f32)> {
-        let (built, _) = open?;
+        self.stale(open?.0)
+    }
+
+    fn stale(&self, built: u64) -> Option<(Drawn, f32)> {
         let sheet = *self.job.as_ref()?.sheets.get(self.page)?;
         let (w, h) = self.room;
         if w == 0 || h == 0 {
             return None;
         }
-        let wanted = (*built, self.page, self.room, self.in_color());
+        let wanted = (built, self.page, self.room, self.in_color());
         let scale = (w as f32 / sheet.0).min(h as f32 / sheet.1);
         (self.drawn != Some(wanted)).then_some((wanted, scale))
     }
@@ -696,7 +699,8 @@ impl State {
                 _ => format!("{} of {pages}", self.page + 1),
             },
             preview: self.preview.clone(),
-            busy: drawing || acting,
+            // Until its picture is there, the preview shows another page.
+            busy: drawing || acting || (self.error.is_none() && self.stale(self.built).is_some()),
             message,
             failed,
             can_print: self.can_print(),

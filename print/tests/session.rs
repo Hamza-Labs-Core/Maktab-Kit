@@ -347,5 +347,12 @@ fn turns_the_pages_of_the_preview() {
     });
     assert_eq!((last.page, last.position.as_str()), (2, "3 of 3"));
     bed.session.write("pages", "1");
-    bed.until("fewer pages", |v| v.pages == 1 && v.page == 0 && !v.busy);
+    let one = bed.until("fewer pages", |v| v.pages == 1 && v.page == 0 && !v.busy);
+    assert!(
+        !Arc::ptr_eq(
+            one.preview.as_ref().unwrap(),
+            last.preview.as_ref().unwrap()
+        ),
+        "done only when the page of the new job is shown"
+    );
 }

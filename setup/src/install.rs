@@ -25,7 +25,7 @@ use std::{
     fmt, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_SCAN_DEPTH: usize = 16;
@@ -1200,6 +1200,17 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<CloseError> for Error {
+    fn from(e: CloseError) -> Self {
+        match e {
+            CloseError::AppOpen(_) => Error::AppOpen,
+            CloseError::MustCloseManually(_) => Error::MustCloseManually,
+            CloseError::Cancelled => Error::Cancelled,
+            CloseError::TimedOut(m) | CloseError::Other(m) => Error::Other(m),
+        }
+    }
+}
+
 impl From<String> for Error {
     fn from(message: String) -> Self {
         Error::Other(message)
@@ -1294,7 +1305,18 @@ impl Layout {
     /// X4: The lock file stays in place after drop (never unlinked while other
     /// processes may open or lock it) to prevent the A-release / B-lock /
     /// A-unlink / C-create-new-inode race.
+    #[allow(dead_code)]
     pub fn acquire_setup_lock(&self) -> Result<SetupLock, Error> {
+        self.wait_for_setup_lock(Duration::ZERO, &CancelGate::new(), &mut |_, _| {})
+    }
+
+    /// The same, but an uninstall that is about to end gets up to `limit` first.
+    pub fn wait_for_setup_lock(
+        &self,
+        limit: Duration,
+        gate: &CancelGate,
+        notify: &mut dyn FnMut(&str, bool),
+    ) -> Result<SetupLock, Error> {
         fs_ops::create_dir_all(&self.base)?;
         let path = self.setup_lock_path();
         if let Ok(meta) = fs::symlink_metadata(&path)
@@ -1306,16 +1328,30 @@ impl Layout {
             )));
         }
         let file = fs_ops::open_lock(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(SetupLock {
-                file,
-                recovery: Default::default(),
-            }),
-            Err(fs::TryLockError::WouldBlock) => Err(Error::Other(format!(
-                "Another {} setup is already running. Finish or close it, then try again.",
-                self.app
-            ))),
-            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        let begin = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(SetupLock {
+                        file,
+                        recovery: Default::default(),
+                    });
+                }
+                Err(fs::TryLockError::WouldBlock) if gate.is_cancelled() => {
+                    return Err(Error::Cancelled);
+                }
+                Err(fs::TryLockError::WouldBlock) if begin.elapsed() < limit => {
+                    notify(
+                        &format!("Waiting for another {} setup to finish...", self.app),
+                        true,
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(Error::Other(closing::already_running(&self.app)));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
         }
     }
 
@@ -1703,12 +1739,7 @@ pub fn close_flat_app(
         Some(Duration::from_secs(60)),
         notify,
     )
-    .map_err(|err| match err {
-        CloseError::AppOpen(_) => Error::AppOpen,
-        CloseError::MustCloseManually(_) => Error::MustCloseManually,
-        CloseError::Cancelled => Error::Cancelled,
-        CloseError::TimedOut(m) | CloseError::Other(m) => Error::Other(m),
-    })
+    .map_err(Error::from)
 }
 
 fn busy(e: &io::Error) -> bool {
@@ -2128,6 +2159,7 @@ fn install_locked_inner(
     if gate.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    closing::wait_until_gone(&layout.dir(), closing::FOLDER_WAIT, gate, notify)?;
     let mut before_commit_hook = Some(before_commit_hook);
     let mut on_committing = Some(on_committing);
     let mut committed = false;
@@ -4375,6 +4407,57 @@ mod tests {
             no_manifest.exists(),
             "X2: backup with no manifest must never be deleted after a good install"
         );
+    }
+
+    #[test]
+    fn a_setup_waits_for_one_that_is_about_to_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        let limit = Duration::from_secs(20);
+        let held = layout.acquire_setup_lock().unwrap();
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        let mut said = Vec::new();
+        let lock = layout
+            .wait_for_setup_lock(limit, &CancelGate::new(), &mut |text, can_cancel| {
+                said.push((text.to_owned(), can_cancel));
+            })
+            .unwrap();
+        ending.join().unwrap();
+        said.dedup();
+        let waiting = "Waiting for another Demo setup to finish...";
+        assert_eq!(said, [(waiting.to_owned(), true)]);
+        // It does not end: the user can stop waiting, and the wait has a limit.
+        let gate = CancelGate::new();
+        let cancelled = layout.wait_for_setup_lock(limit, &gate, &mut |_, _| {
+            gate.request_cancel();
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        let begin = Instant::now();
+        let limit = Duration::from_millis(300);
+        let err = layout
+            .wait_for_setup_lock(limit, &CancelGate::new(), &mut |_, _| {})
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("already running"), "{err}");
+        assert!(begin.elapsed() >= limit);
+        drop(lock);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_install_waits_until_the_removed_app_folder_is_really_gone() {
+        use crate::versioned::tests::{held_for_a_moment, remove_but_keep_the_name};
+        let temp = tempfile::tempdir().unwrap();
+        let layout = layout(temp.path());
+        fs::create_dir_all(layout.dir()).unwrap();
+        let release = held_for_a_moment(&layout.dir());
+        remove_but_keep_the_name(&layout.dir());
+        install(&layout, &payload(&[("Demo.exe", b"new")])).unwrap();
+        release.join().unwrap();
+        assert_eq!(fs::read(layout.exe()).unwrap(), b"new");
     }
 
     #[test]

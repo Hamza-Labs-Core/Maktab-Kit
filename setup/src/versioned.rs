@@ -166,20 +166,6 @@ fn unpack_tar_via_fs_ops(payload: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn random_suffix_6() -> String {
-    let mut n = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1u64, |d| d.as_nanos() as u64);
-    n ^= u64::from(std::process::id()).rotate_left(17);
-    const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    let mut out = String::with_capacity(6);
-    for _ in 0..6 {
-        out.push(ALPHABET[(n % 36) as usize] as char);
-        n = n.wrapping_mul(6364136223846793005).wrapping_add(1);
-    }
-    out
-}
-
 /// G1/W1/W2: Removes only owned unchanged files from `target` via
 /// `owned_tree::remove_owned_tree`. If `target` still exists because it holds
 /// unknown/modified files (W1) or half-deleted debris/links (W2), moves it
@@ -206,16 +192,17 @@ fn clean_or_park_dir(
             Err(owned_tree::OwnedTreeError::Io { source: e, .. }) => return Err(e),
         }
     }
-    if fs::symlink_metadata(target).is_err() {
-        return Ok(());
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Removed, but Windows keeps the name until a scanner lets go of the
+        // folder. The caller tries again.
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
     // Target still exists (unknown/modified user files, half-deleted debris, or
     // symlink). Move it aside to a unique `.{stem}-kept-*` folder so updates
     // are never blocked and no user file is ever destroyed.
-    let mut parked = base.join(format!(".{}-kept-{}", paths.stem, random_suffix_6()));
-    while parked.exists() {
-        parked = base.join(format!(".{}-kept-{}", paths.stem, random_suffix_6()));
-    }
+    let parked = fs_ops::vacant_name(base, &format!(".{}-kept-", paths.stem))?;
     fs_ops::rename(target, &parked)?;
     if sub_kept.is_empty() {
         kept.push(parked);
@@ -426,7 +413,9 @@ fn restore_aside(
             })?;
         }
     } else if paths.is_managed_folder(current).is_ok()
-        && let Err(e) = clean_or_park_dir(paths, base, &aside, uninstaller_name, kept)
+        && let Err(e) = settle(&aside, false, &mut |_, _, _| false, || {
+            clean_or_park_dir(paths, base, &aside, uninstaller_name, kept)
+        })
     {
         sweep_errors.push(format!("Could not clean {}: {e}", aside.display()));
     }
@@ -577,7 +566,8 @@ fn switch(
     {
         previous
     } else {
-        base.join(format!(".{}-rollback-{}", paths.stem, random_suffix_6()))
+        fs_ops::vacant_name(base, &format!(".{}-rollback-", paths.stem))
+            .map_err(|e| e.to_string())?
     };
     let result = replace(
         paths,
@@ -745,7 +735,7 @@ fn replace(
             settle(current, false, &mut hold_commit, || {
                 fs_ops::rename(current, previous)
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e} -> {}", previous.display()))?;
             #[cfg(test)]
             if std::env::var_os("BAREED_TEST_SWAP_CRASH_AFTER_PREVIOUS").is_some() {
                 std::process::exit(9);
@@ -835,6 +825,7 @@ pub fn run_bounded_typed(
         .parent()
         .ok_or_else(|| VersionedError::Other("Missing install parent directory".to_owned()))?;
     for path in [base, dir] {
+        closing::wait_until_gone(path, closing::FOLDER_WAIT, gate, &mut notify)?;
         match fs::symlink_metadata(path) {
             Ok(meta) if owned_tree::is_symlink_or_reparse(&meta) => {
                 return Err(VersionedError::Other(format!(
@@ -853,6 +844,8 @@ pub fn run_bounded_typed(
     // shared close_app, preserving typed `MustCloseManually` / `Cancelled`.
     let _lock = closing::close_app(paths, dir, gate, wait, limit, &mut notify)
         .map_err(VersionedError::from)?;
+    // The uninstall that had the lock may have removed it a moment ago.
+    closing::wait_until_gone(dir, closing::FOLDER_WAIT, gate, &mut notify)?;
 
     if gate.is_cancelled() {
         return Err(VersionedError::Cancelled);
@@ -1011,7 +1004,7 @@ pub fn run_bounded_with_gate(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[cfg(windows)]
@@ -1690,6 +1683,142 @@ mod tests {
             "0.1.0"
         );
         assert!(!paths.previous(&current).exists());
+    }
+
+    /// Another program, such as a virus scanner, has the folder open and lets
+    /// go of it a moment later.
+    #[cfg(windows)]
+    pub fn held_for_a_moment(dir: &Path) -> std::thread::JoinHandle<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::File::options()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(dir)
+            .unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(900));
+            drop(held);
+        })
+    }
+
+    /// Removes an empty folder the old way: its name stays as long as anybody
+    /// has the folder open, and nothing else can have that name.
+    #[cfg(windows)]
+    pub fn remove_but_keep_the_name(dir: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        drop(
+            fs::File::options()
+                .access_mode(0x1_0000) // DELETE
+                // The same and FILE_FLAG_DELETE_ON_CLOSE
+                .custom_flags(0x0600_0000)
+                .open(dir)
+                .unwrap(),
+        );
+        assert!(fs_ops::being_removed(dir));
+        assert!(fs::create_dir(dir).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_install_waits_until_the_removed_folder_is_really_gone() {
+        for removed in ["Programs/Bareed", "Programs/Bareed/current"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join(removed);
+            fs::create_dir_all(&folder).unwrap();
+            let release = held_for_a_moment(&folder);
+            remove_but_keep_the_name(&folder);
+            let dir = tmp.path().join("Programs/Bareed/current");
+            maintenance_setup(&dir, "0.6.58", |_| None);
+            release.join().unwrap();
+        }
+    }
+
+    /// It is never let go of: a clear message, and nothing was started.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_never_goes_is_named_and_can_be_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let release = held_for_a_moment(&folder);
+        remove_but_keep_the_name(&folder);
+        let gate = CancelGate::new();
+        let limit = Duration::from_millis(200);
+        let err = closing::wait_until_gone(&folder, limit, &gate, &mut |_, _| {}).unwrap_err();
+        let text = err.into_message();
+        let start = format!("Another program still uses {}. ", folder.display());
+        assert!(text.starts_with(&start), "{text}");
+        gate.request_cancel();
+        let err = closing::wait_until_gone(&folder, limit, &gate, &mut |_, _| {}).unwrap_err();
+        assert_eq!(err, CloseError::Cancelled);
+        release.join().unwrap();
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_update_waits_until_an_old_folder_is_really_gone() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let release = held_for_a_moment(&folder);
+        remove_but_keep_the_name(&folder);
+        let mut kept = Vec::new();
+        let mut clean = || {
+            clean_or_park_dir(
+                &paths,
+                tmp.path(),
+                &folder,
+                "BareedUninstall.exe",
+                &mut kept,
+            )
+        };
+        // Neither taken for gone nor for a folder that must be kept.
+        assert!(closing::busy(&clean().unwrap_err()));
+        settle(&folder, false, &mut |_, _, _| false, clean).unwrap();
+        release.join().unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
+        fs::create_dir(&folder).unwrap();
+    }
+
+    /// The names came from the clock and were not checked. When one was taken,
+    /// the update failed with "os error 183" and the path of `current`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_taken_backup_name_is_never_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Programs/Bareed");
+        let current = base.join("current");
+        maintenance_setup(&current, "0.6.57", |_| None);
+        let taken = base.join(".bareed-rollback-abcdef");
+        fs::create_dir(&taken).unwrap();
+        let err = settle(&current, false, &mut |_, _, _| false, || {
+            fs_ops::rename(&current, &taken)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        #[cfg(windows)]
+        {
+            let text = err.to_string();
+            assert!(text.contains("os error 183"), "{text}");
+            assert!(text.contains("current"), "{text}");
+        }
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let name = fs_ops::vacant_name(&base, ".bareed-rollback-").unwrap();
+            assert!(!name.exists());
+            fs::create_dir(&name).unwrap();
+            assert!(names.insert(name));
+        }
+        fs::remove_dir(&taken).unwrap();
+        for name in names {
+            fs::remove_dir(name).unwrap();
+        }
+        // An update beside a leftover backup goes through.
+        fs::create_dir(base.join(".bareed-previous")).unwrap();
+        fs::write(base.join(".bareed-previous/mine.txt"), b"mine").unwrap();
+        maintenance_setup(&current, "0.6.58", |_| None);
     }
 
     #[cfg(windows)]

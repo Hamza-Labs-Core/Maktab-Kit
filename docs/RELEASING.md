@@ -201,6 +201,9 @@ folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
 - Running a newer setup over an installed app updates it: the new folder is
   unpacked beside the old one and swapped in, so a failure leaves the
   previous version in place. If the app is open, setup asks to close it.
+- Setup waits up to 20 seconds for another setup or uninstall of the app, and up
+  to 30 seconds for a folder that was just removed but is still in use. Then it
+  says so and changes nothing.
 - The window is Arabic or English (following Windows; the globe button
   switches), light or dark (following Windows), using one shared polished
   layout branded by each app's own color (light/dark WCAG AA shades derived
@@ -217,7 +220,9 @@ folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
   and relaunch guard; `--lang=ar|en` picks the language.
 - Uninstalling removes the folder, the shortcut and the entry. The user's
   documents and the app's settings are never touched unless the user explicitly
-  opts in (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
+  opts in. The uninstaller runs from a copy in `%TEMP%`, which cannot delete
+  itself: it stays as `<App>Uninstall-<sha256>.exe` until the app's next setup or
+  uninstall removes it (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
   `maktab_kit::update::uninstall` with zero UI-toolkit overhead).
 
 To see the window: `cargo test -p maktab-setup -- --ignored --exact tests::screenshots`

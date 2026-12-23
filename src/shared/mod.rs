@@ -351,22 +351,28 @@ impl Store {
     }
 
     /// Call `changed` with the choices whenever another app (or this one)
-    /// changed them, or the system's theme changed (Windows). The thread
-    /// sleeps in the system until the folder changes, so watching costs
-    /// nothing while nothing happens. Dropping the [`Watch`] ends it.
+    /// changed them, or the system's theme changed. The thread sleeps in the
+    /// system until the folder changes, so watching costs nothing while
+    /// nothing happens. On macOS and Linux, which do not tell it about a new
+    /// theme, it asks every ten seconds, but only while the choice is to
+    /// follow the system. Dropping the [`Watch`] ends it.
     ///
     /// `changed` runs on that thread and may repeat values it has given
     /// before. It is not called for the state at the start.
     pub fn watch(&self, changed: impl Fn(Choices) + Send + 'static) -> Watch {
-        self.watch_until(move |choices| {
-            changed(choices);
+        self.watch_until(move |choices, _| {
+            changed(choices.unwrap_or_default());
             true
         })
     }
 
     /// As [`Store::watch`]; `changed` is asked again later while it says it
-    /// could not take the choices.
-    pub(crate) fn watch_until(&self, changed: impl Fn(Choices) -> bool + Send + 'static) -> Watch {
+    /// could not take the choices. It gets the choices, unless the file could
+    /// never be read, and whether the system is dark, where that is known.
+    pub(crate) fn watch_until(
+        &self,
+        changed: impl Fn(Option<Choices>, Option<bool>) -> bool + Send + 'static,
+    ) -> Watch {
         // The folder has to be there to be watched.
         let _ = self.make_folder();
         Watch::start(self.clone(), Box::new(changed))

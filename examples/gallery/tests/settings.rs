@@ -308,3 +308,169 @@ fn settings_closes_with_the_last_window_of_the_app() {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
     assert!(!window.window().is_visible());
 }
+
+/// Another app keeps the shared file locked until the result is dropped.
+fn busy(store: &Store) -> std::fs::File {
+    std::fs::create_dir_all(store.folder()).unwrap();
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store.folder().join("settings.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+fn light() -> Choices {
+    Choices {
+        theme: Some(Theme::Light),
+        ..Choices::default()
+    }
+}
+
+#[test]
+fn a_choice_that_could_not_be_saved_outlives_the_next_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let ui = adopted(Some(store.clone()));
+    let lock = busy(&store);
+    assert!(!settings::change(light()));
+    assert!(!ui.global::<Tokens>().get_dark(), "it applies here");
+    drop(lock);
+    // Another app changes something else.
+    store
+        .change(&Choices {
+            dark_page: Some(DarkPage::Slate),
+            ..Choices::default()
+        })
+        .unwrap();
+    settings::refresh();
+    assert!(!ui.global::<Tokens>().get_dark(), "light was taken back");
+    assert!(!settings::look().unwrap().saved, "and is not kept yet");
+    // The user changes something else here, and this time it is saved.
+    assert!(settings::change(Choices {
+        language: Some(Language::Arabic),
+        ..Choices::default()
+    }));
+    assert!(!ui.global::<Tokens>().get_dark(), "light was taken back");
+    assert!(settings::look().unwrap().saved);
+    assert_eq!(store.read().unwrap().theme, Some(Theme::Light));
+}
+
+#[test]
+fn a_newer_choice_of_another_app_wins_over_one_that_was_never_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let _ui = adopted(Some(store.clone()));
+    store.change(&light()).unwrap();
+    settings::refresh();
+    let lock = busy(&store);
+    settings::change(Choices {
+        theme: Some(Theme::Dark),
+        ..Choices::default()
+    });
+    drop(lock);
+    let system = Choices {
+        theme: Some(Theme::System),
+        ..Choices::default()
+    };
+    store.change(&system).unwrap();
+    settings::refresh();
+    let look = settings::look().unwrap();
+    assert_eq!((look.theme, look.saved), (Theme::System, true));
+}
+
+#[test]
+fn an_app_that_cannot_hand_over_its_choice_still_follows_the_shared_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    store.change(&ENGLISH_DARK).unwrap();
+    let _lock = busy(&store);
+    let ui = gallery();
+    settings::start_in(
+        Some(store),
+        Choices {
+            language: Some(Language::Arabic),
+            dark_page: Some(DarkPage::Slate),
+            dark_pages: Some(false),
+            ..Choices::default()
+        },
+    );
+    adopt_settings(&ui);
+    let look = settings::look().unwrap();
+    assert_eq!(
+        (look.language, look.theme),
+        (Language::English, Theme::Dark)
+    );
+    assert_eq!(look.page, -2, "its own choice fills the gap");
+}
+
+#[test]
+fn what_an_app_kept_is_handed_over_after_an_earlier_start_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let _ui = adopted(Some(store.clone()));
+    settings::start(Choices {
+        theme: Some(Theme::Light),
+        dark_pages: Some(false),
+        ..Choices::default()
+    });
+    let kept = store.read().unwrap();
+    assert_eq!(kept.dark_pages, Some(false));
+    assert_eq!(kept.theme, Some(Theme::Dark), "what is there already wins");
+    assert_eq!(settings::look().unwrap().page, -1);
+}
+
+#[test]
+fn a_page_of_a_newer_version_stays_when_the_page_is_flipped_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    std::fs::write(&file, r#"{"version":2,"dark_page":"midnight"}"#).unwrap();
+    let _ui = adopted(Some(Store::at(dir.path())));
+    let text = || std::fs::read_to_string(&file).unwrap();
+    assert!(settings::choose_page(-1));
+    assert!(text().contains("midnight"), "{}", text());
+    assert!(settings::choose_page(1));
+    assert!(text().contains("midnight"), "{}", text());
+    // Another page is a new choice.
+    assert!(settings::choose_page(2));
+    assert!(text().contains("slate"), "{}", text());
+}
+
+#[test]
+fn tab_brings_what_a_small_window_hides_into_view() {
+    let ui = adopted(None);
+    ui.global::<maktab_kit_gallery::MaktabSettings>()
+        .invoke_open();
+    let window = window();
+    let height = 240.;
+    window.window().set_size(LogicalSize::new(580., height));
+    let settle = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    let place = |label: &str, role| {
+        let e = find(&window, label, role).unwrap();
+        (e.absolute_position().y, e.size().height)
+    };
+    let shown = |(y, h): (f32, f32)| y >= 41. && y + h <= height;
+    let last = || place("Autosave", AccessibleRole::Switch);
+    assert!(!shown(last()), "the window is too small for all of it");
+    // Close, language, theme, dark pages, the page, then Autosave.
+    for _ in 0..6 {
+        key(&window, Key::Tab);
+        settle();
+    }
+    assert!(shown(last()), "{:?}", last());
+    let shift = SharedString::from(Key::Shift);
+    window.window().dispatch_event(WindowEvent::KeyPressed {
+        text: shift.clone(),
+    });
+    for _ in 0..4 {
+        key(&window, Key::Backtab);
+        settle();
+    }
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyReleased { text: shift });
+    let language = place("English", AccessibleRole::RadioButton);
+    assert!(shown(language), "{language:?}");
+}

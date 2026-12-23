@@ -1245,7 +1245,7 @@ pub fn evaluate_suite_presentation(
             if rtl {
                 "تم إلغاء التثبيت — يمكنك متابعة التطبيقات غير المكتملة أو الإغلاق".into()
             } else {
-                "Installation cancelled — continue incomplete apps or close".into()
+                "Installation canceled — continue incomplete apps or close".into()
             }
         }
         PresentationPhase::Offline => {

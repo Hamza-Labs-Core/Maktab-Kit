@@ -48,7 +48,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.14" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.15" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -250,11 +250,21 @@ if !MaktabSettings.ready: IconButton { /* the old theme button */ }
 - **Nothing chosen**: the app follows the system's language and theme.
 - **The app's own commands** ("Switch appearance") call `settings::toggle_theme()` and
   `settings::toggle_language()`; setting `Tokens.dark` alone would not be kept.
-- **`--lang` and the like**: `settings::for_this_run(choices)`, after the macro.
+- **`--lang` and the like**: `settings::for_this_run(choices)`, after the macro. Only for what the
+  user typed: such a window does not follow the language again until the user picks one in
+  Settings. An app that opens its new windows with `--lang=` drops that argument when it adopts
+  Settings; every window reads the shared choice by itself.
+- **The system's theme**, while that is the choice, is followed while the app runs: at once on
+  Windows, within ten seconds on macOS and Linux, where the kit has to ask for it. An app that
+  hears about it sooner calls `settings::refresh()`.
+- **A choice that could not be kept** (the file is held or cannot be written) applies in this app,
+  Settings says so, and it is kept with the next change that works.
 - **Dark page**: `install_page_view!` reads and writes the shared choice once Settings is in
   use, so the button that flips the page to white and "Dark pages" are the same setting.
-- **An app that kept a choice of its own** calls `settings::start(own)` before the macro. Nosos
-  and Wathaeq's `page-view` files are handed over by the macro.
+- **An app that kept a choice of its own** calls `settings::start(own)` before the macro. The
+  `page-view` files of Nosos, Wathaeq and Shara2e7 are handed over by the macro, also after such
+  a call. Remove the app's own reading and writing of that file, and above all any code that sets
+  the page when the file is missing: it would overrule a white page chosen in another app.
 - **Tests and captures**: call `settings::start_in(None, choices)` before the macro, or set
   `MAKTAB_SETTINGS_DIR` to an empty folder, so they never read or change the user's settings.
 
@@ -511,6 +521,9 @@ HorizontalLayout {
   Return and Space press it, the focus ring shows on focus. Its focus scope lies under its
   `TouchArea`, so a click always lands. Out: `tooltip`, `has-focus`, `hovered`, `tooltip-showing`,
   `drawn` (the path drawn now). `focus-button()` moves focus to it.
+- **`Field`**: a line of text to type in (a `TextInput` without a frame). Selected text is
+  readable in both themes. An app with an input of its own can use `Tokens.selection-ink` and
+  `Tokens.selection-background`, and for words on the accent `Tokens.on-accent`.
 - **`IconLabelButton`**: `icon`, `label`, optional `tooltip` and `shortcut`, `primary`, `destructive`,
   `enabled`, `directional`, `size`. The accessible name is the label. `tooltip`, only for a fuller
   name, and `shortcut` are its accessible description.

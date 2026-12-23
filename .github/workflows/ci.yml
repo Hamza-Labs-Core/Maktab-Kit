@@ -49,8 +49,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.14(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.14'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.15(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.15'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -87,6 +87,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./.github/scripts/build-setup-fixtures.ps1
+      - name: Maktab Setup installs, updates and removes itself
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-install.ps1
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: runner.os == 'Windows'
         shell: pwsh
@@ -262,15 +267,16 @@ jobs:
       # only in holding the loading spinner still when KIT_STILL is set.
       - run: cp head/examples/gallery/src/bin/screenshots.rs base/examples/gallery/src/bin/screenshots.rs
       # Approved since the baseline: a tooltip is the button's name, without
-      # the shortcut. Only that text changes in the baseline; the rest of
-      # every picture must still be the same.
-      - name: Tooltips without shortcuts in the baseline too
+      # the shortcut, and the gallery's heading is spelled "Colors". Only these
+      # words change in the baseline; the rest of every picture must be the same.
+      - name: The approved new words in the baseline too
         run: |
           python3 - <<'EOF'
           for path, old, new in [
               ("base/ui/controls.slint",
                'root.shortcut == "" ? root.text : root.text + " (" + root.shortcut + ")";', "root.text;"),
               ("base/ui/strings.slint", '"حفظ (Ctrl+S)" : "Save (Ctrl+S)"', '"حفظ" : "Save"'),
+              ("base/examples/gallery/ui/gallery.slint", '"Colours"', '"Colors"'),
           ]:
               text = open(path, encoding="utf-8").read()
               assert text.count(old) == 1, path

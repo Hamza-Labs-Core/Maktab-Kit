@@ -6,7 +6,7 @@
 # Authenticode publisher, and runs each app's own setup quietly.
 [package]
 name = "maktab-suite-setup"
-version = "0.9.14"
+version = "0.9.15"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -29,7 +29,10 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+flate2 = "1"
+maktab-install = { path = "../install" }
 raw-window-handle = "0.6"
+tar = { version = "0.4", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",

@@ -175,6 +175,7 @@ impl Paper {
 pub enum Reader {
     Nosos,
     Wathaeq,
+    Shara2e7,
 }
 
 impl Reader {
@@ -193,6 +194,7 @@ impl Reader {
                 .join(match self {
                     Self::Nosos => "Nosos",
                     Self::Wathaeq => "Wathaeq",
+                    Self::Shara2e7 => "Shara2e7",
                 })
                 .join("page-view"),
         )
@@ -213,6 +215,8 @@ impl Reader {
         let kept = match app {
             crate::App::Nosos => Self::Nosos.kept(),
             crate::App::Wathaeq => Self::Wathaeq.kept(),
+            crate::App::Shara2e7 => Self::Shara2e7.kept(),
+            // Jadawel and Rosoom never kept one.
             _ => None,
         };
         crate::shared::Choices {

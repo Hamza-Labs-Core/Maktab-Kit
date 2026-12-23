@@ -94,6 +94,14 @@ fn click<T: ComponentHandle>(ui: &T, element: &ElementHandle) {
     }
 }
 
+/// The next frame, and what follows it. An app draws the new page, which
+/// makes its parts; then it scrolls to the heading. Tests draw nothing, so
+/// looking for an element makes the parts here.
+fn drawn(window: &HelpWindow) {
+    let _ = ElementHandle::find_by_accessible_label(window, "").count();
+    wait(50);
+}
+
 fn title(window: &HelpWindow) -> String {
     window.global::<MaktabHelp>().get_page_title().into()
 }
@@ -186,7 +194,7 @@ fn links_and_contents_move_and_back_and_forward_return() {
         })
         .expect("the link")
         .invoke_accessible_default_action();
-    wait(50);
+    drawn(&open);
     assert_eq!(title(&open), "Find and replace");
     assert!(help.get_scroll() < 0., "down at the heading");
     let there = help.get_scroll();

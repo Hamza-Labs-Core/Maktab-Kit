@@ -9,7 +9,7 @@ import { KitText } from "strings.slint";
 import { AppIcons } from "icons/app.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { Icons } from "image-icons.slint";
-import { IconButton } from "controls.slint";
+import { Field, IconButton } from "controls.slint";
 import { Tooltip, TooltipState, TooltipLayer } from "tooltip.slint";
 import { MaktabHelp, GuideBlock, GuideRow, GuideLink, GuideHit } from "help-state.slint";
 import { ResizeFrame } from "titlebar.slint";
@@ -439,15 +439,11 @@ export component HelpWindow inherits Window {
                     horizontal-alignment: Tokens.rtl ? right : left;
                     accessible-role: none;
                 }
-                field := TextInput {
+                field := Field {
                     x: Tokens.rtl ? 8px : 30px;
                     width: parent.width - 38px;
                     text <=> MaktabHelp.query;
-                    color: Tokens.ink;
                     font-size: 12.5px;
-                    single-line: true;
-                    vertical-alignment: center;
-                    horizontal-alignment: Tokens.rtl ? right : left;
                     accessible-label: KitText.search-help;
                     edited => {
                         MaktabHelp.search(self.text);

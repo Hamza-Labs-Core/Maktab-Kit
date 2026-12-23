@@ -62,20 +62,72 @@ struct Extra {
 
 struct Hub {
     store: Option<Store>,
-    choices: Choices,
+    /// What the shared file said last, or the choices kept in memory only.
+    file: Choices,
+    /// Chosen here, but not in the file yet: they count before it, and go
+    /// with the next change that can be kept.
+    unsaved: Choices,
+    /// What this app kept by itself, while it could not be handed over.
+    own: Choices,
     /// Asked for on the command line: for this run, never kept.
     this_run: Choices,
     system_dark: bool,
     system_arabic: bool,
-    saved: bool,
     /// Never dropped: it follows the file until the program ends, and the
     /// end of the program must not wait for it.
     _watch: ManuallyDrop<Option<Watch>>,
 }
 
 impl Hub {
+    /// What counts now, field by field.
+    fn choices(&self) -> Choices {
+        let shared = self.unsaved.or(self.file).or(self.own);
+        self.this_run.or(shared)
+    }
+
+    /// The shared file says `file` now. Where another app has changed a field
+    /// meanwhile, its choice is newer than one that could not be kept here.
+    fn read(&mut self, file: Choices) {
+        fn left<T: PartialEq>(unsaved: Option<T>, old: Option<T>, new: Option<T>) -> Option<T> {
+            unsaved.filter(|_| old == new)
+        }
+        let (unsaved, old) = (self.unsaved, self.file);
+        self.unsaved = Choices {
+            language: left(unsaved.language, old.language, file.language),
+            theme: left(unsaved.theme, old.theme, file.theme),
+            dark_page: left(unsaved.dark_page, old.dark_page, file.dark_page),
+            dark_pages: left(unsaved.dark_pages, old.dark_pages, file.dark_pages),
+        };
+        self.file = file;
+    }
+
+    /// Hand over what this app kept by itself. While that fails, it still
+    /// counts here where the shared file has no choice.
+    fn hand_over(&mut self, own: Choices) {
+        let Some(store) = &self.store else { return };
+        self.own = self.own.or(own);
+        match store.adopt(&self.own) {
+            Ok(file) => {
+                self.own = Choices::default();
+                self.read(file);
+            }
+            Err(_) => {
+                if let Ok(file) = store.read() {
+                    self.read(file);
+                }
+            }
+        }
+    }
+
+    fn ask_system(&mut self, dark: Option<bool>) {
+        // Asking can start a program (macOS, Linux), so only when it counts.
+        if self.choices().values().theme == Theme::System {
+            self.system_dark = dark.unwrap_or_else(system::dark);
+        }
+    }
+
     fn look(&self) -> Look {
-        let values = self.this_run.or(self.choices).values();
+        let values = self.choices().values();
         let page = values.dark_page.number();
         Look {
             dark: match values.theme {
@@ -89,7 +141,7 @@ impl Hub {
             page: if values.dark_pages { page } else { -page },
             language: values.language,
             theme: values.theme,
-            saved: self.saved,
+            saved: self.unsaved.is_empty(),
         }
     }
 }
@@ -107,42 +159,52 @@ thread_local! {
 /// Read the shared settings of this user and follow them. `own` is what this
 /// app kept by itself until now; it counts only where no Maktab app has
 /// written a choice. `install_settings!` calls this; an app that has choices
-/// of its own calls it first. Later calls do nothing.
+/// of its own calls it first. Later calls only hand over more of them.
 pub fn start(own: Choices) {
     start_in(Store::user(), own);
 }
 
 /// As [`start`], with the settings kept in `store`; `None` keeps them in
-/// memory only (tests, captures).
+/// memory only (tests, captures), and nothing more is handed over then.
 pub fn start_in(store: Option<Store>, own: Choices) {
     if active() {
+        if !own.is_empty() {
+            HUB.with_borrow_mut(|hub| {
+                if let Some(hub) = hub {
+                    hub.hand_over(own);
+                    hub.ask_system(None);
+                }
+            });
+            deliver();
+        }
         return;
     }
     // Watch first, read second: nothing is missed in between.
-    let watch = store
-        .as_ref()
-        .map(|store| store.watch_until(|_| slint::invoke_from_event_loop(refresh).is_ok()));
+    let watch = store.as_ref().map(|store| {
+        store.watch_until(|file, dark| {
+            slint::invoke_from_event_loop(move || read_again(file, dark)).is_ok()
+        })
+    });
+    let mut hub = Hub {
+        // In memory only, the app's own choices are all there is.
+        file: if store.is_none() {
+            own
+        } else {
+            Choices::default()
+        },
+        store,
+        unsaved: Choices::default(),
+        own: Choices::default(),
+        this_run: Choices::default(),
+        system_dark: false,
+        system_arabic: system::arabic(),
+        _watch: ManuallyDrop::new(watch),
+    };
     // A file that cannot be read now never stops the app: it starts with its
     // own choices, and the watch reads the file as soon as that works.
-    let choices = store
-        .as_ref()
-        .and_then(|store| store.adopt(&own).ok())
-        .unwrap_or(own);
-    HUB.set(Some(Hub {
-        store,
-        system_dark: needs_theme(choices) && system::dark(),
-        system_arabic: system::arabic(),
-        choices,
-        this_run: Choices::default(),
-        saved: true,
-        _watch: ManuallyDrop::new(watch),
-    }));
-}
-
-/// Asking for the theme can start a program (macOS, Linux), so only ask
-/// when the answer counts.
-fn needs_theme(choices: Choices) -> bool {
-    choices.values().theme == Theme::System
+    hub.hand_over(own);
+    hub.ask_system(None);
+    HUB.set(Some(hub));
 }
 
 /// Settings are in use in this app.
@@ -161,9 +223,7 @@ pub fn for_this_run(choices: Choices) {
     HUB.with_borrow_mut(|hub| {
         if let Some(hub) = hub {
             hub.this_run = choices;
-            if needs_theme(choices.or(hub.choices)) {
-                hub.system_dark = system::dark();
-            }
+            hub.ask_system(None);
         }
     });
     deliver();
@@ -171,16 +231,23 @@ pub fn for_this_run(choices: Choices) {
 
 /// The user chose the fields of `change`: apply them at once in every window
 /// of this app and keep them for every Maktab app. False when they could not
-/// be kept; they still apply here.
+/// be kept; they still apply here, and are kept with the next change that can
+/// be, unless another app has changed the same thing by then.
 pub fn change(change: Choices) -> bool {
     let Some(saved) = HUB.with_borrow_mut(|hub| {
         let hub = hub.as_mut()?;
-        let kept = hub.store.as_ref().map(|store| store.change(&change));
-        hub.saved = !matches!(kept, Some(Err(_)));
-        hub.choices = match kept {
-            Some(Ok(choices)) => choices,
-            _ => change.or(hub.choices),
-        };
+        let wanted = change.or(hub.unsaved);
+        match &hub.store {
+            None => hub.file = change.or(hub.file),
+            Some(_) if wanted.is_empty() => {}
+            Some(store) => match store.change(&wanted) {
+                Ok(file) => {
+                    hub.file = file;
+                    hub.unsaved = Choices::default();
+                }
+                Err(_) => hub.unsaved = wanted,
+            },
+        }
         let run = hub.this_run;
         hub.this_run = Choices {
             language: run.language.filter(|_| change.language.is_none()),
@@ -188,10 +255,8 @@ pub fn change(change: Choices) -> bool {
             dark_page: run.dark_page.filter(|_| change.dark_page.is_none()),
             dark_pages: run.dark_pages.filter(|_| change.dark_pages.is_none()),
         };
-        if needs_theme(hub.this_run.or(hub.choices)) {
-            hub.system_dark = system::dark();
-        }
-        Some(hub.saved)
+        hub.ask_system(None);
+        Some(hub.unsaved.is_empty())
     }) else {
         return false;
     };
@@ -226,9 +291,12 @@ pub fn toggle_language() -> bool {
 
 /// A `PageView.choice`: the dark page's number, negative for white pages.
 pub fn choose_page(choice: i32) -> bool {
+    let Some(look) = look() else { return false };
     DarkPage::from_number(choice.saturating_abs()).is_some_and(|page| {
         change(Choices {
-            dark_page: Some(page),
+            // Only another page is a new choice: a page that a newer version
+            // chose is shown as the default here, and has to stay.
+            dark_page: (page.number() != look.page.abs()).then_some(page),
             dark_pages: Some(choice > 0),
             ..Choices::default()
         })
@@ -236,20 +304,25 @@ pub fn choose_page(choice: i32) -> bool {
 }
 
 /// Read the shared file and the system again and apply what changed. The
-/// watch does this by itself; an app that hears about a new system theme
-/// (macOS, Linux) can call it.
+/// watch does this by itself, up to ten seconds after a new system theme on
+/// macOS and Linux; an app that hears about one sooner can call it.
 pub fn refresh() {
+    read_again(None, None);
+}
+
+/// `seen` and `dark` are what the watch has just read. The file is read again,
+/// as the user may have made a choice here since; `seen` counts when that
+/// fails, so that no change is missed.
+fn read_again(seen: Option<Choices>, dark: Option<bool>) {
     let changed = HUB.with_borrow_mut(|hub| {
         let Some(hub) = hub else { return false };
         let before = hub.look();
         // Missing, damaged or locked: keep the last known values.
-        if let Some(Ok(choices)) = hub.store.as_ref().map(Store::read) {
-            hub.choices = choices;
-            hub.saved = true;
+        let now = hub.store.as_ref().map(Store::read);
+        if let Some(file) = now.and_then(|file| file.ok().or(seen)) {
+            hub.read(file);
         }
-        if needs_theme(hub.this_run.or(hub.choices)) {
-            hub.system_dark = system::dark();
-        }
+        hub.ask_system(dark);
         before != hub.look()
     });
     if changed {
@@ -534,4 +607,32 @@ pub fn choose_theme(row: i32) {
         theme,
         ..Choices::default()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_the_watch_has_seen_is_not_missed_when_the_file_is_held_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("shared"));
+        let english = Choices {
+            language: Some(Language::English),
+            theme: Some(Theme::Dark),
+            ..Choices::default()
+        };
+        start_in(Some(store.clone()), english);
+        assert!(!look().unwrap().rtl);
+        store.remove().unwrap();
+        let arabic = Choices {
+            language: Some(Language::Arabic),
+            ..english
+        };
+        read_again(Some(arabic), None);
+        assert!(look().unwrap().rtl);
+        // Nothing seen and nothing to read: the last known values stay.
+        refresh();
+        assert!(look().unwrap().rtl);
+    }
 }

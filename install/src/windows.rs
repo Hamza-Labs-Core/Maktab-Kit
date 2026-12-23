@@ -243,6 +243,18 @@ pub fn registered_at(key: &str, dir: &Path) -> bool {
     })
 }
 
+/// Whether Installed apps shows `version` at `install_location` and the Start
+/// menu has an entry with the app's name. Any entry counts, because `register`
+/// keeps one that is not ours.
+pub fn is_registered(app: &str, key: &str, install_location: &Path, version: &str) -> bool {
+    use maktab_kit::update::uninstall::{Value, registry};
+    registered_at(key, install_location)
+        && uninstall_parent().is_some_and(|parent| {
+            matches!(registry::read(&parent, key, "DisplayVersion"), Some(Value::Text(shown)) if shown == version)
+        })
+        && shortcut_path(app).is_ok_and(|link| std::fs::symlink_metadata(link).is_ok())
+}
+
 fn key_name(registry_key: &str) -> Option<String> {
     Some(format!(r"{}\{registry_key}", uninstall_parent()?))
 }

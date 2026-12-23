@@ -3,7 +3,7 @@
 # (no Slint or HTTP/TLS dependencies so the binary stays well under 1 MiB).
 [package]
 name = "maktab-uninstall"
-version = "0.9.14"
+version = "0.9.15"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

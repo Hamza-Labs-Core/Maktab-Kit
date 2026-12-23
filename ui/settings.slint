@@ -181,7 +181,7 @@ export component SettingsChoice inherits Rectangle {
             width: parent.width - 8px;
             height: parent.height;
             text: parent.option;
-            color: i == root.current ? Tokens.primary-ink : Tokens.ink-secondary;
+            color: i == root.current ? Tokens.on-accent : Tokens.ink-secondary;
             font-size: 12px;
             font-weight: i == root.current ? 600 : 400;
             overflow: elide;
@@ -233,7 +233,7 @@ export component SettingsSwitch inherits Rectangle {
         width: 16px;
         height: 16px;
         border-radius: 8px;
-        background: root.checked ? Tokens.primary-ink : Tokens.ink-body;
+        background: root.checked ? Tokens.on-accent : Tokens.ink-body;
     }
     TouchArea { enabled: root.enabled; clicked => { root.toggle(); } }
     if keys.has-focus: Ring {
@@ -353,7 +353,7 @@ component TextButton inherits Rectangle {
     }
     words := Text {
         text: root.text;
-        color: root.primary ? Tokens.primary-ink : Tokens.ink;
+        color: root.primary ? Tokens.on-accent : Tokens.ink;
         font-size: 12px;
         font-weight: 500;
         accessible-role: none;

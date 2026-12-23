@@ -16,7 +16,7 @@ import { KitText } from "strings.slint";
 import { IconPaths, Glyph } from "icons.slint";
 import { Tooltip, TooltipState } from "tooltip.slint";
 import { NavIcons } from "icons/navigation.slint";
-import { IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
+import { Field, IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
 import { AppIcons } from "icons/app.slint";
 import { PaletteItem, PageSample, MaktabSettings } from "settings-state.slint";
 
@@ -411,7 +411,7 @@ export component TitleBar inherits Rectangle {
                 mouse-cursor: root.can-rename ? text : default;
                 clicked => { root.start-rename(); }
             }
-            if root.editing: title-input := TextInput {
+            if root.editing: title-input := Field {
                 x: 6px;
                 width: parent.width - 12px;
                 init => { self.text = root.document; self.select-all(); self.focus(); }
@@ -698,7 +698,7 @@ export component TitleBar inherits Rectangle {
                             Rectangle {
                                 width: parent.width - 23px;
                                 height: 30px;
-                                input := TextInput {
+                                input := Field {
                                     init => { self.focus(); }
                                     text <=> root.query;
                                     edited => {

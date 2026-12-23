@@ -46,6 +46,18 @@ component FocusRing inherits Rectangle {
     background: transparent;
 }
 
+/// A line of text to type in, without a frame: `TextInput` with the ink and
+/// the readable selection of the chrome. A bare `TextInput` takes both from
+/// the widget style, which does not know the theme of the chrome.
+export component Field inherits TextInput {
+    color: Tokens.ink;
+    selection-foreground-color: Tokens.selection-ink;
+    selection-background-color: Tokens.selection-background;
+    single-line: true;
+    vertical-alignment: center;
+    horizontal-alignment: Tokens.rtl ? right : left;
+}
+
 /// An icon-only button with a tooltip.
 ///
 ///     IconButton {

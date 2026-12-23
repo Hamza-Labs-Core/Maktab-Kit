@@ -448,6 +448,9 @@ HorizontalLayout {
   Return and Space press it, the focus ring shows on focus. Its focus scope lies under its
   `TouchArea`, so a click always lands. Out: `tooltip`, `has-focus`, `hovered`, `tooltip-showing`,
   `drawn` (the path drawn now). `focus-button()` moves focus to it.
+- **`Field`**: a line of text to type in (a `TextInput` without a frame). Selected text is
+  readable in both themes. An app with an input of its own can use `Tokens.selection-ink` and
+  `Tokens.selection-background`, and for words on the accent `Tokens.on-accent`.
 - **`IconLabelButton`**: `icon`, `label`, optional `tooltip` and `shortcut`, `primary`, `destructive`,
   `enabled`, `directional`, `size`. The accessible name is the label; the tooltip is its
   accessible description.

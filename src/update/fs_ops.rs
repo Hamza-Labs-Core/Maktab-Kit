@@ -660,9 +660,9 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-/// Atomically exchanges two directories (`renamex_np(..., RENAME_SWAP)` on
-/// macOS; recorded as `"exchange_dirs"` through the fault layer).
-#[cfg(target_os = "macos")]
+/// Exchange two directories atomically. The current install remains
+/// launchable before and after this single fault-injection boundary.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(any(test, feature = "fault-injection"))]
@@ -671,7 +671,21 @@ pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) } != 0 {
+    // SAFETY: both C strings remain valid throughout the exchange.
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

@@ -144,34 +144,6 @@ pub(crate) fn ensure_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Do not park a working tree and leave a gap at the launch path.
-fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        fs_ops::exchange_dirs(a, b)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        let a = CString::new(a.as_os_str().as_bytes())?;
-        let b = CString::new(b.as_os_str().as_bytes())?;
-        // SAFETY: both paths remain NUL-terminated for the syscall.
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                a.as_ptr(),
-                libc::AT_FDCWD,
-                b.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-}
-
 // A swap leaves both directory identities intact. Record the pair before
 // committing so a later refresh can distinguish a completed swap from a
 // prepared tree, even when both packages have the same version.
@@ -194,7 +166,7 @@ fn transaction_id(app: &AppSpec, new: &Path, old: &Path) -> io::Result<String> {
 
 fn retire(work: &Path, id: &str) -> io::Result<()> {
     fs_ops::remove_verified(&work.join("swap"), owned_tree::sha256_bytes(id.as_bytes()))?;
-    let _ = fs::remove_dir(work);
+    let _ = fs_ops::remove_dir(work);
     Ok(())
 }
 
@@ -333,7 +305,7 @@ pub fn install(
         fs_ops::write(&swap.path().join("swap"), id.as_bytes())?;
         // A TempDir must never own the old tree, even on error or panic.
         let root = swap.keep();
-        exchange(&payload, &dir)?;
+        fs_ops::exchange_dirs(&payload, &dir)?;
         finish_previous(&payload, &dir)?;
         retire(&root, &id)?;
     } else {
@@ -364,25 +336,29 @@ fn profile(app: &AppSpec) -> io::Result<PathBuf> {
     }))
 }
 
-fn delete_profile(path: &Path) -> io::Result<()> {
+fn delete_profile(path: &Path, kept: &mut Vec<PathBuf>) {
     if !path.is_absolute()
         || path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
     {
-        return Err(io::Error::other("Invalid profile folder"));
+        kept.push(path.to_owned());
+        return;
     }
-    // The separate, explicit data choice authorizes only this standard
-    // profile, never the installation folder or a custom data directory.
-    match fs_ops::pin_parents(path) {
-        Ok(_) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    }
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        _ => Err(io::Error::other("Kept an unexpected profile path")),
+    // Only the explicit profile choice grants this permission. Never cross
+    // a link on the way to the profile, or remove a regular file in its place.
+    let mut remove = || -> io::Result<()> {
+        fs_ops::pin_parents(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() && !meta.is_symlink() {
+            return Err(io::Error::other("Unexpected profile file"));
+        }
+        maktab_kit::update::uninstall::remove_non_install_tree_collecting_kept(path, kept)
+    };
+    if let Err(error) = remove()
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        kept.push(path.to_owned());
     }
 }
 
@@ -401,7 +377,7 @@ pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Vec<PathBuf>> {
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut kept = desktop::unregister(app, &dir)?;
     if delete_data {
-        delete_profile(&profile(app)?)?;
+        delete_profile(&profile(app)?, &mut kept);
     }
     if !result.kept.is_empty() {
         kept.push(dir)
@@ -465,7 +441,7 @@ mod tests {
         fs::write(work.join("swap"), id).unwrap();
         recover(&app, &dir).unwrap();
         assert_eq!(fs::read(dir.join("nosos")).unwrap(), b"my modified copy");
-        exchange(&payload, &dir).unwrap();
+        fs_ops::exchange_dirs(&payload, &dir).unwrap();
         assert_eq!(fs::read(dir.join("nosos")).unwrap(), b"1.1.0");
         recover(&app, &dir).unwrap();
         assert_eq!(fs::metadata(dir.join("nosos (kept)")).unwrap().ino(), inode);
@@ -483,10 +459,35 @@ mod tests {
         fs::write(other.join("personal"), "mine").unwrap();
         let link = root.join("linked");
         symlink(&other, &link).unwrap();
-        assert!(delete_profile(&link).is_err());
+        let mut kept = Vec::new();
+        delete_profile(&link.join("personal"), &mut kept);
+        assert_eq!(kept, vec![link.join("personal")]);
         assert!(ensure_dir(&link.join("app")).is_err());
         assert!(regular(&link.join("personal")).is_err());
         assert_eq!(fs::read(other.join("personal")).unwrap(), b"mine");
         assert!(!other.join("app").exists());
+        kept.clear();
+        delete_profile(&link, &mut kept);
+        assert_eq!(kept, vec![other.clone()]);
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(other.join("personal")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn linked_folder_inside_profile_is_reported_and_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let data = base.join("profile");
+        let other = base.join("personal");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("notes"), "mine").unwrap();
+        fs::write(data.join("setting"), "data").unwrap();
+        symlink(&other, data.join("linked")).unwrap();
+        let mut kept = Vec::new();
+        delete_profile(&data, &mut kept);
+        assert_eq!(kept, vec![other.clone()]);
+        assert!(!data.exists());
+        assert_eq!(fs::read(other.join("notes")).unwrap(), b"mine");
     }
 }

@@ -32,12 +32,12 @@ on:
         default: false
 permissions:
   contents: read
-concurrency:
-  group: ${{ inputs.unix_only && format('unix-setup-{0}', github.ref) || format('certum-sign-{0}', github.repository) }}
-  cancel-in-progress: false
 
 jobs:
   build-and-sign:
+    concurrency:
+      group: certum-sign-${{ github.repository }}
+      cancel-in-progress: false
     name: Build & sign MaktabSetup-windows-x64.exe
     if: github.event_name != 'release' && !inputs.unix_only
     runs-on: windows-2025
@@ -166,6 +166,11 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Serialize the Latest comparison and promotion, independently of signing.
+    # publish_maktab_setup.sh sets --latest=false when a newer tag won the race.
+    concurrency:
+      group: maktab-setup-publish-${{ github.repository }}
+      cancel-in-progress: false
     name: Publish MaktabSetup-windows-x64.exe
     needs: build-and-sign
     # Z4: Publish ONLY for stable vX.Y.Z tags (never suffixed tags, even by hand).

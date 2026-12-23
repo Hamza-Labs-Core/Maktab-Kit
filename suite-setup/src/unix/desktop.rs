@@ -235,10 +235,10 @@ fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<Vec<PathBuf>> {
         .map_err(io::Error::other)?;
     if existing {
         let root = work.keep();
-        exchange(&next, &dest)?;
+        fs_ops::exchange_dirs(&next, &dest)?;
         owned_tree::remove_owned_tree(&next, &policy())
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let _ = fs::remove_dir(root);
+        let _ = fs_ops::remove_dir(&root);
     } else {
         fs_ops::rename(&next, &dest)?;
     }

@@ -14,7 +14,7 @@ import { KitText } from "strings.slint";
 import { AppIcons } from "icons/app.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { MailIcons } from "icons/mail.slint";
-import { Icon, IconButton, IconLabelButton } from "controls.slint";
+import { Field, Icon, IconButton, IconLabelButton } from "controls.slint";
 
 export enum PrintRowKind { choice, number, text, switch }
 
@@ -225,7 +225,7 @@ component Chooser inherits Rectangle {
 }
 
 /// A line to type in, with an arrow up and down beside a number.
-component Field inherits Rectangle {
+component PrintField inherits Rectangle {
     in property <string> label;
     /// The value the session holds.
     in property <string> value;
@@ -263,18 +263,12 @@ component Field inherits Rectangle {
         mouse-cursor: text;
         clicked => { input.focus(); }
     }
-    input := TextInput {
+    input := Field {
         x: root.number && Tokens.rtl ? 56px : 10px;
         width: parent.width - (root.number ? 66px : 20px);
         height: 100%;
-        single-line: true;
         enabled: root.enabled;
-        color: Tokens.ink;
-        selection-background-color: Tokens.accent;
-        selection-foreground-color: Tokens.primary-ink;
         font-size: 12.5px;
-        vertical-alignment: center;
-        horizontal-alignment: Tokens.rtl ? right : left;
         accessible-role: text-input;
         accessible-label: root.label;
         accessible-value: self.text;
@@ -408,7 +402,7 @@ component Row inherits VerticalLayout {
             window-height: root.window-height;
             chosen(i) => { PrintState.choose(root.entry.id, i); }
         }
-        if root.entry.kind == PrintRowKind.text || root.entry.kind == PrintRowKind.number: Field {
+        if root.entry.kind == PrintRowKind.text || root.entry.kind == PrintRowKind.number: PrintField {
             x: parent.value-x;
             y: 4px;
             width: parent.value-width;

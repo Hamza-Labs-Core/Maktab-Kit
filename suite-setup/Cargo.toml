@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["update", "fault-injection"] }
 i-slint-backend-testing = "=1.19.1"
 png = "0.17"
 

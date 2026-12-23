@@ -62,6 +62,9 @@ mod inject {
     pub enum FaultMode {
         /// Count operations without injecting any fault.
         RecordOnly,
+        /// Both exchange and exclusive rename flags are unavailable.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        UnsupportedRenameFlags(i32),
         /// Trigger simulated power loss right BEFORE executing 1-based op `N`.
         PowerLossAt(usize),
         /// Return a generic I/O error instead of executing 1-based op `N`.
@@ -197,6 +200,24 @@ mod inject {
     pub enum PreOp {
         Proceed,
         PartialWriteThenStorageFull(io::Error),
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn rename_flag_error(path: &Path) -> Option<io::Error> {
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.active
+                && st
+                    .scope_root
+                    .as_ref()
+                    .is_none_or(|root| path.starts_with(root))
+                && let Some(FaultMode::UnsupportedRenameFlags(code)) = st.mode
+            {
+                st.fired = true;
+                return Some(io::Error::from_raw_os_error(code));
+            }
+            None
+        })
     }
 
     /// Checks and records one mutating filesystem operation.
@@ -495,6 +516,10 @@ fn mutate_entry(
             use std::os::unix::ffi::OsStrExt;
             let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
             let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(error) = inject::rename_flag_error(from) {
+                return move_without_flags(from, to, &a, &b, error);
+            }
             #[cfg(target_os = "macos")]
             let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
             #[cfg(target_os = "linux")]
@@ -509,13 +534,57 @@ fn mutate_entry(
                 )
             };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                return move_without_flags(from, to, &a, &b, io::Error::last_os_error());
             }
             Ok(())
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+// On filesystems without exclusive rename, a directory move still cannot
+// replace a file, a symlink or a populated directory. Never use plain rename
+// for leaf entries: linkat with flags zero links the entry itself exclusively.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn move_without_flags(
+    from: &Path,
+    to: &Path,
+    a: &std::ffi::CStr,
+    b: &std::ffi::CStr,
+    error: io::Error,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !exchange_unsupported(&error) {
+        return Err(error);
+    }
+    pin_parents(from)?;
+    pin_parents(to)?;
+    let source = fs::symlink_metadata(from)?;
+    match fs::symlink_metadata(to) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+    }
+    if source.is_dir() {
+        // SAFETY: both paths are NUL-terminated and live through the call.
+        if unsafe { libc::renameat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    // SAFETY: zero flags do not follow the source if it is a symlink.
+    if unsafe { libc::linkat(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A crash or concurrent change may leave an extra link, never a lost file.
+    for path in [from, to] {
+        let current = fs::symlink_metadata(path)?;
+        if (current.dev(), current.ino()) != (source.dev(), source.ino()) {
+            return Err(io::Error::other("Entry changed during move"));
+        }
+    }
+    fs::remove_file(from)
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -721,6 +790,10 @@ pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(any(test, feature = "fault-injection"))]
     inject::before_op("exchange_dirs", a)?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if let Some(error) = inject::rename_flag_error(a) {
+        return Err(error);
+    }
     let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let cb = std::ffi::CString::new(b.as_os_str().as_bytes())

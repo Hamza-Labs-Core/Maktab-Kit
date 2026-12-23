@@ -3430,6 +3430,10 @@ mod tests {
                 ("suite-setup/src/unix/desktop.rs", "bundle"),
                 ["rename"].into(),
             ),
+            (
+                ("src/update/fs_ops.rs", "move_without_flags"),
+                ["renameat", "linkat", "remove_file"].into(),
+            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "mutate_entry"),
@@ -3775,6 +3779,12 @@ mod tests {
                     }
                     if trimmed.contains("MoveFileExW(") {
                         ops_here.push("MoveFileExW");
+                    }
+                    if trimmed.contains("::renameat(") {
+                        ops_here.push("renameat");
+                    }
+                    if trimmed.contains("::linkat(") {
+                        ops_here.push("linkat");
                     }
                     if trimmed.contains("SYS_renameat2") {
                         ops_here.push("renameat2");

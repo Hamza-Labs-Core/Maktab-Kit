@@ -569,13 +569,17 @@ mod tests {
             )
             .unwrap();
             fs_ops::sync_staged_tree(&work).unwrap();
+            let _guard = fs_ops::FaultGuard::install(
+                Some(root),
+                fs_ops::FaultMode::UnsupportedRenameFlags(libc::ENOSYS),
+            );
             let outcome = std::panic::catch_unwind(|| {
                 let mut step = 0;
                 commit_swap(
                     &next,
                     &live,
                     &backup,
-                    Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+                    fs_ops::exchange_dirs(&next, &live),
                     |from, to| {
                         step += 1;
                         if step == fail || (fail == 3 && step == 2) {
@@ -608,6 +612,86 @@ mod tests {
             assert_eq!(fs::read(live.join("personal")).unwrap(), b"mine");
             assert!(!backup.exists());
         }
+    }
+
+    #[test]
+    fn update_with_all_rename_flags_unsupported() {
+        let app = crate::official_catalog()
+            .into_iter()
+            .find(|a| a.id == AppId::Nosos)
+            .unwrap();
+        for code in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let live = root.join("app");
+            let next = root.join("new");
+            for (tree, v) in [(&live, "1.0.0"), (&next, "1.1.0")] {
+                fs::create_dir(tree).unwrap();
+                fs::write(tree.join("nosos"), v).unwrap();
+                fs::write(
+                    tree.join(INSTALL_MARKER),
+                    format!("app=Nosos\nversion={v}\n"),
+                )
+                .unwrap();
+                owned_tree::write_manifest(tree, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+            }
+            fs::write(live.join("nosos"), "mine").unwrap();
+            let inode = fs::metadata(live.join("nosos")).unwrap().ino();
+            let outside = root.join("personal");
+            fs::write(&outside, "untouched").unwrap();
+            symlink(&outside, live.join("link")).unwrap();
+            let guard = fs_ops::FaultGuard::install(
+                Some(root.clone()),
+                fs_ops::FaultMode::UnsupportedRenameFlags(code),
+            );
+            replace(&app, &next, &live, APP_SWAP).unwrap();
+            assert!(guard.fired());
+            assert!(guard.ops().iter().any(|(kind, _)| *kind == "exchange_dirs"));
+            assert_eq!(fs::read(live.join("nosos")).unwrap(), b"1.1.0");
+            assert_eq!(
+                fs::metadata(live.join("nosos (kept)")).unwrap().ino(),
+                inode
+            );
+            assert_eq!(fs::read_link(live.join("link")).unwrap(), outside);
+            assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+            assert!(fs_ops::rename(&outside, &live.join("nosos")).is_err());
+            assert_eq!(fs::read(live.join("nosos")).unwrap(), b"1.1.0");
+            assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn fallback_keeps_a_new_arrival_between_moves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let live = root.join("app");
+        let next = root.join("new");
+        let backup = root.join("old");
+        fs::create_dir(&live).unwrap();
+        fs::create_dir(&next).unwrap();
+        fs::write(live.join("personal"), "mine").unwrap();
+        let _guard = fs_ops::FaultGuard::install(
+            Some(root),
+            fs_ops::FaultMode::UnsupportedRenameFlags(libc::EINVAL),
+        );
+        let result = commit_swap(
+            &next,
+            &live,
+            &backup,
+            fs_ops::exchange_dirs(&next, &live),
+            |from, to| {
+                fs_ops::rename(from, to)?;
+                if to == backup {
+                    fs::create_dir(&live)?;
+                    fs::write(live.join("arrival"), "untouched")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(live.join("arrival")).unwrap(), b"untouched");
+        assert_eq!(fs::read(backup.join("personal")).unwrap(), b"mine");
+        assert!(next.is_dir());
     }
 
     #[test]

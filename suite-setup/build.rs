@@ -12,6 +12,17 @@ fn var(name: &str) -> Option<String> {
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo::rerun-if-changed=launcher.swift");
+        assert!(
+            std::process::Command::new("xcrun")
+                .args(["swiftc", "-O", "launcher.swift", "-o"])
+                .arg(out.join("launcher"))
+                .status()
+                .expect("Swift compiler")
+                .success()
+        );
+    }
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=ui");
 

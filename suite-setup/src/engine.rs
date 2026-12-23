@@ -92,6 +92,12 @@ impl SuiteCancel {
 pub fn log_suite_event(log_file: Option<&Path>, level: &str, event: &str, detail: &str) {
     tracing::info!(level, event, detail);
     let Some(path) = log_file else { return };
+    #[cfg(unix)]
+    if let Err(error) = maktab_kit::update::fs_ops::pin_parents(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -102,7 +108,15 @@ pub fn log_suite_event(log_file: Option<&Path>, level: &str, event: &str, detail
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if let Ok(mut f) = opts.open(path) {
         let _ = writeln!(f, "{ts} [{level}] {event}: {clean}");
     }
 }
@@ -192,6 +206,8 @@ pub enum OpenAppDecision {
 /// cleanly without mixed languages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuiteReason {
+    #[cfg(target_os = "linux")]
+    MissingLibrary(crate::unix::libraries::Missing),
     Update(UpdateError),
     OpenAppSkipped {
         app_en: String,
@@ -236,6 +252,17 @@ impl SuiteReason {
 
     pub fn localize(&self, lang: Lang) -> String {
         match self {
+            #[cfg(target_os = "linux")]
+            SuiteReason::MissingLibrary(lib) => match lang {
+                Lang::En => format!(
+                    "This app needs {} to open. Install it, then try again.",
+                    lib.package
+                ),
+                Lang::Ar => format!(
+                    "يحتاج هذا التطبيق إلى {} ليفتح. ثبّت الحزمة ثم أعد المحاولة.",
+                    lib.package
+                ),
+            },
             SuiteReason::Update(UpdateError::Io(d)) if self.disk_full() => match lang {
                 Lang::En => format!(
                     "Not enough free disk space to complete the download. Free some space and retry. ({d})"
@@ -419,6 +446,7 @@ pub enum AppRunState {
 /// Full tracked entry for one app in the suite installer.
 #[derive(Clone, Debug)]
 pub struct AppEntry {
+    pub kept: Vec<PathBuf>,
     pub spec: AppSpec,
     pub selected: bool,
     pub availability: AppAvailability,
@@ -431,6 +459,7 @@ impl AppEntry {
         Self {
             spec,
             selected,
+            kept: Vec::new(),
             availability: AppAvailability::Checking,
             verified_asset: None,
             run_state: AppRunState::Idle,
@@ -439,6 +468,19 @@ impl AppEntry {
 
     /// Actionable guidance without the underlying system or server text.
     pub fn recovery_message(&self, lang: Lang) -> Option<String> {
+        if !self.kept.is_empty() && matches!(self.run_state, AppRunState::Done { .. }) {
+            let files = self
+                .kept
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(match lang {
+                Lang::En => format!("We kept your customized files ({files})."),
+                Lang::Ar => format!("احتفظنا بملفاتك المعدّلة ({files})."),
+            });
+        }
         let reason = match &self.run_state {
             AppRunState::Failed(reason) => reason,
             AppRunState::Idle => match &self.availability {
@@ -447,6 +489,10 @@ impl AppEntry {
             },
             _ => return None,
         };
+        #[cfg(target_os = "linux")]
+        if matches!(reason, SuiteReason::MissingLibrary(_)) {
+            return Some(reason.localize(lang));
+        }
         if reason.disk_full() {
             let mb = self.download_bytes().div_ceil(1024 * 1024);
             return Some(match (lang, mb) {
@@ -1835,7 +1881,8 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         let app_stage = app_staging.path().join(spec_bg.id.slug());
                         // Capture only this transfer's output in the new, locked stage.
                         // A stale stage never gets this proof from a filename alone.
-                        let mut transfer = LiveTransfer::new(&app_stage, &spec_bg.name_en);
+                        let mut transfer =
+                            LiveTransfer::new(&app_stage, &spec_bg.name_en, &target_bg);
                         let res = source.fetch_installer(
                             &spec_bg,
                             &version_bg,
@@ -2059,7 +2106,8 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                 cleanup_app_stage_dir(&app_stage);
 
                 match install_res {
-                    Ok(()) => {
+                    Ok(kept) => {
+                        self.entries[idx].kept = kept;
                         // S5/M2: Reinspect installed version after child exits 0. Only
                         // report Installed/Updated when confirmed on disk (never weak registry)!
                         let observed = self.inspector.inspect(&spec);
@@ -2120,6 +2168,12 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                                 app_en: spec.name_en.clone(),
                                 app_ar: spec.name_ar.clone(),
                             });
+                        observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
+                    }
+                    #[cfg(target_os = "linux")]
+                    Err(RunQuietError::MissingLibrary(lib)) => {
+                        self.entries[idx].run_state =
+                            AppRunState::Failed(SuiteReason::MissingLibrary(lib));
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
                     }
                     Err(RunQuietError::Update(err)) => {
@@ -2197,9 +2251,13 @@ struct LiveTransfer {
 }
 
 impl LiveTransfer {
-    fn new(stage: &Path, name: &str) -> Self {
+    fn new(stage: &Path, name: &str, target: &str) -> Self {
         Self {
-            path: stage.join(format!("{name}Setup-partial.exe")),
+            path: stage.join(if target.starts_with("windows-") {
+                format!("{name}Setup-partial.exe")
+            } else {
+                format!("{name}-partial.tar.gz")
+            }),
             record: stage.join(format!("{name}-partial.json")),
             output: None,
             created_here: matches!(fs::symlink_metadata(stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
@@ -2265,7 +2323,7 @@ impl LiveTransfer {
 fn failed_transfer_preserves_same_content_replacement() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("nosos");
-    let mut transfer = LiveTransfer::new(&stage, "Nosos");
+    let mut transfer = LiveTransfer::new(&stage, "Nosos", "windows-x64");
     fs::create_dir(&stage).unwrap();
     let path = transfer.path.clone();
     fs::write(&path, b"partial").unwrap();
@@ -2301,6 +2359,10 @@ fn create_private_dir_once(path: &Path) -> std::io::Result<()> {
 
 impl PrivateStagingDir {
     pub(crate) fn create_in(parent: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let parent = &maktab_kit::update::fs_ops::resolve_user_path(parent);
+        #[cfg(unix)]
+        maktab_kit::update::fs_ops::pin_parents(&parent.join(STAGE_LOCK_FILE))?;
         let mut last_err = None;
         for _ in 0..16 {
             let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -2345,6 +2407,10 @@ impl PrivateStagingDir {
 
 impl Drop for PrivateStagingDir {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if maktab_kit::update::fs_ops::pin_parents(&self.path.join(STAGE_LOCK_FILE)).is_err() {
+            return;
+        }
         for slug in [
             "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7",
         ] {
@@ -2422,7 +2488,10 @@ pub fn format_transfer_progress(received: u64, total: u64, rtl: bool) -> String 
 
 /// Default per-user diagnostic log path in `%TEMP%`.
 pub fn default_log_path() -> PathBuf {
-    std::env::temp_dir().join("maktab-suite-setup.log")
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = maktab_kit::update::fs_ops::resolve_user_path(&temp);
+    temp.join("maktab-suite-setup.log")
 }
 
 /// Formats a short human-readable status badge for one app entry in `lang`.

@@ -338,6 +338,12 @@ pub(crate) fn is_plain_object(path: &Path, directory: bool) -> Result<bool, Upda
 
 /// Ensures `dir` exists as a private user-owned directory.
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), UpdateError> {
+    #[cfg(unix)]
+    if let Err(e) = super::fs_ops::pin_parents(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(UpdateError::UnsafePath(dir.display().to_string()));
+    }
     if !is_plain_object(dir, true)? {
         fs::create_dir_all(dir)?;
     }

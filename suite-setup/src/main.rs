@@ -27,6 +27,8 @@ mod catalog;
 mod engine;
 mod platform;
 mod source;
+#[cfg(unix)]
+mod unix;
 
 #[cfg(test)]
 mod tests;
@@ -65,9 +67,17 @@ const DEFAULT_WIN_H: f32 = 650.0;
 
 fn main() -> ExitCode {
     platform::restrict_dll_search();
-    let _ = env::set_current_dir(env::temp_dir());
+    let temp = env::temp_dir();
+    #[cfg(unix)]
+    let temp = maktab_kit::update::fs_ops::resolve_user_path(&temp);
+    let _ = env::set_current_dir(&temp);
 
-    let cli = match CliArgs::parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+    let uninstall = cfg!(unix) && args.iter().any(|arg| arg == "--uninstall");
+    if uninstall {
+        args.retain(|arg| arg != "--uninstall");
+    }
+    let cli = match CliArgs::parse(args) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("Maktab Setup: {e}");
@@ -106,7 +116,25 @@ fn main() -> ExitCode {
 
     // Z7: Clean up orphaned `maktab-suite-stage-*` folders from prior crashes
     // (skipping symlinks/junctions and any locked active staging directory).
-    let _ = platform::cleanup_stale_staging_dirs(&std::env::temp_dir());
+    let _ = platform::cleanup_stale_staging_dirs(&temp);
+
+    #[cfg(unix)]
+    if uninstall {
+        let Some([id]) = cli.apps.as_deref().filter(|_| cli.quiet) else {
+            return ExitCode::from(SuiteExitCode::InvalidArgs as u8);
+        };
+        let app = official_catalog()
+            .into_iter()
+            .find(|app| app.id == *id)
+            .unwrap();
+        let result = unix::uninstall(&app, false);
+        println!("{}", unix::removal_message(&result, lang == Lang::Ar));
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     if cli.quiet {
         return run_quiet(&cli, lang);
@@ -159,6 +187,13 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         summary.cancelled,
         lang,
     );
+    for entry in &engine.entries {
+        if !entry.kept.is_empty()
+            && let Some(message) = entry.recovery_message(lang)
+        {
+            eprintln!("{} — {message}", entry.spec.name_en);
+        }
+    }
     for (id, reason) in &final_pres.batch_summary.failed {
         eprintln!("Maktab Setup: {} failed: {reason}", id.slug());
     }
@@ -350,6 +385,12 @@ fn build_row_models(
     lang: Lang,
 ) -> ModelRc<AppRowData> {
     let rtl = lang.is_rtl();
+    #[cfg(unix)]
+    {
+        ui.set_destination(unix::bareed_label(rtl).into());
+        ui.set_second_destination(unix::destination_label(rtl).into());
+    }
+    #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         ui.set_destination(
             std::path::PathBuf::from(local)
@@ -373,10 +414,31 @@ fn build_row_models(
                     | AppRunState::Unconfirmed { .. }
                     | AppRunState::Skipped(_)
             );
-            let error_detail = entry.detail_reason(lang).unwrap_or_default();
+            let kept =
+                !entry.kept.is_empty() && matches!(entry.run_state, AppRunState::Done { .. });
+            let error_detail = if kept {
+                entry
+                    .kept
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                entry.detail_reason(lang).unwrap_or_default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let command = "";
+            #[cfg(target_os = "linux")]
+            let command = match &entry.run_state {
+                AppRunState::Failed(engine::SuiteReason::MissingLibrary(lib)) => {
+                    lib.command.as_str()
+                }
+                _ => "",
+            };
             let download_url = entry.download_page_url().unwrap_or_default().to_owned();
             let is_expanded = expanded.get(idx).copied().unwrap_or(false);
             AppRowData {
+                removable: cfg!(unix) && entry.is_installed_now(),
                 id: entry.spec.id.slug().into(),
                 name_en: entry.spec.name_en.clone().into(),
                 name_ar: entry.spec.name_ar.clone().into(),
@@ -427,7 +489,8 @@ fn build_row_models(
                     .into(),
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
-                expanded: is_expanded,
+                copy_command: command.into(),
+                expanded: is_expanded || !command.is_empty() || kept,
             }
         })
         .collect();
@@ -448,7 +511,10 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_total_size_text(format_size(pres.total_download_bytes, rtl).into());
     ui.set_selection_summary(pres.selection_summary.into());
     ui.set_primary_button_label(pres.primary_button_label.into());
-    ui.set_primary_enabled(pres.primary_enabled);
+    ui.set_close_only(
+        cfg!(unix) && pres.phase == PresentationPhase::Ready && pres.all_confirmed_current,
+    );
+    ui.set_primary_enabled(pres.primary_enabled || ui.get_close_only());
     ui.set_secondary_button_label(pres.secondary_button_label.into());
     ui.set_retry_button_label(pres.retry_button_label.into());
     ui.set_has_retryable(pres.retry_action != RetryAction::None);
@@ -573,13 +639,13 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
             if rtl {
                 (
                     "لا يوجد اتصال بالإنترنت".into(),
-                    "يحتاج إعداد مكتب للاتصال لتنزيل الحزم الموقّعة. أعد الاتصال وحاول مجدداً.".into(),
+                    "يحتاج إعداد مكتب للاتصال للتحقق من التنزيلات. أعد الاتصال وحاول مجدداً.".into(),
                     String::new(),
                 )
             } else {
                 (
                     "No internet connection".into(),
-                    "Maktab Setup needs a connection to fetch signed installers. Reconnect and try again."
+                    "Maktab Setup needs a connection to verify downloads. Reconnect and try again."
                         .into(),
                     String::new(),
                 )
@@ -1476,6 +1542,28 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         run_skip_prompt.respond_prompt(OpenAppDecision::Skip);
     });
 
+    #[cfg(unix)]
+    {
+        let weak = ui.as_weak();
+        let removal = engine.clone();
+        ui.on_remove_app(move |idx| {
+            if let Some(ui) = weak.upgrade()
+                && let Ok(guard) = removal.try_lock()
+                && let Some(entry) = guard.entries.get(idx as usize)
+            {
+                let result = unix::uninstall(&entry.spec, ui.get_delete_data());
+                ui.set_removal_details(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                ui.set_removal_result(unix::removal_message(&result, ui.get_rtl()).into());
+            }
+        });
+    }
     let single = engine.clone();
     ui.on_open_one(move |idx| {
         if let Ok(guard) = single.try_lock() {

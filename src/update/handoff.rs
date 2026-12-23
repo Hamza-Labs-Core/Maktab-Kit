@@ -114,10 +114,13 @@ pub struct StagedUpdate {
 }
 
 fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
-    env::var_os(var)
+    let path = env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))
+        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))?;
+    #[cfg(unix)]
+    let path = super::fs_ops::resolve_user_path(&path);
+    Ok(path)
 }
 
 /// Marker written inside managed Unix/archive installation directories so an
@@ -1423,11 +1426,11 @@ pub fn recover_interrupted_install(
     let mut backups: Vec<PathBuf> = fs::read_dir(parent)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-                && p.join(INSTALL_MARKER).is_file()
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+                && is_plain_object(p, true).unwrap_or(false)
+                && is_plain_object(&p.join(INSTALL_MARKER), false).unwrap_or(false)
         })
         .collect();
     if backups.len() > 1 {
@@ -2338,6 +2341,11 @@ fn install_tar_gz_atomically_inner(
         }
     }
 
+    let stage_path = stage_temp.path().to_path_buf();
+    #[cfg(unix)]
+    if existing_install_dir {
+        super::fs_ops::sync_staged_tree(&stage_path)?;
+    }
     let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
         settle_fs(|| super::fs_ops::rename(&norm_install_dir, &aside))?;
@@ -2346,13 +2354,6 @@ fn install_tar_gz_atomically_inner(
         None
     };
 
-    // The scan selects the cleanup strategy. An unverified old tree is never
-    // discarded and personal files must not block installation.
-    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
-        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
-    });
-
-    let stage_path = stage_temp.path().to_path_buf();
     let swap_res = if fail_rollback {
         Err(std::io::Error::other("injected swap failure"))
     } else if payload_root == stage_path {
@@ -2386,6 +2387,12 @@ fn install_tar_gz_atomically_inner(
         return Err(UpdateError::Io(detail));
     }
     let _ = stage_temp.into_path();
+
+    // The scan selects the cleanup strategy. An unverified old tree is never
+    // discarded and personal files must not block installation.
+    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
+        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
+    });
 
     if !aside_verified_clean && let Some(aside) = &backup_path {
         use super::owned_tree::{

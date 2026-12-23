@@ -3407,6 +3407,33 @@ mod tests {
                 ("suite-setup/src/engine.rs", "discard"),
                 ["remove_file"].into(),
             ),
+            // Unix commits use no-replace renames or one atomic exchange.
+            // Retirement only unlinks a verified receipt and an empty folder.
+            (("suite-setup/src/unix.rs", "install"), ["rename"].into()),
+            (
+                ("suite-setup/src/unix.rs", "recover_swap"),
+                ["rename"].into(),
+            ),
+            (
+                ("suite-setup/src/unix.rs", "replace"),
+                ["rename", "exchange_dirs"].into(),
+            ),
+            (
+                ("suite-setup/src/unix.rs", "retire"),
+                ["remove_file", "remove_dir"].into(),
+            ),
+            (
+                ("suite-setup/src/unix/desktop.rs", "update_entry"),
+                ["remove_file"].into(),
+            ),
+            (
+                ("suite-setup/src/unix/desktop.rs", "bundle"),
+                ["rename"].into(),
+            ),
+            (
+                ("src/update/fs_ops.rs", "move_without_flags"),
+                ["renameat", "linkat", "remove_file"].into(),
+            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "mutate_entry"),
@@ -3421,7 +3448,7 @@ mod tests {
             ),
             (
                 ("src/update/fs_ops.rs", "exchange_dirs"),
-                ["renamex_np"].into(),
+                ["renamex_np", "renameat2"].into(),
             ),
             (
                 ("src/update/verify.rs", "remember_release"),
@@ -3752,6 +3779,12 @@ mod tests {
                     }
                     if trimmed.contains("MoveFileExW(") {
                         ops_here.push("MoveFileExW");
+                    }
+                    if trimmed.contains("::renameat(") {
+                        ops_here.push("renameat");
+                    }
+                    if trimmed.contains("::linkat(") {
+                        ops_here.push("linkat");
                     }
                     if trimmed.contains("SYS_renameat2") {
                         ops_here.push("renameat2");

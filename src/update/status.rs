@@ -356,6 +356,12 @@ pub(crate) fn log_event(log_file: Option<&Path>, level: &str, event: &str, detai
     let Some(path) = log_file else {
         return;
     };
+    #[cfg(unix)]
+    if let Err(error) = super::fs_ops::pin_parents(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -373,7 +379,8 @@ pub(crate) fn log_event(log_file: Option<&Path>, level: &str, event: &str, detai
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     if let Ok(mut file) = opts.open(path) {
         let _ = writeln!(file, "{ts} [{level}] {event}: {clean_detail}");

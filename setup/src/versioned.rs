@@ -724,17 +724,22 @@ fn replace(
             })
             .map_err(|e| e.to_string())?;
         }
+        #[cfg(unix)]
+        fs_ops::sync_staged_tree(next).map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
-        {
-            fs_ops::exchange_dirs(current, next).map_err(|e| e.to_string())?;
-            if let Err(e) = register() {
-                fs_ops::exchange_dirs(current, next).map_err(|err| err.to_string())?;
-                return Err(e);
+        match fs_ops::exchange_dirs(current, next) {
+            Ok(()) => {
+                if let Err(e) = register() {
+                    fs_ops::exchange_dirs(current, next).map_err(|err| err.to_string())?;
+                    return Err(e);
+                }
+                fs_ops::rename(next, previous).map_err(|e| e.to_string())?;
+                return Ok(());
             }
-            fs_ops::rename(next, previous).map_err(|e| e.to_string())?;
-            return Ok(());
+            Err(e) if fs_ops::exchange_unsupported(&e) => {}
+            Err(e) => return Err(e.to_string()),
         }
-        #[cfg(not(target_os = "macos"))]
+        // The normal two-move path already restores previous on error or restart.
         {
             settle(current, false, &mut hold_commit, || {
                 fs_ops::rename(current, previous)

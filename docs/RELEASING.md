@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.10
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.11
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.10                 # the same ref as in `uses:`
+      kit-ref: v0.9.11                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -161,7 +161,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.10
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.11
   with:
     files: |
       dist/app/App.exe
@@ -269,7 +269,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.10", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.11", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -360,6 +360,34 @@ state and app floors first:
   `release: [created, edited, published]` event (including drafts before
   promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
   `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
+
+### Maktab Setup on Linux and macOS
+
+The same workflow builds `MaktabSetup-linux-x64`, its executable-preserving
+`.tar.gz` and `MaktabSetup-macos-arm64.zip` containing Maktab Setup.app.
+Dispatch with `unix_only: true` and `publish: false` to exercise the Unix
+jobs without Windows signing. The Windows publish job runs independently.
+The Unix upload requires both operating systems, the missing-library trial
+and a successful stable Windows release.
+
+The separate `MaktabSetup-unix-SHA256SUMS.txt` covers all three Unix downloads.
+The release job downloads and verifies those files again after upload.
+On a volume without atomic directory exchange, Setup records both directory
+identities before moving the old folder aside. If interrupted between moves,
+open Setup again to restore the app before launching it.
+
+The Kit apps keep the updater’s flat layout under `HamzaLabs/<App>/app`
+in XDG data or the user’s Library/Application Support folder. Bareed keeps
+its own layout under `~/.local/opt/Bareed/current` or `~/Applications/Bareed.app`.
+Setup verifies the signed feed and the exact size and SHA-256 of each payload.
+There is no Unix publisher certificate or Apple notarization. The Mac bundle
+has only a local ad hoc seal. Setup does not remove quarantine.
+
+For a quiet install use `--quiet --lang=en` or `--quiet --lang=ar`.
+Use `--quiet --uninstall --apps=nosos` to remove one app while keeping
+its data. Only the interactive confirmation offers profile deletion.
+On Linux the installer checks shared libraries before committing each app.
+It shows package suggestions and never executes a package manager.
 
 ### Feed key rotation & format changes (Maktab Setup)
 

@@ -255,6 +255,14 @@ impl AppPaths {
 
     /// Per-user installation directory for this app on the current OS.
     pub fn destination(&self) -> io::Result<PathBuf> {
+        let dir = self.logical_destination()?;
+        #[cfg(unix)]
+        let dir = super::fs_ops::resolve_user_path(&dir);
+        Ok(dir)
+    }
+
+    /// Original spelling used by older desktop registrations.
+    pub fn logical_destination(&self) -> io::Result<PathBuf> {
         match self.layout {
             InstallLayout::Flat => {
                 #[cfg(windows)]

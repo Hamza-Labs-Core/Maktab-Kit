@@ -105,10 +105,23 @@ impl SingleInstanceLock {
     /// and in cross-platform unit tests). Never unlinks the lock file on drop.
     #[cfg(any(not(windows), test))]
     pub fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(unix)]
+        let path = &maktab_kit::update::fs_ops::resolve_user_path(path);
         if let Some(parent) = path.parent() {
+            #[cfg(unix)]
+            crate::unix::ensure_dir(parent)?;
+            #[cfg(windows)]
             fs::create_dir_all(parent)?;
         }
-        let file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .mode(0o600);
+        }
+        let file = options
             .create(true)
             .read(true)
             .write(true)
@@ -141,13 +154,16 @@ impl SingleInstanceLock {
 /// Z9: Per-user root folder for Maktab Setup feed watermarks (stores the
 /// newest verified `published` timestamp seen per app).
 pub fn default_watermark_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    let root = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share").into()))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("MaktabSetup")
-        .join("watermarks")
+        .join("watermarks");
+    #[cfg(unix)]
+    let root = maktab_kit::update::fs_ops::resolve_user_path(&root);
+    root
 }
 
 /// Z7/M1: Marker lock file held inside an active `maktab-suite-stage-<16hex>` folder.
@@ -241,6 +257,8 @@ pub fn cleanup_app_stage_dir(app_stage: &Path) {
         return;
     };
     maktab_kit::update::forget_partial(app_stage, name, "windows-x64");
+    #[cfg(unix)]
+    maktab_kit::update::forget_partial(app_stage, name, crate::source::SUITE_TARGET);
     let _ = fs_ops::remove_dir(app_stage);
 }
 
@@ -285,6 +303,12 @@ fn has_valid_stage_marker(dir: &Path) -> bool {
 /// - Deletes ONLY known staged download file names inside the known app slug
 ///   subdirectories, then removes empty directories — NO recursive delete.
 pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
+    #[cfg(unix)]
+    let temp_root = &maktab_kit::update::fs_ops::resolve_user_path(temp_root);
+    #[cfg(unix)]
+    if maktab_kit::update::fs_ops::pin_parents(&temp_root.join(STAGE_LOCK_FILE)).is_err() {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(temp_root) else {
         return 0;
     };
@@ -504,28 +528,34 @@ pub fn system_dark() -> bool {
         unsafe { RegCloseKey(hkey) };
         rc == 0 && data == 0
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        false
+        #[cfg(target_os = "macos")]
+        let probe = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output();
+        #[cfg(target_os = "linux")]
+        let probe = std::process::Command::new("/usr/bin/gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output();
+        probe.is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .to_lowercase()
+                    .contains("dark")
+        })
     }
 }
 
 /// Reads `DisplayVersion` from HKCU Installed apps (`Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>`),
 /// respecting `MAKTAB_SETUP_TEST_REGISTRY_ROOT` / `BAREED_TEST_REGISTRY_ROOT` if set in CI.
+#[cfg(windows)]
 pub fn read_installed_registry_version(registry_key: &str) -> Option<String> {
-    #[cfg(windows)]
-    {
-        use maktab_kit::update::uninstall::{Scope, Value, registry};
-        let parent = Scope::system().registry?;
-        match registry::read(&parent, registry_key, "DisplayVersion")? {
-            Value::Text(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
-            _ => None,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = registry_key;
-        None
+    use maktab_kit::update::uninstall::{Scope, Value, registry};
+    let parent = Scope::system().registry?;
+    match registry::read(&parent, registry_key, "DisplayVersion")? {
+        Value::Text(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+        _ => None,
     }
 }
 

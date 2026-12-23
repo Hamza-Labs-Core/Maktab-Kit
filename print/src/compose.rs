@@ -2,6 +2,7 @@
 //! Puts the pages an app draws on the sheets the user asked for.
 use crate::pdf::{Bookmark, Canvas, Writer};
 use crate::setup::{Scale, Setup};
+use crate::system::Sides;
 use crate::{Cancel, Info, Result};
 
 /// The pages of a document, laid out for a [`Setup`].
@@ -25,6 +26,8 @@ pub struct Printout {
     pub sheets: Vec<(f32, f32)>,
     /// Something could not be drawn, such as a damaged picture.
     pub partial: bool,
+    /// The only sides this job makes sense with, such as those of a booklet.
+    pub sides: Option<Sides>,
 }
 
 /// Draws the chosen pages on the chosen paper.
@@ -87,5 +90,6 @@ pub fn compose(info: &Info, pages: &dyn Pages, setup: &Setup, cancel: &Cancel) -
         pdf: writer.finish()?,
         sheets,
         partial,
+        sides: None,
     })
 }

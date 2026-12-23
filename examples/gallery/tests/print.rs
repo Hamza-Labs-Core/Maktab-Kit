@@ -84,6 +84,8 @@ impl Bed {
     fn wait(&self, ready: impl Fn(&PrintState<'_>) -> bool) {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
+            // The panel comes with the next turn of the event loop.
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
             self.state().invoke_refresh();
             if ready(&self.state()) {
                 return;
@@ -92,10 +94,18 @@ impl Bed {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    /// The control with this name. The title bar and the page under the panel
+    /// can have one of the same name; the panel comes last.
     fn element(&self, label: &str) -> ElementHandle {
-        let found: Vec<_> = ElementHandle::find_by_accessible_label(&self.ui, label).collect();
-        assert_eq!(found.len(), 1, "one element labelled {label:?}");
-        found.into_iter().next().unwrap()
+        ElementHandle::find_by_accessible_label(&self.ui, label)
+            .filter(|e| {
+                !matches!(
+                    e.accessible_role(),
+                    None | Some(AccessibleRole::Text | AccessibleRole::Groupbox)
+                )
+            })
+            .last()
+            .unwrap_or_else(|| panic!("no control named {label:?}"))
     }
     fn click(&self, element: &ElementHandle) {
         let (p, s) = (element.absolute_position(), element.size());

@@ -133,6 +133,46 @@ fn prints_what_was_chosen() {
     );
 }
 
+/// Folds when asked to.
+struct Folded;
+impl Source for Folded {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        let mut job = Report { rtl: false }.build(setup, cancel)?;
+        job.sides = (setup.option("fold") == 1).then_some(Sides::ShortEdge);
+        Ok(job)
+    }
+}
+
+#[test]
+fn a_booklet_brings_its_own_sides() {
+    let mut config = Config::new(false, "Booklet");
+    config.extras.push(Extra {
+        id: "fold",
+        label: ("Booklet", "كتيّب"),
+        choices: Vec::new(),
+    });
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let bed = bed(config, Folded, printers);
+    let view = bed.ready();
+    assert!(row(&view, "sides").enabled);
+    bed.session.switch("fold", true);
+    // At once, before the pages are laid out again.
+    bed.session.print();
+    let view = bed.until("printed", |v| v.outcome == Outcome::Printed);
+    let sides = row(&view, "sides");
+    assert_eq!((sides.enabled, sides.index), (false, 2));
+    assert_eq!(
+        bed.printers.jobs.lock().unwrap()[0].1.sides,
+        Sides::ShortEdge
+    );
+    bed.session.switch("fold", false);
+    let view = bed.until("free again", |v| row(v, "sides").enabled);
+    assert_eq!(row(&view, "sides").index, 0);
+}
+
 #[test]
 fn a_black_and_white_printer_has_no_colours_to_choose() {
     let bed = bed(

@@ -140,7 +140,8 @@ pub struct View {
 
 #[derive(Clone)]
 enum Action {
-    Print(JobOptions),
+    /// The flag: the printer can turn the paper over.
+    Print(JobOptions, bool),
     Save(PathBuf),
 }
 
@@ -394,7 +395,8 @@ impl Session {
         let Some(options) = state.job_options() else {
             return;
         };
-        state.start(Action::Print(options));
+        let duplex = state.chosen_printer().is_some_and(|p| p.duplex);
+        state.start(Action::Print(options, duplex));
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
@@ -494,7 +496,11 @@ fn work(shared: &Shared, source: &dyn Source, printers: &dyn Printers) {
             let result = guarded(|| {
                 let job = job.ok_or(Error::NoPages)?;
                 match action {
-                    Action::Print(options) => {
+                    Action::Print(mut options, duplex) => {
+                        // Known only now that the last choices are built.
+                        if let Some(sides) = job.sides.filter(|_| duplex) {
+                            options.sides = sides;
+                        }
                         printers.print(&job, &options, &cancel)?;
                         Ok(Outcome::Printed)
                     }
@@ -617,6 +623,12 @@ impl State {
 
     fn chosen_printer(&self) -> Option<&Printer> {
         self.printers.as_ref()?.get(self.printer)
+    }
+
+    /// Those the job needs, or else those that were chosen.
+    fn wanted_sides(&self) -> Sides {
+        let needed = self.job.as_ref().and_then(|job| job.sides);
+        needed.unwrap_or(self.sides)
     }
 
     fn in_color(&self) -> bool {
@@ -823,6 +835,7 @@ impl State {
         });
         rows.push(Row {
             shown: printer.is_some_and(|p| p.duplex),
+            enabled: !acting && self.job.as_ref().is_none_or(|job| job.sides.is_none()),
             ..choice(
                 "sides",
                 Group::Printer,
@@ -838,7 +851,7 @@ impl State {
                         "الوجهان، قلب على الحافة القصيرة",
                     ),
                 ],
-                self.sides as usize,
+                self.wanted_sides() as usize,
             )
         });
         rows.push(Row {

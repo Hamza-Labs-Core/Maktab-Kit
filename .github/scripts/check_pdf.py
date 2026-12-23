@@ -4,11 +4,12 @@
 
     check_pdf.py FILE.pdf [--lines expected.txt] [--size W H] [--pages N]
                  [--title T] [--language L] [--links N] [--outline N]
-                 [--png FOLDER] [--any-order]
+                 [--png FOLDER] [--any-order] [--own-fonts]
 
 `expected.txt` has the lines of each page in reading order, with a form feed
 between pages; with --any-order the lines may come in another order, as the
-cells of a table do. Every font must be embedded, as a subset, with its letters.
+cells of a table do. Every font must be embedded, as a subset, with its letters;
+--own-fonts is for pages taken from a PDF that brought its own fonts.
 """
 import argparse
 import pathlib
@@ -28,6 +29,7 @@ parser.add_argument("--links", type=int)
 parser.add_argument("--outline", type=int)
 parser.add_argument("--png", type=pathlib.Path)
 parser.add_argument("--any-order", action="store_true")
+parser.add_argument("--own-fonts", action="store_true")
 args = parser.parse_args()
 problems = []
 
@@ -60,6 +62,8 @@ if args.title:
     check(plain(info.get("Title", "")) == plain(args.title), f"title: {info.get('Title')}")
 
 for line in run("pdffonts", str(args.pdf)).splitlines()[2:]:
+    if args.own_fonts:
+        break
     embedded, subset, letters = line.split()[-5:-2]
     check((embedded, subset, letters) == ("yes",) * 3, f"font: {line}")
     check("Type 3" not in line, f"font drawn as pictures: {line}")

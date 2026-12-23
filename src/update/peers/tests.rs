@@ -126,21 +126,44 @@ impl App {
     fn log(&self, name: &str) -> Vec<String> {
         lines(&self.root.join(format!("{name}.log")))
     }
-    fn result(&self) -> String {
+    fn result(&mut self) -> String {
         let path = self.root.join("A.result");
         until("the update to end", || path.exists());
-        fs::read_to_string(path).unwrap()
+        let result = fs::read_to_string(path).unwrap();
+        if result == "done" {
+            until("A to exit", || !self.running("A"));
+        }
+        result
     }
     fn replaced(&self) -> bool {
         self.root.join("replaced").exists()
     }
     fn saved(&self) -> Vec<Document> {
-        let dir = reopen::record_dir(&config(&self.root, "2"));
+        self.saved_for("2")
+    }
+    /// What a plain start of `version` restores.
+    fn saved_for(&self, version: &str) -> Vec<Document> {
+        let dir = reopen::record_dir(&config(&self.root, version));
         // On a busy machine some may take the next plain start.
-        let mut saved = reopen::take(&dir, "App", "2", false);
-        saved.extend(reopen::take(&dir, "App", "2", false));
+        let mut saved = reopen::take(&dir, "App", version, false);
+        saved.extend(reopen::take(&dir, "App", version, false));
         saved.sort();
         saved
+    }
+    /// Either opened again by the updating window or by the next plain start.
+    fn came_back_once(&self, name: &str) {
+        let mut opened = Vec::new();
+        until("the document", || {
+            opened = self.log("reopened");
+            let (path, view) = self.document(name);
+            for (path, view) in self.saved_for("1") {
+                opened.push(format!("{} {view}", path.display()));
+            }
+            opened == [format!("{} {view}", path.display())]
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert!(self.saved_for("1").is_empty() && self.saved().is_empty());
+        assert!(self.log("reopened").len() <= 1);
     }
     fn document(&self, name: &str) -> Document {
         (self.root.join(name), format!("view {name}"))
@@ -154,6 +177,25 @@ impl Drop for App {
             let _ = child.wait();
         }
     }
+}
+
+/// Keep others from even reading the record of one window.
+#[cfg(windows)]
+fn hold_record_of(root: &Path, name: &str) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = reopen::record_dir(&config(root, "2"));
+    let record = dir
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| fs::read_to_string(p).is_ok_and(|t| t.contains(&format!("view {name}"))))
+        .unwrap();
+    fs::File::options()
+        .read(true)
+        .share_mode(4)
+        .open(record)
+        .unwrap()
 }
 
 /// Opened again after a failed update. Reports what it was given.
@@ -202,6 +244,7 @@ fn worker() {
         return;
     }
 
+    let ended = Arc::new(AtomicBool::new(false));
     let closed = Rc::new(Cell::new(false));
     let kept = Rc::new(RefCell::new(None));
     let window = Window::register(&config(&root, "1"), {
@@ -233,16 +276,38 @@ fn worker() {
         let mut initiator = window.initiator();
         initiator.limits = limits();
         initiator.launch = launch_reopened;
-        let (root, role) = (root.clone(), role.clone());
+        let (root, role, ended) = (root.clone(), role.clone(), ended.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        thread::spawn({
+            let (cancel, file) = (cancel.clone(), root.join("cancel"));
+            move || {
+                while !file.exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::Release);
+            }
+        });
         thread::spawn(move || {
             let result = initiator.update(
                 "2",
-                &AtomicBool::new(false),
+                &cancel,
                 &mut |p| append(&root.join("A.progress"), &format!("{p:?}")),
                 || {
                     let left = running(&root.join("install")).unwrap();
                     assert_eq!(left, [std::process::id()]);
-                    if role == "update-cannot-replace" {
+                    #[cfg(windows)]
+                    let _held = (role == "update-cannot-replace-held").then(|| {
+                        let held = hold_record_of(&root, "B");
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_secs(8));
+                            drop(held);
+                        })
+                    });
+                    if role == "update-hangs" {
+                        fs::write(root.join("alone"), "").unwrap();
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                    if role.starts_with("update-cannot-replace") {
                         return Err(UpdateError::Io("disk".into()));
                     }
                     fs::write(root.join("replaced"), "").unwrap();
@@ -259,6 +324,7 @@ fn worker() {
             let text = match result {
                 Ok(handoff) => {
                     handoff.accepted();
+                    ended.store(true, Ordering::Release);
                     "done".into()
                 }
                 Err(e) => format!("{e:?}"),
@@ -269,8 +335,12 @@ fn worker() {
     }
     fs::write(file("up"), "").unwrap();
     while !closed.get() && !file("quit").exists() && Instant::now() < end {
-        if role != "silent" {
+        let stalled = role == "stalled" && file("log").exists() && !file("go").exists();
+        if role != "silent" && !stalled {
             window.poll();
+        }
+        if ended.load(Ordering::Acquire) && root.join("A.result").exists() {
+            break;
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -385,6 +455,115 @@ fn windows_return_when_replacing_fails() {
     });
     assert!(app.running("A"));
     assert!(app.saved().is_empty());
+}
+
+/// Setup failed after every window closed. The old version is still there.
+#[test]
+fn the_old_version_restores_every_window_once() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("update", "A");
+    assert_eq!(app.result(), "done");
+    assert_eq!(app.saved_for("1"), [app.document("A"), app.document("B")]);
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+#[test]
+fn a_second_attempt_keeps_windows_of_the_first() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("update", "A");
+    assert_eq!(app.result(), "done");
+    // A comes back with the same document, but nobody made a plain start.
+    app.children.clear();
+    for file in ["A.up", "A.result", "replaced"] {
+        fs::remove_file(app.root.join(file)).unwrap();
+    }
+    app.open("update", "A");
+    assert_eq!(app.result(), "done");
+    assert_eq!(app.saved(), [app.document("A"), app.document("B")]);
+    assert!(app.saved().is_empty() && app.saved_for("1").is_empty());
+}
+
+#[test]
+fn a_crash_after_the_others_closed_loses_no_document() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("update-hangs", "A");
+    until("the others to close", || app.root.join("alone").exists());
+    // A still has the documents, so nobody else may open them.
+    assert!(app.saved_for("1").is_empty());
+    app.child("A").kill().unwrap();
+    app.child("A").wait().unwrap();
+    assert_eq!(app.saved_for("1"), [app.document("A"), app.document("B")]);
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+#[test]
+fn a_stalled_window_keeps_its_document_when_the_update_is_cancelled() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("stalled", "C");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    fs::write(app.root.join("cancel"), "").unwrap();
+    assert_eq!(app.result(), "Cancelled");
+    fs::write(app.root.join("C.go"), "").unwrap();
+    until("C to be released", || {
+        app.log("C") == ["prepare", "release"]
+    });
+    let expected = format!("{} view B", app.root.join("B").display());
+    until("B to come back", || !app.log("reopened").is_empty());
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.log("reopened"), [expected]);
+    assert!(app.running("A") && app.running("C"));
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
+}
+
+/// B has decided to leave but takes longer than the updating window waits.
+#[test]
+fn a_window_still_leaving_after_a_cancel_comes_back_once() {
+    let mut app = App::new();
+    app.open("slow", "B");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    fs::write(app.root.join("cancel"), "").unwrap();
+    assert_eq!(app.result(), "Cancelled");
+    until("B to exit", || !app.running("B"));
+    app.came_back_once("B");
+}
+
+#[test]
+fn a_late_window_can_still_cancel() {
+    let mut app = App::new();
+    app.open("slow", "B");
+    app.open("update", "A");
+    until("B to close", || app.log("B") == ["prepare", "close"]);
+    app.open("refuse", "D");
+    assert_eq!(app.result(), "Refused");
+    until("D to be released", || {
+        app.log("D") == ["prepare", "release"]
+    });
+    assert!(app.running("A") && app.running("D") && !app.replaced());
+    until("B to exit", || !app.running("B"));
+    app.came_back_once("B");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_record_outlives_a_failed_update() {
+    let mut app = App::new();
+    app.open("window", "B");
+    app.open("update-cannot-replace-held", "A");
+    assert_eq!(app.result(), "Failed(Io(\"disk\"))");
+    let mut saved = Vec::new();
+    until("the record to be free", || {
+        saved = app.saved_for("1");
+        !saved.is_empty()
+    });
+    assert_eq!(saved, [app.document("B")]);
+    assert!(app.log("reopened").is_empty());
+    assert!(app.saved_for("1").is_empty() && app.saved().is_empty());
 }
 
 #[test]
@@ -601,6 +780,7 @@ fn a_second_try_keeps_the_windows_closed_for_the_first() {
             .map(|h| h.accepted())
     })
     .unwrap();
+    drop(window);
     let mut saved = reopen::take(&records, "App", "2", false);
     saved.sort();
     assert_eq!(saved, [(root.join("A"), "view A".into()), other]);

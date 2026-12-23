@@ -348,7 +348,11 @@ match initiator.install(&staged, lang, Path::new("nosos"), &cancel,
   goes on by itself.
 - On Unix the archive is swapped in when the others are gone and the new
   version takes over the same process. Do not start it separately.
-- If installing fails after the others closed, they are opened again.
+- If installing fails after the others closed, they are opened again. If
+  nobody is left to do that, because setup failed or the updating window died,
+  the next plain start of either version brings the documents back.
+- A document that cannot be reached, or a record that is busy, waits for a
+  later plain start, for up to 24 hours.
 - Setup started with `--relaunch` also waits while the app is open instead of
   failing. This covers updates started by versions without this code.
 

@@ -9,6 +9,9 @@
 //!   any reason, the request below stops counting.
 //! - `update.json`: the request. `<round>-<window>.ack|yes|no` answer it and
 //!   `<round>.commit` tells the windows that agreed to close.
+//! - `<round>-<window>.left`: made once, by the window when it leaves or by the
+//!   updating window when it calls the update off. Whoever makes it decides, so
+//!   the two can never disagree about who has the document.
 //!
 //! Nothing closes until every window has agreed, and the updating window
 //! leaves last: it starts setup, or replaces its own process, only when the
@@ -18,13 +21,13 @@
 use super::{
     StagedUpdate, UpdateConfig, UpdateError, Updater,
     handoff::normalized_starts_with,
-    reopen::{self, Pending},
+    reopen::{self, Origin, Pending},
     status::Lang,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -41,6 +44,7 @@ const PROTOCOL: u32 = 1;
 const REQUEST: &str = "update.json";
 const LOCK: &str = "update.lock";
 const LIVE: &str = "live-";
+const LEFT: &str = ".left";
 const PAUSE: Duration = Duration::from_millis(60);
 
 /// A saved document and the app's own description of the view.
@@ -98,6 +102,7 @@ struct Ask {
     round: String,
     version: String,
     attempt: Option<[u8; 16]>,
+    session: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -177,8 +182,9 @@ pub struct Window {
     joined: RefCell<Option<Joined>>,
     slot: RefCell<Option<Rc<RefCell<Option<Reply>>>>>,
     own: Arc<Mutex<Own>>,
-    carried: Carried,
     polling: Cell<bool>,
+    /// Told to close. Nothing that happens now concerns this window.
+    left: Cell<bool>,
 }
 
 impl Window {
@@ -198,8 +204,8 @@ impl Window {
             joined: RefCell::new(None),
             slot: RefCell::new(None),
             own: Arc::new(Mutex::new(Own::Idle)),
-            carried: Arc::default(),
             polling: Cell::new(false),
+            left: Cell::new(false),
         }
     }
 
@@ -210,7 +216,7 @@ impl Window {
             own: self.own.clone(),
             limits: Limits::default(),
             launch: reopen::launch_window,
-            carried: self.carried.clone(),
+            window: self.live.as_ref().map(Live::name),
         }
     }
 
@@ -218,7 +224,7 @@ impl Window {
     /// with a Slint timer.
     pub fn poll(&self) {
         // A handler may run a dialog with its own event loop.
-        if self.polling.replace(true) {
+        if self.left.get() || self.polling.replace(true) {
             return;
         }
         self.poll_own();
@@ -304,7 +310,12 @@ impl Window {
         match reply {
             Some(Reply::Ready(document)) => {
                 if let Some(document) = document {
-                    j.record = save(&self.config, &ask.version, ask.attempt, document);
+                    let origin = Origin {
+                        from: &self.config.current_version,
+                        window: Some(&live.name()),
+                        session: ask.session,
+                    };
+                    j.record = save(&self.config, &ask.version, ask.attempt, &origin, document);
                 }
                 j.agreed = answer("yes");
                 if !j.agreed {
@@ -317,11 +328,20 @@ impl Window {
             None => {}
         }
         if j.agreed && dir.join(format!("{}.commit", ask.round)).is_file() {
-            // From here on the document belongs to the new version.
+            match leave(&dir, &ask.round, &live.name()) {
+                Ok(true) => {}
+                // The update was called off first. `Release` follows.
+                Ok(false) => {
+                    j.agreed = false;
+                    return;
+                }
+                Err(_) => return,
+            }
+            self.left.set(true);
+            // From here on the record has the document.
             if let Some(record) = j.record.take() {
                 record.accepted();
             }
-            j.agreed = false;
             drop(joined);
             (self.handler)(Request::Close);
         }
@@ -364,10 +384,41 @@ impl Drop for Window {
     }
 }
 
+/// Decide for good whether a window leaves. True for the first who asks.
+fn leave(dir: &Path, round: &str, window: &str) -> io::Result<bool> {
+    match fs::File::create_new(dir.join(format!("{round}-{window}{LEFT}"))) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the registered window `name` is still running.
+pub(super) fn window_open(records: &Path, name: &str) -> bool {
+    let valid = name
+        .strip_prefix(LIVE)
+        .is_some_and(|n| n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    valid && held(&records.with_file_name("windows").join(name))
+}
+
+/// Whether a window is updating the app now.
+pub(super) fn updating(records: &Path) -> bool {
+    held(&records.with_file_name("windows").join(LOCK))
+}
+
+/// A file that cannot be checked counts as held: its owner may be running.
+fn held(path: &Path) -> bool {
+    match fs::File::open(path) {
+        Ok(file) => file.try_lock_shared().is_err(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 fn save(
     config: &UpdateConfig,
     version: &str,
     attempt: Option<[u8; 16]>,
+    origin: &Origin,
     (path, view): Document,
 ) -> Option<Pending> {
     // Without an attempt, a record could come back after a cancelled update.
@@ -381,6 +432,7 @@ fn save(
                 &path,
                 &view,
                 attempt,
+                Some(origin),
             )
         })
         .map_err(|_| tracing::warn!("Could not save window state for the update"))
@@ -389,6 +441,7 @@ fn save(
 
 /// A registered window polled by a Slint timer. Keep it as long as the window.
 #[cfg(feature = "slint")]
+#[must_use = "dropping it unregisters the window: updates then ask the user to close it by hand"]
 pub struct Watch {
     window: Rc<Window>,
     _timer: slint::Timer,
@@ -532,8 +585,6 @@ impl Default for Limits {
 }
 
 type Attempt = Option<[u8; 16]>;
-/// Records of windows that closed before a restart that failed.
-type Carried = Arc<Mutex<Option<(String, Attempt)>>>;
 
 /// Updates the app from one window. Use it on a worker thread, while the
 /// window's own thread keeps polling.
@@ -543,7 +594,8 @@ pub struct Initiator {
     own: Arc<Mutex<Own>>,
     limits: Limits,
     launch: fn(&str) -> io::Result<()>,
-    carried: Carried,
+    /// This window's registered name.
+    window: Option<String>,
 }
 
 impl Initiator {
@@ -634,8 +686,9 @@ impl Initiator {
             stage: Stage::Open,
             round: None,
             attempt: None,
+            id: reopen::new_session(),
             record: None,
-            carried: None,
+            stays: HashSet::new(),
             seen: HashMap::new(),
             shown: None,
         };
@@ -655,7 +708,7 @@ impl Initiator {
 
 /// A started update. Dropping it cancels: this window is released and the
 /// others are opened again.
-#[must_use]
+#[must_use = "dropping it calls the update off and opens the closed windows again; call `accepted` and exit"]
 pub struct Handoff<T> {
     session: Session,
     value: Option<T>,
@@ -699,9 +752,11 @@ struct Session {
     stage: Stage,
     round: Option<String>,
     attempt: Attempt,
+    /// Tells the records of this try from earlier ones.
+    id: u64,
     record: Option<Pending>,
-    /// Records of windows closed by an earlier try in this process.
-    carried: Option<(String, Vec<Document>)>,
+    /// Windows that were told to close and now remain open instead.
+    stays: HashSet<String>,
     seen: HashMap<u32, Instant>,
     shown: Option<Progress>,
 }
@@ -717,35 +772,31 @@ impl Session {
                         .is_some_and(|(round, _)| valid_round(round))
             });
         }
-        let carried = self
-            .me
-            .carried
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some((version, attempt)) = carried {
-            let windows = reopen::collect(&self.me.config, &version, attempt);
-            self.carried = Some((version, windows));
-        }
-        self.attempt = self.begin_attempt(&self.version);
-        if let Some((_, windows)) = &self.carried {
-            for window in windows {
-                if let Some(record) = self.save(&self.version, self.attempt, window) {
-                    record.accepted();
-                }
-            }
-        }
+        // Windows closed for an earlier try, which never came back, come along.
+        self.attempt = self.begin_attempt();
     }
 
-    fn begin_attempt(&self, version: &str) -> Attempt {
+    fn begin_attempt(&self) -> Attempt {
         let config = &self.me.config;
-        reopen::begin_attempt(&reopen::record_dir(config), &config.app_name, version)
+        let dir = reopen::record_dir(config);
+        reopen::begin_attempt(&dir, &config.app_name, &self.version, &self.stays)
             .map_err(|_| tracing::warn!("Could not start window recovery for the update"))
             .ok()
     }
 
-    fn save(&self, version: &str, attempt: Attempt, window: &Document) -> Option<Pending> {
-        save(&self.me.config, version, attempt, window.clone())
+    fn save(&self, document: Document) -> Option<Pending> {
+        let origin = Origin {
+            from: &self.me.config.current_version,
+            window: self.me.window.as_deref(),
+            session: self.id,
+        };
+        save(
+            &self.me.config,
+            &self.version,
+            self.attempt,
+            &origin,
+            document,
+        )
     }
 
     fn sweep(&self, unwanted: impl Fn(&str) -> bool) {
@@ -753,7 +804,15 @@ impl Session {
             return;
         }
         for entry in self.dir.read_dir().into_iter().flatten().flatten() {
-            if entry.file_name().to_str().is_some_and(&unwanted)
+            // A window that is still open may be about to look at its decision.
+            let decided = |name: &str| {
+                let window = name.strip_suffix(LEFT)?.get(25..)?;
+                Some(held(&self.dir.join(window)))
+            };
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| unwanted(name) && decided(name) != Some(true))
                 && entry.file_type().is_ok_and(|t| t.is_file())
             {
                 let _ =
@@ -895,8 +954,7 @@ impl Session {
                     Own::Answered(reply) => match reply.take() {
                         Some(Reply::Ready(document)) => {
                             drop(own);
-                            self.record =
-                                document.and_then(|d| self.save(&self.version, self.attempt, &d));
+                            self.record = document.and_then(|d| self.save(d));
                             return Ok(());
                         }
                         _ => return Err(Stopped::Cancelled),
@@ -930,6 +988,7 @@ impl Session {
                 round: round.clone(),
                 version: self.version.clone(),
                 attempt: self.attempt,
+                session: self.id,
             },
         )?;
         self.round = Some(round);
@@ -1002,6 +1061,10 @@ impl Session {
                 return Ok(());
             }
             self.check(cancel)?;
+            // One that opened after the others agreed may still say no.
+            if others.registered.iter().any(|w| self.answered(w, "no")) {
+                return Err(Stopped::Refused);
+            }
             if since.elapsed() >= self.me.limits.close {
                 self.show(Progress::CloseOthers, progress);
             }
@@ -1010,9 +1073,37 @@ impl Session {
     }
 
     fn withdraw(&mut self) {
-        if let Some(round) = self.round.take() {
-            self.sweep(|name| name == REQUEST || name.starts_with(&round));
+        let Some(round) = self.round.take() else {
+            return;
+        };
+        let _ = reopen::retry_busy(reopen::claim_deadline(), || {
+            fs::remove_file(self.dir.join(REQUEST))
+        });
+        if self.stage != Stage::Open {
+            // No window can join any more. Keep those that have not left.
+            for window in self.open_windows() {
+                if leave(&self.dir, &round, &window).is_ok_and(|first| first) {
+                    self.stays.insert(window);
+                }
+            }
         }
+        self.sweep(|name| name.starts_with(&round));
+    }
+
+    /// Every other registered window that is running.
+    fn open_windows(&self) -> Vec<String> {
+        self.dir
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| {
+                name.starts_with(LIVE)
+                    && self.me.window.as_ref() != Some(name)
+                    && held(&self.dir.join(name))
+            })
+            .collect()
     }
 
     /// Give a window that started while files were replaced time to leave.
@@ -1034,43 +1125,26 @@ impl Drop for Session {
         }
         self.withdraw();
         self.release_own();
-        let config = &self.me.config;
-        let keep = |version: &str, attempt| {
-            *self.me.carried.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((version.into(), attempt));
-        };
-        match self.stage {
-            // The new version is in place. It opens the closed windows when it
-            // starts, or the next try here takes them along.
-            Stage::Replaced if cfg!(unix) => keep(&self.version, self.attempt),
-            Stage::Open | Stage::Closed | Stage::Replaced => {
-                // Windows an earlier try closed stay with the version it
-                // installed. Only this try's windows are opened again here.
-                let mut closed = reopen::collect(config, &self.version, self.attempt);
-                if let Some((version, windows)) = &self.carried {
-                    for window in windows {
-                        if let Some(i) = closed.iter().position(|w| w == window) {
-                            closed.swap_remove(i);
-                        }
-                    }
-                    self.begin_attempt(&self.version);
-                    let attempt = self.begin_attempt(version);
-                    for window in windows {
-                        if let Some(record) = self.save(version, attempt, window) {
-                            record.accepted();
-                        }
-                    }
-                    keep(version, attempt);
-                } else {
-                    // Nothing saved for this try may come back later.
-                    self.begin_attempt(&self.version);
-                }
-                if self.stage != Stage::Open {
-                    reopen::give_back(config, closed, self.me.launch);
-                }
+        if self.stage == Stage::Open {
+            self.stays.extend(self.open_windows());
+        } else {
+            // Windows that decided to leave have the last word on their record.
+            let since = Instant::now();
+            while since.elapsed() < self.me.limits.close
+                && self.open_windows().iter().any(|w| !self.stays.contains(w))
+            {
+                thread::sleep(PAUSE);
             }
-            Stage::Done => {}
         }
+        self.stays.extend(self.me.window.clone());
+        // Once Unix has the new version in place, that one opens the closed
+        // windows when it starts.
+        if self.stage == Stage::Closed || (self.stage == Stage::Replaced && cfg!(windows)) {
+            reopen::give_back(&self.me.config, &self.version, self.id, self.me.launch);
+        }
+        // What was saved for a window that stays open must not come back. The
+        // records of windows that are gone keep the attempt alive.
+        let _ = self.begin_attempt();
     }
 }
 

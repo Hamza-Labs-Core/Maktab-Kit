@@ -517,20 +517,13 @@ fn save_theme_language_and_saved_state_are_icons_with_tooltips() {
     for rtl in [true, false] {
         bed.tokens().set_rtl(rtl);
         let t = bed.text();
-        // The tooltip, with the shortcut, is the accessible name.
-        assert_eq!(
-            t.get_save_hint(),
-            if rtl {
-                "حفظ (Ctrl+S)"
-            } else {
-                "Save (Ctrl+S)"
-            }
-        );
+        // The name, without the shortcut, is tooltip and accessible name.
+        assert_eq!(t.get_save_hint(), if rtl { "حفظ" } else { "Save" });
         for label in [t.get_save_hint(), t.get_theme_hint(), t.get_language_hint()] {
             let (l, top, r, b) = bed.rect(&label);
             assert_eq!((r - l, b - top), (28., 28.), "{label}: an icon button");
             // The old text pills are gone: no element shows their words.
-            assert!(!bed.present(&t.get_save()) && !bed.present(&t.get_theme()));
+            assert!(!bed.present(&t.get_theme()));
             assert!(!bed.present(&t.get_language()));
             // Hover shows the tooltip after the delay.
             let (x, y) = ((l + r) / 2., (top + b) / 2.);

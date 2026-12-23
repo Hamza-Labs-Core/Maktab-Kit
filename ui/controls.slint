@@ -4,8 +4,8 @@
 //
 // - `Icon`: one vector icon from an icon group, mirrored in Arabic only
 //   when it is directional.
-// - `IconButton`: an icon-only button. Its tooltip ("Delete (Del)") is also
-//   its accessible name.
+// - `IconButton`: an icon-only button. Its one name, `text`, is its tooltip
+//   and its accessible name.
 // - `IconLabelButton`: an icon and a label, for primary actions that keep
 //   their label ("New", "Present"), with an optional tooltip.
 // - `StateIcon`: a small coloured icon with a tooltip for a state (saved,
@@ -50,16 +50,21 @@ component FocusRing inherits Rectangle {
 ///
 ///     IconButton {
 ///         icon: EditIcons.delete;
-///         text: "Delete";
-///         shortcut: "Del";          // the tooltip reads "Delete (Del)"
+///         text: "Delete";           // the tooltip and the accessible name
+///         shortcut: "Del";          // for screen readers only
 ///         destructive: true;
 ///         clicked => { ... }
 ///     }
 export component IconButton inherits Rectangle {
     in property <IconShape> icon;
-    /// What the button does, e.g. "Delete". Without the shortcut.
+    /// Instead of `icon`: one of the image icons, e.g. `Icons.help`, in the
+    /// button's colour. Give the `-rtl` version yourself where there is one.
+    in property <image> picture;
+    /// The button's one name, e.g. "Delete": its tooltip and its accessible
+    /// name. Only the name: no shortcut, no explanation, no full stop.
     in property <string> text;
     /// Shortcut text such as "Del" or "Ctrl+B"; empty when there is none.
+    /// Screen readers say it after the name; the tooltip does not show it.
     in property <string> shortcut;
     in property <bool> enabled: true;
     /// A toggle (bold, pin, show pane): each press flips `checked`.
@@ -74,8 +79,8 @@ export component IconButton inherits Rectangle {
     /// 28px (toolbars, rows) or 32px (ribbons, title areas).
     in property <length> size: 28px;
 
-    /// The tooltip and the accessible name: "Delete (Del)".
-    out property <string> tooltip: root.shortcut == "" ? root.text : root.text + " (" + root.shortcut + ")";
+    /// The tooltip and the accessible name: `text`.
+    out property <string> tooltip: root.text;
     out property <bool> has-focus: focus.has-focus;
     out property <bool> hovered: area.has-hover;
     out property <bool> tooltip-showing: tip.showing;
@@ -111,6 +116,7 @@ export component IconButton inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.tooltip;
+    accessible-description: root.shortcut;
     accessible-enabled: root.enabled;
     accessible-checkable: root.checkable;
     accessible-checked: root.checked;
@@ -130,7 +136,7 @@ export component IconButton inherits Rectangle {
             return reject;
         }
     }
-    Icon {
+    drawing := Icon {
         icon: { path: root.drawn };
         width: root.size >= 32px ? 20px : 16px;
         height: self.width;
@@ -139,6 +145,13 @@ export component IconButton inherits Rectangle {
             : root.checked ? Tokens.accent-ink
             : root.hot ? Tokens.ink
             : Tokens.ink-body;
+    }
+    if root.picture.width > 0: Image {
+        source: root.picture;
+        width: root.size >= 32px ? 20px : 16px;
+        height: self.width;
+        colorize: drawing.color;
+        accessible-role: none;
     }
     // Always enabled, so a disabled button still explains itself on hover.
     area := TouchArea {
@@ -158,8 +171,8 @@ export component IconButton inherits Rectangle {
 }
 
 /// A button with an icon and a label, for primary actions that keep their
-/// label. The tooltip is optional: give `tooltip` for a longer explanation;
-/// a `shortcut` alone gives "New (Ctrl+N)".
+/// label. The label is the name, so there is no tooltip unless `tooltip` gives
+/// a fuller name. Screen readers say the `shortcut` too.
 export component IconLabelButton inherits Rectangle {
     in property <IconShape> icon;
     in property <string> label;
@@ -173,8 +186,7 @@ export component IconLabelButton inherits Rectangle {
     /// 28px or 32px tall.
     in property <length> size: 28px;
 
-    out property <string> tooltip-text: root.tooltip != "" ? (root.shortcut == "" ? root.tooltip : root.tooltip + " (" + root.shortcut + ")")
-        : root.shortcut != "" ? root.label + " (" + root.shortcut + ")" : "";
+    out property <string> tooltip-text: root.tooltip;
     out property <bool> has-focus: focus.has-focus;
     out property <bool> tooltip-showing: tip.showing;
 
@@ -206,7 +218,8 @@ export component IconLabelButton inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.label;
-    accessible-description: root.tooltip-text;
+    accessible-description: root.tooltip == "" ? root.shortcut
+        : root.shortcut == "" ? root.tooltip : root.tooltip + " (" + root.shortcut + ")";
     accessible-enabled: root.enabled;
     accessible-action-default => { root.activate(); }
 

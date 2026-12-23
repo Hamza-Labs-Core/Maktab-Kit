@@ -214,6 +214,8 @@ jobs:
       - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       # The shared Settings window, and the title bar with the gear in it.
       - run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
+      # The shared help window with the sample guide.
+      - run: cargo run -p maktab-kit-gallery --bin help_shots --locked -- screenshots/help
       # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
       - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: runner.os == 'Linux'
@@ -259,6 +261,21 @@ jobs:
       # The same tool draws both: this commit's, which differs from the baseline's
       # only in holding the loading spinner still when KIT_STILL is set.
       - run: cp head/examples/gallery/src/bin/screenshots.rs base/examples/gallery/src/bin/screenshots.rs
+      # Approved since the baseline: a tooltip is the button's name, without
+      # the shortcut. Only that text changes in the baseline; the rest of
+      # every picture must still be the same.
+      - name: Tooltips without shortcuts in the baseline too
+        run: |
+          python3 - <<'EOF'
+          for path, old, new in [
+              ("base/ui/controls.slint",
+               'root.shortcut == "" ? root.text : root.text + " (" + root.shortcut + ")";', "root.text;"),
+              ("base/ui/strings.slint", '"حفظ (Ctrl+S)" : "Save (Ctrl+S)"', '"حفظ" : "Save"'),
+          ]:
+              text = open(path, encoding="utf-8").read()
+              assert text.count(old) == 1, path
+              open(path, "w", encoding="utf-8").write(text.replace(old, new))
+          EOF
       - name: Draw the gallery at the baseline
         working-directory: base
         env:

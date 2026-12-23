@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MPL-2.0
+// What the title bar and the help window share.
+// `maktab_kit::install_help!` fills it; an app only exports it.
+import { PaletteItem } from "settings-state.slint";
+
+/// A line of a table in the guide.
+export struct GuideRow { cells: [styled-text], name: string }
+
+/// A link in a part of the page, for the keyboard and screen readers.
+export struct GuideLink { text: string, to: string }
+
+/// A part of a page.
+export struct GuideBlock {
+    /// 0 a paragraph, 1 a list line, 2 and 3 a heading, 4 a table, 5 a picture.
+    kind: int,
+    text: styled-text,
+    plain: string,
+    marker: string,
+    rows: [GuideRow],
+    links: [GuideLink],
+    picture: image,
+    picture-width: length,
+    picture-height: length,
+}
+
+/// A place in the guide that a search found.
+export struct GuideHit { heading: string, page: string, text: string }
+
+export global MaktabHelp {
+    /// Help can be opened: set by `install_help!`. The title bar then shows
+    /// its button.
+    in-out property <bool> ready;
+    /// The titles of the pages, in order.
+    in-out property <[string]> contents;
+    in-out property <int> page;
+    in-out property <string> page-title;
+    in-out property <[GuideBlock]> blocks;
+    in-out property <bool> can-go-back;
+    in-out property <bool> can-go-forward;
+    /// Where the page is scrolled to: 0 at the top, negative below it.
+    in-out property <length> scroll;
+    /// The part to scroll to after `visit` changed, or -1.
+    in-out property <int> target: -1;
+    in-out property <int> visit;
+    in-out property <string> query;
+    in-out property <[GuideHit]> hits;
+
+    /// Open help at `page` or `page#heading`; empty: where the reader left.
+    callback open(string);
+    /// A link in the page.
+    callback follow(string);
+    /// A page of the contents.
+    callback go(int);
+    callback go-to-hit(int);
+    /// Back (true) or forward again.
+    callback step(bool);
+    callback search(string);
+    /// Open this page on the website.
+    callback online();
+    /// Right to left, and dark.
+    callback look(bool, bool);
+    /// What the window's own frame asks for: `drag`, `close` or `resize0` to
+    /// `resize7`.
+    callback frame(string);
+    /// The app's commands with "Help" added when it matches the query.
+    pure callback commands([PaletteItem], string) -> [PaletteItem];
+}

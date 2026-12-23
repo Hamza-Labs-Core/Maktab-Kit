@@ -117,6 +117,151 @@ pub struct AppUninstallConfig {
     pub legacy_doc_hashes: Vec<(String, String)>,
 }
 
+/// Exact SHA-256 digests of the program files in every published Bareed setup
+/// before `.maktab-manifest` existed (`v0.6.0`..`v0.6.62`; `v0.6.51` was never
+/// published). Linux builds and early Windows builds are unsigned, so the
+/// digest is the only proof that such a file is ours. The list is closed:
+/// later releases carry their own manifest.
+#[rustfmt::skip]
+pub const BAREED_RELEASED_PROGRAM_HASHES: &[(&str, &str)] = &[
+    // linux-x64 Bareed, oldest release first
+    ("bareed", "4fb0c66c0798a94245d880a6ac97028d25192300e5570987f4558400529478d0"),
+    ("bareed", "f0393d15c06a34ef6e048577a3beaf8812a4a1359c9e0475d8d06edb43d647bd"),
+    ("bareed", "121f6ae00e4e6810e8e9317e50b905973cb42077baf6fba5ab010d6a02486117"),
+    ("bareed", "719d487884617922a928ab64313813b300a9767b9953e8d6d477dbcf4ad285f2"),
+    ("bareed", "81aa42da65dd0957372d03b3da2c2497fd95a282e7ba3aef0a05a334c68cc3ec"),
+    ("bareed", "dace992c68c0e9aa6e5364518faefda6ced6a41695e6b35205bf85bab19639e7"),
+    ("bareed", "29ce82c51bc4e17a87d1c02a5af86a32ffcc025be0a924b8e51f821b91d37173"),
+    ("bareed", "b01bd2de00c2d4ca31bbd07837637a432fff45fd9ba499c4e8f79ae82d706a9e"),
+    ("bareed", "40d2215a6eb81d63098abfd55e791aaa3f56422cff7986a9767a9fd325f64af9"),
+    ("bareed", "5b22536ab43f9933437887db7c65052bdf7631d7996e344a0ca01cdc9fd5cc2c"),
+    ("bareed", "5e0680ef2db4caefebc7fcf9f02faf551bb35f637a3c659816bd9858f0ffee5f"),
+    ("bareed", "52fccbc3bd1771692136955f5676b3651a9d3a34b705a6256ace60e2e549cbec"),
+    ("bareed", "8aa868ab8cfcfb9bb7f5194b9696f9c6b0a04fb26f59d1a4272a3e91c8ebbb0b"),
+    ("bareed", "643e52104afaa5d21770079420b75147ead966d41c6513d8fb3d5213ff2465c7"),
+    ("bareed", "ea29f2bbd52ee324e9b0211a85a1e3496b7cca326f2d8f0810910cd38cb4829d"),
+    ("bareed", "195c8b3a622e74bec80e6c15d6c3923c1916e7c5694d8ddb3881efc56ff52529"),
+    ("bareed", "57cb4524e06ed4a69f44915c8317857fbe06bfb8b4cab3af1d6da2235195fe45"),
+    ("bareed", "42ff60a02f8f4637dea4a1c8551b0d4aa091a6409498e88a3c0bb8abf956c21e"),
+    ("bareed", "4e436fbf27360b352b00415e70a9f51e568e78a7cce0f819d324383cf792b98e"),
+    ("bareed", "7bf69016dcc7c41751f9ae8cf31b289fb5a06df0bb863e24b062677ab10832eb"),
+    ("bareed", "1d44464c1e72cd1766b1157a156fc6e8df90f6e101d0c8975582413ca6b5f0be"),
+    ("bareed", "36d9b4f6471d8b1a683378928a467ff4e9752d0cae51b37a7f83bc63bab7c6f1"),
+    ("bareed", "ad56477a7c5f4ffc7449f0a5118ff6bbe4328ecc3647986865c072b97efdb8e2"),
+    ("bareed", "7a259422e3943d22781dbb7c98d4309c61cf32c05a46eac28a9d79fc45bea6df"),
+    ("bareed", "c0e7eb8bf45c6580a39bac7b70a92a0054abf630516bda2e2eac4707d3c1760f"),
+    ("bareed", "26a3ab1f970b476a794988bdfd00ad444ed2d810f5faf04ba25f4497a55afbfa"),
+    ("bareed", "fe3d395dc572c1bf81ba86ac0f834f1d96f83f9cbc94e03d896daec207a094cf"),
+    ("bareed", "579392a4f3310bf23caaba224e64ddb08de35a5522993b24fa6cae2ae54c7b7d"),
+    ("bareed", "08751912299e0eafd13908e40fcd4b93495e33576719ae2b500efa10990d491d"),
+    ("bareed", "cede5562aecefba57f893aaea33496955d92414fdb77bbbe316500c87221f5fe"),
+    ("bareed", "54468e1d78c7f5fc2d744fdf9e022aaf07dbdc801d463a6522f3788149686f1f"),
+    ("bareed", "eeb073acb7eaf9e380c375e4a4013e9c4c4c1f4019d5b062b209e7869bba08fa"),
+    ("bareed", "a2009c10c2ceaeef77228fd63c8db6d4b4eac1a50001a32362329b0e4bb9cfa5"),
+    ("bareed", "fe91a13b69882c10a589186a53cf93df28c4a9a276db4f5bae450d56c1cfd88c"),
+    ("bareed", "b18cdc52f0d5b84b9f4d7464c10a405ae2b0df7f4b48da5876d16f316672bf02"),
+    ("bareed", "71093d8699fc2514c1210ae821df5c6e6b4a60c125b24e2964b7faf50f3d5713"),
+    ("bareed", "07fb538cdf4710c77d1503b72b76c40d07232e866c78ecb5c4252577447a7ed0"),
+    ("bareed", "95b4dc146a0a911f1aff6202457fa11b0248089a0ede0cd8bad7d20b1268359f"),
+    ("bareed", "58dfe1fc52d1d103fa7d1cd3d3b4157541e45e2ef1df11a6d1a7d1b5d4f18690"),
+    ("bareed", "11b3a66e669a933438c0e342d7f5980689b2e4dab481447370ce7662ec377040"),
+    ("bareed", "acd6b6d7810fbd135e1e18539c88111496b6f861c431524e942c273ff65f6dcc"),
+    ("bareed", "6622ebc29dfae01283ee7a2c65f633bb7b7804b7820ade8fb3d159f42a362ae8"),
+    ("bareed", "bd7a4054386b88dff64ed481588a3005c67b5ac613d207066c3bf5443bb48aa2"),
+    ("bareed", "bf07cdde1e4d7b356303cbcb6b1cfc21036fd7b5e2259d7355a31d6536d18d11"),
+    ("bareed", "8a639597ed1f2b15e8e69b801833c3c9694e46ca240ce2fe263f0d2eb594d819"),
+    ("bareed", "0eb8e34401641a03fb449949900ca5b583f7b777c4091d36713e553fe3f2237c"),
+    ("bareed", "3747b8e549f01fa1c6acaed5e624734c8a05bc0e7ed63a5e44b7e382fe1fbbb7"),
+    ("bareed", "222d087dd1fc780c5bf84c8b366b9f7d68a208648ef8e2ea83af6d855748e7f9"),
+    ("bareed", "6915ab60f4ffa12cb39a14df5987a9146bf576c94abac36df7cdd39242e1cf72"),
+    ("bareed", "cb0d036255b21a4ded10ed9c365a4009d444324e79df5ff39c30b720fa4d54e8"),
+    ("bareed", "fc5e2cc0f9f91beb622b799137ed81e7758ac5add703e172d152c10688c1b5ba"),
+    ("bareed", "18bbaba21a73d15015a2e1019cbb6a882f76e0e3e4339416b3c6fda7238b5d9b"),
+    ("bareed", "9549031a354b01bb4ceded79b1a1f8c8487237e2535b909409f989bded7904e6"),
+    ("bareed", "7e9fa3d4941778ebff01955707fce9dadf1ab7f1f1fd3fa193494dc44e18a4c9"),
+    ("bareed", "c50b894dd83c8ff779928b2962b703e4b542f62bf97160b633675abf8a0c95bf"),
+    ("bareed", "84ffa30f2bdcfb0301dc3dd4ffade9290194fd38b7d29b1d54b36fd15c72a758"),
+    ("bareed", "127b2038ce505a74ea55de7a75d359b598dbcac5e0061cf49852ba4c62a00f1c"),
+    ("bareed", "7c8bf4121ec8a93aca9d2697f8bcb0cad91175405705b3f48d2f1230fe5bcbba"),
+    ("bareed", "477629992b41cd45c393d7f09274c7e3997ffb7fc5d0a5a4cdcca896255f0b75"),
+    ("bareed", "3bbdef67dab8d4855beba253d52e1d6b132ec626ac132bf031b8c6bda500f56c"),
+    ("bareed", "5fc9ff024afe67e32be5544b3dc18e5ad9626811860205d09d6ecea13ce35067"),
+    // linux-x64 logo.png, oldest release first
+    ("logo.png", "c90db80c3e1f0e194821f302dd2f33acff5be9122e38b2ecc360471853003abd"),
+    ("logo.png", "54eb5820da0ebbd6ba5ed443fd2dbefd954fd4f1f36e7087e415a84c09b125b1"),
+    // windows-x64 Bareed.exe, oldest release first
+    ("bareed.exe", "3d302268be2ce1ca957feefafb534b328ad4360785a96a16143eab0296921460"),
+    ("bareed.exe", "cb4c16c538acce6cf8d17caa773f2779ecfe51fd2edaeb490311e17538a45742"),
+    ("bareed.exe", "e6ff8c9c21c8019861bd2455563a2f7fb08c8ed90ee5b0306c0355b1b9b8a83d"),
+    ("bareed.exe", "9cdaa533cf2adde5b167d9e5ac1eb73a1338a786f1c74e3361337d5ac77706ae"),
+    ("bareed.exe", "23f9974765a22d2967fefbf8c68906f2fe8f0a7eb264dbff640f978caad7e32d"),
+    ("bareed.exe", "818fbe430a250ae35bd4f3a1a4841901802b27ca1f91038237e910702ca9edc4"),
+    ("bareed.exe", "6fd5b124dfb5b65810d3efdfb62280cc7fa5d5a7407390d69945c1b1e2de34d3"),
+    ("bareed.exe", "ad3c37e1b3579d666b6b3ab85dc806ced2a34a8dda5bf21bbe0ca129306b80f4"),
+    ("bareed.exe", "35515ec8f690e3b2e15eb3bce5474cfe4190763ff015521f5eec6e47eb44d56c"),
+    ("bareed.exe", "6bcebc68cb767c9c5e6c7253815d0fe3bf35ccb3c6ece1da22dafefb3da60c08"),
+    ("bareed.exe", "a08d846047ce4c92a5c0c7d15317ab3917bf13dff43a17a50687aaf3eb309374"),
+    ("bareed.exe", "51b4f22fbc7d6918a99165d74ce8f9c6f9bd320fcf763dff7d665fb358e8f0fb"),
+    ("bareed.exe", "750ecb68ec169a6fe934094dc1689f18cd29b9d1fc9c31e451bc773614ab4bd9"),
+    ("bareed.exe", "cbc1fb9bfa3cc314ec62695d79c93832a78a8f685705c2b307f9fc5b03a86369"),
+    ("bareed.exe", "6c4024acc9af0d24ed8be38e2dd8aff070d9b90e8397504238629711f7f460b6"),
+    ("bareed.exe", "6cf09270335b7f2cb26401269c17764bdcb3bae5a3dc5d9c2fd76e2fcd2d1aa4"),
+    ("bareed.exe", "5c8b1880e64884f19693050751eb848f7ff4137d637969e3bb8041e26534e30d"),
+    ("bareed.exe", "9b40318a11cfd31c6d55e496c7536303dd37a910b5f529eca057a7dac416b310"),
+    ("bareed.exe", "2e09683113f4e25ffa77698bee1bdb21d81af4e380333bca4073c4bc77c82a20"),
+    ("bareed.exe", "6d80da664134092fb85ef6b86376e455bbc483bb467389fc3a21bdb66281e016"),
+    ("bareed.exe", "52f42ec11072c214516a102bcf4b3035e933dc1fc781e8472344d731c5263eec"),
+    ("bareed.exe", "b84a3e90afbe27205952a0eaafd9c342bcb92be72de80c235d5b96bed64882ac"),
+    ("bareed.exe", "e02b80957f586fb7973a31dc919e2d8f7c6d703d0aa9a7ddbb36fdb732e08d67"),
+    ("bareed.exe", "9f17c731fc7e7dd1d199ece8bdc289aad1e2d5d34a1520b3a9fb0c2abb54ae21"),
+    ("bareed.exe", "d894705816c98708fc93710eded247e0855cd9d4e27b92acc185ba5a840c9199"),
+    ("bareed.exe", "c64af18b7ecf63c9415c8e6a86197cef8d7f52c65ef8390afe94fa83c983381b"),
+    ("bareed.exe", "c540e0f29d88a1d0ba95c830c43259bf39e026daefe7746b2cde6821e0a9e972"),
+    ("bareed.exe", "5f0a194c40ff95cc0b0c1e810bf8d0eef6e41b9e7c7b83262f8fa7c96e276f59"),
+    ("bareed.exe", "1918a22ce14d2c14fbac857af35d158bf6062357bd505a5f2cfad56540325a2f"),
+    ("bareed.exe", "ad49110ca196e1cce0533520f2d9b1254886846505ce97b072c7d7761146682c"),
+    ("bareed.exe", "9a32c758f2862b8a62cd8893f269388e4f0b246f990a8440b2e0294a8b51ca9f"),
+    ("bareed.exe", "f65124e7009fc2a2624780b665e107dd0621a0104d61fc92958a950c7f9542d8"),
+    ("bareed.exe", "c3e3b25182ddc159e0f8a695a175809293ae0dda196a4f96eff51d3d297874aa"),
+    ("bareed.exe", "71ae42749b60c6bd685f2c937a9f6a3756cedda57e2da11f76f9e98d3d997e3f"),
+    ("bareed.exe", "9680cdaf1e69ffa00ca3cfdeb5df273913af96bdd7e0f95cd144916b034b9de9"),
+    ("bareed.exe", "3611b44898c0be9ccbb66da0f1d8a06dfda0b8662c0d16ae7b609c1b93e939f5"),
+    ("bareed.exe", "f91fa9732d8ddeed3caf791495c73f4abccfad060037fc1866f077ba25ce8fa5"),
+    ("bareed.exe", "19e6cb5894c1d26badef68da7e8da07ff34deca63d049c6cbce68e8ca0bd359a"),
+    ("bareed.exe", "24b7098ea495b0a7f7c7031249a35d024dcdf4a5615f4a0d723570680e7f94f7"),
+    ("bareed.exe", "7447605852c444e6aef7a03a04dc36ec2bdc528fec2347add3fcdcde610439c7"),
+    ("bareed.exe", "368a3e543b007e0147e7f163c2ba518c5d5d57ff5e638954493de3b84549d2c3"),
+    ("bareed.exe", "00cd446fcf5535361abf560b5ddea24b4d35fb5494d084f3db0e2c4ff25a2332"),
+    ("bareed.exe", "9758b3d69a33db7957e2bbbafc9ef85532476f6dae5f0b325462418b879ceb4e"),
+    ("bareed.exe", "3bce505c00ee97701fcecdb42a9f546be7e1461391901861597a370522a5d47b"),
+    ("bareed.exe", "519cba51e1e0c1a5ceca3eb2462f9ac8e65befb3a945e905934a5a2b1dc5d630"),
+    ("bareed.exe", "e90de63788710d05d67956fe8f017484dcf67053178f896c5c4b88c474a3d231"),
+    ("bareed.exe", "478ee42c4713b6b3ea2d15cdde233fe4c67acf8e0c4ae893912f32c496403567"),
+    ("bareed.exe", "d834c16eb9f36684b9f54629f697f2d2e02165e60573977d0a42c3c1a1d94b47"),
+    ("bareed.exe", "85f21c5d40fe295e59b6b732515e7b979bdf936e8a0caeac7fd951e85b05ba24"),
+    ("bareed.exe", "a61a06f61eda2441c21c937f1f5f70730bdeceb39bff92557120260e2665d6ca"),
+    ("bareed.exe", "9d9fbf7f09ff9a09aaa666f11c2f033d1f94d286c7d6b778cfef089a438fbbc2"),
+    ("bareed.exe", "d9061f9196d1595712b99e17e76dac85ceddca3e0d6d4d32a2d397298b699d86"),
+    ("bareed.exe", "2741da0fec2cb7208eb618c51bb69d02133c713b11deb5d914d06cc6e5b403b0"),
+    ("bareed.exe", "65004289812d45ad34d7d5e6a9a4fb2f500ad8b41aa651ae0ed0c113e916a174"),
+    ("bareed.exe", "f7967d30735930fd679df7255b3da4b6813adf837bbbc6b685b6a1e1337564c8"),
+    ("bareed.exe", "99192e2eb4e13e4a463ab7ae73936bb34694c980345a1bbcae2c42747b5f8493"),
+    ("bareed.exe", "b729588a01719576e3fa821fb6a35d2c60f0afe03db2940cf820dcb487614742"),
+    ("bareed.exe", "10a1b015dc79709947822035314eddec19e84bec8d42e9e9a24fc12326ec2186"),
+    ("bareed.exe", "a8d3a1f80cd8a2fa32ba4624b841e3ae7eef118299fa96d0f9ef676f96d2cc4a"),
+    ("bareed.exe", "64cfa35d0d545b39ccdbd7e5613f545a4f8ddcd9cef1370fd14f558efef40e51"),
+    ("bareed.exe", "ee997d58aa6dde372ecf1f75d7cedfd70abccf3c4704792fa0d6425286c54298"),
+    // windows-x64 BareedUninstall.exe, oldest release first
+    ("bareeduninstall.exe", "7d4a947e9724614f08939921693a376e39046b8de99010a66b52646ac2a433da"),
+    ("bareeduninstall.exe", "1169d24361e77b7f0dbc6b5fa2d7907adfa58abae044c01e782f2d4067b5eae6"),
+    ("bareeduninstall.exe", "67f6c75dfecd577eb38f22ad9172bee5263576c4aee96c1da24c868f749b9a60"),
+    ("bareeduninstall.exe", "4b4cc79e4dcd69f953b41a467edd1e04e62b36c5102425f6f909230108b818cd"),
+    ("bareeduninstall.exe", "72bedf6683b57b575f55152c1109676d9b5f1e8df06e4027e1baccf79461a243"),
+    ("bareeduninstall.exe", "5c0d303e18280461962bf43a02af6ec953d31f11aaea8286a12fbad9c0859d6c"),
+    ("bareeduninstall.exe", "8690e606c71a00bf5195b363d8b86a49c99df7354342f2aecb52e006118bffb1"),
+    ("bareeduninstall.exe", "4fa62aea55c1ebf4f2edfa218ebf3dde56fd4240bae5939068fd72888a4da984"),
+];
+
 /// Q2: Exact LF and CRLF SHA-256 digests of user-editable documents shipped
 /// across every released Bareed version (`v0.6.10`..`v0.6.58` + HEAD) before
 /// `.maktab-manifest` existed. Unchanged copies are cleanly removed on
@@ -339,6 +484,7 @@ impl AppUninstallConfig {
             ],
             legacy_doc_hashes: BAREED_RELEASED_DOC_HASHES
                 .iter()
+                .chain(BAREED_RELEASED_PROGRAM_HASHES)
                 .map(|(rel, hex)| ((*rel).to_owned(), (*hex).to_owned()))
                 .collect(),
         }
@@ -2692,8 +2838,11 @@ fn run_with_gate_inner(
         && let Ok(id) = file_id(&lock)
     {
         drop(lock);
-        if retire_unused_lock(&plan.config.paths.lock_path(dir), id).is_ok() {
-            let _ = fs_ops::remove_dir(base);
+        // A scanner can hold the file for a moment. An installer that is
+        // waiting keeps it for longer, and then the lock is still in use.
+        let path = plan.config.paths.lock_path(dir);
+        if super::owned_tree::patient(|| retire_unused_lock(&path, id)).is_ok() {
+            let _ = super::owned_tree::patient(|| fs_ops::remove_dir(base));
         }
     }
     #[cfg(windows)]
@@ -2761,6 +2910,34 @@ fn retire_unused_lock(path: &Path, id: FileIdentity) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_briefly_held_lock_is_retried_and_a_used_one_is_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap().join("Bareed");
+    fs::create_dir(&base).unwrap();
+    let path = base.join(".bareed-install.lock");
+    let id = file_id(&fs::File::create(&path).unwrap()).unwrap();
+    let held = fs::File::open(&path).unwrap();
+    assert!(super::closing::busy(
+        &retire_unused_lock(&path, id).unwrap_err()
+    ));
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(held);
+    });
+    super::owned_tree::patient(|| retire_unused_lock(&path, id)).unwrap();
+    scanner.join().unwrap();
+    assert!(!path.exists());
+    // A new lock is not the one the uninstaller held, so it stays.
+    fs::write(&path, b"").unwrap();
+    let replacement = file_id(&fs::File::open(&path).unwrap()).unwrap();
+    if replacement != id {
+        assert!(retire_unused_lock(&path, id).is_err());
+        assert!(path.exists());
+    }
 }
 
 /// Retain the volume and file identity across the launcher exit. A replacement

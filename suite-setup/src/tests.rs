@@ -3372,6 +3372,7 @@ fn screenshots() {
                     is_failed: failed,
                     is_blocked: blocked,
                     error_summary: "".into(),
+                    copy_command: Default::default(),
                     error_detail: err_detail.into(),
                     download_url: "".into(),
                     expanded: false,
@@ -3647,6 +3648,12 @@ fn screenshots() {
         ui.set_selectable_count(5);
         ui.set_actionable_count(5);
         ui.set_total_size_text(if rtl { "207 م.ب" } else { "207 MB" }.into());
+        #[cfg(unix)]
+        {
+            ui.set_destination(crate::unix::destination_label(rtl).into());
+            ui.set_second_destination(crate::unix::bareed_label().into());
+        }
+        #[cfg(windows)]
         ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
         ui.set_selection_summary(
             if rtl {
@@ -3809,6 +3816,9 @@ fn screenshots() {
         if cfg!(unix) && matches!(name, "install-en-dark" | "install-ar-light") {
             ui.set_removal_index(1);
             render_at(&name.replace("install", "uninstall"), rw, rh);
+            ui.set_delete_data(true);
+            render_at(&name.replace("install", "delete-data"), rw, rh);
+            ui.set_delete_data(false);
             ui.set_removal_index(-1);
         }
     }
@@ -5430,4 +5440,52 @@ fn minor_small_screens_rendered_all_controls_reachable_in_en_and_ar() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn capture_live_install() {
+    let folder = PathBuf::from(std::env::var_os("MAKTAB_SUITE_SCREENSHOTS").unwrap());
+    let (w, h) = (DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    let (ui, window) = new_test_suite_ui(w, h);
+    let mut engine = SuiteEngine::new(
+        official_catalog(),
+        None,
+        crate::SUITE_TARGET,
+        OnlinePackageSource::default(),
+        SystemInstallerRunner::default(),
+        crate::SystemInspector,
+        None,
+    );
+    engine.refresh_all(Lang::En);
+    assert!(engine.entries.iter().all(AppEntry::is_installed_now));
+    let render_at = |name: &str, rw: u32, rh: u32| {
+        let (rw, rh) = (rw * 2, rh * 2);
+        window
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        let pixels = render_suite_frame(&window, rw, rh);
+        assert!(
+            ui.get_layout_footer_y() + ui.get_layout_footer_height() <= rh as f32 / 2.0 + 1.0,
+            "{name} footer outside visible window"
+        );
+        let file = fs::File::create(folder.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), rw, rh);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+    };
+
+    ui.set_phase(SuitePhase::Ready);
+    ui.set_dark(true);
+    ui.set_rtl(false);
+    sync_ui_from_entries(&ui, &engine.entries, Lang::En);
+    render_at("installed-en-dark", w, h);
+    ui.set_dark(false);
+    ui.set_rtl(true);
+    sync_ui_from_entries(&ui, &engine.entries, Lang::Ar);
+    render_at("installed-ar-light", w, h);
 }

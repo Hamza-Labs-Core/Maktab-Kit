@@ -124,7 +124,7 @@ fn main() -> ExitCode {
             .into_iter()
             .find(|app| app.id == *id)
             .unwrap();
-        let result = unix::uninstall(&app);
+        let result = unix::uninstall(&app, false);
         println!("{}", unix::removal_message(&result, lang == Lang::Ar));
         return if result.is_ok() {
             ExitCode::SUCCESS
@@ -375,6 +375,12 @@ fn build_row_models(
     lang: Lang,
 ) -> ModelRc<AppRowData> {
     let rtl = lang.is_rtl();
+    #[cfg(unix)]
+    {
+        ui.set_destination(unix::destination_label(rtl).into());
+        ui.set_second_destination(unix::bareed_label().into());
+    }
+    #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         ui.set_destination(
             std::path::PathBuf::from(local)
@@ -399,6 +405,15 @@ fn build_row_models(
                     | AppRunState::Skipped(_)
             );
             let error_detail = entry.detail_reason(lang).unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let command = "";
+            #[cfg(target_os = "linux")]
+            let command = match &entry.run_state {
+                AppRunState::Failed(engine::SuiteReason::MissingLibrary(lib)) => {
+                    lib.command.as_str()
+                }
+                _ => "",
+            };
             let download_url = entry.download_page_url().unwrap_or_default().to_owned();
             let is_expanded = expanded.get(idx).copied().unwrap_or(false);
             AppRowData {
@@ -453,7 +468,8 @@ fn build_row_models(
                     .into(),
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
-                expanded: is_expanded,
+                copy_command: command.into(),
+                expanded: is_expanded || !command.is_empty(),
             }
         })
         .collect();
@@ -1511,7 +1527,15 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 && let Ok(guard) = removal.try_lock()
                 && let Some(entry) = guard.entries.get(idx as usize)
             {
-                let result = unix::uninstall(&entry.spec);
+                let result = unix::uninstall(&entry.spec, ui.get_delete_data());
+                ui.set_removal_details(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                        .into(),
+                );
                 ui.set_removal_result(unix::removal_message(&result, ui.get_rtl()).into());
             }
         });

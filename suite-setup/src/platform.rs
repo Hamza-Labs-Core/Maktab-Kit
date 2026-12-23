@@ -106,9 +106,20 @@ impl SingleInstanceLock {
     #[cfg(any(not(windows), test))]
     pub fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
+            #[cfg(unix)]
+            crate::unix::ensure_dir(parent)?;
+            #[cfg(windows)]
             fs::create_dir_all(parent)?;
         }
-        let file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .mode(0o600);
+        }
+        let file = options
             .create(true)
             .read(true)
             .write(true)
@@ -506,14 +517,28 @@ pub fn system_dark() -> bool {
         unsafe { RegCloseKey(hkey) };
         rc == 0 && data == 0
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        false
+        #[cfg(target_os = "macos")]
+        let probe = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output();
+        #[cfg(target_os = "linux")]
+        let probe = std::process::Command::new("/usr/bin/gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output();
+        probe.is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .to_lowercase()
+                    .contains("dark")
+        })
     }
 }
 
 /// Reads `DisplayVersion` from HKCU Installed apps (`Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>`),
 /// respecting `MAKTAB_SETUP_TEST_REGISTRY_ROOT` / `BAREED_TEST_REGISTRY_ROOT` if set in CI.
+#[cfg(windows)]
 pub fn read_installed_registry_version(registry_key: &str) -> Option<String> {
     #[cfg(windows)]
     {

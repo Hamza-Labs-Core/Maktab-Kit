@@ -16,6 +16,8 @@ use std::{
 };
 
 mod desktop;
+#[cfg(target_os = "linux")]
+pub mod libraries;
 #[cfg(test)]
 mod trial;
 
@@ -66,16 +68,63 @@ fn policy() -> OwnedTreePolicy {
     }
 }
 
+pub fn running(app: &AppSpec, dir: &Path) -> bool {
+    regular(&app.paths.lock_path(dir)).is_ok_and(|file| file.try_lock().is_err())
+}
+
 fn lock(app: &AppSpec, dir: &Path) -> io::Result<fs::File> {
     let parent = dir.parent().unwrap();
     ensure_dir(parent)?;
     fs_ops::pin_parents(&app.paths.lock_path(dir))?;
-    let lock = app.paths.lock(dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(app.paths.lock_path(dir))?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other("Invalid lock file"));
+    }
     lock.try_lock().map_err(io::Error::from)?;
     Ok(lock)
 }
 
-fn ensure_dir(path: &Path) -> io::Result<()> {
+pub fn destination_label(rtl: bool) -> String {
+    let base = if cfg!(target_os = "macos") {
+        "~/Library/Application Support/HamzaLabs".to_owned()
+    } else {
+        let root = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let default = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join(".local/share"));
+        match root {
+            Some(dir) if Some(&dir) != default.as_ref() => {
+                dir.join("HamzaLabs").display().to_string()
+            }
+            _ => "~/.local/share/HamzaLabs".to_owned(),
+        }
+    };
+    let label = if rtl {
+        "تطبيقات مكتب الخمسة"
+    } else {
+        "Five Kit apps"
+    };
+    format!("{label} · {base}")
+}
+
+pub fn bareed_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Bareed · ~/Applications/Bareed.app"
+    } else {
+        "Bareed · ~/.local/opt/Bareed/current"
+    }
+}
+
+pub(crate) fn ensure_dir(path: &Path) -> io::Result<()> {
     if !path.is_absolute()
         || path
             .components()
@@ -132,20 +181,20 @@ fn finish_previous(previous: &Path, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), UpdateError> {
+pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), crate::source::RunQuietError> {
     let dir = app.paths.destination()?;
     let parent = dir.parent().unwrap();
     let _lock = lock(app, &dir)?;
     let existing = match fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        _ => return Err(UpdateError::UnsafePath(dir.display().to_string())),
+        _ => return Err(UpdateError::UnsafePath(dir.display().to_string()).into()),
     };
     if existing
         && !matches!(inspect(app, &dir), InstalledState::Installed(_))
         && fs::read_dir(&dir)?.next().is_some()
     {
-        return Err(UpdateError::UnsafePath(dir.display().to_string()));
+        return Err(UpdateError::UnsafePath(dir.display().to_string()).into());
     }
     let work = tempfile::Builder::new()
         .prefix(".maktab-install-")
@@ -186,8 +235,10 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), UpdateError> 
         next
     };
     if !matches!(inspect(app,&next),InstalledState::Installed(v) if v.to_string()==staged.version) {
-        return Err(UpdateError::UnsafeArchive("Wrong app version".into()));
+        return Err(UpdateError::UnsafeArchive("Wrong app version".into()).into());
     }
+    #[cfg(target_os = "linux")]
+    libraries::check(&app.paths.executable(&next))?;
     desktop::register(app, &dir, &staged.version)?;
     if existing {
         // A TempDir must never own the old tree, even on error or panic.
@@ -201,7 +252,44 @@ pub fn install(app: &AppSpec, staged: &StagedUpdate) -> Result<(), UpdateError> 
     Ok(())
 }
 
-pub fn uninstall(app: &AppSpec) -> io::Result<Option<PathBuf>> {
+fn profile(app: &AppSpec) -> io::Result<PathBuf> {
+    let home = desktop::home()?;
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if app.id == AppId::Nosos {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or(home.join(".local/state"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or(home.join(".local/share"))
+    };
+    Ok(base.join(if app.id == AppId::Bareed {
+        "Bareed/Desktop"
+    } else {
+        &app.name_en
+    }))
+}
+
+fn delete_profile(path: &Path) -> io::Result<()> {
+    // The separate, explicit data choice authorizes only this standard
+    // profile, never the installation folder or a custom data directory.
+    match fs_ops::pin_parents(path) {
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        _ => Err(io::Error::other("Kept an unexpected profile path")),
+    }
+}
+
+pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Option<PathBuf>> {
     let dir = app.paths.destination()?;
     let _lock = lock(app, &dir)?;
     if !matches!(inspect(app, &dir), InstalledState::Installed(_)) {
@@ -214,6 +302,9 @@ pub fn uninstall(app: &AppSpec) -> io::Result<Option<PathBuf>> {
     let result = owned_tree::remove_owned_tree(&dir, &policy())
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     desktop::unregister(app, &dir)?;
+    if delete_data {
+        delete_profile(&profile(app)?)?;
+    }
     Ok((!result.kept.is_empty()).then_some(dir))
 }
 
@@ -221,8 +312,8 @@ pub fn removal_message(result: &io::Result<Option<PathBuf>>, rtl: bool) -> Strin
     match result {
         Ok(Some(dir)) if rtl => format!("بقيت ملفاتك في {}", dir.display()),
         Ok(Some(dir)) => format!("Your files are in {}", dir.display()),
-        Ok(None) if rtl => "تمت الإزالة. بقيت بياناتك على الجهاز.".into(),
-        Ok(None) => "Uninstalled. Your app data is still on this computer.".into(),
+        Ok(None) if rtl => "تمت إزالة التطبيق.".into(),
+        Ok(None) => "The app was uninstalled.".into(),
         Err(_) if rtl => "تعذّرت الإزالة بأمان. أغلق التطبيق وحاول مجدداً.".into(),
         Err(_) => "Couldn’t uninstall safely. Close the app and try again.".into(),
     }

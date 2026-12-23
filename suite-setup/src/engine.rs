@@ -192,6 +192,8 @@ pub enum OpenAppDecision {
 /// cleanly without mixed languages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SuiteReason {
+    #[cfg(target_os = "linux")]
+    MissingLibrary(crate::unix::libraries::Missing),
     Update(UpdateError),
     OpenAppSkipped {
         app_en: String,
@@ -236,6 +238,17 @@ impl SuiteReason {
 
     pub fn localize(&self, lang: Lang) -> String {
         match self {
+            #[cfg(target_os = "linux")]
+            SuiteReason::MissingLibrary(lib) => match lang {
+                Lang::En => format!(
+                    "This app needs {} to open. Install it, then try again.",
+                    lib.package
+                ),
+                Lang::Ar => format!(
+                    "يحتاج هذا التطبيق إلى {} ليفتح. ثبّت الحزمة ثم أعد المحاولة.",
+                    lib.package
+                ),
+            },
             SuiteReason::Update(UpdateError::Io(d)) if self.disk_full() => match lang {
                 Lang::En => format!(
                     "Not enough free disk space to complete the download. Free some space and retry. ({d})"
@@ -447,6 +460,10 @@ impl AppEntry {
             },
             _ => return None,
         };
+        #[cfg(target_os = "linux")]
+        if matches!(reason, SuiteReason::MissingLibrary(_)) {
+            return Some(reason.localize(lang));
+        }
         if reason.disk_full() {
             let mb = self.download_bytes().div_ceil(1024 * 1024);
             return Some(match (lang, mb) {
@@ -2122,6 +2139,11 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                                 app_ar: spec.name_ar.clone(),
                             });
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
+                    }
+                    #[cfg(target_os = "linux")]
+                    Err(RunQuietError::MissingLibrary(lib)) => {
+                        self.entries[idx].run_state =
+                            AppRunState::Failed(SuiteReason::MissingLibrary(lib));
                     }
                     Err(RunQuietError::Update(err)) => {
                         log_suite_event(

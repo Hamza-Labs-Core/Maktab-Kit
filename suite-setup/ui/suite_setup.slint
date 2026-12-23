@@ -40,6 +40,7 @@ export struct AppRowData {
     progress-meta: string,
     is-failed: bool,
     is-blocked: bool,
+    copy-command: string,
     error-detail: string,
     error-summary: string,
     download-url: string,
@@ -223,6 +224,9 @@ export component SuiteSetup inherits Window {
     in-out property <int> selected-count: 5;
     in-out property <int> selectable-count: 5;
     in-out property <int> actionable-count: 5;
+    in-out property <string> second-destination;
+    in-out property <bool> delete-data: false;
+    in-out property <string> removal-details;
     in-out property <string> destination: "%LOCALAPPDATA%\\Programs";
     in-out property <string> total-size-text: "—";
 
@@ -1177,7 +1181,7 @@ export component SuiteSetup inherits Window {
                                         bg-hover: root.win-surface-hover;
                                         border-col: root.win-border;
                                         fg: root.win-text;
-                                        clicked => { root.removal-index = idx; }
+                                        clicked => { root.delete-data = false; root.removal-details = ""; root.removal-index = idx; }
                                     }
                                     if offer-open: SuiteButton {
                                         compact: true;
@@ -1261,7 +1265,7 @@ export component SuiteSetup inherits Window {
                                     row-err-input := TextInput {
                                         width: 0px;
                                         height: 0px;
-                                        text: app.error-detail;
+                                        text: app.copy-command != "" ? app.copy-command : app.error-detail;
                                         read-only: true;
                                         accessible-role: none;
                                     }
@@ -1276,7 +1280,7 @@ export component SuiteSetup inherits Window {
                                     SuiteButton {
                                         compact: true;
                                         dark: root.dark;
-                                        label: root.rtl ? "نسخ التفاصيل" : "Copy details";
+                                        label: app.copy-command != "" ? (root.rtl ? "نسخ الأمر" : "Copy command") : (root.rtl ? "نسخ التفاصيل" : "Copy details");
                                         bg: root.win-surface;
                                         bg-hover: root.win-surface-hover;
                                         border-col: root.win-border;
@@ -1353,7 +1357,7 @@ export component SuiteSetup inherits Window {
                             horizontal-stretch: 1;
                             spacing: 2px;
                             Text { text: root.destination; font-size: 11px; font-weight: 600; color: root.win-muted; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
-                            Text { text: root.phase == SuitePhase.Done ? (root.rtl ? "تجد التطبيقات المثبّتة في قائمة ابدأ" : "Find installed apps in your Start menu") : root.rtl ? "لحسابك فقط · دون كلمة مرور المسؤول" : "For your account · No administrator password"; color: root.win-muted; font-size: 10.5px; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
+                            Text { text: root.second-destination != "" ? root.second-destination : root.phase == SuitePhase.Done ? (root.rtl ? "تجد التطبيقات المثبّتة في قائمة ابدأ" : "Find installed apps in your Start menu") : root.rtl ? "لحسابك فقط · دون كلمة مرور المسؤول" : "For your account · No administrator password"; color: root.win-muted; font-size: 10.5px; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
                         }
                         Row {
                             rtl: root.rtl;
@@ -1424,7 +1428,7 @@ export component SuiteSetup inherits Window {
         TouchArea {}
         Rectangle {
             width: min(parent.width - 48px, 420px);
-            height: 186px;
+            height: 238px;
             x: (parent.width - self.width)/2;
             y: (parent.height - self.height)/2;
             background: root.win-surface;
@@ -1440,14 +1444,41 @@ export component SuiteSetup inherits Window {
                     horizontal-alignment: root.rtl ? right : left;
                 }
                 Text {
-                    text: root.removal-result != "" ? root.removal-result : (root.rtl ? "ستبقى ملفاتك وبياناتك على هذا الجهاز." : "Your files and app data will stay on this computer.");
+                    text: root.removal-result != "" ? root.removal-result : root.delete-data ? (root.rtl ? "سيُحذف مجلد بيانات هذا التطبيق بالكامل. لا يمكن التراجع عن ذلك." : "This will permanently delete the entire data folder for this app.") : (root.rtl ? "ستبقى ملفاتك وبياناتك على هذا الجهاز." : "Your files and app data will stay on this computer.");
                     color: root.win-muted;
                     wrap: word-wrap;
                     horizontal-alignment: root.rtl ? right : left;
                 }
+                if root.removal-result == "": Row {
+                    rtl: root.rtl;
+                    spacing: 8px;
+                    AccentCheckbox {
+                        checked: root.delete-data;
+                        label-text: root.rtl ? "حذف بياناتي" : "Delete my data";
+                        box-bg: root.win-bg;
+                        box-border: root.win-border;
+                        toggled => { root.delete-data = !root.delete-data; }
+                    }
+                    Text {
+                        text: root.rtl ? "حذف بياناتي" : "Delete my data";
+                        color: root.win-text;
+                        horizontal-alignment: root.rtl ? right : left;
+                        TouchArea { clicked => { root.delete-data = !root.delete-data; } }
+                    }
+                }
+                removal-copy := TextInput { visible: false; read-only: true; text: root.removal-details; }
                 HorizontalLayout {
                     alignment: center;
                     spacing: 10px;
+                    if root.removal-details != "": SuiteButton {
+                        dark: root.dark;
+                        label: root.rtl ? "نسخ التفاصيل" : "Copy details";
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => { removal-copy.select-all(); removal-copy.copy(); }
+                    }
                     SuiteButton {
                         dark: root.dark;
                         label: root.removal-result != "" ? (root.rtl ? "تم" : "Done") : (root.rtl ? "إلغاء" : "Cancel");

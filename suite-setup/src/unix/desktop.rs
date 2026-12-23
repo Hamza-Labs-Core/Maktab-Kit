@@ -32,7 +32,7 @@ fn icon(id: AppId) -> &'static [u8] {
     }
 }
 
-fn home() -> io::Result<PathBuf> {
+pub(super) fn home() -> io::Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

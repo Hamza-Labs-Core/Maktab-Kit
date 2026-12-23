@@ -74,11 +74,30 @@ fn live() {
         let status = Command::new(&setup).args(args).status().unwrap();
         assert!(status.success(), "{args:?} returned {status}");
     };
-    run(&["--quiet", "--lang=en"]);
+    let missing = std::env::var_os("TRIAL_NO_WEBKIT").is_some();
+    if missing {
+        let output = Command::new(&setup)
+            .args(["--quiet", "--lang=en"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains("bareed failed") && message.contains("libwebkit2gtk-4.1-0"),
+            "{message}"
+        );
+        println!("Bareed reported missing WebKitGTK and the other apps were processed");
+    } else {
+        run(&["--quiet", "--lang=en"]);
+    }
     assert_eq!(fs::read(&note).unwrap(), b"personal");
     let mut before = Vec::new();
     for app in &apps {
         let folder = app.paths.destination().unwrap();
+        if missing && app.id == AppId::Bareed {
+            assert!(!folder.exists());
+            continue;
+        }
         let expected = release(app).version;
         println!("Checking {} {expected}", app.name_en);
         assert_eq!(
@@ -106,7 +125,7 @@ fn live() {
                 || (app.id == AppId::Bareed
                     && output.status.code() == Some(2)
                     && !text.contains("panicked")),
-            "{} launch failed: {}",
+            "{} launch failed: {} {text}",
             app.name_en,
             output.status
         );
@@ -134,10 +153,14 @@ fn live() {
             }
         }
     }
+    if missing {
+        return;
+    }
     run(&["--quiet", "--lang=ar"]);
     for (path, time) in before {
         assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time)
     }
+    crate::tests::capture_live_install();
     // Exercise the actual Kit handoff against Setup's installed tree.
     let update = download(nosos, &home.join("handoff"));
     install_tar_gz_atomically(

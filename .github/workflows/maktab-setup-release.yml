@@ -248,6 +248,8 @@ jobs:
             platform: linux-x64
           - os: macos-15
             platform: macos-arm64
+          - os: ubuntu-24.04
+            platform: linux-x64-no-webkit
     runs-on: ${{ matrix.os }}
     env:
       MAKTAB_SUITE_SCREENSHOTS: ${{ github.workspace }}/captures
@@ -263,7 +265,13 @@ jobs:
           key: suite-${{ matrix.platform }}
           cache-on-failure: true
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -qq && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev xvfb
+        run: sudo apt-get update -qq && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libgtk-3-0t64 libayatana-appindicator3-1 libxkbcommon-x11-0 xvfb
+      - if: matrix.platform == 'linux-x64'
+        run: sudo apt-get install -y libwebkit2gtk-4.1-0
+      - if: matrix.platform == 'linux-x64-no-webkit'
+        run: |
+          ! dpkg-query -W libwebkit2gtk-4.1-0
+          echo "TRIAL_NO_WEBKIT=1" >> "$GITHUB_ENV"
       - run: cargo test --locked -p maktab-suite-setup -- --ignored --exact tests::screenshots
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -302,6 +310,8 @@ jobs:
           </dict></plist>
           EOF
             plutil -lint "$app/Contents/Info.plist"
+            codesign --force --sign - "$app"
+            codesign --verify --strict "$app"
             ditto -c -k --keepParent "$app" "release/$name.zip"
             ditto -x -k "release/$name.zip" extracted
             spctl --assess --type execute -vv "extracted/$app" || echo "Gatekeeper rejected Setup ($?)"
@@ -315,9 +325,21 @@ jobs:
           TRIAL_HOME=$(cd "$TRIAL_HOME" && pwd -P)
           touch "$TRIAL_HOME/.trial"
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
-          export HOME="$TRIAL_HOME" XDG_DATA_HOME="$TRIAL_HOME/.local/share"
+          export HOME="$TRIAL_HOME" XDG_DATA_HOME="$TRIAL_HOME/.local/share" XDG_STATE_HOME="$TRIAL_HOME/.local/state"
+          export CFFIXED_USER_HOME="$TRIAL_HOME"
+          echo "TRIAL_HOME=$TRIAL_HOME" >> "$GITHUB_ENV"
           cargo test --locked -p maktab-suite-setup -- --ignored --exact unix::trial::live --nocapture
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.platform != 'linux-x64-no-webkit'
+        with:
+          name: installed-${{ matrix.platform }}
+          path: captures/installed-*.png
+          if-no-files-found: error
+      - if: runner.os == 'macOS'
+        name: Open the installed app and a document through Launch Services
+        run: swift .github/scripts/suite_launch.swift
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.platform != 'linux-x64-no-webkit'
         with:
           name: maktab-setup-${{ matrix.platform }}
           path: release/

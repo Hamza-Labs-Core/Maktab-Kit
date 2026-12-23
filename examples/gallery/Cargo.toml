@@ -9,7 +9,7 @@ license = "MPL-2.0"
 publish = false
 
 [dependencies]
-maktab-kit = { path = "../..", features = ["files"] }
+maktab-kit = { path = "../..", features = ["files", "settings"] }
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "unstable-winit-030"] }
 png = "0.17"
 # The screenshot tool finds title-bar controls by their accessible names.

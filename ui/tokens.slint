@@ -35,6 +35,16 @@ export global Tokens {
     out property <color> primary-ink: document-chrome && (accent == Accents.shara2e7
         || accent == Accents.jadawel || accent == Accents.rosoom) ? #101418 : #ffffff;
 
+    /// Text and marks on a filled `accent` or `accent-hover` that read at
+    /// 4.5:1 with every suite accent, in every window. `primary-ink` stays
+    /// white outside document windows, as older controls were approved.
+    out property <color> on-accent: accent == Accents.shara2e7 || accent == Accents.jadawel
+        || accent == Accents.rosoom || accent == Accents.maktab ? #101418 : #ffffff;
+    /// Selected text in an input field, and what is behind it (`Field` uses
+    /// both). Not `focus`: that is a line colour, too light behind text.
+    out property <color> selection-ink: dark ? #ffffff : #111827;
+    out property <color> selection-background: dark ? #3d62b5 : #b3ccff;
+
     // Surface scale.
     out property <color> canvas: dark ? #191c22 : #edf0f5;
     out property <color> base: dark ? #1a1d23 : #f5f7fa;

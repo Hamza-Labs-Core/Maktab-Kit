@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MPL-2.0
+// What the title bar and the Settings window share about the Maktab-wide
+// settings. `maktab_kit::install_settings!` fills it; an app only exports it.
+
+/// One existing app command, as listed by the command field.
+export struct PaletteItem {
+    /// The app's own command id, handed back by `command(id)`.
+    id: int,
+    ar: string,
+    en: string,
+    /// Shortcut text, e.g. "Ctrl+Z"; empty when the command has none.
+    keys: string,
+}
+
+/// A small preview supplied by the standalone reader.
+export struct PageSample { name: string, arabic: string, page: color, ink: color, selection: color, highlight: color, edge: color }
+
+/// The Maktab-wide settings in this window. Every window has its own copy of
+/// it, kept the same by `maktab_kit::settings`.
+export global MaktabSettings {
+    /// Settings can be opened: set by `install_settings!` once everything is
+    /// wired. The title bar then shows the gear instead of its own language
+    /// and theme buttons.
+    in-out property <bool> ready;
+    /// The keys that open Settings, as shown in menus.
+    in-out property <string> shortcut: "Ctrl+,";
+    /// 0 the system's, 1 Arabic, 2 English.
+    in-out property <int> language;
+    /// 0 the system's, 1 light, 2 dark.
+    in-out property <int> theme;
+    /// As `PageView.choice`: the dark page 1 to 3, negative while pages stay
+    /// white.
+    in-out property <int> page: 1;
+    /// The last change is kept for every Maktab app.
+    in-out property <bool> saved: true;
+    /// The dark pages to choose from.
+    in-out property <[PageSample]> pages;
+
+    /// Open the Settings window (the gear, Ctrl+, the command, a menu item).
+    callback open();
+    /// What the Settings window's own frame asks for: `drag`, `close` or
+    /// `resize0` to `resize7`.
+    callback frame(string);
+    callback choose-language(int);
+    callback choose-theme(int);
+    callback choose-page(int);
+    /// The app's commands with "Settings" added when it matches the query.
+    pure callback commands([PaletteItem], string) -> [PaletteItem];
+}

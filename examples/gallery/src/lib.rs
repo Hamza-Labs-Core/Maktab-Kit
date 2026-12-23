@@ -102,3 +102,17 @@ pub fn wire(ui: &Gallery) {
         },
     );
 }
+
+/// Give the gallery the shared Settings window, as an app adopts it. Apart
+/// from [`wire`], so that the pictures of an app that has not adopted it can
+/// still be compared with the older kits.
+pub fn adopt_settings(ui: &Gallery) {
+    maktab_kit::install_settings! {
+        ui: ui,
+        app: APP,
+        types: crate,
+        window: GallerySettings,
+        applied: |ui: &Gallery, look: &maktab_kit::settings::Look| ui.set_followed_page(look.page),
+        opened: |settings: &GallerySettings| settings.set_autosave(true),
+    }
+}

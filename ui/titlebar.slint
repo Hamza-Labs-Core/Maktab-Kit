@@ -16,18 +16,11 @@ import { KitText } from "strings.slint";
 import { IconPaths, Glyph } from "icons.slint";
 import { Tooltip, TooltipState } from "tooltip.slint";
 import { NavIcons } from "icons/navigation.slint";
-import { IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
+import { Field, IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
 import { AppIcons } from "icons/app.slint";
+import { PaletteItem, PageSample, MaktabSettings } from "settings-state.slint";
 
-/// One existing app command, as listed by the command field.
-export struct PaletteItem {
-    /// The app's own command id, handed back by `command(id)`.
-    id: int,
-    ar: string,
-    en: string,
-    /// Shortcut text, e.g. "Ctrl+Z"; empty when the command has none.
-    keys: string,
-}
+export { PaletteItem, PageSample, MaktabSettings }
 
 /// One app of the Maktab suite, in switcher order.
 export struct SuiteApp { ar: string, en: string, tag: string, icon: image }
@@ -45,8 +38,6 @@ export global Suite {
     ];
 }
 
-/// A small preview supplied by the standalone reader.
-export struct PageSample { name: string, arabic: string, page: color, ink: color, selection: color, highlight: color, edge: color }
 
 /// Only standalone readers opt in. A negative choice remembers the last dark
 /// palette while previewing white. Light chrome always renders original pages.
@@ -115,14 +106,14 @@ component PaperMenu inherits Rectangle {
         border-color: PageView.active > 0 ? Tokens.focus : Tokens.border-control;
         label: PageView.action;
         shortcut: PageView.shortcut;
-        icon: PageView.active > 0 ? AppIcons.sun : AppIcons.moon;
+        icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
         accessible-checkable: true;
         accessible-checked: PageView.active > 0;
         clicked => { PageView.choose(0); }
     }
     if root.compact: IconButton {
         x: Tokens.rtl ? 32px : 0px;
-        icon: PageView.active > 0 ? AppIcons.sun : AppIcons.moon;
+        icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
         text: PageView.action; shortcut: PageView.shortcut;
         accessible-checkable: true;
         accessible-checked: PageView.active > 0;
@@ -261,6 +252,15 @@ component Button inherits Rectangle {
     }
 }
 
+/// The gear that opens Settings, for a title bar or toolbar. An app with a
+/// title bar of its own shows it where its language and theme buttons were:
+///     if MaktabSettings.ready: SettingsButton { }
+export component SettingsButton inherits IconButton {
+    icon: AppIcons.settings;
+    text: KitText.settings;
+    clicked => { MaktabSettings.open(); }
+}
+
 /// A keyboard shortcut chip such as "Ctrl+K".
 component Chip inherits Rectangle {
     in property <string> text;
@@ -330,11 +330,13 @@ export component TitleBar inherits Rectangle {
 
     private property <string> query;
     private property <int> chosen;
-    private property <[PaletteItem]> found: PageView.available
+    private property <[PaletteItem]> own-results: PageView.available
         ? PageView.commands(root.filter(root.commands, root.query), root.query, PageView.active > 0)
         : root.filter(root.commands, root.query);
+    private property <[PaletteItem]> with-settings: MaktabSettings.ready
+        ? MaktabSettings.commands(root.own-results, root.query) : root.own-results;
     private property <[PaletteItem]> results: RecentFiles.files.length > 0
-        ? RecentFiles.commands(root.found, root.query, RecentFiles.first-command) : root.found;
+        ? RecentFiles.commands(root.with-settings, root.query, RecentFiles.first-command) : root.with-settings;
     private property <bool> show-field: root.width >= 900px;
     private property <length> center-width: root.show-field ? clamp(root.width * 0.3, 240px, 380px) : 0px;
     private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
@@ -445,7 +447,7 @@ export component TitleBar inherits Rectangle {
                 mouse-cursor: root.can-rename ? text : default;
                 clicked => { root.start-rename(); }
             }
-            if root.editing: title-input := TextInput {
+            if root.editing: title-input := Field {
                 x: 6px;
                 width: parent.width - 12px;
                 init => { self.text = root.document; self.select-all(); self.focus(); }
@@ -537,13 +539,17 @@ export component TitleBar inherits Rectangle {
         gap: 6px;
         pack: end;
         if PageView.available: PaperMenu { compact: root.zone-width < 370px; }
+        // Language and theme are in Settings, in every app that has it
+        // (`maktab_kit::install_settings!`). Until then the bar keeps its two
+        // buttons, so no app is ever without a way to change them.
+        if MaktabSettings.ready: SettingsButton { }
         // The icon shows the appearance a click switches to.
-        IconButton {
+        if !MaktabSettings.ready: IconButton {
             icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
             text: KitText.theme-hint;
             clicked => { root.toggle-theme(); }
         }
-        if root.show-language: IconButton {
+        if root.show-language && !MaktabSettings.ready: IconButton {
             icon: AppIcons.language;
             text: KitText.language-hint;
             clicked => { root.toggle-language(); }
@@ -728,7 +734,7 @@ export component TitleBar inherits Rectangle {
                             Rectangle {
                                 width: parent.width - 23px;
                                 height: 30px;
-                                input := TextInput {
+                                input := Field {
                                     init => { self.focus(); }
                                     text <=> root.query;
                                     edited => {
@@ -805,14 +811,15 @@ export component TitleBar inherits Rectangle {
 
     function run(id: int) {
         palette.close();
-        if PageView.available && id >= 9100 && id <= 9104 { PageView.choose(id - 9100); }
+        if MaktabSettings.ready && id == 9200 { MaktabSettings.open(); }
+        else if PageView.available && id >= 9100 && id <= 9104 { PageView.choose(id - 9100); }
         else if !RecentFiles.run(id) { root.command(id); }
     }
 
 }
 
-/// Wraps the app's window content and opens the command field on Ctrl+K,
-/// wherever keyboard focus is inside it. Give it focus at startup
+/// Wraps the app's window content and opens the command field on Ctrl+K, and
+/// Settings on Ctrl+, in apps that have it (Cmd on a Mac), wherever keyboard focus is inside it. Give it focus at startup
 /// (`forward-focus` on the window) so the shortcut works from the start.
 export component ChromeKeys inherits FocusScope {
     callback open-palette();
@@ -825,6 +832,12 @@ export component ChromeKeys inherits FocusScope {
         if e.modifiers.control && !e.modifiers.alt
             && (e.text == "k" || e.text == "K" || e.text == "ن" || e.text == "\u{b}") {
             root.open-palette();
+            return accept;
+        }
+        // The comma, and what the same key gives in the Arabic layout.
+        if MaktabSettings.ready && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+            && (e.text == "," || e.text == "،" || e.text == "و") {
+            MaktabSettings.open();
             return accept;
         }
         return reject;

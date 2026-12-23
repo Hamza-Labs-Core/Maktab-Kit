@@ -1813,6 +1813,12 @@ fn s1_and_s10_release_workflow_enforces_gh_repo_stable_tags_draft_verify_and_che
     let docs = fs::read_to_string(manifest_dir.join("../docs/RELEASING.md"))
         .expect("read docs/RELEASING.md");
 
+    // One release job for all systems, and only with a signed feed.
+    assert!(workflow.contains("needs: [build-and-sign, unix]"));
+    assert!(workflow.contains("bash .github/scripts/prepare_maktab_release.sh"));
+    assert!(workflow.contains("HAS_KEY: ${{ secrets.RELEASE_SIGNING_KEY != '' }}"));
+    assert!(workflow.contains("test -s packaging/release.pub"));
+    assert!(!workflow.contains("gh release upload"));
     // S1: GH_REPO is explicitly set in publish job env.
     assert!(workflow.contains("GH_REPO: ${{ github.repository }}"));
     assert!(workflow.contains("bash .github/scripts/publish_maktab_setup.sh"));
@@ -1831,12 +1837,29 @@ fn s1_and_s10_release_workflow_enforces_gh_repo_stable_tags_draft_verify_and_che
     assert!(script.contains("MaktabSetup-SHA256SUMS.txt"));
     assert!(script.contains("verify_suite_floors.py"));
     assert!(script.contains("--latest=false"));
-    assert!(script.contains("missing required asset MaktabSetup-windows-x64.exe"));
+    assert!(script.contains("is missing required asset $name"));
     assert!(docs.contains("MaktabSetup-windows-x64.exe"));
     assert!(docs.contains("MaktabSetup-SHA256SUMS.txt"));
     assert!(docs.contains("/releases/latest/download/MaktabSetup-windows-x64.exe"));
     assert!(docs.contains("Feed key rotation & format changes"));
     assert!(docs.contains("suite-setup/floors.json"));
+}
+
+/// Everything `prepare_maktab_release.sh` leaves for a release of `tag`.
+fn write_release_assets(dir: &Path, tag: &str) {
+    let version = tag.trim_start_matches('v');
+    for name in [
+        "MaktabSetup-linux-x64".to_owned(),
+        "MaktabSetup-linux-x64.tar.gz".to_owned(),
+        "MaktabSetup-macos-arm64.zip".to_owned(),
+        "MaktabSetup-unix-SHA256SUMS.txt".to_owned(),
+        format!("MaktabSetup-{version}-windows-x64.exe"),
+        format!("MaktabSetup-{version}-linux-x64.tar.gz"),
+        format!("MaktabSetup-{version}-macos-arm64.tar.gz"),
+        "release.json".to_owned(),
+    ] {
+        fs::write(dir.join(&name), &name).unwrap();
+    }
 }
 
 #[test]
@@ -1952,9 +1975,13 @@ case "$cmd" in
       if [[ "${FAKE_MISSING_EXE:-0}" == "1" ]]; then
         echo "MaktabSetup-SHA256SUMS.txt"
       else
-        printf 'MaktabSetup-windows-x64.exe\nMaktabSetup-SHA256SUMS.txt\n'
+        ls "$ASSETS_DIR"
       fi
     fi
+    ;;
+  "release download")
+    cp "$ASSETS_DIR"/* "$5"
+    if [[ "$TAG" == v0.9.8 ]]; then echo changed > "$5/release.json"; fi
     ;;
   "release create")
     exit 0
@@ -1992,6 +2019,7 @@ esac
                     current_latest: &str,
                     floors: &Path,
                     assets: &Path| {
+        write_release_assets(assets, tag);
         let log = temp.path().join(format!(
             "log-{event}-{tag}-{publish}-{state}-{missing_exe}-{fail_upload}-{current_latest}.txt"
         ));
@@ -2197,6 +2225,22 @@ esac
     );
     assert!(!ok_a && err_a.contains("missing required asset"));
     assert!(!calls_a.contains("release edit"));
+
+    // An uploaded file that differs from the tested one stays a draft.
+    let (ok, calls, err) = run_case(
+        "push",
+        "v0.9.8",
+        "false",
+        "missing",
+        false,
+        false,
+        "v0.9.7",
+        &good_floors,
+        &assets_dir,
+    );
+    assert!(!ok && err.contains("release.json differs"), "{err}");
+    assert!(calls.contains("release download v0.9.8"));
+    assert!(!calls.contains("release edit"));
 
     // 9. M3 floor gate: unset floor -> FAILS; live signed feed < floor -> FAILS; tampered sig -> FAILS!
     let unset_floors = temp.path().join("floors-unset.json");
@@ -5215,8 +5259,11 @@ case "$1 $2" in
         draft) echo "true"; exit 0 ;;
       esac
     elif [[ "$*" == *"--json assets"* ]]; then
-      printf 'MaktabSetup-windows-x64.exe\nMaktabSetup-SHA256SUMS.txt\n'
+      ls "$ASSETS_DIR"
     fi
+    ;;
+  "release download")
+    cp "$ASSETS_DIR"/* "$5"
     ;;
   "release create"|"release upload"|"release edit")
     exit 0
@@ -5232,6 +5279,7 @@ esac
     }
 
     let run = |latest_mode: &str, tag_mode: &str, tag: &str| {
+        write_release_assets(&assets_dir, tag);
         let log = temp.path().join(format!("o4-{latest_mode}-{tag_mode}.log"));
         let _ = fs::remove_file(&log);
         let out = maktab_kit::update::command_without_console(bash)

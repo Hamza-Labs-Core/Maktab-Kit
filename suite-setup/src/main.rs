@@ -27,6 +27,7 @@ mod catalog;
 mod engine;
 #[cfg(windows)]
 mod home;
+mod look;
 mod platform;
 mod source;
 mod stage;
@@ -46,6 +47,7 @@ use engine::{
     SuiteExitCode, SuitePresentation, default_log_path, entry_progress, evaluate_suite_state,
     format_entry_badge, format_size, parse_newer_suite_version,
 };
+use maktab_kit::shared::Choices;
 use maktab_kit::update::status::Lang;
 use semver::Version;
 use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
@@ -98,13 +100,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let lang = cli.lang.unwrap_or_else(|| {
-        if platform::system_arabic() {
-            Lang::Ar
-        } else {
-            Lang::En
-        }
-    });
+    let lang = cli.lang.unwrap_or_else(look::language);
 
     #[cfg(windows)]
     let installed = match home::start(&cli, lang) {
@@ -162,7 +158,7 @@ fn main() -> ExitCode {
         return run_quiet(&cli, lang);
     }
 
-    run_window(&cli, lang, temp, installed)
+    run_window(&cli, temp, installed)
 }
 
 fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
@@ -1400,12 +1396,7 @@ fn spawn_install(
     });
 }
 
-fn run_window(
-    cli: &CliArgs,
-    initial_lang: Lang,
-    temp: PathBuf,
-    installed: Option<Installed>,
-) -> ExitCode {
+fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> ExitCode {
     let ui = match SuiteSetup::new() {
         Ok(ui) => ui,
         Err(e) => {
@@ -1413,8 +1404,6 @@ fn run_window(
             return ExitCode::FAILURE;
         }
     };
-    ui.set_dark(platform::system_dark());
-    ui.set_rtl(initial_lang.is_rtl());
 
     let log_file = Some(default_log_path());
     let engine = Arc::new(Mutex::new(
@@ -1443,6 +1432,9 @@ fn run_window(
     let snapshot = Arc::new(Mutex::new(UiSnapshot::new(initial_entries)));
     let active_run = Arc::new(ActiveRun::new());
 
+    maktab_kit::settings::start(Choices::default());
+    look::connect(&ui, &snapshot, cli.lang);
+    let initial_lang = Lang::from_rtl(ui.get_rtl());
     {
         let snap = snapshot.lock().unwrap().clone();
         render_snapshot(&ui, &snap, initial_lang);
@@ -1459,27 +1451,6 @@ fn run_window(
     ui.on_drag(move || {
         if let Some(ui) = weak.upgrade() {
             platform::drag_window(ui.window());
-        }
-    });
-
-    let weak = ui.as_weak();
-    ui.on_toggle_theme(move || {
-        if let Some(ui) = weak.upgrade() {
-            ui.set_dark(!ui.get_dark());
-        }
-    });
-
-    // S11: Language toggle locks only the lightweight `snapshot` (never `engine`),
-    // so mid-run language switches ALWAYS re-localize every row and banner cleanly.
-    let weak = ui.as_weak();
-    let snap_lang = snapshot.clone();
-    ui.on_toggle_lang(move || {
-        if let Some(ui) = weak.upgrade() {
-            let next_rtl = !ui.get_rtl();
-            ui.set_rtl(next_rtl);
-            let lang = Lang::from_rtl(next_rtl);
-            let snap = snap_lang.lock().unwrap().clone();
-            render_snapshot(&ui, &snap, lang);
         }
     });
 

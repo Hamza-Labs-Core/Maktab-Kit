@@ -3343,6 +3343,7 @@ fn screenshots() {
                         },
                     };
                 AppRowData {
+                    removable: cfg!(unix) && matches!(tone, 1..=3),
                     id: spec.id.slug().into(),
                     name_en: spec.name_en.clone().into(),
                     name_ar: spec.name_ar.clone().into(),

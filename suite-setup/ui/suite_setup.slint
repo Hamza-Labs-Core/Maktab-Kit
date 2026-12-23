@@ -20,6 +20,7 @@ export global AppIcons {
 }
 
 export struct AppRowData {
+    removable: bool,
     id: string,
     name-en: string,
     name-ar: string,
@@ -259,6 +260,9 @@ export component SuiteSetup inherits Window {
     callback retry-failed();
     callback retry-online();
     callback open-official-download();
+    in-out property <int> removal-index: -1;
+    in-out property <string> removal-result;
+    callback remove-app(int);
     callback open-app-download(string);
     callback close-open-app();
     callback skip-open-app();
@@ -1164,6 +1168,17 @@ export component SuiteSetup inherits Window {
                                         }
                                     }
 
+                                    if app.removable && !root.is-busy: SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "?????" : "Uninstall";
+                                        accessible-label: root.rtl ? "????? " + app.name-ar : "Uninstall " + app.name-en;
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.removal-index = idx; }
+                                    }
                                     if offer-open: SuiteButton {
                                         compact: true;
                                         dark: root.dark;
@@ -1398,6 +1413,61 @@ export component SuiteSetup inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.removal-index >= 0: Rectangle {
+        background: #0007;
+        TouchArea {}
+        Rectangle {
+            width: min(parent.width - 48px, 420px);
+            height: 186px;
+            x: (parent.width - self.width)/2;
+            y: (parent.height - self.height)/2;
+            background: root.win-surface;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text {
+                    text: root.rtl ? "????? " + root.apps[root.removal-index].name-ar : "Uninstall " + root.apps[root.removal-index].name-en;
+                    color: root.win-text;
+                    font-weight: 600;
+                    font-size: 18px;
+                    horizontal-alignment: root.rtl ? right : left;
+                }
+                Text {
+                    text: root.removal-result != "" ? root.removal-result : (root.rtl ? "????? ?????? ???????? ??? ??? ??????." : "Your files and app data will stay on this computer.");
+                    color: root.win-muted;
+                    wrap: word-wrap;
+                    horizontal-alignment: root.rtl ? right : left;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 10px;
+                    SuiteButton {
+                        dark: root.dark;
+                        label: root.removal-result != "" ? (root.rtl ? "??" : "Done") : (root.rtl ? "?????" : "Cancel");
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => {
+                            root.removal-index = -1;
+                            if root.removal-result != "" { root.removal-result = ""; root.retry-online(); }
+                        }
+                    }
+                    if root.removal-result == "": SuiteButton {
+                        dark: root.dark;
+                        label: root.rtl ? "?????" : "Uninstall";
+                        bg: root.err-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.err-border;
+                        fg: root.err-fg;
+                        clicked => { root.remove-app(root.removal-index); }
                     }
                 }
             }

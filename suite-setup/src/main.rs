@@ -377,6 +377,7 @@ fn build_row_models(
             let download_url = entry.download_page_url().unwrap_or_default().to_owned();
             let is_expanded = expanded.get(idx).copied().unwrap_or(false);
             AppRowData {
+                removable: cfg!(unix) && entry.is_installed_now(),
                 id: entry.spec.id.slug().into(),
                 name_en: entry.spec.name_en.clone().into(),
                 name_ar: entry.spec.name_ar.clone().into(),

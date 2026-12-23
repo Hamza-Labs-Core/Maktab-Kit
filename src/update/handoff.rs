@@ -1579,8 +1579,8 @@ pub fn verify_authenticode_with_publisher(
         }
         if status == 0 {
             if let Some(expected) = expected_publisher {
-                let subject = read_authenticode_signer_subject(&wide_path)?;
-                if !publisher_subject_matches(&subject, expected) {
+                let subject = read_authenticode_signer_name(&wide_path)?;
+                if subject != expected.trim() {
                     return Err(UpdateError::AuthenticodeFailed(format!(
                         "unexpected signer subject '{subject}' (expected '{expected}')"
                     )));
@@ -1609,14 +1609,14 @@ pub fn verify_authenticode_with_publisher(
 }
 
 #[cfg(windows)]
-fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateError> {
+fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateError> {
     use std::ptr;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
-        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
-        CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
-        CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+        CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+        CertFreeCertificateContext, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
 
     let mut encoding = 0u32;
@@ -1707,40 +1707,12 @@ fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateE
                 "signer certificate not found in Authenticode store".into(),
             ));
         }
-        let needed = unsafe {
-            CertGetNameStringW(
-                cert_ctx,
-                CERT_NAME_RDN_TYPE,
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-            )
-        };
-        let subject = if needed > 1 {
-            let mut name_buf = vec![0u16; needed as usize];
-            let written = unsafe {
-                CertGetNameStringW(
-                    cert_ctx,
-                    CERT_NAME_RDN_TYPE,
-                    0,
-                    ptr::null_mut(),
-                    name_buf.as_mut_ptr(),
-                    needed,
-                )
-            };
-            if written > 1 {
-                String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
+        // SAFETY: `cert_ctx` is a valid certificate context until it is freed.
+        let subject = unsafe { super::install_paths::certificate_common_name(cert_ctx) };
         unsafe { CertFreeCertificateContext(cert_ctx) };
         if subject.is_empty() {
             return Err(UpdateError::AuthenticodeFailed(
-                "empty Authenticode signer subject".into(),
+                "empty Authenticode signer name".into(),
             ));
         }
         Ok(subject)

@@ -954,13 +954,54 @@ pub fn is_legacy_random_download_name(app_name: &str, file_name: &str) -> bool {
     stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-#[cfg(any(windows, feature = "update"))]
+#[cfg(feature = "update")]
 pub(crate) fn publisher_common_name_matches(subject: &str, expected: &str) -> bool {
     let expected = expected.trim();
     !expected.is_empty()
         && subject
             .split(',')
             .any(|field| field.trim().strip_prefix("CN=") == Some(expected))
+}
+
+/// The subject common name of a certificate, or an empty string.
+///
+/// Asks for the CN attribute itself: the default subject string has no `CN=`
+/// labels, and a labelled one can hold commas inside another field.
+///
+/// # Safety
+/// `cert_ctx` must be a valid certificate context.
+#[cfg(windows)]
+pub(super) unsafe fn certificate_common_name(
+    cert_ctx: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+) -> String {
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_COMMON_NAME,
+    };
+    let oid = szOID_COMMON_NAME.cast();
+    // SAFETY: a null buffer of length 0 asks for the needed length.
+    let needed = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut name = vec![0u16; needed as usize];
+    // SAFETY: `name` holds `needed` characters.
+    let written = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid,
+            name.as_mut_ptr(),
+            needed,
+        )
+    };
+    String::from_utf16_lossy(&name[..(written as usize).saturating_sub(1)])
 }
 
 /// Returns `true` iff `path` is a plain regular file on Windows carrying a
@@ -979,12 +1020,11 @@ pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool
         use std::os::windows::ffi::OsStrExt;
         use std::ptr;
         use windows_sys::Win32::Security::Cryptography::{
-            CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-            CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
-            CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
-            CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING,
-            X509_ASN_ENCODING,
+            CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+            CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+            CertFreeCertificateContext, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+            PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
         };
         use windows_sys::Win32::Security::WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
@@ -1103,38 +1143,10 @@ pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool
             if cert_ctx.is_null() {
                 return false;
             }
-            let needed = unsafe {
-                CertGetNameStringW(
-                    cert_ctx,
-                    CERT_NAME_RDN_TYPE,
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                )
-            };
-            let subject = if needed > 1 {
-                let mut name_buf = vec![0u16; needed as usize];
-                let written = unsafe {
-                    CertGetNameStringW(
-                        cert_ctx,
-                        CERT_NAME_RDN_TYPE,
-                        0,
-                        ptr::null_mut(),
-                        name_buf.as_mut_ptr(),
-                        needed,
-                    )
-                };
-                if written > 1 {
-                    String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
+            // SAFETY: `cert_ctx` is a valid certificate context until it is freed.
+            let name = unsafe { certificate_common_name(cert_ctx) };
             unsafe { CertFreeCertificateContext(cert_ctx) };
-            publisher_common_name_matches(&subject, expected)
+            name == expected
         })();
         unsafe {
             CertCloseStore(store, 0);

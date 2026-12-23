@@ -285,9 +285,6 @@ impl SuiteReason {
                 (Lang::En, InstalledState::Installed(found)) => format!(
                     "Setup exited normally, but installed version is still {found} instead of {expected}."
                 ),
-                (Lang::En, InstalledState::InstalledWeakRegistry(found)) => format!(
-                    "Setup exited normally, but version {expected} could not be confirmed on disk (only registry reports {found})."
-                ),
                 (Lang::En, InstalledState::InstalledUnknownVersion) => format!(
                     "Setup exited normally, but the installed version could not be confirmed as {expected}."
                 ),
@@ -296,9 +293,6 @@ impl SuiteReason {
                 ),
                 (Lang::Ar, InstalledState::Installed(found)) => format!(
                     "انتهى المثبّت دون خطأ، لكن الإصدار المثبّت ما يزال {found} بدلاً من {expected}."
-                ),
-                (Lang::Ar, InstalledState::InstalledWeakRegistry(found)) => format!(
-                    "انتهى المثبّت دون خطأ، لكن تعذّر تأكيد الإصدار {expected} على القرص (السجل يشير فقط إلى {found})."
                 ),
                 (Lang::Ar, InstalledState::InstalledUnknownVersion) => {
                     format!("انتهى المثبّت دون خطأ، لكن تعذّر تأكيد تثبيت الإصدار {expected}.")
@@ -561,8 +555,7 @@ impl AppEntry {
                 | AppAvailability::InstalledUnknownVersion { .. }
                 | AppAvailability::NotAvailableHereYet {
                     installed: InstalledState::Installed(_)
-                        | InstalledState::InstalledUnknownVersion
-                        | InstalledState::InstalledWeakRegistry(_),
+                        | InstalledState::InstalledUnknownVersion,
                     ..
                 }
         )
@@ -1207,7 +1200,7 @@ pub trait ProgressObserver {
 
     /// Called when `app` is currently running.
     /// `supports_close` is `true` only when the target setup binary supports
-    /// `--close` (e.g. Bareed); when `false` (v0.9.2 kit apps), the user must
+    /// `--close`; when `false`, the user must
     /// close the app manually and the engine rechecks `is_running` before
     /// proceeding.
     fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision;
@@ -1439,21 +1432,6 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     InstalledState::InstalledUnknownVersion => {
                         AppAvailability::InstalledUnknownVersion {
                             latest: latest.clone(),
-                        }
-                    }
-                    // M2: Registry-only evidence is weak: if it suggests an
-                    // older version, offer update; if >= latest, treat as
-                    // unknown version so stale registry never skips an install!
-                    InstalledState::InstalledWeakRegistry(cur) => {
-                        if cur < latest {
-                            AppAvailability::UpdateAvailable {
-                                installed: cur,
-                                latest: latest.clone(),
-                            }
-                        } else {
-                            AppAvailability::InstalledUnknownVersion {
-                                latest: latest.clone(),
-                            }
                         }
                     }
                     InstalledState::Installed(cur) => match cur.cmp(&latest) {
@@ -1739,8 +1717,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                     InstalledState::Installed(_) => true,
                     InstalledState::NotInstalled => false,
-                    InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_) => {
+                    InstalledState::InstalledUnknownVersion => {
                         self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
                         observer.on_app_update(idx, &self.entries[idx], base_pct);
                         match observer.on_unknown_version(&spec, &target_version) {
@@ -1774,18 +1751,20 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                 };
 
-                // M3: Every runnable setup meets its post-new-kit floor and
-                // accepts `--close` (if an already-running older app cannot
-                // close cooperatively, exit code 7 reports MustCloseManually).
-                let supports_close = true;
+                // Setups before `close_flag_since` reject `--close`: the person
+                // closes the app, and it is checked again before going on.
+                let supports_close = spec.supports_close(&target_version);
                 let mut allow_close = false;
                 let mut skip_app = false;
-                if self.runner.is_running(&spec) {
+                while self.runner.is_running(&spec) {
                     self.entries[idx].run_state = AppRunState::WaitingClose;
                     observer.on_app_update(idx, &self.entries[idx], base_pct);
                     match observer.on_open_app(&spec, supports_close) {
                         OpenAppDecision::CloseAndContinue => {
-                            allow_close = true;
+                            if supports_close {
+                                allow_close = true;
+                                break;
+                            }
                         }
                         OpenAppDecision::Skip => {
                             self.entries[idx].run_state =
@@ -1804,6 +1783,9 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                                 observer.on_app_update(rest, &self.entries[rest], base_pct);
                             }
                         }
+                    }
+                    if skip_app || cancelled {
+                        break;
                     }
                 }
                 if cancelled {
@@ -1985,7 +1967,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         self.log_file.as_deref(),
                         "ERROR",
                         "suite_signature_failed",
-                        &format!("app={} err={err}", spec.id.slug()),
+                        &format!("app={} err={err:?}", spec.id.slug()),
                     );
                     cleanup_app_stage_dir(&app_stage);
                     self.entries[idx].run_state = AppRunState::Failed(SuiteReason::Update(err));
@@ -2025,10 +2007,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
                         continue;
                     }
-                    InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_)
-                        if !unknown_version_confirmed =>
-                    {
+                    InstalledState::InstalledUnknownVersion if !unknown_version_confirmed => {
                         self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span * 0.8);
                         match observer.on_unknown_version(&spec, &target_version) {
@@ -2061,8 +2040,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                     InstalledState::Installed(_)
                     | InstalledState::NotInstalled
-                    | InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_) => {}
+                    | InstalledState::InstalledUnknownVersion => {}
                 }
 
                 // Z3: Per-app Preparing -> Committing/Cancelled gate checked right

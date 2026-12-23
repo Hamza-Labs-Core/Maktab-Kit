@@ -219,7 +219,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: e1f88a4a8b485ee58d9664f20e4ad8c490ac6540 # agreed Arabic texts and switcher title
+          ref: be2b666ef1ea77fd9554e88044ad683256482540 # the file, open, decision, curved connector and guides icons
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

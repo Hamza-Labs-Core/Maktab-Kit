@@ -19,7 +19,7 @@
 //!   `uninstall.exe [--quiet]`                   interactive or quiet uninstaller
 //!
 //! Both `--lang=ar` and `--lang=en` override the Windows UI language.
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(test)]
 mod fault_tests;
@@ -42,7 +42,7 @@ use std::{
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -671,7 +671,8 @@ impl Relaunch {
             .launch_guard(&self.dir, LAUNCH_WAIT)
             .map_err(|e| e.to_string())?;
         let installed = self.paths.managed_version(&self.dir)?;
-        let mut command = Command::new(self.paths.executable(&self.dir));
+        let mut command =
+            maktab_kit::update::command_without_console(self.paths.executable(&self.dir));
         if let Some(reason) = failure
             && accepts_failure_flag(&installed)
         {
@@ -1025,7 +1026,7 @@ fn supervise(_dir: &Path, expected: Option<&str>) -> Result<Option<String>, Erro
     #[cfg(not(target_os = "linux"))]
     let exe = env::current_exe().map_err(|e| Error::Other(e.to_string()))?;
     let child = with_worker_image(&exe, expected, |image| {
-        Command::new(image)
+        maktab_kit::update::command_without_console(image)
             .arg("--apply-update")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1048,7 +1049,10 @@ fn forward_uninstall(dir: &Path, extra: &[OsString]) -> ExitCode {
         } else {
             return fail(&format!("{APP} is not installed for this user."));
         };
-        match Command::new(uninstaller).args(extra).status() {
+        match maktab_kit::update::command_without_console(uninstaller)
+            .args(extra)
+            .status()
+        {
             Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
             Err(e) => fail(&e.to_string()),
         }
@@ -1306,7 +1310,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
             if args.relaunch {
                 let exe = target_exe(&dir);
                 let launch_res = platform::safe_launch_working_dir(&dir).and_then(|cwd| {
-                    let mut command = Command::new(&exe);
+                    let mut command = maktab_kit::update::command_without_console(&exe);
                     if let Some(cwd) = cwd {
                         command.current_dir(cwd);
                     }
@@ -1355,7 +1359,7 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
             }
             let exe = layout.exe();
             let launch_res = platform::safe_launch_working_dir(&layout.dir()).and_then(|cwd| {
-                let mut command = Command::new(&exe);
+                let mut command = maktab_kit::update::command_without_console(&exe);
                 if let Some(cwd) = cwd {
                     command.current_dir(cwd);
                 }
@@ -1449,7 +1453,7 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
             .and_then(|me| maktab_kit::update::fs_ops::copy(&me, &copy).map_err(|e| e.to_string()))
             .and_then(|_| {
                 let cwd = platform::safe_launch_working_dir(&layout.dir())?;
-                let mut command = Command::new(&copy);
+                let mut command = maktab_kit::update::command_without_console(&copy);
                 command
                     .arg("--uninstall-worker")
                     .arg(std::process::id().to_string());
@@ -1798,7 +1802,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
     let msgs_open = raw_msgs.clone();
     ui.on_open_app(move || {
         let launch_res = platform::safe_launch_working_dir(&open_dir).and_then(|cwd| {
-            let mut command = Command::new(&exe);
+            let mut command = maktab_kit::update::command_without_console(&exe);
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
             }
@@ -3024,7 +3028,7 @@ mod tests {
         std::fs::copy(windows.join("version.dll"), temp.path().join(NAME)).unwrap();
         let copy = temp.path().join("tests.exe");
         std::fs::copy(env::current_exe().unwrap(), &copy).unwrap();
-        let output = Command::new(&copy)
+        let output = maktab_kit::update::command_without_console(&copy)
             .args([
                 "--exact",
                 "tests::a_library_next_to_the_setup_is_not_loaded",
@@ -3060,7 +3064,7 @@ mod tests {
         std::fs::rename(&exe, temp.path().join("original")).unwrap();
         std::fs::copy(env::current_exe().unwrap(), &exe).unwrap();
         let result = with_worker_image(&exe, Some(&expected), |image| {
-            Command::new(image)
+            maktab_kit::update::command_without_console(image)
                 .args([
                     "--exact",
                     "tests::worker_rejects_replaced_setup_before_spawn",
@@ -3094,7 +3098,7 @@ mod tests {
         std::fs::create_dir(&next).unwrap();
         std::fs::write(paths.marker(&next), VERSION).unwrap();
         std::fs::write(paths.executable(&next), b"unused").unwrap();
-        let child = Command::new(env::current_exe().unwrap())
+        let child = maktab_kit::update::command_without_console(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "versioned::tests::abrupt_exit_during_swap_restores_managed_app",
@@ -3432,7 +3436,7 @@ esac
         let run_case = |state: &str, fail_upload: bool| {
             let log = temp.path().join(format!("log-{state}-{fail_upload}.txt"));
             let _ = std::fs::remove_file(&log);
-            let out = Command::new(bash)
+            let out = maktab_kit::update::command_without_console(bash)
                 .arg(&script)
                 .env("GH_BIN", &fake_gh)
                 .env("TAG", "v0.2.0")

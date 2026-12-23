@@ -3101,7 +3101,7 @@ fn extract_tar_gz_refuses_ancestor_junction_on_windows() {
     let dest = temp.path().join("dest");
     fs::create_dir_all(&outside).unwrap();
     fs::create_dir_all(&dest).unwrap();
-    let out = std::process::Command::new("cmd.exe")
+    let out = crate::update::command_without_console("cmd.exe")
         .args(["/d", "/c", "mklink", "/J"])
         .arg(dest.join("x"))
         .arg(&outside)

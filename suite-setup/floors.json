@@ -1,0 +1,35 @@
+{
+  "note": "M3: First released version of each app built with the new Maktab-Kit setup (enforcing downgrade checks under its own install lock and supporting --close). Maktab Setup refuses to run any older setup, and publish_maktab_setup.sh fails while any floor is null or its live signed feed is below its floor.",
+  "apps": {
+    "bareed": {
+      "min_new_setup_version": null,
+      "feed_url": "https://bareed.hamzalabs.dev/release.json",
+      "public_key_hex": "6ebf2694857d8833b91359561ee2f750cdd42cd22b68ade892a0c4d7182acacc"
+    },
+    "nosos": {
+      "min_new_setup_version": null,
+      "feed_url": "https://github.com/Hamza-Labs-Core/Nosos/releases/latest/download/release.json",
+      "public_key_hex": "0de909a7f2f1380699a500036a82cd12ca305748e3c0edf12b32edc9c5a4c038"
+    },
+    "jadawel": {
+      "min_new_setup_version": null,
+      "feed_url": "https://github.com/Hamza-Labs-Core/Jadawel/releases/latest/download/release.json",
+      "public_key_hex": "c8e033d20fcd6e970f4af43d296ac9afdf0cff42c196aca0972d08ca127aa9bc"
+    },
+    "wathaeq": {
+      "min_new_setup_version": null,
+      "feed_url": "https://github.com/Hamza-Labs-Core/Wathaeq/releases/latest/download/release.json",
+      "public_key_hex": "b7ff5b5ef64168a0338436de7e5b97017e73e613df98d78c722ab3e2fa5988db"
+    },
+    "rosoom": {
+      "min_new_setup_version": null,
+      "feed_url": "https://github.com/Hamza-Labs-Core/Rosoom/releases/latest/download/release.json",
+      "public_key_hex": "7c81a3923c8c837da1d1b7c94a1bbed2e2a97fb6e557da7fe0717cd95d35c345"
+    },
+    "shara2e7": {
+      "min_new_setup_version": null,
+      "feed_url": "https://github.com/Hamza-Labs-Core/Shara2e7/releases/latest/download/release.json",
+      "public_key_hex": "4270b7b73dc50a417c3b0dbec9c2c04ae5182ca0900a831fc344202195a72464"
+    }
+  }
+}

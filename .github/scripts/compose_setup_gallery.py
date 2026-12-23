@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-ORDER = ["maktab", "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7"]
+ORDER = ["maktab-suite", "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7"]
 SHEETS = [
     ("side-by-side-en-light.png", "install-en-light.png", (241, 244, 249), (24, 28, 36)),
     ("side-by-side-en-dark.png", "install-en-dark.png", (15, 18, 24), (236, 240, 247)),

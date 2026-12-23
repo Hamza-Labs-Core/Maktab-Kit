@@ -446,20 +446,37 @@ fn tab_brings_what_a_small_window_hides_into_view() {
     let window = window();
     let height = 240.;
     window.window().set_size(LogicalSize::new(580., height));
-    let settle = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
-    let place = |label: &str, role| {
-        let e = find(&window, label, role).unwrap();
-        (e.absolute_position().y, e.size().height)
+    // The page scrolls smoothly to the control that has the keyboard.
+    let settle = || {
+        for _ in 0..50 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+        }
     };
-    let shown = |(y, h): (f32, f32)| y >= 41. && y + h <= height;
-    let last = || place("Autosave", AccessibleRole::Switch);
-    assert!(!shown(last()), "the window is too small for all of it");
+    // What is scrolled away completely is not found at all.
+    let shown = |label: &str, role| {
+        find(&window, label, role).is_some_and(|e| {
+            let (y, h) = (e.absolute_position().y, e.size().height);
+            y >= 41. && y + h <= height
+        })
+    };
+    let last = || shown("Autosave", AccessibleRole::Switch);
+    assert!(!last(), "the window is too small for all of it");
     // Close, language, theme, dark pages, the page, then Autosave.
     for _ in 0..6 {
         key(&window, Key::Tab);
         settle();
     }
-    assert!(shown(last()), "{:?}", last());
+    assert!(last(), "Tab scrolls to the last setting");
+    assert!(!shown("English", AccessibleRole::RadioButton));
+    // And the keyboard really is on it.
+    let on = || {
+        find(&window, "Autosave", AccessibleRole::Switch)
+            .unwrap()
+            .accessible_checked()
+    };
+    let before = on();
+    key(&window, " ");
+    assert_ne!(on(), before);
     let shift = SharedString::from(Key::Shift);
     window.window().dispatch_event(WindowEvent::KeyPressed {
         text: shift.clone(),
@@ -471,6 +488,8 @@ fn tab_brings_what_a_small_window_hides_into_view() {
     window
         .window()
         .dispatch_event(WindowEvent::KeyReleased { text: shift });
-    let language = place("English", AccessibleRole::RadioButton);
-    assert!(shown(language), "{language:?}");
+    assert!(
+        shown("English", AccessibleRole::RadioButton),
+        "and Shift+Tab scrolls back to the first"
+    );
 }

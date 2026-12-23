@@ -25,18 +25,6 @@ import { UpdatePhase } from "update.slint";
 import { MaktabSettings } from "settings-state.slint";
 import { ResizeFrame } from "titlebar.slint";
 
-/// The control that got the keyboard last, for the window to scroll to.
-global InView {
-    in-out property <length> top;
-    in-out property <length> height;
-    in-out property <int> asked;
-    public function show(top: length, height: length) {
-        self.top = top;
-        self.height = height;
-        self.asked += 1;
-    }
-}
-
 /// The ring around the control that has the keyboard. It never takes a click.
 component Ring inherits Rectangle {
     border-width: 2px;
@@ -179,9 +167,9 @@ export component SettingsChoice inherits Rectangle {
         }
         keys := FocusScope {
             focus-on-click: false;
-            changed has-focus => {
-                if self.has-focus { InView.show(root.absolute-position.y, root.height); }
-            }
+            // A little around it scrolls into view with it.
+            y: -10px;
+            height: parent.height + 20px;
             focus-on-tab-navigation: i == root.current;
             key-pressed(e) => {
                 if e.text == Key.LeftArrow { root.step(Tokens.rtl ? 1 : -1); return accept; }
@@ -236,9 +224,9 @@ export component SettingsSwitch inherits Rectangle {
     keys := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
-        changed has-focus => {
-            if self.has-focus { InView.show(root.absolute-position.y, root.height); }
-        }
+        // A little around it scrolls into view with it.
+        y: -10px;
+        height: parent.height + 20px;
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " { root.toggle(); return accept; }
             return reject;
@@ -307,9 +295,9 @@ component PageChoice inherits Rectangle {
         keys := FocusScope {
             enabled: root.enabled;
             focus-on-click: false;
-            changed has-focus => {
-                if self.has-focus { InView.show(root.absolute-position.y, root.height); }
-            }
+            // A little around it scrolls into view with it.
+            y: -10px;
+            height: parent.height + 20px;
             focus-on-tab-navigation: i == root.current;
             key-pressed(e) => {
                 if e.text == Key.LeftArrow { root.step(Tokens.rtl ? 1 : -1); return accept; }
@@ -367,9 +355,9 @@ component TextButton inherits Rectangle {
     keys := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
-        changed has-focus => {
-            if self.has-focus { InView.show(root.absolute-position.y, root.height); }
-        }
+        // A little around it scrolls into view with it.
+        y: -10px;
+        height: parent.height + 20px;
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
             return reject;
@@ -407,18 +395,6 @@ export component SettingsWindow inherits Window {
     background: Tokens.base;
     default-font-family: Tokens.font;
     forward-focus: keys;
-
-    // Tab also reaches what a small window has scrolled away.
-    property <int> asked: InView.asked;
-    property <length> above: InView.top - view.absolute-position.y - 10px;
-    property <length> below: InView.top + InView.height + 10px - view.absolute-position.y - view.height;
-    changed asked => {
-        if root.above < 0px {
-            view.content-y = min(0px, view.content-y - root.above);
-        } else if root.below > 0px {
-            view.content-y = max(min(0px, view.height - view.content-height), view.content-y - root.below);
-        }
-    }
 
     keys := FocusScope {
         focus-on-tab-navigation: false;

@@ -143,7 +143,10 @@ export component SettingsChoice inherits Rectangle {
     accessible-role: radio-group;
     accessible-label: root.label;
 
-    for option[i] in root.options: Rectangle {
+    // Over the count, not the words: new words (another language) then keep
+    // the segments, and with them the keyboard and the screen reader's place.
+    for i in root.options.length: Rectangle {
+        property <string> option: root.options[i];
         property <bool> current: i == root.current;
         x: 2px + (Tokens.rtl ? root.options.length - 1 - i : i) * root.option-width;
         y: 2px;
@@ -152,7 +155,7 @@ export component SettingsChoice inherits Rectangle {
         border-radius: 4px;
         background: self.current ? Tokens.accent : area.has-hover ? Tokens.control : transparent;
         accessible-role: radio-button;
-        accessible-label: option;
+        accessible-label: self.option;
         accessible-checkable: true;
         accessible-checked: self.current;
         accessible-action-default => { root.chosen(i); }
@@ -177,7 +180,7 @@ export component SettingsChoice inherits Rectangle {
         Text {
             width: parent.width - 8px;
             height: parent.height;
-            text: option;
+            text: parent.option;
             color: i == root.current ? Tokens.primary-ink : Tokens.ink-secondary;
             font-size: 12px;
             font-weight: i == root.current ? 600 : 400;

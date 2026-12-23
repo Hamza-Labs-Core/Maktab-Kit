@@ -46,11 +46,14 @@ impl Watch {
         };
         // Watch first, read second: nothing is missed in between.
         let mut waiter = imp::Waiter::new(store.folder(), stopped);
-        let mut last = store.read().ok();
+        let first = store.read();
+        // Opening the file again is not a change of the folder, so nobody
+        // would tell: a file that cannot be read now is tried again.
+        let mut again = matches!(first, Err(NotRead::Unreadable(_))).then_some(SOON);
+        let mut last = first.ok();
         let mut dark = theme();
         let run = move || {
             let mut pending = false;
-            let mut again = None::<Duration>;
             loop {
                 let idle = (!waiter.told()).then_some(LOOK_AGAIN);
                 let timeout = match (again, idle) {

@@ -82,6 +82,7 @@ fn versioned_tree_policy(paths: &AppPaths, uninstaller_name: &str) -> OwnedTreeP
         policy.add_legacy_known_hashes_hex(
             maktab_kit::update::uninstall::BAREED_RELEASED_DOC_HASHES
                 .iter()
+                .chain(maktab_kit::update::uninstall::BAREED_RELEASED_PROGRAM_HASHES)
                 .copied(),
         );
     }
@@ -1238,6 +1239,82 @@ mod tests {
                 );
                 assert!(notice.unwrap().contains("BareedUninstall (kept).exe"));
             }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn released_files_without_a_receipt_are_retired_silently_and_edited_ones_reported() {
+        use maktab_kit::update::uninstall::BAREED_RELEASED_PROGRAM_HASHES;
+        let paths = AppPaths::bareed();
+        // The icon every Linux release since 0.6.42 shipped, byte for byte.
+        let logo: &[u8] = include_bytes!("../ui/bareed/logo.png");
+        let install = |dir: &Path, version: &str, logo: &[u8]| {
+            fixture(&paths, dir, version);
+            fs::write(dir.join("logo.png"), logo).unwrap();
+        };
+        for edited in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let next = tmp.path().join("stage/app");
+            install(
+                &current,
+                "0.6.60",
+                if edited { b"my own icon" } else { logo },
+            );
+            // Leave out the test's stand-in program: only its real digest is ours.
+            fs::remove_file(paths.executable(&current)).unwrap();
+            fs::write(current.join("mine.pdf"), b"mine").unwrap();
+            install(&next, "0.6.63", b"new icon");
+            owned_tree::write_manifest(&next, 1 << 20).unwrap();
+            let mut kept = Vec::new();
+            let carry = owned_tree::carry_over_unowned_from_backup(
+                &current,
+                &next,
+                &versioned_tree_policy(&paths, "BareedUninstall.exe"),
+            );
+            assert!(carry.errors.is_empty() && carry.left_in_old.is_empty());
+            kept.extend(carry.renamed_collisions);
+            assert_eq!(fs::read(next.join("mine.pdf")).unwrap(), b"mine");
+            assert_eq!(fs::read(next.join("logo.png")).unwrap(), b"new icon");
+            let copy = next.join("logo (kept).png");
+            if edited {
+                assert_eq!(kept, std::slice::from_ref(&copy));
+                assert_eq!(fs::read(copy).unwrap(), b"my own icon");
+            } else {
+                assert!(kept.is_empty() && !copy.exists(), "{kept:?}");
+                assert_eq!(fs::read(current.join("logo.png")).unwrap(), logo);
+            }
+        }
+        // All 61 published releases, for both platforms that need a digest.
+        for (name, count) in [
+            ("bareed", 61),
+            ("bareed.exe", 61),
+            ("logo.png", 2),
+            ("bareeduninstall.exe", 8),
+        ] {
+            let digests: std::collections::BTreeSet<_> = BAREED_RELEASED_PROGRAM_HASHES
+                .iter()
+                .filter(|(file, _)| *file == name)
+                .map(|(_, digest)| digest)
+                .collect();
+            assert_eq!(digests.len(), count, "{name}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_leftover_lock_never_blocks_an_install_or_update() {
+        for contents in [&b""[..], b"left by an older uninstaller"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("Bareed/current");
+            fs::create_dir(dir.parent().unwrap()).unwrap();
+            let lock = AppPaths::bareed().lock_path(&dir);
+            fs::write(&lock, contents).unwrap();
+            for version in ["0.6.63", "0.6.64"] {
+                assert_eq!(maintenance_setup(&dir, version, |_| None), None);
+            }
+            assert_eq!(fs::read(&lock).unwrap(), contents);
         }
     }
 

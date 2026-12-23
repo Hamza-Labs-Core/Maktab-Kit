@@ -339,9 +339,11 @@ state and app floors first:
 - **M3 new-setup floors (`suite-setup/floors.json`)**: `verify_suite_floors.py`
   fails publishing while ANY of the six apps has an unset
   `min_new_setup_version` floor or its live Ed25519-signed `release.json` is
-  below its floor. Maktab Setup is published only after all six apps ship
-  setups built from the new kit (enforcing downgrade checks under their own
-  install locks).
+  below its floor. `close_flag_since` is the first version of each app whose
+  setup accepts `--close`; for older ones Maktab Setup asks the person to
+  close an open app and never passes the option.
+- **Real install check**: before publishing, the signed installer updates an
+  older Nosos and installs the other five from their live feeds on the runner.
 - **Checksum integrity**: verifies `MaktabSetup-SHA256SUMS.txt` matches the
   actual SHA-256 of `MaktabSetup-windows-x64.exe` before uploading.
 - Missing release → creates a draft, uploads both assets, verifies both assets

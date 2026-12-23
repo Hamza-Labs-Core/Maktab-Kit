@@ -3403,6 +3403,10 @@ mod tests {
             ),
             (("src/update/reopen.rs", "peers"), ["remove_file"].into()),
             (
+                ("src/update/reopen.rs", "expire_replies"),
+                ["remove_file"].into(),
+            ),
+            (
                 ("src/update/reopen.rs", "dispatch"),
                 ["remove_file", "rename"].into(),
             ),

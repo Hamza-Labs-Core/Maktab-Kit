@@ -1520,7 +1520,7 @@ pub trait RegistrationStore {
     /// the installation directory and executables so 8.3/long path comparisons
     /// resolve live file IDs while files still exist on disk.
     fn prepare_unregister(&self) {}
-    fn unregister_app(&self) -> Result<(), String>;
+    fn unregister_app(&self) -> Result<Option<String>, String>;
 }
 
 fn proven_uninstaller(layout: &Layout, reg: Option<&dyn RegistrationStore>) -> Option<[u8; 32]> {
@@ -2542,7 +2542,10 @@ pub fn remove_with_recovery_uninstaller(
         || {},
         on_committing,
     )?;
-    reg.unregister_app().map_err(Error::Other)?;
+    let notice = match (notice, reg.unregister_app().map_err(Error::Other)?) {
+        (Some(first), Some(second)) => Some(format!("{first}\n{second}")),
+        (first, second) => first.or(second),
+    };
     let notice = finish_recovery(layout, lock, reg, notice);
     Ok((notice, Vec::new()))
 }
@@ -5254,10 +5257,10 @@ mod tests {
                     .push(format!("switch:{}", uninstaller.display()));
                 Ok(())
             }
-            fn unregister_app(&self) -> Result<(), String> {
+            fn unregister_app(&self) -> Result<Option<String>, String> {
                 *self.current_uninstaller.borrow_mut() = None;
                 self.events.borrow_mut().push("unregister".into());
-                Ok(())
+                Ok(None)
             }
         }
 

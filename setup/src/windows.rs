@@ -14,15 +14,14 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, POINT},
+    Foundation::{CloseHandle, ERROR_SUCCESS, POINT},
     Globalization::GetUserDefaultUILanguage,
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
     System::{
         Com::CoTaskMemFree,
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-            RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
-            RegSetValueExW,
+            RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
         },
         Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     },
@@ -516,52 +515,50 @@ fn write_entry(entry: &Entry) -> Result<(), String> {
 /// `HKCU\...\Uninstall\<registry_key>` to point to `uninstaller` (used to
 /// switch registration to the fixed discoverable recovery uninstaller BEFORE
 /// parking/moving `<dir>\uninstall.exe`).
-pub fn switch_uninstaller(registry_key: &str, uninstaller: &Path) -> Result<(), String> {
+pub fn switch_uninstaller(
+    registry_key: &str,
+    uninstaller: &Path,
+    prepared: Option<&mut PreparedUnregister>,
+) -> Result<(), String> {
+    use maktab_kit::update::uninstall::{Value, read_registry_snapshot};
+    // Removal captured ownership before parking the worker. Do not rewrite a
+    // foreign entry, or one another installer has changed since that point.
+    let snapshot = if let Some(prepared) = prepared {
+        let Some((parent, expected)) = prepared.registry.as_mut() else {
+            return Ok(());
+        };
+        if read_registry_snapshot(parent, registry_key) != *expected {
+            return Ok(());
+        }
+        Some(expected)
+    } else {
+        None
+    };
     let _ = maktab_kit::update::fs_ops::record_hook("switch_uninstaller", uninstaller);
-    let Some(reg_path) = key_name(registry_key) else {
+    let Some(parent) = uninstall_parent() else {
         return Ok(());
     };
-    let uninstall = format!("\"{}\"", uninstaller.display());
-    let path = wide(reg_path);
-    let mut key: HKEY = ptr::null_mut();
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            ptr::null(),
-            &mut key,
-            ptr::null_mut(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(format!("the registry refused the key (error {status})"));
+    let command = format!(
+        "\"{}\"",
+        maktab_kit::update::uninstall::windows_path(uninstaller)
+    );
+    let normal = Value::Text(command.clone());
+    let quiet = Value::Text(format!("{command} --quiet"));
+    maktab_kit::update::uninstall::registry::write(
+        &parent,
+        registry_key,
+        &[
+            ("UninstallString", normal.clone()),
+            ("QuietUninstallString", quiet.clone()),
+        ],
+    )
+    .map_err(|e| format!("Installed apps entry: {e}"))?;
+    if let Some(expected) = snapshot {
+        // Advance only the two fields we wrote. Never adopt a newly read key.
+        expected.values[2] = Some(normal);
+        expected.values[3] = Some(quiet);
     }
-    let mut result = Ok(());
-    for (name, value) in [
-        ("UninstallString", uninstall.clone()),
-        ("QuietUninstallString", format!("{uninstall} --quiet")),
-    ] {
-        let data = wide_path(&value);
-        let status = unsafe {
-            RegSetValueExW(
-                key,
-                wide(name).as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * 2) as u32,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            result = Err(format!("the registry refused {name} (error {status})"));
-        }
-    }
-    unsafe { RegCloseKey(key) };
-    result
+    Ok(())
 }
 
 /// Pre-removal ownership snapshot for flat Windows uninstallation so
@@ -624,7 +621,7 @@ pub fn unregister_prepared(
     registry_key: &str,
     dir: &Path,
     prepared: Option<PreparedUnregister>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let prepared = prepared.unwrap_or_else(|| prepare_unregister(app, registry_key, dir));
     let mut failed = Vec::new();
     if let Some((link, expected_sha)) = prepared.shortcut
@@ -636,15 +633,15 @@ pub fn unregister_prepared(
     if let Some((parent, expected_snap)) = prepared.registry
         && maktab_kit::update::uninstall::read_registry_snapshot(&parent, registry_key)
             == expected_snap
+        && let Err(e) = maktab_kit::update::uninstall::registry::delete(&parent, registry_key)
     {
-        let reg_path = format!(r"{parent}\{registry_key}");
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(reg_path).as_ptr()) };
-        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-            failed.push(format!("Installed apps entry: error {status}"));
-        }
+        failed.push(format!("Installed apps entry: {e}"));
     }
     if failed.is_empty() {
-        Ok(())
+        let kept = uninstall_parent().is_some_and(|parent| {
+            maktab_kit::update::uninstall::registry::entry_present(&parent, registry_key)
+        });
+        Ok(kept.then(|| format!("Kept Installed apps entry: {registry_key}")))
     } else {
         Err(failed.join(" "))
     }
@@ -817,6 +814,85 @@ mod tests {
         assert_eq!(*last, 0, "ends in a 0");
         assert!(!rest.contains(&0), "one 0, at the end");
         String::from_utf16(rest).unwrap()
+    }
+
+    #[test]
+    fn flat_recovery_switch_preserves_foreign_and_changed_registrations() {
+        use maktab_kit::update::{
+            install_paths::InstallLayout,
+            uninstall::{
+                Value, capture_owned_registry_snapshot, read_registry_snapshot, registry,
+                windows_path,
+            },
+        };
+        let _memory = registry::use_memory_registry();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Nosos");
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("uninstall.exe");
+        let recovery = tmp.path().join(".Nosos-uninstall-recovery.exe");
+        std::fs::write(&exe, b"worker").unwrap();
+        std::fs::write(&recovery, b"worker").unwrap();
+        let parent = uninstall_parent().unwrap();
+        let key = "HamzaLabs.Nosos";
+        for change in ["before", "during", "after", "none"] {
+            let cmd = format!("\"{}\"", windows_path(&exe));
+            registry::write(
+                &parent,
+                key,
+                &[
+                    ("Publisher", Value::Text("Hamza Labs".into())),
+                    ("InstallLocation", Value::Text(windows_path(&dir))),
+                    ("UninstallString", Value::Text(cmd.clone())),
+                    (
+                        "QuietUninstallString",
+                        Value::Text(format!("{cmd} --quiet")),
+                    ),
+                ],
+            )
+            .unwrap();
+            let foreign = || {
+                registry::write(
+                    &parent,
+                    key,
+                    &[("QuietUninstallString", Value::Text("foreign".into()))],
+                )
+                .unwrap()
+            };
+            if change == "before" {
+                foreign();
+            }
+            let mut prepared = PreparedUnregister {
+                shortcut: None,
+                registry: capture_owned_registry_snapshot(
+                    &parent,
+                    key,
+                    "Hamza Labs",
+                    InstallLayout::Flat,
+                    &dir,
+                    "uninstall.exe",
+                )
+                .map(|snap| (parent.clone(), snap)),
+            };
+            if change == "during" {
+                foreign();
+            }
+            switch_uninstaller(key, &recovery, Some(&mut prepared)).unwrap();
+            if change == "after" {
+                foreign();
+            }
+            let notice = unregister_prepared("Nosos", key, &dir, Some(prepared)).unwrap();
+            if change == "none" {
+                assert!(notice.is_none());
+                assert!(!registry::entry_present(&parent, key));
+            } else {
+                assert!(notice.unwrap().contains(key));
+                assert_eq!(
+                    read_registry_snapshot(&parent, key).values[3],
+                    Some(Value::Text("foreign".into()))
+                );
+            }
+        }
     }
 
     #[test]

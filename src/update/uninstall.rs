@@ -808,83 +808,48 @@ fn registry_snapshot_owned(
     dir: &Path,
     uninstaller_name: &str,
 ) -> bool {
-    let [publisher, location, uninstall_str, _quiet_uninstall] = &snap.values;
-    if publisher.is_none() && location.is_none() && uninstall_str.is_none() {
+    let [
+        Some(Value::Text(publisher)),
+        Some(Value::Text(location)),
+        Some(Value::Text(normal)),
+        Some(Value::Text(quiet)),
+    ] = &snap.values
+    else {
         return false;
-    }
-    if let Some(Value::Text(pub_text)) = publisher {
-        let trimmed = pub_text.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(expected_publisher) {
-            return false;
-        }
-    }
-
-    let install_loc = match layout {
+    };
+    let install_location = match layout {
         InstallLayout::Versioned => dir.parent().unwrap_or(dir),
         InstallLayout::Flat => dir,
     };
-    let expected_uninst = dir.join(uninstaller_name);
-
-    let mut loc_matches = false;
-    if let Some(Value::Text(loc)) = location
-        && !loc.is_empty()
+    if publisher != expected_publisher
+        || !same_path(&parse_stored_path(location), install_location, true)
     {
-        let loc_path = parse_stored_path(loc);
-        if same_path(&loc_path, install_loc, true) {
-            loc_matches = true;
-        } else {
-            // Explicit InstallLocation points to a different or unresolved installation.
-            return false;
-        }
+        return false;
     }
-
-    let mut uninstall_matches = false;
-    if let Some(Value::Text(cmd)) = uninstall_str
-        && !cmd.is_empty()
-    {
-        let exe_str = if let Some(rest) = cmd.strip_prefix('"') {
-            rest.split_once('"').map(|(exe, _)| exe).unwrap_or("")
-        } else if cmd.starts_with(char::is_whitespace) {
-            ""
-        } else {
-            cmd.split_whitespace().next().unwrap_or("")
-        };
-        if exe_str.is_empty() {
-            return false;
-        }
-        let cmd_path = parse_stored_path(exe_str);
-        // Require the registered command to point to our EXACT configured
-        // uninstaller executable (or for flat recovery, the exact
-        // `<base>\.<App>-uninstall-recovery.exe`), compared by volume serial
-        // and file ID — never just any file in `dir`.
-        let matches_exact = same_path(&cmd_path, &expected_uninst, false);
-        let matches_recovery = layout == InstallLayout::Flat
+    // Both released writers quote the executable, including paths without spaces.
+    // Only the quiet command has an argument. Resolve aliases while the files exist.
+    let matches = |expected: &Path| {
+        [(normal, "\""), (quiet, "\" --quiet")]
+            .into_iter()
+            .all(|(cmd, suffix)| {
+                cmd.strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    .is_some_and(|path| {
+                        !path.contains('"') && same_path(&parse_stored_path(path), expected, false)
+                    })
+            })
+    };
+    matches(&dir.join(uninstaller_name))
+        || (layout == InstallLayout::Flat
             && dir
                 .parent()
                 .zip(dir.file_name().and_then(|n| n.to_str()))
-                .is_some_and(|(base, app_name)| {
-                    let recovery = base.join(format!(".{app_name}-uninstall-recovery.exe"));
-                    same_path(&cmd_path, &recovery, false)
-                });
-        if matches_exact || matches_recovery {
-            uninstall_matches = true;
-        } else {
-            // Explicit UninstallString points to a foreign or unresolved executable.
-            return false;
-        }
-    }
-
-    loc_matches || uninstall_matches
+                .is_some_and(|(base, app)| {
+                    matches(&base.join(format!(".{app}-uninstall-recovery.exe")))
+                }))
 }
 
-/// Returns `true` iff `HKCU\<parent>\<key>` exists AND resolves to THIS
-/// installation (`InstallLocation` or `UninstallString` matches `(layout, dir)`
-/// by volume serial and file ID).
-///
-/// Publisher alone NEVER proves ownership: an entry with matching `Publisher`
-/// whose `InstallLocation` points elsewhere (or with no location/uninstall
-/// match) is refused. When `Publisher` is present, it is additionally checked
-/// against `expected_publisher`.
+/// Requires the publisher, location and both commands written by setup.
 #[cfg(any(windows, test))]
 pub fn registry_entry_owned_with_uninstaller(
     parent: &str,
@@ -2388,6 +2353,22 @@ fn run_with_gate_inner(
                 if !plain(&path, false) {
                     continue;
                 }
+                #[cfg(windows)]
+                {
+                    // A name alone cannot distinguish a user's file from a quit
+                    // lock or a setup failure note. Recovery launchers are Linux-only.
+                    let paths = &plan.config.paths;
+                    let removed = if entry_name_eq(&name, &format!(".{}-quit", paths.stem), true) {
+                        fs_ops::remove_verified(&path, super::owned_tree::sha256_bytes(b"")).is_ok()
+                    } else {
+                        entry_name_eq(&name, &format!(".{}-update-failed", paths.stem), true)
+                            && paths.take_failure(dir).is_some()
+                    };
+                    if !removed {
+                        kept_unknown.push(path);
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Err(e) = remove_single_entry(&path) {
                     left.push(plan.item(&path, &e));
                 }
@@ -2604,6 +2585,15 @@ fn run_with_gate_inner(
         verified_registry.as_ref(),
     )
     .map_err(UninstallError::Other)?;
+    #[cfg(any(windows, test))]
+    if let Some(parent) = &plan.scope.registry
+        && registry::entry_present(parent, &plan.config.registry_key)
+    {
+        done.problems.push(format!(
+            "Kept Installed apps entry: {}",
+            plan.config.registry_key
+        ));
+    }
     done.parked = finished.parked;
     if let Some(path) = &done.parked {
         done.problems
@@ -2946,6 +2936,38 @@ pub mod registry {
                 });
                 RegCloseKey(handle);
                 result
+            }
+        }
+    }
+
+    /// Treat unreadable keys as present so a skipped registration is reported.
+    pub fn entry_present(parent: &str, key: &str) -> bool {
+        if let Some(reg) = MEMORY_REGISTRY.with(|slot| slot.borrow().clone()) {
+            return reg
+                .keys
+                .lock()
+                .unwrap()
+                .contains_key(&MemoryRegistry::full_key(parent, key));
+        }
+        #[cfg(test)]
+        panic!("tests must use the memory registry");
+        #[cfg(all(windows, not(test)))]
+        {
+            let path = wide(&format!(r"{parent}\{key}"));
+            let mut handle: HKEY = ptr::null_mut();
+            unsafe {
+                use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+                let status = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut handle,
+                );
+                if status == ERROR_SUCCESS {
+                    RegCloseKey(handle);
+                }
+                status != ERROR_FILE_NOT_FOUND
             }
         }
     }
@@ -4883,7 +4905,7 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.problems.is_empty());
+        assert!(done.problems.iter().any(|p| p.contains(&cfg.registry_key)));
         assert_eq!(
             registry::read(parent, &cfg.registry_key, "Publisher"),
             Some(Value::Text("Another Vendor".into())),
@@ -4929,6 +4951,44 @@ mod tests {
         );
         run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
         assert_eq!(registry::read(parent, &cfg.registry_key, "Publisher"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_state_files_require_their_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AppUninstallConfig::bareed("0.6.61");
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        let quit = cfg.paths.quit_request(&dir);
+        let failure = cfg.paths.failure_path(&dir);
+        let launcher = base.join(".bareed-recover");
+        let plan = Plan {
+            config: cfg,
+            dir,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        fixture_manifested(&plan.config, &plan.dir);
+        for path in [&quit, &failure, &launcher] {
+            fs::write(path, b"personal notes").unwrap();
+        }
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        for path in [&quit, &failure, &launcher] {
+            assert_eq!(fs::read(path).unwrap(), b"personal notes");
+            assert!(done.kept.contains(path));
+        }
+        fixture_manifested(&plan.config, &plan.dir);
+        fs::write(&quit, b"").unwrap();
+        fs::write(&failure, b"maktab-update-failure-v1\nfailed").unwrap();
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(!quit.exists() && !failure.exists());
+        assert_eq!(fs::read(launcher).unwrap(), b"personal notes");
     }
 
     #[test]
@@ -5079,6 +5139,72 @@ mod tests {
     }
 
     #[test]
+    fn released_registrations_require_both_exact_commands_and_all_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        for app in [
+            "Bareed", "Nosos", "Wathaeq", "Jadawel", "Shara2e7", "Rosoom",
+        ] {
+            let base = tmp.path().join("Programs with spaces").join(app);
+            let (layout, dir, exe) = if app == "Bareed" {
+                (
+                    InstallLayout::Versioned,
+                    base.join("current"),
+                    "BareedUninstall.exe",
+                )
+            } else {
+                (InstallLayout::Flat, base.clone(), "uninstall.exe")
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let target = dir.join(exe);
+            let recovery = base.with_file_name(format!(".{app}-uninstall-recovery.exe"));
+            for path in [&target, &recovery] {
+                fs::write(path, b"worker").unwrap();
+                let cmd = format!("\"{}\"", windows_path(path));
+                let good = RegistryOwnershipSnapshot {
+                    values: [
+                        Some(Value::Text("Hamza Labs".into())),
+                        Some(Value::Text(windows_path(&base))),
+                        Some(Value::Text(cmd.clone())),
+                        Some(Value::Text(format!("{cmd} --quiet"))),
+                    ],
+                };
+                let owned = |snap: &RegistryOwnershipSnapshot| {
+                    registry_snapshot_owned(snap, "Hamza Labs", layout, &dir, exe)
+                };
+                assert_eq!(
+                    owned(&good),
+                    path == &target || layout == InstallLayout::Flat
+                );
+                for i in 0..4 {
+                    for value in [
+                        None,
+                        Some(Value::Number(1)),
+                        Some(Value::Text("foreign".into())),
+                    ] {
+                        let mut bad = good.clone();
+                        bad.values[i] = value;
+                        assert!(!owned(&bad));
+                    }
+                }
+                for (i, value) in [
+                    (2, windows_path(path)),
+                    (2, format!("{cmd} --other")),
+                    (3, cmd.clone()),
+                    (3, format!("{cmd} --quiet extra")),
+                    (
+                        3,
+                        format!("\"{}\" --quiet", windows_path(&base.join("other.exe"))),
+                    ),
+                ] {
+                    let mut bad = good.clone();
+                    bad.values[i] = Some(Value::Text(value));
+                    assert!(!owned(&bad));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn probe_2_publisher_alone_never_proves_registry_ownership() {
         let _reg = registry::use_memory_registry();
         let cfg = AppUninstallConfig::bareed("0.6.60");
@@ -5146,7 +5272,7 @@ mod tests {
             "probe 2: conflicting Publisher must be rejected even when location matches"
         );
 
-        // (d) Matching InstallLocation + matching Publisher -> owned!
+        // Location plus publisher alone is insufficient.
         registry::write(
             "fake",
             "BareedOwned",
@@ -5159,6 +5285,14 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(!registry_entry_owned(
+            "fake",
+            "BareedOwned",
+            "Hamza Labs",
+            cfg.paths.layout,
+            &dir
+        ));
+        registry::write("fake", "BareedOwned", &cfg.entry(&dir, 0)).unwrap();
         assert!(registry_entry_owned(
             "fake",
             "BareedOwned",

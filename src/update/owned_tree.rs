@@ -296,6 +296,68 @@ pub fn sha256_regular_file(path: &Path) -> io::Result<[u8; 32]> {
     Ok(out)
 }
 
+/// Import Bareed 0.6.61's receipt only for files also shipped in the new
+/// payload. The receipt checksum detects damage, not authorship. Never let
+/// receipt text nominate an arbitrary file for deletion.
+pub fn bareed_receipt(
+    old: &Path,
+    new: &Path,
+    exe: &str,
+    policy: &mut OwnedTreePolicy,
+) -> Option<(PathBuf, [u8; 32])> {
+    if !matches!(exe, "Bareed" | "Bareed.exe")
+        || fs::symlink_metadata(old.join(INSTALL_MANIFEST)).is_ok()
+    {
+        return None;
+    }
+    let hash = sha256_regular_file(&old.join(exe)).ok()?;
+    let path = old.with_file_name(format!(".bareed-files-{}", encode_sha256_hex(&hash)));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() > 65536 {
+        return None;
+    }
+    let mut opts = fs::File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut opts,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut text = String::new();
+    opts.open(&path)
+        .ok()?
+        .take(65537)
+        .read_to_string(&mut text)
+        .ok()?;
+    let (checksum, body) = text.split_once('\n')?;
+    if text.len() > 65536
+        || !body.ends_with(';')
+        || decode_sha256_hex(checksum)? != sha256_bytes(body.as_bytes())
+    {
+        return None;
+    }
+    let mut files = BTreeMap::new();
+    for item in body.split_terminator(';') {
+        let (name, digest) = item.split_once(':')?;
+        let key = normalize_manifest_rel(name)?;
+        if files.insert(key, decode_sha256_hex(digest)?).is_some() {
+            return None;
+        }
+    }
+    if files.get(&normalize_manifest_rel(exe)?) != Some(&hash) {
+        return None;
+    }
+    let payload = read_manifest(new, DEFAULT_MAX_MANIFEST_BYTES).ok()??;
+    policy.legacy_known_hashes.extend(
+        files
+            .into_iter()
+            .filter(|(name, _)| payload.contains_key(name)),
+    );
+    Some((path, sha256_bytes(text.as_bytes())))
+}
+
 fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
@@ -3397,7 +3459,11 @@ mod tests {
                 ("setup/src/versioned.rs", "restore_aside"),
                 ["rename"].into(),
             ),
-            (("setup/src/versioned.rs", "switch"), ["rename"].into()),
+            // After commit, switch retires verified legacy Bareed receipts by digest.
+            (
+                ("setup/src/versioned.rs", "switch"),
+                ["rename", "remove_file"].into(),
+            ),
             (
                 ("src/update/uninstall.rs", "retire_unused_lock"),
                 ["SetFileInformationByHandle"].into(),

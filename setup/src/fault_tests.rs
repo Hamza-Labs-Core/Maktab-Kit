@@ -362,14 +362,14 @@ impl install::RegistrationStore for FakeRegistrationStore {
             .map_err(|e| e.to_string())
     }
 
-    fn unregister_app(&self) -> Result<(), String> {
+    fn unregister_app(&self) -> Result<Option<String>, String> {
         if self.shortcut_file().exists() {
             fs_ops::remove_file(&self.shortcut_file()).map_err(|e| e.to_string())?;
         }
         if self.reg_file().exists() {
             fs_ops::remove_file(&self.reg_file()).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 

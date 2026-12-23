@@ -3174,6 +3174,10 @@ mod tests {
             ),
             // Per-user update window records and empty peer requests only.
             // These operations never target the install tree or documents.
+            (
+                ("src/update/reopen.rs", "begin_attempt"),
+                ["replace"].into(),
+            ),
             (("src/update/reopen.rs", "drop"), ["remove_file"].into()),
             (
                 ("src/update/reopen.rs", "poll"),
@@ -3189,7 +3193,7 @@ mod tests {
                 ["remove_file", "rename"].into(),
             ),
             (
-                ("src/update/reopen.rs", "claim"),
+                ("src/update/reopen.rs", "claim_until"),
                 ["remove_file", "rename"].into(),
             ),
             (("src/update/reopen.rs", "scan"), ["remove_file"].into()),

@@ -422,6 +422,29 @@ state and app floors first:
 `ui/icons/suite/maktab.svg` by `suite-setup/icons/make.mjs`. The build embeds the
 `.ico`, and the workflow fails if the built program or Mac app lacks its icon.
 
+### Maktab Setup installs itself (Windows)
+
+The downloaded file copies itself to `%LOCALAPPDATA%\Programs\Maktab\current`
+as `Maktab.exe`, adds `uninstall.exe`, the Start menu entry and the Installed
+apps row, opens that copy and ends. The code is `suite-setup/src/home.rs` on
+top of `maktab-install`.
+
+- There is one window. A download that is the same or older brings it forward.
+  A newer one asks it to close, takes its place and opens again. While apps are
+  being installed the window stays, and the download waits, with Cancel.
+- A window of 0.9.14 or older cannot be asked to close. It is brought forward;
+  close it and run the download again.
+- If any step fails, the download opens its own window and installs the apps as
+  before. The reason is in `%TEMP%\maktab-suite-setup.log`.
+- `--quiet` never installs Maktab Setup itself.
+- Its uninstaller never touches the apps or their files, and says so.
+
+The build embeds the uninstaller from `MAKTAB_SUITE_UNINSTALLER`: `maktab-uninstall`
+built with `MAKTAB_UNINSTALL_APP=Maktab` and `MAKTAB_UNINSTALL_LAYOUT=versioned`.
+The release workflow signs it first and cannot build without it. A build without
+it, such as `cargo run`, stays where it is.
+`.github/scripts/test-self-install.ps1` goes through all of this in CI.
+
 ### Maktab Setup on Linux and macOS
 
 The same workflow builds `MaktabSetup-linux-x64`, its executable-preserving

@@ -2739,8 +2739,10 @@ version = "0.9.14"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
+ "flate2",
  "i-slint-backend-testing",
  "libc",
+ "maktab-install",
  "maktab-kit",
  "png 0.17.16",
  "raw-window-handle",
@@ -2749,6 +2751,7 @@ dependencies = [
  "sha2 0.10.9",
  "slint",
  "slint-build",
+ "tar",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",

@@ -808,83 +808,48 @@ fn registry_snapshot_owned(
     dir: &Path,
     uninstaller_name: &str,
 ) -> bool {
-    let [publisher, location, uninstall_str, _quiet_uninstall] = &snap.values;
-    if publisher.is_none() && location.is_none() && uninstall_str.is_none() {
+    let [
+        Some(Value::Text(publisher)),
+        Some(Value::Text(location)),
+        Some(Value::Text(normal)),
+        Some(Value::Text(quiet)),
+    ] = &snap.values
+    else {
         return false;
-    }
-    if let Some(Value::Text(pub_text)) = publisher {
-        let trimmed = pub_text.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(expected_publisher) {
-            return false;
-        }
-    }
-
-    let install_loc = match layout {
+    };
+    let install_location = match layout {
         InstallLayout::Versioned => dir.parent().unwrap_or(dir),
         InstallLayout::Flat => dir,
     };
-    let expected_uninst = dir.join(uninstaller_name);
-
-    let mut loc_matches = false;
-    if let Some(Value::Text(loc)) = location
-        && !loc.is_empty()
+    if publisher != expected_publisher
+        || !same_path(&parse_stored_path(location), install_location, true)
     {
-        let loc_path = parse_stored_path(loc);
-        if same_path(&loc_path, install_loc, true) {
-            loc_matches = true;
-        } else {
-            // Explicit InstallLocation points to a different or unresolved installation.
-            return false;
-        }
+        return false;
     }
-
-    let mut uninstall_matches = false;
-    if let Some(Value::Text(cmd)) = uninstall_str
-        && !cmd.is_empty()
-    {
-        let exe_str = if let Some(rest) = cmd.strip_prefix('"') {
-            rest.split_once('"').map(|(exe, _)| exe).unwrap_or("")
-        } else if cmd.starts_with(char::is_whitespace) {
-            ""
-        } else {
-            cmd.split_whitespace().next().unwrap_or("")
-        };
-        if exe_str.is_empty() {
-            return false;
-        }
-        let cmd_path = parse_stored_path(exe_str);
-        // Require the registered command to point to our EXACT configured
-        // uninstaller executable (or for flat recovery, the exact
-        // `<base>\.<App>-uninstall-recovery.exe`), compared by volume serial
-        // and file ID — never just any file in `dir`.
-        let matches_exact = same_path(&cmd_path, &expected_uninst, false);
-        let matches_recovery = layout == InstallLayout::Flat
+    // Both released writers quote the executable, including paths without spaces.
+    // Only the quiet command has an argument. Resolve aliases while the files exist.
+    let matches = |expected: &Path| {
+        [(normal, "\""), (quiet, "\" --quiet")]
+            .into_iter()
+            .all(|(cmd, suffix)| {
+                cmd.strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    .is_some_and(|path| {
+                        !path.contains('"') && same_path(&parse_stored_path(path), expected, false)
+                    })
+            })
+    };
+    matches(&dir.join(uninstaller_name))
+        || (layout == InstallLayout::Flat
             && dir
                 .parent()
                 .zip(dir.file_name().and_then(|n| n.to_str()))
-                .is_some_and(|(base, app_name)| {
-                    let recovery = base.join(format!(".{app_name}-uninstall-recovery.exe"));
-                    same_path(&cmd_path, &recovery, false)
-                });
-        if matches_exact || matches_recovery {
-            uninstall_matches = true;
-        } else {
-            // Explicit UninstallString points to a foreign or unresolved executable.
-            return false;
-        }
-    }
-
-    loc_matches || uninstall_matches
+                .is_some_and(|(base, app)| {
+                    matches(&base.join(format!(".{app}-uninstall-recovery.exe")))
+                }))
 }
 
-/// Returns `true` iff `HKCU\<parent>\<key>` exists AND resolves to THIS
-/// installation (`InstallLocation` or `UninstallString` matches `(layout, dir)`
-/// by volume serial and file ID).
-///
-/// Publisher alone NEVER proves ownership: an entry with matching `Publisher`
-/// whose `InstallLocation` points elsewhere (or with no location/uninstall
-/// match) is refused. When `Publisher` is present, it is additionally checked
-/// against `expected_publisher`.
+/// Requires the publisher, location and both commands written by setup.
 #[cfg(any(windows, test))]
 pub fn registry_entry_owned_with_uninstaller(
     parent: &str,
@@ -1102,51 +1067,74 @@ pub fn program_files(cfg: &AppUninstallConfig, base: &Path) -> Vec<PathBuf> {
     program_files_checked(cfg, base).0
 }
 
-/// Staged updater files inside `updates` for `app_name` matching ONLY exact
-/// updater-written filenames ([`super::install_paths::is_staged_update_artifact`])
-/// OR legacy v0.6.52 random download names
-/// ([`super::install_paths::is_legacy_random_download_name`]) whose content
-/// passes positive signature verification (`is_signed_ours`). Plain regular
-/// files directly inside `updates` only; preserves `release-watermark`, user
-/// files like `BareedSetup-notes.txt`, unsigned `BareedSetup-backup.exe`,
-/// directories, and symlinks.
+/// Bareed and Kit used different record names for the same Windows partial.
+/// Random and versioned downloads without a record are never cleanup candidates.
+fn recorded_update(app: &str, updates: &Path) -> Option<(PathBuf, [u8; 32])> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    struct Record {
+        version: String,
+        sha256: String,
+        #[serde(rename = "used")]
+        _used: u64,
+    }
+    if app.is_empty() || app.contains(['/', '\\', ':']) || !plain(updates, true) {
+        return None;
+    }
+    let path = updates.join(format!("{app}Setup-partial.exe"));
+    if !plain(&path, false) {
+        return None;
+    }
+    let mut expected = None;
+    for name in [
+        format!("{app}-partial.json"),
+        format!("{app}Setup-partial.json"),
+    ] {
+        let record = updates.join(name);
+        if matches!(fs::symlink_metadata(&record), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            continue;
+        }
+        if !plain(&record, false) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&record)
+            .ok()?
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let saved: Record = serde_json::from_slice(&bytes).ok()?;
+        semver::Version::parse(&saved.version).ok()?;
+        let digest = super::owned_tree::decode_sha256_hex(&saved.sha256)?;
+        if expected.is_some_and(|old| old != digest) {
+            return None;
+        }
+        expected = Some(digest);
+    }
+    Some((path, expected?))
+}
+
+/// Select only the recorded bytes, even if another file has the same signer.
 pub fn staged_updates_with_verifier(
     app_name: &str,
     updates: &Path,
     is_signed_ours: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
-    let Ok(_parents) = fs_ops::pin_parents(updates) else {
+    let Ok(_pins) = fs_ops::pin_parents(updates) else {
         return Vec::new();
     };
-    if !plain(updates, true) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(updates) else {
-        return Vec::new();
-    };
-    let mut found: Vec<_> = entries
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let path = entry.path();
-            if !plain(&path, false) {
-                return false;
-            }
-            (super::install_paths::is_staged_update_artifact(app_name, &name)
-                || super::install_paths::is_legacy_random_download_name(app_name, &name))
-                && is_signed_ours(&path)
+    recorded_update(app_name, updates)
+        .filter(|(p, expected)| {
+            super::owned_tree::sha256_regular_file(p).ok() == Some(*expected) && is_signed_ours(p)
         })
-        .map(|entry| entry.path())
-        .collect();
-    found.sort();
-    found
+        .map(|(p, _)| p)
+        .into_iter()
+        .collect()
 }
 
-/// Staged updater files inside `updates` for `app_name` using Windows
-/// Authenticode publisher verification for legacy v0.6.52 random downloads
-/// (off Windows, legacy random downloads are kept because signature checking
-/// is unavailable).
 pub fn staged_updates(app_name: &str, updates: &Path) -> Vec<PathBuf> {
     staged_updates_with_verifier(app_name, updates, |path| {
         super::install_paths::verify_signed_by_publisher(
@@ -1922,11 +1910,7 @@ fn remove_empty_parent(parent: &Path) {
 /// Builds the G1 [`OwnedTreePolicy`] for removing an app or backup folder in
 /// `uninstall.rs` using relative paths only (with Q2 embedded release doc
 /// SHA-256 hashes so edited documents are NEVER deleted by name alone).
-fn uninstall_tree_policy(
-    cfg: &AppUninstallConfig,
-    skip_uninstaller: bool,
-    require_manifest: bool,
-) -> OwnedTreePolicy {
+fn uninstall_tree_policy(cfg: &AppUninstallConfig, require_manifest: bool) -> OwnedTreePolicy {
     let mut policy = OwnedTreePolicy::for_app_paths(
         &cfg.paths,
         &cfg.uninstaller_name,
@@ -1941,10 +1925,6 @@ fn uninstall_tree_policy(
     policy
         .legacy_known_files
         .retain(|n| !entry_name_eq(n, &cfg.uninstaller_name, true));
-    if skip_uninstaller {
-        policy.skip_names = vec![cfg.uninstaller_name.clone()];
-        policy.remove_root_if_empty = false;
-    }
     policy.require_manifest = require_manifest;
     policy
 }
@@ -2388,6 +2368,22 @@ fn run_with_gate_inner(
                 if !plain(&path, false) {
                     continue;
                 }
+                #[cfg(windows)]
+                {
+                    // A name alone cannot distinguish a user's file from a quit
+                    // lock or a setup failure note. Recovery launchers are Linux-only.
+                    let paths = &plan.config.paths;
+                    let removed = if entry_name_eq(&name, &format!(".{}-quit", paths.stem), true) {
+                        fs_ops::remove_verified(&path, super::owned_tree::sha256_bytes(b"")).is_ok()
+                    } else {
+                        entry_name_eq(&name, &format!(".{}-update-failed", paths.stem), true)
+                            && paths.take_failure(dir).is_some()
+                    };
+                    if !removed {
+                        kept_unknown.push(path);
+                    }
+                }
+                #[cfg(not(windows))]
                 if let Err(e) = remove_single_entry(&path) {
                     left.push(plan.item(&path, &e));
                 }
@@ -2398,7 +2394,7 @@ fn run_with_gate_inner(
                 }
                 // Q1: Use THE single shared stage cleanup checking the payload
                 // root (`app/`), never legacy-deleting nested files or manifests!
-                let policy = uninstall_tree_policy(&plan.config, false, false);
+                let policy = uninstall_tree_policy(&plan.config, false);
                 match super::owned_tree::clean_stage_dir(&path, "app", &policy) {
                     Ok(out) => kept_unknown.extend(out.kept),
                     Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
@@ -2413,7 +2409,7 @@ fn run_with_gate_inner(
                 if !plain(&path, true) {
                     continue;
                 }
-                let policy = uninstall_tree_policy(&plan.config, false, false);
+                let policy = uninstall_tree_policy(&plan.config, false);
                 match remove_owned_tree(&path, &policy) {
                     Ok(out) => kept_unknown.extend(out.kept),
                     Err(OwnedTreeError::UnsafeRoot(p)) => kept_unknown.push(p),
@@ -2432,7 +2428,7 @@ fn run_with_gate_inner(
                 if !plain(&path, true) {
                     continue;
                 }
-                let mut policy = uninstall_tree_policy(&plan.config, false, true);
+                let mut policy = uninstall_tree_policy(&plan.config, true);
                 policy.prune_empty_without_manifest = false;
                 match remove_owned_tree(&path, &policy) {
                     Ok(out) => kept_unknown.extend(out.kept),
@@ -2465,14 +2461,28 @@ fn run_with_gate_inner(
     #[cfg(any(windows, test))]
     let verified_registry = capture_plan_registry_snapshot(plan);
 
+    let mut policy = uninstall_tree_policy(&plan.config, false);
+    let receipt = if plan.config.paths.app_name == "Bareed" && plain(dir, true) {
+        super::owned_tree::apply_bareed_receipt(dir, None, "Bareed.exe", &mut policy)
+    } else {
+        None
+    };
     let running_path = dir.join(&plan.config.uninstaller_name);
-    // Remove the uninstaller ONLY with positive proof: either it is the running
-    // image or its digest is listed in `.maktab-manifest` (and re-verified on
-    // the parked copy inside `finish`). A missing manifest is NO proof.
+    // A manifest or receipt supersedes the worker's identity. Only a
+    // pre-record installation can fall back to the running image.
     let expected_uninstaller_sha = if !plain(&running_path, false) {
         None
-    } else if let Some(sha) = current_running_image_digest(&running_path) {
-        Some(sha)
+    } else if matches!(fs::symlink_metadata(dir.join(super::owned_tree::INSTALL_MANIFEST)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        if policy.legacy_known_files.is_empty() {
+            policy.legacy_known_hashes.iter().find_map(|(name, hash)| {
+                (name.eq_ignore_ascii_case(&plan.config.uninstaller_name)
+                    && super::owned_tree::sha256_regular_file(&running_path).ok() == Some(*hash))
+                .then_some(*hash)
+            })
+        } else {
+            current_running_image_digest(&running_path)
+        }
     } else if let Some(expected) =
         super::owned_tree::manifest_expected_digest(dir, &plan.config.uninstaller_name)
     {
@@ -2490,7 +2500,10 @@ fn run_with_gate_inner(
     let skip_uninstaller = expected_uninstaller_sha.is_some();
     let dir_had_manifest = dir.join(super::owned_tree::INSTALL_MANIFEST).is_file();
     if left.is_empty() && dir.exists() {
-        let policy = uninstall_tree_policy(&plan.config, skip_uninstaller, false);
+        if skip_uninstaller {
+            policy.skip_names = vec![plan.config.uninstaller_name.clone()];
+            policy.remove_root_if_empty = false;
+        }
         match remove_owned_tree(dir, &policy) {
             Ok(out) => {
                 kept_in_dir = !out.kept.is_empty();
@@ -2531,35 +2544,19 @@ fn run_with_gate_inner(
         }
     }
     let updates = plan.profile.join("updates");
-    if profile_path_has_link(plan, &updates).is_none() {
-        let mut removed_any_update = false;
-        for path in staged_updates_with_verifier(&plan.config.paths.app_name, &updates, |_| true) {
-            if plan.delete_data {
-                continue;
-            }
-            let Ok(_parents) = fs_ops::pin_parents(&path) else {
-                done.kept.push(path);
-                continue;
-            };
-            let digest = super::owned_tree::sha256_regular_file(&path).ok();
-            if let Some(digest) = digest
-                && super::install_paths::verify_signed_by_publisher(
-                    &path,
-                    super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
-                )
-                && fs_ops::remove_verified(&path, digest).is_ok()
-            {
-                removed_any_update = true;
-            } else {
-                done.problems
-                    .push(format!("Kept unverified update: {}", shown(&path)));
-                done.kept.push(path);
-            }
-        }
-        // Only remove `updates/` if we actually removed an owned file from it.
-        if removed_any_update && plain(&updates, true) {
-            let _ = fs_ops::remove_dir(&updates);
-        }
+    if !plan.delete_data
+        && profile_path_has_link(plan, &updates).is_none()
+        && let Ok(_pins) = fs_ops::pin_parents(&updates)
+        && let Some((path, digest)) = recorded_update(&plan.config.paths.app_name, &updates)
+        && let Ok(_parents) = fs_ops::pin_parents(&path)
+        && (!super::install_paths::verify_signed_by_publisher(
+            &path,
+            super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
+        ) || fs_ops::remove_verified(&path, digest).is_err())
+    {
+        done.problems
+            .push(format!("Kept unverified update: {}", shown(&path)));
+        done.kept.push(path);
     }
     if plan.delete_data {
         let profile_kept = remove_profile_data(plan)
@@ -2604,6 +2601,22 @@ fn run_with_gate_inner(
         verified_registry.as_ref(),
     )
     .map_err(UninstallError::Other)?;
+    #[cfg(any(windows, test))]
+    if let Some(parent) = &plan.scope.registry
+        && registry::entry_present(parent, &plan.config.registry_key)
+    {
+        done.problems.push(format!(
+            "Kept Installed apps entry: {}",
+            plan.config.registry_key
+        ));
+    }
+    if let Some((path, digest)) = receipt
+        && fs_ops::remove_verified(&path, digest).is_err()
+    {
+        done.problems
+            .push(format!("Kept unknown file: {}", shown(&path)));
+        done.kept.push(path);
+    }
     done.parked = finished.parked;
     if let Some(path) = &done.parked {
         done.problems
@@ -2950,6 +2963,38 @@ pub mod registry {
         }
     }
 
+    /// Treat unreadable keys as present so a skipped registration is reported.
+    pub fn entry_present(parent: &str, key: &str) -> bool {
+        if let Some(reg) = MEMORY_REGISTRY.with(|slot| slot.borrow().clone()) {
+            return reg
+                .keys
+                .lock()
+                .unwrap()
+                .contains_key(&MemoryRegistry::full_key(parent, key));
+        }
+        #[cfg(test)]
+        panic!("tests must use the memory registry");
+        #[cfg(all(windows, not(test)))]
+        {
+            let path = wide(&format!(r"{parent}\{key}"));
+            let mut handle: HKEY = ptr::null_mut();
+            unsafe {
+                use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+                let status = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut handle,
+                );
+                if status == ERROR_SUCCESS {
+                    RegCloseKey(handle);
+                }
+                status != ERROR_FILE_NOT_FOUND
+            }
+        }
+    }
+
     pub fn read(parent: &str, key: &str, name: &str) -> Option<Value> {
         let mem = MEMORY_REGISTRY.with(|slot| slot.borrow().clone());
         if let Some(reg) = mem {
@@ -3198,7 +3243,8 @@ mod tests {
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
         assert!(
-            done.kept
+            !done
+                .kept
                 .contains(&profile.join("updates/BareedSetup-partial.exe"))
         );
         assert!(!dir.exists());
@@ -3240,7 +3286,8 @@ mod tests {
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
         assert!(
-            done.kept
+            !done
+                .kept
                 .contains(&profile.join("updates/BareedSetup-partial.exe"))
         );
         assert!(!dir.exists());
@@ -4080,7 +4127,7 @@ mod tests {
         fs::write(&marker, "0.6.57").unwrap();
 
         // Pass the macOS bundle layout explicitly using relative paths so Windows CI exercises the exact same path.
-        let mut policy = uninstall_tree_policy(&cfg, false, false);
+        let mut policy = uninstall_tree_policy(&cfg, false);
         policy.legacy_known_paths = vec![PathBuf::from("Contents/MacOS/Bareed")];
         policy.legacy_known_hashes.push((
             "contents/macos/bareed".into(),
@@ -4749,14 +4796,22 @@ mod tests {
             fs::create_dir(updates.join(format!("{app}Setup-0.9.9-windows-x64.exe"))).unwrap();
 
             assert!(staged_updates(app, &updates).is_empty());
-            let found: Vec<String> =
-                staged_updates_with_verifier(app, &updates, |p| fs::read(p).unwrap() == b"updater")
-                    .into_iter()
-                    .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-                    .collect();
-            let mut expected: Vec<String> = owned.to_vec();
-            expected.sort();
-            assert_eq!(found, expected, "staged_updates mismatch for {app}");
+            assert!(staged_updates_with_verifier(app, &updates, |_| true).is_empty());
+            let record = updates.join(format!("{app}-partial.json"));
+            fs::remove_file(updates.join(format!("{app}Setup-partial.json"))).unwrap();
+            let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"updater"));
+            fs::write(
+                &record,
+                format!(r#"{{"version":"1.0.0","sha256":"{digest}","used":7}}"#),
+            )
+            .unwrap();
+            let partial = updates.join(format!("{app}Setup-partial.exe"));
+            assert_eq!(
+                staged_updates_with_verifier(app, &updates, |_| true),
+                vec![partial.clone()]
+            );
+            fs::write(&partial, b"changed").unwrap();
+            assert!(staged_updates_with_verifier(app, &updates, |_| true).is_empty());
         }
     }
 
@@ -4883,7 +4938,7 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.problems.is_empty());
+        assert!(done.problems.iter().any(|p| p.contains(&cfg.registry_key)));
         assert_eq!(
             registry::read(parent, &cfg.registry_key, "Publisher"),
             Some(Value::Text("Another Vendor".into())),
@@ -4929,6 +4984,44 @@ mod tests {
         );
         run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
         assert_eq!(registry::read(parent, &cfg.registry_key, "Publisher"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_state_files_require_their_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AppUninstallConfig::bareed("0.6.61");
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        let quit = cfg.paths.quit_request(&dir);
+        let failure = cfg.paths.failure_path(&dir);
+        let launcher = base.join(".bareed-recover");
+        let plan = Plan {
+            config: cfg,
+            dir,
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        fixture_manifested(&plan.config, &plan.dir);
+        for path in [&quit, &failure, &launcher] {
+            fs::write(path, b"personal notes").unwrap();
+        }
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        for path in [&quit, &failure, &launcher] {
+            assert_eq!(fs::read(path).unwrap(), b"personal notes");
+            assert!(done.kept.contains(path));
+        }
+        fixture_manifested(&plan.config, &plan.dir);
+        fs::write(&quit, b"").unwrap();
+        fs::write(&failure, b"maktab-update-failure-v1\nfailed").unwrap();
+        run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(!quit.exists() && !failure.exists());
+        assert_eq!(fs::read(launcher).unwrap(), b"personal notes");
     }
 
     #[test]
@@ -5079,6 +5172,72 @@ mod tests {
     }
 
     #[test]
+    fn released_registrations_require_both_exact_commands_and_all_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        for app in [
+            "Bareed", "Nosos", "Wathaeq", "Jadawel", "Shara2e7", "Rosoom",
+        ] {
+            let base = tmp.path().join("Programs with spaces").join(app);
+            let (layout, dir, exe) = if app == "Bareed" {
+                (
+                    InstallLayout::Versioned,
+                    base.join("current"),
+                    "BareedUninstall.exe",
+                )
+            } else {
+                (InstallLayout::Flat, base.clone(), "uninstall.exe")
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let target = dir.join(exe);
+            let recovery = base.with_file_name(format!(".{app}-uninstall-recovery.exe"));
+            for path in [&target, &recovery] {
+                fs::write(path, b"worker").unwrap();
+                let cmd = format!("\"{}\"", windows_path(path));
+                let good = RegistryOwnershipSnapshot {
+                    values: [
+                        Some(Value::Text("Hamza Labs".into())),
+                        Some(Value::Text(windows_path(&base))),
+                        Some(Value::Text(cmd.clone())),
+                        Some(Value::Text(format!("{cmd} --quiet"))),
+                    ],
+                };
+                let owned = |snap: &RegistryOwnershipSnapshot| {
+                    registry_snapshot_owned(snap, "Hamza Labs", layout, &dir, exe)
+                };
+                assert_eq!(
+                    owned(&good),
+                    path == &target || layout == InstallLayout::Flat
+                );
+                for i in 0..4 {
+                    for value in [
+                        None,
+                        Some(Value::Number(1)),
+                        Some(Value::Text("foreign".into())),
+                    ] {
+                        let mut bad = good.clone();
+                        bad.values[i] = value;
+                        assert!(!owned(&bad));
+                    }
+                }
+                for (i, value) in [
+                    (2, windows_path(path)),
+                    (2, format!("{cmd} --other")),
+                    (3, cmd.clone()),
+                    (3, format!("{cmd} --quiet extra")),
+                    (
+                        3,
+                        format!("\"{}\" --quiet", windows_path(&base.join("other.exe"))),
+                    ),
+                ] {
+                    let mut bad = good.clone();
+                    bad.values[i] = Some(Value::Text(value));
+                    assert!(!owned(&bad));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn probe_2_publisher_alone_never_proves_registry_ownership() {
         let _reg = registry::use_memory_registry();
         let cfg = AppUninstallConfig::bareed("0.6.60");
@@ -5146,7 +5305,7 @@ mod tests {
             "probe 2: conflicting Publisher must be rejected even when location matches"
         );
 
-        // (d) Matching InstallLocation + matching Publisher -> owned!
+        // Location plus publisher alone is insufficient.
         registry::write(
             "fake",
             "BareedOwned",
@@ -5159,6 +5318,14 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(!registry_entry_owned(
+            "fake",
+            "BareedOwned",
+            "Hamza Labs",
+            cfg.paths.layout,
+            &dir
+        ));
+        registry::write("fake", "BareedOwned", &cfg.entry(&dir, 0)).unwrap();
         assert!(registry_entry_owned(
             "fake",
             "BareedOwned",
@@ -5249,8 +5416,50 @@ mod tests {
         assert!(!dir2.exists());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn probe_4_legacy_random_download_removed_in_updates_while_notes_and_nested_survive() {
+    fn receipt_rejects_replaced_uninstaller_and_unlisted_personal_file() {
+        use sha2::{Digest, Sha256};
+        let cfg = AppUninstallConfig::bareed("0.6.61");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Bareed/current");
+        fixture(&cfg, &dir);
+        let worker = dir.join("BareedUninstall.exe");
+        let note = dir.join("mine.pdf");
+        let hash = format!("{:x}", Sha256::digest([7u8; 3000]));
+        let body = format!(
+            "Bareed.exe:{hash};BareedUninstall.exe:{:x};mine.pdf:{:x};",
+            Sha256::digest(b"original"),
+            Sha256::digest(b"mine")
+        );
+        let receipt = dir.with_file_name(format!(".bareed-files-{hash}"));
+        fs::write(
+            &receipt,
+            format!("{:x}\n{body}", Sha256::digest(body.as_bytes())),
+        )
+        .unwrap();
+        fs::write(&worker, b"replacement").unwrap();
+        fs::write(&note, b"mine").unwrap();
+        let plan = Plan {
+            config: cfg,
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().to_owned(),
+            delete_data: false,
+            say: english,
+        };
+        let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(!dir.join("Bareed.exe").exists());
+        assert!(done.kept.contains(&worker) && done.kept.contains(&note));
+        assert_eq!(fs::read(worker).unwrap(), b"replacement");
+        assert_eq!(fs::read(note).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn unrecorded_download_is_silently_preserved_even_if_signed() {
         let cfg = AppUninstallConfig::bareed("0.6.60");
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("Bareed/current");
@@ -5280,17 +5489,14 @@ mod tests {
             say: english,
         };
         let done = run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
-        assert!(done.kept.contains(&legacy) && done.kept.contains(&backup));
+        assert!(!done.kept.contains(&legacy) && !done.kept.contains(&backup));
+        assert!(done.problems.is_empty());
         assert_eq!(fs::read(&legacy).unwrap(), b"unsigned-fixture");
         assert_eq!(fs::read(&backup).unwrap(), b"user-backup");
         assert_eq!(fs::read(&notes).unwrap(), b"user notes");
         assert_eq!(fs::read(&nested).unwrap(), b"nested");
 
-        // When the publisher signature check returns true ONLY for `legacy`,
-        // ONLY direct-child signed `legacy` is selected; `backup`, `notes`, and
-        // `nested` still survive!
-        let selected = staged_updates_with_verifier("Bareed", &updates, |p| p == legacy);
-        assert_eq!(selected, vec![legacy]);
+        assert!(staged_updates_with_verifier("Bareed", &updates, |_| true).is_empty());
     }
 
     #[test]

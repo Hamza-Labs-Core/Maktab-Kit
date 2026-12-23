@@ -189,12 +189,17 @@ pub enum InstallLayout {
 /// child before `exec` (or via `try_clone`) can never keep the lock alive after
 /// the guard is dropped.
 #[derive(Debug)]
-pub struct FileLock(fs::File);
+pub struct FileLock(fs::File, Option<PathBuf>);
 
 impl FileLock {
     /// Wraps an already-locked [`fs::File`] so it unlocks explicitly on drop.
     pub fn new(file: fs::File) -> Self {
-        Self(file)
+        Self(file, None)
+    }
+
+    /// A previous folder skipped when recovering a runnable rollback copy.
+    pub fn kept_backup(&self) -> Option<&Path> {
+        self.1.as_deref()
     }
 }
 
@@ -737,13 +742,46 @@ impl AppPaths {
             .map_err(|e| e.to_string())
     }
 
+    /// Setup and launch must agree on the rollback names written by Bareed
+    /// 0.6.61 (simple UUID) and Kit (six alphanumeric characters).
+    pub fn pending_backups(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut backups = vec![self.previous(dir)];
+        if self.layout == InstallLayout::Versioned
+            && !cfg!(target_os = "macos")
+            && let Some(base) = dir.parent()
+        {
+            let prefix = format!(".{}-rollback", self.stem);
+            backups.push(base.join(&prefix));
+            if let Ok(entries) = fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_prefix(&prefix))
+                        .and_then(|s| s.strip_prefix('-'))
+                        .is_some_and(|id| {
+                            (id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                                || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                        })
+                    {
+                        backups.push(entry.path());
+                    }
+                }
+            }
+            backups[2..].sort();
+        }
+        backups.retain(|p| plain(p, true));
+        backups
+    }
+
     /// Acquires a shared install lock that must outlive validation and process
     /// launch. If `dir` is missing because a previous swap was interrupted,
-    /// promotes to an exclusive lock and restores `.{stem}-previous` before
+    /// promotes to an exclusive lock and restores a managed backup before
     /// re-acquiring the shared lock. Never restores a backup while another
     /// installer owns the swap.
     pub fn launch_guard(&self, dir: &Path, limit: Duration) -> io::Result<FileLock> {
         let guard = self.lock(dir)?;
+        let mut kept = None;
         let start = Instant::now();
         let wait = || {
             let remaining = limit.saturating_sub(start.elapsed());
@@ -765,16 +803,24 @@ impl AppPaths {
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
             if dir.try_exists()? {
-                return Ok(FileLock::new(guard));
+                return Ok(FileLock(guard, kept));
             }
             guard.unlock()?;
             match guard.try_lock() {
                 Ok(()) => {
                     if !dir.try_exists()? {
-                        let previous = self.previous(dir);
-                        self.is_managed_folder(&previous)
-                            .map_err(io::Error::other)?;
-                        match fs_ops::rename(&previous, dir) {
+                        let backup = self
+                            .pending_backups(dir)
+                            .into_iter()
+                            .find(|p| self.managed_version(p).is_ok())
+                            .ok_or_else(|| io::Error::other("Unexpected installation directory"))?;
+                        match fs_ops::rename(&backup, dir) {
+                            Ok(())
+                                if backup != self.previous(dir)
+                                    && plain(&self.previous(dir), true) =>
+                            {
+                                kept = Some(self.previous(dir));
+                            }
                             Err(e)
                                 if cfg!(windows)
                                     && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>

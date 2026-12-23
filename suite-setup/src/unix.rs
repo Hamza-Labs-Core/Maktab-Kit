@@ -170,42 +170,133 @@ fn retire(work: &Path, id: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn recover(app: &AppSpec, dir: &Path) -> io::Result<()> {
+const APP_SWAP: &str = ".maktab-swap-";
+#[cfg(target_os = "macos")]
+const LAUNCHER_SWAP: &str = ".maktab-launcher-swap-";
+
+// Use the updater's own backup naming convention so it too can restore a
+// managed installation after an interruption between the two moves.
+fn backup_path(app: &AppSpec, work: &Path, prefix: &str) -> PathBuf {
+    let suffix = work.file_name().unwrap().to_string_lossy();
+    let name = if prefix != APP_SWAP {
+        format!("{suffix}-previous")
+    } else if app.id == AppId::Bareed {
+        return app.paths.previous(work);
+    } else {
+        format!(".{}-old-{suffix}", app.name_en)
+    };
+    work.with_file_name(name)
+}
+
+// All paths, data and the recovery record are ready before the first move.
+// Do not scan, register, checkpoint or clean anything in the rename gap.
+fn commit_swap<'a>(
+    payload: &'a Path,
+    dir: &Path,
+    backup: &'a Path,
+    exchange: io::Result<()>,
+    mut move_dir: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<&'a Path> {
+    match exchange {
+        Ok(()) => return Ok(payload),
+        Err(e) if fs_ops::exchange_unsupported(&e) => {}
+        Err(e) => return Err(e),
+    }
+    move_dir(dir, backup)?;
+    if let Err(error) = move_dir(payload, dir) {
+        move_dir(backup, dir)?;
+        return Err(error);
+    }
+    Ok(backup)
+}
+
+fn replace(app: &AppSpec, next: &Path, dir: &Path, prefix: &str) -> io::Result<()> {
+    let parent = dir.parent().unwrap();
+    let swap = tempfile::Builder::new().prefix(prefix).tempdir_in(parent)?;
+    let payload = swap.path().join("payload");
+    fs_ops::rename(next, &payload)?;
+    let id = transaction_id(app, &payload, dir)?;
+    fs_ops::write(&swap.path().join("swap"), id.as_bytes())?;
+    fs_ops::sync_staged_tree(swap.path())?;
+    let backup = backup_path(app, swap.path(), prefix);
+    // Never give TempDir ownership of the prior installation.
+    let root = swap.keep();
+    let old = commit_swap(
+        &payload,
+        dir,
+        &backup,
+        fs_ops::exchange_dirs(&payload, dir),
+        fs_ops::rename,
+    )?;
+    finish_previous(old, dir)?;
+    retire(&root, &id)
+}
+
+fn recover_swap(app: &AppSpec, dir: &Path, prefix: &str) -> io::Result<()> {
     let parent = dir.parent().unwrap();
     fs_ops::pin_parents(dir)?;
     for item in fs::read_dir(parent)? {
         let item = item?;
-        if !item
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".maktab-swap-")
-            || !item.file_type()?.is_dir()
-        {
+        if !item.file_name().to_string_lossy().starts_with(prefix) || !item.file_type()?.is_dir() {
             continue;
         }
         let work = item.path();
-        let previous = work.join("payload");
+        let payload = work.join("payload");
+        let backup = backup_path(app, &work, prefix);
         let Ok(record) = regular(&work.join("swap")) else {
             continue;
         };
         let id = std::io::read_to_string(std::io::Read::take(record, 256))?;
-        if transaction_id(app, dir, &previous).as_ref().ok() == Some(&id) {
-            finish_previous(&previous, dir)?;
-            retire(&work, &id)?;
+        if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            && transaction_id(app, &payload, &backup).as_ref().ok() == Some(&id)
+        {
+            fs_ops::rename(&backup, dir)?;
+            // After rollback, remove only recognized staging files. Keep
+            // unexpected contents and their receipt if cleanup is incomplete.
+            if owned_tree::remove_owned_tree(&payload, &policy()).is_ok()
+                && matches!(fs::symlink_metadata(&payload), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                retire(&work, &id)?;
+            }
+            continue;
+        }
+        for previous in [&payload, &backup] {
+            if transaction_id(app, dir, previous).as_ref().ok() == Some(&id) {
+                finish_previous(previous, dir)?;
+                retire(&work, &id)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recover(app: &AppSpec, dir: &Path) -> io::Result<()> {
+    recover_swap(app, dir, APP_SWAP)
+}
+
+fn recover_all(app: &AppSpec, dir: &Path) -> io::Result<()> {
+    recover(app, dir)?;
+    #[cfg(target_os = "macos")]
+    if app.id != AppId::Bareed {
+        let launcher = desktop::launcher_path(&desktop::home()?, &app.name_en);
+        if let Err(e) = recover_swap(app, &launcher, LAUNCHER_SWAP)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
         }
     }
     Ok(())
 }
 
 pub fn inspect_and_recover(app: &AppSpec, dir: &Path) -> InstalledState {
-    let state = inspect(app, dir);
-    if matches!(state, InstalledState::Installed(_))
+    if fs_ops::pin_parents(dir).is_ok()
         && let Ok(_lock) = lock(app, dir)
-        && recover(app, dir).is_err()
+        && recover_all(app, dir).is_err()
     {
         return InstalledState::InstalledUnknownVersion;
     }
-    state
+    inspect(app, dir)
 }
 
 fn finish_previous(previous: &Path, dir: &Path) -> io::Result<()> {
@@ -226,7 +317,7 @@ pub fn install(
     let dir = app.paths.destination()?;
     let parent = dir.parent().unwrap();
     let _lock = lock(app, &dir)?;
-    recover(app, &dir)?;
+    recover_all(app, &dir)?;
     let existing = match fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -296,18 +387,7 @@ pub fn install(
     libraries::check(&app.paths.executable(&next))?;
     let kept = desktop::register(app, &dir, &staged.version)?;
     if existing {
-        let swap = tempfile::Builder::new()
-            .prefix(".maktab-swap-")
-            .tempdir_in(parent)?;
-        let payload = swap.path().join("payload");
-        fs_ops::rename(&next, &payload)?;
-        let id = transaction_id(app, &payload, &dir)?;
-        fs_ops::write(&swap.path().join("swap"), id.as_bytes())?;
-        // A TempDir must never own the old tree, even on error or panic.
-        let root = swap.keep();
-        fs_ops::exchange_dirs(&payload, &dir)?;
-        finish_previous(&payload, &dir)?;
-        retire(&root, &id)?;
+        replace(app, &next, &dir, APP_SWAP)?;
     } else {
         fs_ops::rename(&next, &dir)?;
     }
@@ -365,7 +445,7 @@ fn delete_profile(path: &Path, kept: &mut Vec<PathBuf>) {
 pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Vec<PathBuf>> {
     let dir = app.paths.destination()?;
     let _lock = lock(app, &dir)?;
-    recover(app, &dir)?;
+    recover_all(app, &dir)?;
     if !matches!(inspect(app, &dir), InstalledState::Installed(_)) {
         return Err(io::Error::other("Cannot confirm installation"));
     }
@@ -410,6 +490,125 @@ pub fn removal_message(result: &io::Result<Vec<PathBuf>>, rtl: bool) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn unsupported_exchange_retries_only_capability_errors() {
+        for code in [
+            libc::ENOSYS,
+            libc::EINVAL,
+            libc::EOPNOTSUPP,
+            libc::ENOTSUP,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EBUSY,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let live = root.join("live");
+            let next = root.join("next");
+            let backup = root.join("old");
+            fs::create_dir(&live).unwrap();
+            fs::create_dir(&next).unwrap();
+            fs::write(live.join("personal"), "mine").unwrap();
+            fs::write(next.join("app"), "new").unwrap();
+            let result = commit_swap(
+                &next,
+                &live,
+                &backup,
+                Err(io::Error::from_raw_os_error(code)),
+                fs_ops::rename,
+            );
+            if [libc::EPERM, libc::EACCES, libc::EBUSY].contains(&code) {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert_eq!(fs::read(live.join("personal")).unwrap(), b"mine");
+                assert!(!backup.exists());
+            } else {
+                assert_eq!(result.unwrap(), backup);
+                assert_eq!(fs::read(backup.join("personal")).unwrap(), b"mine");
+                assert_eq!(fs::read(live.join("app")).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_failure_and_interruption_at_each_move() {
+        let app = crate::official_catalog()
+            .into_iter()
+            .find(|a| a.id == AppId::Nosos)
+            .unwrap();
+        for (fail, crash, app_recovery) in [
+            (1, 0, false),
+            (2, 0, false),
+            (0, 1, false),
+            (0, 1, true),
+            (0, 2, false),
+            (2, 3, false),
+            (3, 0, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let live = root.join("app");
+            let work = root.join(".maktab-swap-test");
+            let next = work.join("payload");
+            let backup = backup_path(&app, &work, APP_SWAP);
+            for (tree, v) in [(&live, "1.0.0"), (&next, "2.0.0")] {
+                fs::create_dir_all(tree).unwrap();
+                fs::write(tree.join("nosos"), v).unwrap();
+                fs::write(
+                    tree.join(INSTALL_MARKER),
+                    format!("app=Nosos\nversion={v}\n"),
+                )
+                .unwrap();
+                owned_tree::write_manifest(tree, owned_tree::DEFAULT_MAX_MANIFEST_BYTES).unwrap();
+            }
+            fs::write(live.join("personal"), "mine").unwrap();
+            let inode = fs::metadata(live.join("personal")).unwrap().ino();
+            fs::write(
+                work.join("swap"),
+                transaction_id(&app, &next, &live).unwrap(),
+            )
+            .unwrap();
+            fs_ops::sync_staged_tree(&work).unwrap();
+            let outcome = std::panic::catch_unwind(|| {
+                let mut step = 0;
+                commit_swap(
+                    &next,
+                    &live,
+                    &backup,
+                    Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+                    |from, to| {
+                        step += 1;
+                        if step == fail || (fail == 3 && step == 2) {
+                            return Err(io::Error::other("injected move failure"));
+                        }
+                        fs_ops::rename(from, to)?;
+                        assert_ne!(step, crash, "interrupted after rename");
+                        Ok(())
+                    },
+                )
+            });
+            if crash == 0 {
+                assert!(outcome.unwrap().is_err());
+                if fail != 3 {
+                    assert_eq!(fs::read(live.join("nosos")).unwrap(), b"1.0.0");
+                }
+            } else {
+                assert!(outcome.is_err());
+            }
+            if app_recovery {
+                assert!(
+                    maktab_kit::update::recover_interrupted_install(&live, &app.name_en).unwrap()
+                );
+            }
+            recover(&app, &live).unwrap();
+            recover(&app, &live).unwrap();
+            let expected = if crash == 2 { "2.0.0" } else { "1.0.0" };
+            assert_eq!(fs::read_to_string(live.join("nosos")).unwrap(), expected);
+            assert_eq!(fs::metadata(live.join("personal")).unwrap().ino(), inode);
+            assert_eq!(fs::read(live.join("personal")).unwrap(), b"mine");
+            assert!(!backup.exists());
+        }
+    }
 
     #[test]
     fn interrupted_swap_recovers_by_identity_and_never_overwrites() {

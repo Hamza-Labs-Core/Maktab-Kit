@@ -660,6 +660,60 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Flush the verified staging tree, including its directory entry, before
+/// moving a working installation. Flush link entries via their parent, never their targets.
+#[cfg(unix)]
+pub fn sync_staged_tree(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    pin_parents(root)?;
+    let open_dir = |dir: &Path| {
+        fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+    };
+    let sync_dir = |file: fs::File| match file.sync_all() {
+        Err(e)
+            if e.raw_os_error().is_some_and(|code| {
+                [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            }) =>
+        {
+            Ok(())
+        }
+        result => result,
+    };
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let handle = open_dir(&dir)?;
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                pending.push(item.path())
+            } else if kind.is_file() {
+                fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(item.path())?
+                    .sync_all()?;
+            } else if !kind.is_symlink() {
+                return Err(io::Error::other("Unexpected special file in staged update"));
+            }
+        }
+        sync_dir(handle)?;
+    }
+    sync_dir(open_dir(root.parent().ok_or(io::ErrorKind::InvalidInput)?)?)
+}
+
+/// Only capability failures permit switching to a recoverable two-move
+/// commit. EPERM may be a genuine policy denial and must be propagated.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn exchange_unsupported(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENOTSUP].contains(&code)
+    })
+}
+
 /// Exchange two directories atomically. The current install remains
 /// launchable before and after this single fault-injection boundary.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

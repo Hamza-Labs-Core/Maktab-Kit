@@ -368,20 +368,37 @@ jobs:
 
   publish-unix:
     needs: [publish, unix]
-    if: github.event_name == 'push' || (inputs.publish && !inputs.unix_only)
+    if: >-
+      !cancelled() && needs.unix.result == 'success' &&
+      (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && !inputs.publish))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: maktab-setup-*-*64
+          pattern: maktab-setup-{linux-x64,macos-arm64}
           path: release
           merge-multiple: true
+      - name: Check the three Unix downloads
+        working-directory: release
+        run: |
+          set -euo pipefail
+          sha256sum --binary MaktabSetup-linux-x64{,.tar.gz} MaktabSetup-macos-arm64.zip > MaktabSetup-unix-SHA256SUMS.txt
+          sha256sum --check --strict MaktabSetup-unix-SHA256SUMS.txt
       - name: Attach tested Unix downloads to the stable Windows release
+        if: needs.publish.result == 'success'
+        working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" release/MaktabSetup-linux-x64{,.tar.gz} release/MaktabSetup-macos-arm64.zip
+          sums=MaktabSetup-unix-SHA256SUMS.txt
+          files=(MaktabSetup-linux-x64{,.tar.gz} MaktabSetup-macos-arm64.zip "$sums")
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${files[@]}"
+          for file in "${files[@]}"; do
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$file" --dir downloaded
+          done
+          cmp "$sums" "downloaded/$sums"
+          (cd downloaded && sha256sum --check --strict "$sums")

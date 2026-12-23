@@ -3409,8 +3409,13 @@ mod tests {
             ),
             // Unix commits use no-replace renames or one atomic exchange.
             // Retirement only unlinks a verified receipt and an empty folder.
+            (("suite-setup/src/unix.rs", "install"), ["rename"].into()),
             (
-                ("suite-setup/src/unix.rs", "install"),
+                ("suite-setup/src/unix.rs", "recover_swap"),
+                ["rename"].into(),
+            ),
+            (
+                ("suite-setup/src/unix.rs", "replace"),
                 ["rename", "exchange_dirs"].into(),
             ),
             (
@@ -3423,7 +3428,7 @@ mod tests {
             ),
             (
                 ("suite-setup/src/unix/desktop.rs", "bundle"),
-                ["rename", "exchange_dirs", "remove_dir"].into(),
+                ["rename"].into(),
             ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (

@@ -370,6 +370,12 @@ jobs without Windows signing. The Windows publish job runs independently.
 The Unix upload requires both operating systems, the missing-library trial
 and a successful stable Windows release.
 
+The separate `MaktabSetup-unix-SHA256SUMS.txt` covers all three Unix downloads.
+The release job downloads and verifies those files again after upload.
+On a volume without atomic directory exchange, Setup records both directory
+identities before moving the old folder aside. If interrupted between moves,
+open Setup again to restore the app before launching it.
+
 The Kit apps keep the updater’s flat layout under `HamzaLabs/<App>/app`
 in XDG data or the user’s Library/Application Support folder. Bareed keeps
 its own layout under `~/.local/opt/Bareed/current` or `~/Applications/Bareed.app`.

@@ -145,7 +145,7 @@ fn update_entry(file: &Path, bytes: &[u8], prior: Option<&[u8]>, remove: bool) -
 }
 
 #[cfg(target_os = "macos")]
-fn launcher_path(home: &Path, name: &str) -> PathBuf {
+pub(super) fn launcher_path(home: &Path, name: &str) -> PathBuf {
     home.join("Applications").join(format!("{name}.app"))
 }
 
@@ -234,11 +234,7 @@ fn bundle(app: &AppSpec, version: Option<&str>) -> io::Result<Vec<PathBuf>> {
     owned_tree::write_manifest(&next, owned_tree::DEFAULT_MAX_MANIFEST_BYTES)
         .map_err(io::Error::other)?;
     if existing {
-        let root = work.keep();
-        fs_ops::exchange_dirs(&next, &dest)?;
-        owned_tree::remove_owned_tree(&next, &policy())
-            .map_err(|e| io::Error::other(format!("{e:?}")))?;
-        let _ = fs_ops::remove_dir(&root);
+        replace(app, &next, &dest, LAUNCHER_SWAP)?;
     } else {
         fs_ops::rename(&next, &dest)?;
     }

@@ -596,6 +596,15 @@ pub fn read_manifest(
     dir: &Path,
     max_bytes: u64,
 ) -> Result<Option<BTreeMap<String, [u8; 32]>>, String> {
+    Ok(read_manifest_snapshot(dir, max_bytes)?.map(|snapshot| snapshot.entries))
+}
+
+struct ManifestSnapshot {
+    entries: BTreeMap<String, [u8; 32]>,
+    digest: [u8; 32],
+}
+
+fn read_manifest_snapshot(dir: &Path, max_bytes: u64) -> Result<Option<ManifestSnapshot>, String> {
     let path = dir.join(INSTALL_MANIFEST);
     let meta = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -640,7 +649,10 @@ pub fn read_manifest(
             return Err(format!("{} has duplicate entry", path.display()));
         }
     }
-    Ok(Some(entries))
+    Ok(Some(ManifestSnapshot {
+        entries,
+        digest: sha256_bytes(text.as_bytes()),
+    }))
 }
 
 /// Returns `true` iff `path` is a plain regular file whose entire contents
@@ -2226,15 +2238,17 @@ fn carry_over_unowned_entries_inner(
         return outcome;
     }
 
-    let manifest = read_manifest(
+    let manifest_path = old_norm.join(INSTALL_MANIFEST);
+    // Only the exact bytes we successfully parsed can be removed as metadata.
+    let (manifest, manifest_digest) = match read_manifest_snapshot(
         &old_norm,
         filter_policy.map_or(DEFAULT_MAX_MANIFEST_BYTES, |p| p.max_manifest_bytes),
-    )
-    .unwrap_or_else(|_| Some(BTreeMap::new()));
-    let manifest_path = old_norm.join(INSTALL_MANIFEST);
-    let manifest_digest = manifest
-        .as_ref()
-        .and_then(|_| sha256_regular_file(&manifest_path).ok());
+    ) {
+        Ok(Some(snapshot)) => (Some(snapshot.entries), Some(snapshot.digest)),
+        Ok(None) => (None, None),
+        // Block legacy ownership checks but carry the unrecognized file itself.
+        Err(_) => (Some(BTreeMap::new()), None),
+    };
     let resolve_rel = |p: &Path| -> Option<PathBuf> {
         if p.is_absolute()
             || p.components().any(|c| {
@@ -2629,6 +2643,25 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn invalid_backup_manifest_preserves_contents_and_blocks_legacy_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        fs::write(old.join(INSTALL_MANIFEST), b"personal").unwrap();
+        fs::write(old.join("legacy.exe"), b"legacy").unwrap();
+        let policy = OwnedTreePolicy {
+            legacy_known_hashes: vec![("legacy.exe".into(), sha256_bytes(b"legacy"))],
+            ..OwnedTreePolicy::default()
+        };
+        let carry = carry_over_unowned_from_backup(&old, &new, &policy);
+        assert!(carry.errors.is_empty());
+        assert_eq!(fs::read(new.join(INSTALL_MANIFEST)).unwrap(), b"personal");
+        assert_eq!(fs::read(new.join("legacy.exe")).unwrap(), b"legacy");
     }
 
     #[test]

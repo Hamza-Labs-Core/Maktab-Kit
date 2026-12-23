@@ -484,6 +484,14 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     if !rtl || raw.is_empty() {
         return raw.to_owned();
     }
+    // A notice can carry several notes, one per line.
+    if raw.contains('\n') {
+        let lines: Vec<_> = raw
+            .lines()
+            .map(|line| localize_runtime_message(line, app, app_ar, rtl))
+            .collect();
+        return lines.join("\n");
+    }
     if raw == "Preparing application files..." || raw == "Preparing application files…" {
         return "جارٍ تجهيز ملفات التطبيق…".into();
     }
@@ -514,6 +522,15 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     }
     if let Some(rest) = raw.strip_prefix("Kept: ") {
         return format!("تم الاحتفاظ بما يلي: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Kept existing desktop entry ") {
+        return format!("تم الاحتفاظ بأيقونة التشغيل التي عدّلتها كما هي: {rest}");
+    }
+    if let Some(folder) = raw
+        .strip_prefix("Unable to add the menu entry: ")
+        .and_then(|rest| rest.strip_suffix(" is a link"))
+    {
+        return format!("تعذّرت إضافة التطبيق إلى القائمة لأن هذا المجلد رابط: {folder}");
     }
     if let Some(key) = raw.strip_prefix("Kept Installed apps entry: ") {
         return format!("تم الاحتفاظ بإدخال التطبيقات المثبتة: {key}");
@@ -1265,6 +1282,9 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
         return fail(&e.to_string());
     }
     let _ = slint::run_event_loop();
+    // Otherwise the progress window stays open beside the one that reports the
+    // result, and setup keeps running after the user closes that one.
+    let _ = ui.hide();
     let Ok((result, launch)) = rx.recv() else {
         return fail("Setup stopped unexpectedly.");
     };
@@ -1522,6 +1542,7 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
         });
     });
     let _ = slint::run_event_loop();
+    let _ = ui.hide();
     let Ok((res, relaunch_notice)) = rx.recv() else {
         return fail("Setup stopped unexpectedly.");
     };

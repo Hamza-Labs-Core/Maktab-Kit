@@ -888,7 +888,7 @@ pub fn verify_complete_manifest(
     seen.len() == manifest.len()
 }
 
-fn patient<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn patient<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 0;
     loop {
         match step() {
@@ -1857,47 +1857,33 @@ fn clean_dir_recursive(
                 .strip_prefix(ctx.root)
                 .ok()
                 .and_then(|r| normalize_manifest_rel(&r.to_string_lossy()));
-            // Q2: Check embedded SHA-256 hashes for user-editable shipped
-            // documents FIRST: unchanged -> delete with hash verification;
-            // edited -> KEEP and report!
-            let matching_hash = rel_key.as_ref().and_then(|rk| {
-                let candidates: Vec<[u8; 32]> = ctx
+            // Q2: An embedded release digest proves a shipped file. Otherwise
+            // only a signed executable qualifies; an edited document is kept.
+            let released = rel_key.as_ref().and_then(|rk| {
+                let mut candidates = ctx
                     .policy
                     .legacy_known_hashes
                     .iter()
                     .filter(|(rel, _)| rel == rk)
-                    .map(|(_, h)| *h)
-                    .collect();
-                if candidates.is_empty() {
-                    return None;
-                }
-                match sha256_regular_file(&path) {
-                    Ok(actual) if candidates.contains(&actual) => Some(Ok(actual)),
-                    _ => Some(Err(())),
-                }
+                    .peekable();
+                candidates.peek()?;
+                let actual = sha256_regular_file(&path).ok()?;
+                candidates.any(|(_, h)| *h == actual).then_some(actual)
             });
-            if let Some(res) = matching_hash {
-                match res {
-                    Ok(matched_sha) => deferred_files.push((path, Some(matched_sha), false)),
-                    Err(()) => {
-                        ctx.outcome.kept.push(path);
-                        kept_here = true;
-                    }
-                }
+            let legacy_match = (cur == ctx.root
+                && ctx
+                    .policy
+                    .legacy_known_files
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known)))
+                || ctx.legacy_abs.iter().any(|k| k == &path);
+            if let Some(digest) =
+                released.or_else(|| legacy_match.then(|| signed_legacy_digest(&path)).flatten())
+            {
+                deferred_files.push((path, Some(digest), false));
             } else {
-                let legacy_match = (cur == ctx.root
-                    && ctx
-                        .policy
-                        .legacy_known_files
-                        .iter()
-                        .any(|known| name.eq_ignore_ascii_case(known)))
-                    || ctx.legacy_abs.iter().any(|k| k == &path);
-                if legacy_match && let Some(digest) = signed_legacy_digest(&path) {
-                    deferred_files.push((path, Some(digest), false));
-                } else {
-                    ctx.outcome.kept.push(path);
-                    kept_here = true;
-                }
+                ctx.outcome.kept.push(path);
+                kept_here = true;
             }
         }
     }
@@ -2179,8 +2165,11 @@ fn is_provably_owned_file(
             .filter(|(rel, _)| rel == &rk)
             .map(|(_, h)| *h)
             .collect();
-        if !candidates.is_empty() {
-            return sha256_regular_file(path).is_ok_and(|a| candidates.contains(&a));
+        // A signed executable can still prove itself below. No document can.
+        if !candidates.is_empty()
+            && sha256_regular_file(path).is_ok_and(|a| candidates.contains(&a))
+        {
+            return true;
         }
     }
     let at_root = path.parent() == Some(old_root);
@@ -3659,8 +3648,12 @@ mod tests {
                 ["remove_file"].into(),
             ),
             (
-                ("setup/src/other.rs", "register_linux_desktop"),
-                ["rename"].into(),
+                ("setup/src/other.rs", "publish_recover_launcher"),
+                ["rename", "remove_file"].into(),
+            ),
+            (
+                ("setup/src/other.rs", "publish_launcher_entry"),
+                ["remove_file"].into(),
             ),
             (
                 ("setup/src/versioned.rs", "finish_cleanup"),

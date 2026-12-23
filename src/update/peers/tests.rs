@@ -304,11 +304,21 @@ fn one_cancel_keeps_every_window() {
     app.open("refuse", "C");
     app.open("update", "A");
     assert_eq!(app.result(), "Refused");
-    until("the windows to be released", || {
-        ["A", "B", "C"]
-            .iter()
-            .all(|n| app.log(n) == ["prepare", "release"])
-    });
+    // C may cancel before B has even seen the request.
+    let end = Instant::now() + Duration::from_secs(10);
+    let settled = |app: &App| {
+        app.log("A") == ["prepare", "release"]
+            && app.log("C") == ["prepare", "release"]
+            && (app.log("B").is_empty() || app.log("B") == ["prepare", "release"])
+    };
+    while !settled(&app) {
+        let logs = ["A", "B", "C"].map(|n| app.log(n));
+        assert!(Instant::now() < end, "{logs:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    if app.log("B").is_empty() {
+        eprintln!("B was never asked");
+    }
     assert!(app.running("A") && app.running("B") && app.running("C"));
     assert!(!app.replaced());
     assert!(app.saved().is_empty());

@@ -341,10 +341,20 @@ impl Window {
             && self
                 .exe
                 .as_ref()
-                .is_some_and(|exe| normalized_starts_with(exe, &ask.install))
-            && fs::File::open(dir.join(LOCK))
-                .is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)));
-        Ok(ours.then_some(ask))
+                .is_some_and(|exe| normalized_starts_with(exe, &ask.install));
+        if !ours {
+            return Ok(None);
+        }
+        // Only a lock that can be taken proves the sender is gone.
+        match fs::File::open(dir.join(LOCK)) {
+            Ok(lock) => match lock.try_lock_shared() {
+                Err(TryLockError::WouldBlock) => Ok(Some(ask)),
+                Ok(()) => Ok(None),
+                Err(TryLockError::Error(_)) => Err(reopen::Unreadable::Busy),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(reopen::Unreadable::Busy),
+        }
     }
 }
 

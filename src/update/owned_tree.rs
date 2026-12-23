@@ -3456,7 +3456,7 @@ mod tests {
             ),
             // Per-user update window records, requests and answers only.
             // These operations never target the install tree or documents.
-            (("src/update/reopen.rs", "publish"), ["replace"].into()),
+            (("src/update/reopen.rs", "store"), ["replace"].into()),
             (("src/update/reopen.rs", "give_back"), ["rename"].into()),
             (
                 ("src/update/peers.rs", "new"),

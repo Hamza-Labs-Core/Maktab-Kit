@@ -262,8 +262,25 @@ fn private(dir: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
 
 pub(super) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    private(dir, &serde_json::to_vec(value)?)?.persist(path)?;
-    Ok(())
+    let file = private(dir, &serde_json::to_vec(value)?)?;
+    store(file, path, true)
+}
+
+/// Give a complete file its name. A scanner can hold a new file for a moment.
+fn store(file: tempfile::NamedTempFile, path: &Path, replace: bool) -> io::Result<()> {
+    let mut file = Some(file);
+    retry_busy(claim_deadline(), || {
+        let next = file.take().ok_or(io::ErrorKind::NotFound)?;
+        let result = if replace {
+            next.persist(path)
+        } else {
+            next.persist_noclobber(path)
+        };
+        result.map(|_| ()).map_err(|e| {
+            file = Some(e.file);
+            e.error
+        })
+    })
 }
 
 pub(super) fn prepare_for(
@@ -278,7 +295,7 @@ pub(super) fn prepare_for(
     if !path.is_absolute() || path.as_os_str().len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let data = serde_json::to_vec(&Record {
+    let record = Record {
         app: app.into(),
         version: version.into(),
         created: now(),
@@ -291,7 +308,12 @@ pub(super) fn prepare_for(
         } else {
             Vec::new()
         },
-    })?;
+    };
+    write(dir, &record)
+}
+
+fn write(dir: &Path, record: &Record) -> io::Result<Pending> {
+    let data = serde_json::to_vec(record)?;
     if data.len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -300,7 +322,7 @@ pub(super) fn prepare_for(
     getrandom::fill(&mut bytes).map_err(|_| io::Error::other("random identifier unavailable"))?;
     let id = u128::from_le_bytes(bytes);
     let p = dir.join(format!("{PREFIX}{id:032x}.json"));
-    file.persist_noclobber(&p)?;
+    store(file, &p, false)?;
     Ok(Pending(Some(p), Vec::new()))
 }
 
@@ -488,35 +510,77 @@ fn allowed(r: &Record) -> bool {
     r.path.is_absolute()
 }
 
-// No document filesystem calls under the claim lock. Mapped drives and
-// Unix mounts can also be offline, so bound the probe for every path.
-fn document(r: &Record) -> bool {
-    if !allowed(r) {
-        return false;
-    }
-    let path = r.path.clone();
-    probe(
-        move || path.symlink_metadata(),
-        std::time::Duration::from_millis(350),
-    )
+/// Keep the claimed windows whose document can open. The second result reports
+/// that some did not come back.
+///
+/// No document filesystem calls under the claim lock. Mapped drives and Unix
+/// mounts can also be offline, so all probes share one time limit. A document
+/// that is only slow goes back to wait for the next plain start.
+fn documents(dir: &Path, records: Vec<Record>) -> (Vec<Window>, bool) {
+    probed_documents(dir, records, |path| path.symlink_metadata())
 }
-fn probe(
-    check: impl FnOnce() -> io::Result<fs::Metadata> + Send + 'static,
-    timeout: std::time::Duration,
-) -> bool {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let _ = tx.send(check());
+
+fn probed_documents(
+    dir: &Path,
+    records: Vec<Record>,
+    check: fn(&Path) -> io::Result<fs::Metadata>,
+) -> (Vec<Window>, bool) {
+    let probes: Vec<_> = records
+        .into_iter()
+        .map(|r| {
+            let path = r.path.clone();
+            let found = allowed(&r).then(|| probe(move || check(&path)));
+            (r, found)
         })
-        .is_err()
-    {
-        return false;
+        .collect();
+    let deadline = claim_deadline();
+    let mut windows = Vec::new();
+    let mut failed = false;
+    for (r, found) in probes {
+        match found.map_or(Probe::Unusable, |found| probed(&found, deadline)) {
+            Probe::Usable => windows.push((r.path, r.view)),
+            Probe::Unusable => failed = true,
+            Probe::Slow => {
+                failed = true;
+                // The time it was saved is kept, so it still expires.
+                if write(dir, &r).map(Pending::accepted).is_err() {
+                    tracing::warn!("Could not keep an update window for later");
+                }
+            }
+        }
     }
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(m)) => m.is_file() && !linked(&m),
-        Ok(Err(e)) => e.kind() == io::ErrorKind::NotFound,
-        Err(_) => false,
+    (windows, failed)
+}
+
+#[derive(Debug, PartialEq)]
+enum Probe {
+    Usable,
+    Unusable,
+    Slow,
+}
+
+type Found = std::sync::mpsc::Receiver<io::Result<fs::Metadata>>;
+
+fn probe(check: impl FnOnce() -> io::Result<fs::Metadata> + Send + 'static) -> Found {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // Without a thread the sender is dropped, which counts as slow.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(check());
+    });
+    rx
+}
+
+fn probed(found: &Found, deadline: std::time::Instant) -> Probe {
+    let usable =
+        match found.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(Ok(m)) => m.is_file() && !linked(&m),
+            Ok(Err(e)) => e.kind() == io::ErrorKind::NotFound,
+            Err(_) => return Probe::Slow,
+        };
+    if usable {
+        Probe::Usable
+    } else {
+        Probe::Unusable
     }
 }
 
@@ -745,10 +809,8 @@ fn restore_child(config: &super::UpdateConfig, path: &Path) -> (Option<Window>, 
         let _ = fs::File::create_new(path.with_extension("retry"));
         return (None, true);
     }
-    if !document(&r) {
-        return (None, true);
-    }
-    (Some((r.path, r.view)), false)
+    let (mut windows, failed) = documents(&record_dir(config), vec![r]);
+    (windows.pop(), failed)
 }
 
 fn dispatch(
@@ -790,14 +852,9 @@ fn dispatch(
         },
     );
     failed |= scan_failed;
-    let first = primary.and_then(|r| {
-        if document(&r) {
-            Some((r.path, r.view))
-        } else {
-            failed = true;
-            None
-        }
-    });
+    let (mut first, unusable) = documents(&dir, primary.into_iter().collect());
+    let first = first.pop();
+    failed |= unusable;
     for (child, id, r) in children {
         if !allowed(&r) || launch(&id).is_err() {
             let _ = fs::remove_file(child);
@@ -1009,11 +1066,7 @@ pub fn take(dir: &Path, app: &str, version: &str, explicit: bool) -> Vec<Window>
             }
         });
     }
-    windows
-        .into_iter()
-        .filter(document)
-        .map(|r| (r.path, r.view))
-        .collect()
+    documents(dir, windows).0
 }
 
 #[cfg(test)]
@@ -1037,6 +1090,31 @@ mod tests {
         }
         assert!(take(dir, "app", "2", true).is_empty());
         assert_eq!(take(dir, "app", "2", false).len(), MAX_SCAN);
+    }
+
+    /// Like a virus scanner that opens each new file without sharing deletes.
+    #[cfg(windows)]
+    #[test]
+    fn a_scanned_new_record_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        for replace in [false, true] {
+            let path = d.path().join("record");
+            let file = private(d.path(), b"new").unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(file.path())
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(held);
+            });
+            store(file, &path, replace).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            release.join().unwrap();
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -1159,16 +1237,32 @@ mod tests {
         assert!(startup(&cfg, false).is_none());
     }
 
+    /// A slow disk, or a drive that is offline for now, costs no document.
     #[test]
-    fn unavailable_mount() {
-        let (_tx, rx) = std::sync::mpsc::channel::<()>();
-        assert!(!probe(
-            move || {
-                let _ = rx.recv();
-                Err(io::ErrorKind::TimedOut.into())
-            },
-            std::time::Duration::from_millis(10)
-        ));
+    fn a_slow_document_waits_for_the_next_plain_start() {
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc");
+        let pending = prepare(d.path(), "app", "2", &doc, "view").unwrap();
+        let path = pending.0.as_ref().unwrap();
+        let record = read(path, claim_deadline()).unwrap();
+        let created = record.created;
+        assert!(claim(path));
+        let slow = |path: &Path| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            path.symlink_metadata()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(
+            probed_documents(d.path(), vec![record], slow),
+            (Vec::new(), true)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        scan(d.path(), "app", "2", claim_deadline(), |_, _, r| {
+            assert_eq!(r.created, created);
+        });
+        let saved = take(d.path(), "app", "2", false);
+        assert_eq!(saved, [(doc, "view".to_owned())]);
+        assert!(take(d.path(), "app", "2", false).is_empty());
     }
 
     #[test]
@@ -1508,9 +1602,9 @@ mod tests {
         let entry = root.read_dir().unwrap().next().unwrap().unwrap();
         let mut r = read(&entry.path(), claim_deadline()).unwrap();
         let proof = std::mem::take(&mut r.network_proof);
-        assert!(!document(&r));
+        assert!(!allowed(&r));
         r.path = PathBuf::from(r"C:\CON");
-        assert!(!document(&r));
+        assert!(!allowed(&r));
         assert_eq!(
             protect(&proof, false).unwrap(),
             path.as_os_str().as_encoded_bytes()

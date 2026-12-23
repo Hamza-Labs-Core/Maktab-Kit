@@ -71,6 +71,29 @@ const LONGEST: u64 = 64 * 1024;
 /// How long a write waits for another app that is writing.
 const PATIENCE: Duration = Duration::from_millis(1500);
 
+/// What [`Store::remove`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removed {
+    /// The shared settings are gone, or never were there.
+    Gone,
+    /// Nothing was deleted: the folder is a link (a junction on Windows), or
+    /// not a folder at all.
+    Kept,
+}
+
+/// A symbolic link, or on Windows any reparse point such as a junction.
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
 /// The language of the interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -351,10 +374,17 @@ impl Store {
 
     /// Remove the shared settings, for the uninstaller of the last Maktab
     /// app, when the user asked to delete their data. Only what this module
-    /// writes is removed; the folder goes when nothing else is in it.
-    pub fn remove(&self) -> io::Result<()> {
-        if !self.folder.is_dir() {
-            return Ok(());
+    /// writes is removed; the folder goes when nothing else is in it. A folder
+    /// that is a link is never followed: it stays, with what it leads to, and
+    /// the uninstaller names it among what it kept.
+    pub fn remove(&self) -> io::Result<Removed> {
+        // Without a `/` at the end, which would look behind a link.
+        let folder: PathBuf = self.folder.components().collect();
+        match fs::symlink_metadata(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removed::Gone),
+            Err(e) => return Err(e),
+            Ok(meta) if is_link(&meta) || !meta.is_dir() => return Ok(Removed::Kept),
+            Ok(_) => {}
         }
         {
             let _held = self.lock()?;
@@ -367,8 +397,8 @@ impl Store {
             }
         }
         let _ = fs::remove_file(self.folder.join(LOCK));
-        let _ = fs::remove_dir(&self.folder);
-        Ok(())
+        let _ = fs::remove_dir(&folder);
+        Ok(Removed::Gone)
     }
 
     fn fields(&self) -> Result<Map<String, Value>, NotRead> {

@@ -6,7 +6,7 @@
 //! The other processes are this test program again, started with
 //! `KIT_ROLE` set (see `another_process`).
 #![cfg(feature = "shared")]
-use maktab_kit::shared::{Choices, DarkPage, Language, NotRead, Store, Theme};
+use maktab_kit::shared::{Choices, DarkPage, Language, NotRead, Removed, Store, Theme};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -444,16 +444,58 @@ fn the_first_app_hands_over_its_choices_and_then_the_file_wins() {
 fn removing_takes_only_what_the_kit_wrote() {
     let dir = folder();
     let store = Store::at(dir.path().join("Shared"));
-    store.remove().unwrap();
+    assert_eq!(store.remove().unwrap(), Removed::Gone, "nothing there");
     store.change(&theme(Theme::Dark)).unwrap();
     fs::write(store.folder().join("notes.txt"), "mine").unwrap();
-    store.remove().unwrap();
+    assert_eq!(store.remove().unwrap(), Removed::Gone);
     let left: Vec<_> = fs::read_dir(store.folder())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(left, ["notes.txt"]);
     assert!(matches!(store.read(), Err(NotRead::Missing)));
+}
+
+/// Make `link` lead to the folder `target`, as any user can.
+#[cfg(unix)]
+fn link_folder(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_folder(target: &Path, link: &Path) {
+    let made = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J: {made:?}");
+}
+
+#[test]
+fn removing_never_follows_a_link() {
+    let dir = folder();
+    let (target, link) = (dir.path().join("Elsewhere"), dir.path().join("Shared"));
+    Store::at(&target).change(&theme(Theme::Dark)).unwrap();
+    let unfinished = target.join("settings.json.1-1.new");
+    fs::write(&unfinished, "half").unwrap();
+    link_folder(&target, &link);
+    let names = || {
+        let mut names: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    assert!(before.len() >= 4, "{before:?}");
+    // Also written with a separator at the end, which looks behind a link.
+    for path in [link.clone(), link.join("")] {
+        assert_eq!(Store::at(&path).remove().unwrap(), Removed::Kept);
+        assert_eq!(names(), before, "{path:?}");
+        assert!(fs::symlink_metadata(&link).is_ok(), "the link stays too");
+    }
 }
 
 #[cfg(unix)]

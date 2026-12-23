@@ -12,7 +12,7 @@ use crate::{
 };
 use maktab_install::{
     install::size_kib,
-    platform::{Entry, register},
+    platform::{Entry, is_registered, register},
     versioned::{self, VersionedError},
 };
 use maktab_kit::update::{
@@ -179,11 +179,34 @@ impl Home {
         )
     }
 
-    fn register(&self, dir: &Path) -> Option<String> {
+    /// Puts back a missing or outdated Start menu entry or Installed apps row
+    /// of the copy that is there, which may be newer than this download.
+    fn repair(
+        &self,
+        registered: impl FnOnce(&str) -> bool,
+        register: impl FnOnce(&Path, &str) -> Option<String>,
+    ) -> Option<String> {
+        // Whoever holds it is updating or removing the copy.
+        let lock = self.paths.lock(&self.dir).ok()?;
+        lock.try_lock_shared().ok()?;
+        let _lock = FileLock::new(lock);
+        let version = self.paths.managed_version(&self.dir).ok()?.to_string();
+        if registered(&version) {
+            return None;
+        }
+        register(&self.dir, &version)
+    }
+
+    fn is_registered(&self, version: &str) -> bool {
+        let location = self.dir.parent().unwrap_or(&self.dir);
+        is_registered(APP, REGISTRY_KEY, location, version)
+    }
+
+    fn register(&self, dir: &Path, version: &str) -> Option<String> {
         register(&Entry {
             app: APP,
             arabic: APP_AR,
-            version: &self.version.to_string(),
+            version,
             url: URL,
             registry_key: REGISTRY_KEY,
             install_location: dir.parent().unwrap_or(dir),
@@ -279,24 +302,45 @@ pub fn start(cli: &CliArgs, lang: Lang) -> Next {
     if cli.quiet {
         return Next::Window(None);
     }
-    let _turn = match SingleInstanceLock::acquire_named_mutex(INSTALLING) {
-        Ok(Some(turn)) => turn,
-        Ok(None) => {
-            platform::focus_existing_window();
-            return Next::Exit(ExitCode::SUCCESS);
-        }
-        Err(e) => {
-            log(&e.to_string());
-            return Next::Window(None);
+    // Another download has the turn. Its window comes after a second, or it
+    // ends and this one goes on, which brings the installed window forward.
+    let started = Instant::now();
+    let _turn = loop {
+        match SingleInstanceLock::acquire_named_mutex(INSTALLING) {
+            Ok(Some(turn)) => break turn,
+            Ok(None) if platform::focus_existing_window() => {
+                return Next::Exit(ExitCode::SUCCESS);
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                platform::notify_already_running(lang.is_rtl());
+                return Next::Exit(ExitCode::SUCCESS);
+            }
+            Err(e) => {
+                log(&e.to_string());
+                return Next::Window(None);
+            }
         }
     };
-    if home.is_current() && home.open() {
-        return Next::Exit(ExitCode::SUCCESS);
+    if home.is_current() {
+        if let Some(left) = home.repair(
+            |version| home.is_registered(version),
+            |dir, version| home.register(dir, version),
+        ) {
+            log(&left);
+        }
+        if home.open() {
+            return Next::Exit(ExitCode::SUCCESS);
+        }
     }
-    // The window of an older download cannot be asked to close.
+    // Only the installed copy can be asked to close, not the window of a
+    // download or a quiet run. Say so, then show that window if there is one.
     if matches!(SingleInstanceLock::acquire_for_user(), Ok(None))
         && !home.paths.is_running(&home.dir)
     {
+        platform::notify_already_running(lang.is_rtl());
         platform::focus_existing_window();
         return Next::Exit(ExitCode::SUCCESS);
     }
@@ -376,7 +420,7 @@ fn install_with_notice(home: &Home, lang: Lang) -> Result<Option<String>, Versio
         let worker = scope.spawn(|| {
             let result = home.install(
                 &gate,
-                |dir| home.register(dir),
+                |dir| home.register(dir, &home.version.to_string()),
                 |message, cancellable| {
                     waiting.store(message.starts_with("Closing "), Ordering::Release);
                     can_cancel.store(cancellable, Ordering::Release);
@@ -504,6 +548,61 @@ mod tests {
         assert!(!home.is_current());
         assert!(put(&home).is_err());
         assert_eq!(fixture.installed(), "somebody else's");
+    }
+
+    /// Nothing below a linked folder can be moved or removed.
+    #[test]
+    fn a_linked_programs_folder_leaves_no_copies_behind() {
+        let fixture = Fixture::new();
+        let home = fixture.home("1.2.0");
+        let real = tempfile::tempdir().unwrap();
+        let out = command_without_console("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(fixture.temp.path().join("Programs"))
+            .arg(real.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        for _ in 0..2 {
+            assert!(put(&home).is_err());
+        }
+        // The folder is there, so the installs got as far as the check.
+        let left: Vec<_> = fs::read_dir(real.path().join("Maktab"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".maktab-stage-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_missing_entry_of_the_installed_copy_is_put_back() {
+        let fixture = Fixture::new();
+        put(&fixture.home("1.3.0")).unwrap();
+        // An older download names the version that is installed, not its own.
+        let home = fixture.home("1.2.0");
+        let mut put_back = None;
+        let left = home.repair(
+            |version| {
+                assert_eq!(version, "1.3.0");
+                false
+            },
+            |dir, version| {
+                put_back = Some((dir.to_owned(), version.to_owned()));
+                Some("no Start menu".into())
+            },
+        );
+        assert_eq!(put_back, Some((home.dir.clone(), "1.3.0".into())));
+        assert_eq!(left.as_deref(), Some("no Start menu"));
+        // Not when all is well, nor while a setup or uninstall is at work.
+        // An open window does not matter.
+        let never = |_: &Path, _: &str| -> Option<String> { panic!("registered again") };
+        let window = fixture.window(&home);
+        assert_eq!(home.repair(|_| true, never), None);
+        drop(window);
+        let lock = home.paths.lock(&home.dir).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(home.repair(|_| false, never), None);
     }
 
     #[test]

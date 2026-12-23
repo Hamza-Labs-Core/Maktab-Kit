@@ -84,6 +84,16 @@ try {
     Assert-Version '7.0.2'
     $rows += '| Newer, then older download | updated and opened again; the older one changes nothing |'
 
+    # The Start menu entry and the Installed apps row come back.
+    Remove-Item $link
+    Set-ItemProperty -LiteralPath $key DisplayVersion '7.0.1'
+    if ((Start-Copy "$downloads/MaktabSetup-7.0.2.exe" 'After losing the shortcut') -ne $second) { throw 'The open window was not used' }
+    Assert-Version '7.0.2'
+    Remove-Item -LiteralPath $key
+    if ((Start-Copy "$downloads/MaktabSetup-7.0.1.exe" 'After losing the entry') -ne $second) { throw 'The open window was not used' }
+    Assert-Version '7.0.2'
+    $rows += '| Shortcut or Installed apps row missing or outdated | put back |'
+
     $p = Start-Process "$dir\uninstall.exe" -ArgumentList '--quiet' -PassThru
     $null = $p.Handle
     if (!$p.WaitForExit(90000)) { throw 'The uninstaller did not end' }

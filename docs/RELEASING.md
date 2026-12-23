@@ -432,8 +432,12 @@ top of `maktab-install`.
 - There is one window. A download that is the same or older brings it forward.
   A newer one asks it to close, takes its place and opens again. While apps are
   being installed the window stays, and the download waits, with Cancel.
-- A window of 0.9.14 or older cannot be asked to close. It is brought forward;
-  close it and run the download again.
+- Only the installed copy can be asked to close. The window of a download that
+  opened itself cannot: every one up to 0.9.15, and a newer one that could not
+  install itself. The new download then says that Maktab Setup is already
+  running and brings that window forward; close it and run the download again.
+- Running a download again puts back a missing or outdated Start menu entry or
+  Installed apps row.
 - If any step fails, the download opens its own window and installs the apps as
   before. The reason is in `%TEMP%\maktab-suite-setup.log`.
 - `--quiet` never installs Maktab Setup itself.

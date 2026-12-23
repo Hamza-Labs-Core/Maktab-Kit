@@ -148,6 +148,8 @@ export component AppWindow inherits Window {
 
 `Tokens.rtl` is the chrome language (true: Arabic, right to left). Set it from the app's own
 language setting. `Tokens.dark` switches the whole chrome.
+`Tokens.document-chrome: true` is for document windows: darker or lighter ink where the default
+accent colours are too faint to read, in both themes. Without it nothing changes.
 
 ### 4. Wire it in Rust
 

@@ -5,7 +5,7 @@
 
 use ed25519_dalek::VerifyingKey;
 use maktab_kit::update::{
-    install_paths::{AppPaths, InstallLayout, InstalledVersion, OsLayout, VersionSource},
+    install_paths::{AppPaths, InstallLayout, InstalledVersion, OsLayout},
     status::{Lang, UpdateError},
     verify::{ReleaseAsset, verifying_key_from_hex},
 };
@@ -436,12 +436,10 @@ pub fn official_catalog() -> Vec<AppSpec> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstalledState {
     NotInstalled,
-    /// Confirmed on-disk version (marker file or PE executable version — strong).
+    /// The executable exists, with its version from the marker file, the
+    /// executable, or else the app's Installed apps entry. Released setups
+    /// write only that entry, last, after the new files are in place.
     Installed(Version),
-    /// Executable exists, no on-disk version found, only HKCU registry reported
-    /// a version (M2: weak evidence only — never confirms post-install and never
-    /// falsely skips an install as up to date).
-    InstalledWeakRegistry(Version),
     /// Executable exists, but version could not be read from marker, exe, or registry.
     InstalledUnknownVersion,
 }
@@ -465,14 +463,7 @@ pub fn inspect_dir_for(
         .read_installed_version_for(dir, registry_version, os)
     {
         InstalledVersion::NotInstalled => InstalledState::NotInstalled,
-        InstalledVersion::Known {
-            version,
-            source: VersionSource::Marker | VersionSource::Executable,
-        } => InstalledState::Installed(version),
-        InstalledVersion::Known {
-            version,
-            source: VersionSource::Registry,
-        } => InstalledState::InstalledWeakRegistry(version),
+        InstalledVersion::Known { version, .. } => InstalledState::Installed(version),
         InstalledVersion::Unknown => InstalledState::InstalledUnknownVersion,
     }
 }

@@ -3829,7 +3829,7 @@ fn synthetic_pe_with_version(major: u16, minor: u16, patch: u16) -> Vec<u8> {
 }
 
 #[test]
-fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
+fn m2_shared_version_reader_matches_real_installers_and_registry() {
     let temp = tempfile::tempdir().unwrap();
     let catalog = official_catalog();
 
@@ -3867,12 +3867,13 @@ fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
             InstalledState::Installed(Version::new(0, 3, 0))
         );
 
-        // Non-PE exe + corrupt marker -> registry is WEAK evidence only (InstalledWeakRegistry)!
+        // No version in the exe or marker, as in the released apps -> the
+        // Installed apps entry gives it.
         fs::write(&exe, b"non-pe").unwrap();
         fs::write(dir.join(FLAT_VERSION_FILE), "corrupt!").unwrap();
         assert_eq!(
             inspect_dir(spec, &dir, Some("0.3.0")),
-            InstalledState::InstalledWeakRegistry(Version::new(0, 3, 0))
+            InstalledState::Installed(Version::new(0, 3, 0))
         );
         assert_eq!(
             inspect_dir(spec, &dir, None),
@@ -3899,61 +3900,6 @@ fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
             InstalledState::Installed(Version::parse(ver).unwrap())
         );
     }
-
-    // 3. Stale registry (`InstalledWeakRegistry >= latest`) must NEVER mark an app
-    //    UpToDate or confirm S5 post-install!
-    let keys = signing_keys_for_all();
-    let source = FakeSource::new();
-    populate_good_feeds(&source, &keys, &[(AppId::Nosos, "0.2.0")]);
-    let installed = Arc::new(Mutex::new(HashMap::from([(
-        AppId::Nosos,
-        InstalledState::InstalledWeakRegistry(Version::new(0, 2, 0)),
-    )])));
-    let inspector = FakeInspector {
-        installed: installed.clone(),
-        exe_root: PathBuf::new(),
-    };
-    let runner = FakeRunner::with_installed(installed);
-    runner
-        .skip_version_update
-        .lock()
-        .unwrap()
-        .push(AppId::Nosos);
-    let mut engine = SuiteEngine::new(
-        test_catalog_with_keys(&keys),
-        Some(&[AppId::Nosos]),
-        "windows-x64",
-        source,
-        runner,
-        inspector,
-        None,
-    );
-    engine.refresh_all(Lang::En);
-    let nosos = &engine.entries[AppId::Nosos.index()];
-    assert!(
-        matches!(
-            nosos.availability,
-            AppAvailability::InstalledUnknownVersion { .. }
-        ),
-        "M2: weak registry >= latest must classify as InstalledUnknownVersion, not UpToDate: {:?}",
-        nosos.availability
-    );
-    // Even if user approves replacing, if post-install reinspection still only sees
-    // weak registry evidence, S5 must mark it Unconfirmed (NOT Done)!
-    struct ApproveUnknown;
-    impl ProgressObserver for ApproveUnknown {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, _: &AppSpec, _: bool) -> OpenAppDecision {
-            OpenAppDecision::CloseAndContinue
-        }
-        fn on_unknown_version(&mut self, _: &AppSpec, _: &Version) -> OpenAppDecision {
-            OpenAppDecision::CloseAndContinue
-        }
-    }
-    let summary =
-        engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut ApproveUnknown);
-    assert_eq!(summary.unconfirmed, vec![AppId::Nosos]);
-    assert_eq!(summary.exit_code, SuiteExitCode::Incomplete as u8);
 }
 
 #[test]

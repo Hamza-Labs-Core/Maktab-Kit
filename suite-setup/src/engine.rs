@@ -285,9 +285,6 @@ impl SuiteReason {
                 (Lang::En, InstalledState::Installed(found)) => format!(
                     "Setup exited normally, but installed version is still {found} instead of {expected}."
                 ),
-                (Lang::En, InstalledState::InstalledWeakRegistry(found)) => format!(
-                    "Setup exited normally, but version {expected} could not be confirmed on disk (only registry reports {found})."
-                ),
                 (Lang::En, InstalledState::InstalledUnknownVersion) => format!(
                     "Setup exited normally, but the installed version could not be confirmed as {expected}."
                 ),
@@ -296,9 +293,6 @@ impl SuiteReason {
                 ),
                 (Lang::Ar, InstalledState::Installed(found)) => format!(
                     "انتهى المثبّت دون خطأ، لكن الإصدار المثبّت ما يزال {found} بدلاً من {expected}."
-                ),
-                (Lang::Ar, InstalledState::InstalledWeakRegistry(found)) => format!(
-                    "انتهى المثبّت دون خطأ، لكن تعذّر تأكيد الإصدار {expected} على القرص (السجل يشير فقط إلى {found})."
                 ),
                 (Lang::Ar, InstalledState::InstalledUnknownVersion) => {
                     format!("انتهى المثبّت دون خطأ، لكن تعذّر تأكيد تثبيت الإصدار {expected}.")
@@ -561,8 +555,7 @@ impl AppEntry {
                 | AppAvailability::InstalledUnknownVersion { .. }
                 | AppAvailability::NotAvailableHereYet {
                     installed: InstalledState::Installed(_)
-                        | InstalledState::InstalledUnknownVersion
-                        | InstalledState::InstalledWeakRegistry(_),
+                        | InstalledState::InstalledUnknownVersion,
                     ..
                 }
         )
@@ -1441,21 +1434,6 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                             latest: latest.clone(),
                         }
                     }
-                    // M2: Registry-only evidence is weak: if it suggests an
-                    // older version, offer update; if >= latest, treat as
-                    // unknown version so stale registry never skips an install!
-                    InstalledState::InstalledWeakRegistry(cur) => {
-                        if cur < latest {
-                            AppAvailability::UpdateAvailable {
-                                installed: cur,
-                                latest: latest.clone(),
-                            }
-                        } else {
-                            AppAvailability::InstalledUnknownVersion {
-                                latest: latest.clone(),
-                            }
-                        }
-                    }
                     InstalledState::Installed(cur) => match cur.cmp(&latest) {
                         std::cmp::Ordering::Less => AppAvailability::UpdateAvailable {
                             installed: cur,
@@ -1739,8 +1717,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                     InstalledState::Installed(_) => true,
                     InstalledState::NotInstalled => false,
-                    InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_) => {
+                    InstalledState::InstalledUnknownVersion => {
                         self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
                         observer.on_app_update(idx, &self.entries[idx], base_pct);
                         match observer.on_unknown_version(&spec, &target_version) {
@@ -2030,10 +2007,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span);
                         continue;
                     }
-                    InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_)
-                        if !unknown_version_confirmed =>
-                    {
+                    InstalledState::InstalledUnknownVersion if !unknown_version_confirmed => {
                         self.entries[idx].run_state = AppRunState::WaitingUnknownConfirm;
                         observer.on_app_update(idx, &self.entries[idx], base_pct + step_span * 0.8);
                         match observer.on_unknown_version(&spec, &target_version) {
@@ -2066,8 +2040,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                     InstalledState::Installed(_)
                     | InstalledState::NotInstalled
-                    | InstalledState::InstalledUnknownVersion
-                    | InstalledState::InstalledWeakRegistry(_) => {}
+                    | InstalledState::InstalledUnknownVersion => {}
                 }
 
                 // Z3: Per-app Preparing -> Committing/Cancelled gate checked right

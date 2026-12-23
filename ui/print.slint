@@ -381,10 +381,12 @@ component Row inherits VerticalLayout {
         property <length> name-width: 104px;
         property <length> value-x: Tokens.rtl ? 0px : self.name-width;
         property <length> value-width: self.width - self.name-width;
+        // A switch is small, so its name has the rest of the line.
+        property <bool> switches: root.entry.kind == PrintRowKind.switch;
         Text {
             x: Tokens.rtl ? parent.width - self.width : 0px;
             y: 4px;
-            width: parent.name-width - 8px;
+            width: parent.switches ? parent.width - 44px : parent.name-width - 8px;
             height: 30px;
             text: root.entry.label;
             color: Tokens.ink-secondary;
@@ -420,9 +422,9 @@ component Row inherits VerticalLayout {
             stepped(up) => { PrintState.step(root.entry.id, up); }
         }
         if root.entry.kind == PrintRowKind.switch: Switch {
-            x: parent.value-x;
+            x: Tokens.rtl ? 0px : parent.width - self.width;
             y: 4px;
-            width: parent.value-width;
+            width: 36px;
             label: root.entry.label;
             on: root.entry.checked;
             enabled: root.entry.enabled;

@@ -112,7 +112,7 @@ tempfile = "3"
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [workspace]
-members = ["examples/gallery", "setup", "suite-setup", "uninstaller"]
+members = ["examples/gallery", "install", "setup", "suite-setup", "uninstaller"]
 # The kit has no renderer of its own (apps choose theirs): build it together
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]

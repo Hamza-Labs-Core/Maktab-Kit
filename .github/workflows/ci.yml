@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: MPL-2.0
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a pull request stops the run for the old one.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 permissions:
   contents: read
 
@@ -139,6 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           MAKTAB_SETUP_TEST_UI=1 cargo test -p maktab-setup --release --locked --bin maktab-setup
+          cargo test -p maktab-install --release --locked
           MAKTAB_SETUP_BRAND=bareed MAKTAB_SETUP_VERSION=0.6.57 MAKTAB_SETUP_TEST_UI=1 \
             cargo test -p maktab-setup --release --locked --bin maktab-setup -- tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english --exact
       # Render the gallery with the software renderer; no window is opened.
@@ -233,7 +243,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: e1f88a4a8b485ee58d9664f20e4ad8c490ac6540 # agreed Arabic texts and switcher title
+          ref: be2b666ef1ea77fd9554e88044ad683256482540 # the file, open, decision, curved connector and guides icons
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

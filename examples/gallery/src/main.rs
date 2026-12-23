@@ -9,7 +9,7 @@
 //!
 //! `screenshots.rs` renders the pictures without a window.
 use maktab_kit::shared::{Choices, Language};
-use maktab_kit_gallery::{Gallery, adopt_settings, wire};
+use maktab_kit_gallery::{Gallery, adopt_help, adopt_settings, wire};
 use slint::ComponentHandle;
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -42,6 +42,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = Gallery::new()?;
     wire(&ui);
     adopt_settings(&ui);
+    // An app asks the user first, then opens the browser.
+    let weak = ui.as_weak();
+    adopt_help(&ui, move |address| {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_status(address.into());
+        }
+    });
     if english {
         maktab_kit::settings::for_this_run(Choices {
             language: Some(Language::English),

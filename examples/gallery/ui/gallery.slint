@@ -8,12 +8,13 @@ import {
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
     UpdatePhase, UpdateBanner,
+    MaktabHelp, HelpWindow,
     MaktabSettings, SettingsWindow, SettingsSection, SettingsRow, SettingsSwitch,
     SaveDialog, SaveQuestion,
 } from "@maktab-kit/kit.slint";
 import { IconSheet } from "icon-sheet.slint";
 
-export { MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
+export { MaktabHelp, HelpWindow, MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
 export { IconSheet }
 
 component Swatch inherits VerticalLayout {
@@ -372,7 +373,7 @@ export component Gallery inherits Window {
                         }
                     }
                     Panel {
-                        title: Tokens.rtl ? "الألوان" : "Colours";
+                        title: Tokens.rtl ? "الألوان" : "Colors";
                         HorizontalLayout {
                             spacing: 8px;
                             Swatch { color: Tokens.canvas; name: "canvas"; }

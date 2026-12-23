@@ -29,6 +29,8 @@ Everything that is the same in every app lives here once:
 | Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
 | The release workflow every app calls | `.github/workflows/release.yml` |
 | The Settings window (`SettingsWindow`): language, theme and dark page for all Maktab apps, room for the app's own sections, updates | `ui/settings.slint`, `src/settings.rs` (`settings` feature) |
+| The help window (`HelpWindow`): contents, search, back and forward, the page | `ui/help.slint`, `src/help.rs` (`help` feature) |
+| The user guide's reader, search and build helper (no Slint, no dependencies) | `src/guide/` |
 | The Maktab-wide settings file, for any app or setup program (no Slint) | `src/shared/` (`shared` feature) |
 | The system's reduce-motion setting | `src/motion.rs` |
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
@@ -311,6 +313,65 @@ process. An app that has a choice where the file has none adds it at start; a ch
 always wins. The uninstaller of the last Maktab app calls `Store::remove()` when the user asks to
 delete their data; the others leave the file.
 
+## Help: the user guide in the app
+
+`HelpWindow` shows the app's user guide: contents and search at the start side, the page beside
+them, back and forward, and "Open online". It opens from a Help button in the title bar, F1 and
+the command field, in the app's language and theme. The guide is in the app itself; the window
+uses no web view and no network.
+
+### 1. Write the guide
+
+`docs/guide/en/NN-name.md` and `docs/guide/ar/NN-name.md`: the same file names in both languages,
+in order of their numbers. A page takes this part of Markdown and nothing else:
+
+- `# Title` on the first line, then `##` and `###` headings, paragraphs, `-` and `1.` lists of one
+  level, and tables with one heading line;
+- in a line, `**bold**`, `` `code` ``, `<kbd>Ctrl+F</kbd>` and links to pages,
+  `[text](02-find.md#a-heading)`. Write keys as on Windows: a Mac shows `⌘F`;
+- `![what it shows](images/name.png)` on a line of its own, from the four files
+  `docs/guide/images/name-{en,ar}-{dark,light}@2x.png`.
+
+### 2. Put it into the app
+
+```toml
+[dependencies]
+maktab-kit = { /* as before */, features = ["help"] }
+[build-dependencies]
+maktab-kit = { /* the same tag */, default-features = false }
+```
+
+```rust
+// build.rs
+maktab_kit::guide::embed("docs/guide");
+```
+
+The build stops, with the file and the line, at anything the list above does not have, a link to a
+page or heading that is not there, a missing picture, and a page in one language only.
+
+### 3. Give it to the window
+
+Export `MaktabHelp` and `HelpWindow` from the app's `.slint`, and after `install_settings!`:
+
+```rust
+static GUIDE: maktab_kit::guide::Source = include!(concat!(env!("OUT_DIR"), "/guide.rs"));
+
+maktab_kit::install_help! {
+    ui: ui, app: App::Nosos, types: crate, guide: &GUIDE,
+    site: "https://nosos.hamzalabs.dev",
+    // The app's own way to open a link, with its question to the user.
+    online: move |address: &str| open_link(address),
+}
+```
+
+An app with a title bar of its own shows `if MaktabHelp.ready: HelpButton { }` beside the gear, and
+opens help on F1 with `MaktabHelp.open("")`. `MaktabHelp.open("find")` opens it at a page.
+
+In the window: `Ctrl+F` goes to the search, which finds Arabic with or without marks and in any
+form of alef, ya and ta marbuta; `Alt+Left` and `Alt+Right` go back and forward; the arrow keys,
+Page Up, Page Down, Home and End scroll; Tab reaches every link; Esc leaves the search, then
+closes the window.
+
 ## The Bareed model
 
 **The Bareed theme is opt-in; the defaults are unchanged.** `Tokens` and every part of the kit
@@ -409,18 +470,20 @@ keep their own tooltip bubble. An app uses one tooltip family in a window: `TipB
 ## Icons, buttons, states and tooltips
 
 Every toolbar, ribbon, side-rail, status-bar, dialog-secondary and list-row
-control is a drawn icon with a tooltip, never a text label. The tooltip gives
-the full text and the shortcut, appears on hover after `TooltipState.delay`
-(600ms) and at once on keyboard focus, and hides on leave, blur, a press and
-Esc. Icon-only controls use the tooltip text as their accessible name. A
-primary action may keep its label (`IconLabelButton`).
+control is a drawn icon with a tooltip, never a text label. The tooltip is the
+button's name and nothing else ("Save", not "Save (Ctrl+S)." or a sentence): no
+shortcut, no explanation, no full stop. Give an `IconButton` that one name as
+`text`; it is its accessible name too, and `shortcut` goes to screen readers
+only. The tooltip appears on hover after `TooltipState.delay` (600ms) and at
+once on keyboard focus, and hides on leave, blur, a press and Esc. A primary
+action may keep its label (`IconLabelButton`).
 
 The window needs one `TooltipLayer`, last (see the window above). Exactly one
 bubble shows at a time; it sits below the control, or above it near the bottom
 edge, lines up with the control's start edge (right in Arabic), or its end edge
 near the far side, and always stays inside the window. Long text wraps at
 280px. The title bar follows the same rule: save, theme and language are
-`IconButton`s ("Save (Ctrl+S)", "Switch dark and light appearance", "Switch to
+`IconButton`s ("Save", "Switch dark and light appearance", "Switch to
 English"/"التبديل إلى العربية"), the theme icon shows the sun in dark mode and
 the moon in light mode (both buttons give way to the gear once the app adopts Settings), and
 the saved state is a `StateIcon` whose tooltip and
@@ -435,9 +498,9 @@ import {
 
 HorizontalLayout {
     spacing: 4px;
-    // Primary action keeps its label; the tooltip adds the shortcut.
+    // Primary action keeps its label, which is its name: no tooltip.
     IconLabelButton { icon: EditIcons.new; label: "New"; shortcut: "Ctrl+N"; primary: true; clicked => { ... } }
-    // Icon-only: the tooltip "Delete (Del)" is also the accessible name.
+    // Icon-only: "Delete" is the tooltip and the accessible name.
     IconButton { icon: EditIcons.delete; text: "Delete"; shortcut: "Del"; destructive: true; clicked => { ... } }
     // A toggle: each press flips `checked`.
     IconButton { icon: FormatIcons.bold; text: "Bold"; shortcut: "Ctrl+B"; checkable: true; checked <=> root.bold; }
@@ -462,8 +525,8 @@ HorizontalLayout {
   readable in both themes. An app with an input of its own can use `Tokens.selection-ink` and
   `Tokens.selection-background`, and for words on the accent `Tokens.on-accent`.
 - **`IconLabelButton`**: `icon`, `label`, optional `tooltip` and `shortcut`, `primary`, `destructive`,
-  `enabled`, `directional`, `size`. The accessible name is the label; the tooltip is its
-  accessible description.
+  `enabled`, `directional`, `size`. The accessible name is the label. `tooltip`, only for a fuller
+  name, and `shortcut` are its accessible description.
 - **`StateIcon`**: `state` (`StateKind`: `enabled`, `disabled`, `loading`, `error`, `warning`,
   `needs-permission`, `reconnect`, `conflict`, `unsupported`, `synced`, `syncing`, `offline`,
   `saved`, `unsaved`, `locked`, `signed`, `custom`), optional `text`, `icon`, `color`,
@@ -477,6 +540,9 @@ HorizontalLayout {
   call its `dismiss()` on Esc and `hide()` on press.
 
 ### The icon set
+
+For a toolbar, an `IconButton` also draws any of the image icons (`Icons`, below) in its own
+colours: `IconButton { picture: Icons.help; text: "Help"; }`.
 
 Vector paths on a 20×20 grid, drawn with a 1.5px round stroke at 16px or 20px, one file
 per group in `ui/icons/`. Each icon is an `IconShape { path, mirrored }`; only directional
@@ -504,6 +570,13 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading: tooltips are names
+
+- The tooltip and accessible name of an `IconButton` are its `text` alone. A test that looked for
+  "Delete (Del)" looks for "Delete"; the shortcut is the accessible description.
+- `KitText.save-hint` is "Save".
+- An `IconLabelButton` has a tooltip only when `tooltip` is given.
 
 ## Upgrading to 0.5
 
@@ -549,6 +622,7 @@ cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
 cargo run -p maktab-kit-gallery --bin settings_shots -- out  # Settings, and the title bar with the gear
+cargo run -p maktab-kit-gallery --bin help_shots -- out  # help with a sample guide
 cargo test --workspace
 ```
 
@@ -571,6 +645,10 @@ that cannot be written. `tests/shared_settings.rs` runs several real processes o
 writing at once, one that ends in the middle, a damaged, a locked and a newer file, and an older
 app beside it. `settings_shots` also fails when adopting Settings changes any pixel but the two
 title bar buttons.
+
+`tests/guide.rs` checks the guide's reader, the search and each mistake that stops a build;
+`examples/gallery/tests/help.rs` drives the help window with the sample guide in
+`examples/gallery/docs/guide`.
 
 The screenshots include each tooltip near each window edge, in Arabic and English, dark and
 light, the title bar's save, theme, language and saved-state tooltips, and the gallery at

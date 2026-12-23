@@ -2618,6 +2618,40 @@ fn run_with_gate_inner(
         done.kept.push(path);
     }
     done.parked = finished.parked;
+    #[cfg(windows)]
+    if worker_dir(&plan.config.worker_prefix).is_some()
+        && let Ok(parent) = env::var("MAKTAB_UNINSTALL_PARENT")
+        && let Ok(pid) = parent.parse()
+    {
+        let recovery = plan.config.paths.recovery_uninstaller(dir);
+        let digest = env::current_exe()
+            .ok()
+            .and_then(|me| super::owned_tree::sha256_regular_file(&me).ok());
+        let parked = done.parked.as_deref().and_then(observe_image);
+        let backup = observe_image(&recovery);
+        let recovery_present = fs::symlink_metadata(&recovery).is_ok();
+        if parked.is_some() || backup.is_some() {
+            release_launcher(pid);
+        }
+        if let (Some(path), Some(original), Some(expected)) =
+            (&done.parked, parked, expected_uninstaller_sha)
+            && digest == Some(expected)
+            && fs_ops::remove_observed(path, expected, &original).is_ok()
+        {
+            drop(original);
+            unpark(path, &plan.worker);
+            done.parked = None;
+        }
+        if recovery_present
+            && !backup.zip(digest).is_some_and(|(original, sha)| {
+                fs_ops::remove_observed(&recovery, sha, &original).is_ok()
+            })
+        {
+            done.problems
+                .push(format!("Kept unknown file: {}", shown(&recovery)));
+            done.kept.push(recovery);
+        }
+    }
     if let Some(path) = &done.parked {
         done.problems
             .push(format!("Kept in-use uninstaller: {}", shown(path)));
@@ -2712,8 +2746,86 @@ fn retire_unused_lock(path: &Path, id: FileIdentity) -> io::Result<()> {
     Ok(())
 }
 
+/// Retain the volume and file identity across the launcher exit. A replacement
+/// must survive even if it has identical contents.
+#[cfg(any(windows, test))]
+fn observe_image(path: &Path) -> Option<fs::File> {
+    let _pins = fs_ops::pin_parents(path).ok()?;
+    let file = open_leaf_no_follow(path).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && !super::owned_tree::is_symlink_or_reparse(&meta)).then_some(file)
+}
+
+#[cfg(windows)]
+fn completion_name(token: &str) -> Vec<u16> {
+    format!(r"Local\MaktabUninstall-{token}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+/// Wait on the worker process itself as well as a one-use commit event.
+/// A crash or an inherited pipe in a grandchild cannot strand the launcher.
+#[cfg(windows)]
+pub fn wait_for_uninstall(command: &mut std::process::Command) -> io::Result<i32> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::*, System::Threading::*};
+    let token = random_token();
+    let name = completion_name(&token);
+    // SAFETY: null security attributes make the handle non-inheritable.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful CreateEventW returns an owned handle.
+    let event = unsafe { OwnedHandle::from_raw_handle(event) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let mut child = command.env("MAKTAB_UNINSTALL_EVENT", token).spawn()?;
+    let handles = [child.as_raw_handle(), event.as_raw_handle()];
+    // SAFETY: both handles remain live until this wait returns. Prefer the
+    // actual process result if both are signalled.
+    let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if result == WAIT_OBJECT_0 + 1 {
+        // Windows reaps the worker when the last process handle closes.
+        drop(child);
+        return Ok(0);
+    }
+    Ok(child.wait()?.code().unwrap_or(1))
+}
+
+/// Release the launcher only after removal and unregister have succeeded.
+/// On timeout the normal verified cleanup still reports any retained image.
+#[cfg(windows)]
+pub fn release_launcher(pid: u32) {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+    let Ok(token) = env::var("MAKTAB_UNINSTALL_EVENT") else {
+        return;
+    };
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let name = completion_name(&token);
+    // SAFETY: acquire the process handle before signalling to avoid PID reuse.
+    // Both successful opens have exactly one matching close.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if !event.is_null() {
+                if SetEvent(event) != 0 {
+                    WaitForSingleObject(process, 15000);
+                }
+                CloseHandle(event);
+            }
+            CloseHandle(process);
+        }
+    }
+}
+
 /// Copies the running uninstaller to `%TEMP%` when invoked from inside the
-/// install tree and waits for the copy to finish, returning its exit code.
+/// install tree and waits for the commit signal or the failure exit code.
 #[cfg(windows)]
 pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>> {
     let exe = env::current_exe()?;
@@ -2733,14 +2845,16 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
     if super::owned_tree::sha256_regular_file(&copy)? != expected {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let status = crate::update::command_without_console(&copy)
+    let mut command = crate::update::command_without_console(&copy);
+    command
+        .env("MAKTAB_UNINSTALL_PARENT", std::process::id().to_string())
         .args(env::args_os().skip(1))
-        .current_dir(env::temp_dir())
-        .status()?;
+        .current_dir(env::temp_dir());
+    let status = wait_for_uninstall(&mut command)?;
     if fs_ops::remove_verified(&copy, expected).is_ok() {
         let _ = fs_ops::remove_dir(&folder);
     }
-    Ok(Some(status.code().unwrap_or(1)))
+    Ok(Some(status))
 }
 
 #[cfg(windows)]
@@ -2766,9 +2880,8 @@ fn system_folder() -> Option<PathBuf> {
     (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
 }
 
-/// The original process reclaims its verified worker after the child exits.
-/// Never enqueue path-based deletions for a future logon or reboot. A locked
-/// parked image is reported to the caller and retained.
+/// Parked images are reconciled under the install lock before returning.
+/// Never enqueue path-based deletions for a future logon or reboot.
 #[cfg(windows)]
 pub fn leave(_worker_prefix: &str, _parked: Option<&Path>, _run_once: Option<&str>) {}
 
@@ -3096,6 +3209,40 @@ pub mod registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_returns_worker_failures_without_a_commit_signal() {
+        const CODE: &str = "MAKTAB_TEST_UNINSTALL_EXIT";
+        if let Ok(code) = env::var(CODE) {
+            std::process::exit(code.parse().unwrap());
+        }
+        for code in [1, 7, 42, -1073741819] {
+            let mut command = crate::update::command_without_console(&env::current_exe().unwrap());
+            command
+                .arg("launcher_returns_worker_failures_without_a_commit_signal")
+                .env(CODE, code.to_string());
+            assert_eq!(wait_for_uninstall(&mut command).unwrap(), code);
+        }
+    }
+
+    #[test]
+    fn launcher_cleanup_requires_original_file_and_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("recovery.exe");
+        fs::write(&path, b"worker").unwrap();
+        let sha = crate::update::owned_tree::sha256_regular_file(&path).unwrap();
+        let original = observe_image(&path).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        assert!(fs_ops::remove_observed(&path, sha, &original).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        fs::rename(&path, temp.path().join("old")).unwrap();
+        fs::write(&path, b"worker").unwrap();
+        assert!(fs_ops::remove_observed(&path, sha, &original).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"worker");
+        fs_ops::remove_observed(&path, sha, &observe_image(&path).unwrap()).unwrap();
+        assert!(!path.exists());
+    }
 
     fn fixture(cfg: &AppUninstallConfig, dir: &Path) {
         let exe = cfg.paths.executable(dir);

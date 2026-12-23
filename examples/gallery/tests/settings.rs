@@ -132,6 +132,21 @@ fn the_gear_replaces_both_buttons_and_opens_the_window() {
 }
 
 #[test]
+fn settings_has_the_readable_colours_of_a_document_window() {
+    for document in [false, true] {
+        // A thread has one Settings window, so each round has its own.
+        std::thread::spawn(move || {
+            let ui = adopted(None);
+            ui.global::<Tokens>().set_document_chrome(document);
+            ctrl_comma(&ui, ",");
+            assert_eq!(window().global::<Tokens>().get_document_chrome(), document);
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
 fn ctrl_comma_opens_settings_in_both_keyboard_layouts() {
     let ui = adopted(None);
     for comma in [",", "و"] {

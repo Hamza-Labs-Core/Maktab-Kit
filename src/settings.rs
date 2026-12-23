@@ -407,6 +407,7 @@ macro_rules! install_settings {
             }
             std::rc::Rc::new(slint::VecModel::from(rows)).into()
         });
+        let weak = ui.as_weak();
         state.on_open(move || {
             settings::open(|| {
                 let window = types::$window::new()?;
@@ -414,6 +415,12 @@ macro_rules! install_settings {
                 window
                     .global::<types::Tokens>()
                     .set_reduced_motion($crate::motion::reduced());
+                // As readable as the window it belongs to.
+                if let Some(ui) = weak.upgrade() {
+                    window.global::<types::Tokens>().set_document_chrome(
+                        ui.global::<types::Tokens>().get_document_chrome(),
+                    );
+                }
                 let weak = window.as_weak();
                 settings::follow(move |look| {
                     let Some(window) = weak.upgrade() else {

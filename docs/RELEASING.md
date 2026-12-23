@@ -401,11 +401,20 @@ state and app floors first:
   older Nosos and installs the other five from their live feeds on the runner.
 - **Checksum integrity**: verifies `MaktabSetup-SHA256SUMS.txt` matches the
   actual SHA-256 of `MaktabSetup-windows-x64.exe` before uploading.
-- Missing release → creates a draft, uploads both assets, verifies both assets
-  are attached, and publishes (never marking an older tag as Latest if a newer
-  stable Latest already exists).
-- Existing draft release → uploads both assets (`--clobber`), verifies both
-  assets are attached, and publishes.
+- **One release for all systems**: publishing waits for the Windows, Linux and
+  macOS builds. `prepare_maktab_release.sh` adds the checksums, copies under
+  versioned names (`MaktabSetup-X.Y.Z-windows-x64.exe`, `-linux-x64.tar.gz`,
+  `-macos-arm64.tar.gz`) and `release.json`, the signed update feed that names
+  those copies.
+- **Feed key**: the feed is signed with the `RELEASE_SIGNING_KEY` secret (64 hex
+  digits) and checked against `packaging/release.pub`. If either is missing or
+  they do not match, nothing is published. Keep an offline backup of the key:
+  installed copies accept updates signed with it only.
+- Missing release → creates a draft, uploads every asset, downloads them again
+  and compares them, and publishes (never marking an older tag as Latest if a
+  newer stable Latest already exists).
+- Existing draft release → uploads every asset (`--clobber`), checks them the
+  same way, and publishes.
 - Already-published release → fails with an error and never overwrites live
   release assets.
 - Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
@@ -425,12 +434,11 @@ state and app floors first:
 The same workflow builds `MaktabSetup-linux-x64`, its executable-preserving
 `.tar.gz` and `MaktabSetup-macos-arm64.zip` containing Maktab Setup.app.
 Dispatch with `unix_only: true` and `publish: false` to exercise the Unix
-jobs without Windows signing. The Windows publish job runs independently.
-The Unix upload requires both operating systems, the missing-library trial
-and a successful stable Windows release.
+jobs without Windows signing. A release needs both operating systems and the
+missing-library trial, as well as the signed Windows build.
 
 The separate `MaktabSetup-unix-SHA256SUMS.txt` covers all three Unix downloads.
-The release job downloads and verifies those files again after upload.
+The release job downloads and compares every file before the release is public.
 On a volume without atomic directory exchange, Setup records both directory
 identities before moving the old folder aside. If interrupted between moves,
 open Setup again to restore the app before launching it.

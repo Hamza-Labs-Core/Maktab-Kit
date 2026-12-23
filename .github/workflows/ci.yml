@@ -127,6 +127,9 @@ jobs:
           MAKTAB_LIVE_FEED_JSON="$tmp/release.json" MAKTAB_LIVE_FEED_PUB="$pub_hex" \
             cargo test -p maktab-kit --no-default-features --features update --locked workflow_sign_feed_py_output_verifies_with_rust_updater
           rm -rf "$tmp"
+      - name: Prepare a Maktab Setup release with a throwaway key
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/test-prepare-release.sh
       # Run maktab-setup tests under --release (with MAKTAB_SETUP_TEST_UI=1)
       # just as downstream apps do during release packaging, so Slint release
       # debug-info and a11y checks are caught here first.

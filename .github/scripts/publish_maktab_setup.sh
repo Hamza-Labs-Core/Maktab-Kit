@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# Publishes MaktabSetup-windows-x64.exe and MaktabSetup-SHA256SUMS.txt to the
-# GitHub release for a stable vX.Y.Z tag.
+# Publishes the Maktab Setup files of all three systems and the signed update
+# feed to the GitHub release for a stable vX.Y.Z tag, all at once: the feed names
+# every file, so none may be missing when the release becomes Latest.
+# prepare_maktab_release.sh writes the files.
 #
 # Rules (S1, S10, Z4, M3):
 # - Stable tags matching ^v[0-9]+\.[0-9]+\.[0-9]+$ ONLY (never publish
@@ -73,14 +75,26 @@ FLOORS_FILE="$(native_path "$FLOORS_FILE")" "$PYTHON_BIN" "$(native_path "$SCRIP
 EXE_PATH="$ASSETS_DIR/MaktabSetup-windows-x64.exe"
 SUMS_PATH="$ASSETS_DIR/MaktabSetup-SHA256SUMS.txt"
 
-if [[ ! -f "$EXE_PATH" ]]; then
-  echo "::error::Missing required asset $EXE_PATH" >&2
-  exit 1
-fi
-if [[ ! -f "$SUMS_PATH" ]]; then
-  echo "::error::Missing required asset $SUMS_PATH" >&2
-  exit 1
-fi
+ASSETS=(
+  MaktabSetup-windows-x64.exe
+  MaktabSetup-SHA256SUMS.txt
+  MaktabSetup-linux-x64
+  MaktabSetup-linux-x64.tar.gz
+  MaktabSetup-macos-arm64.zip
+  MaktabSetup-unix-SHA256SUMS.txt
+  "MaktabSetup-${TAG#v}-windows-x64.exe"
+  "MaktabSetup-${TAG#v}-linux-x64.tar.gz"
+  "MaktabSetup-${TAG#v}-macos-arm64.tar.gz"
+  release.json
+)
+FILES=()
+for name in "${ASSETS[@]}"; do
+  if [[ ! -s "$ASSETS_DIR/$name" ]]; then
+    echo "::error::Missing required asset $ASSETS_DIR/$name" >&2
+    exit 1
+  fi
+  FILES+=("$ASSETS_DIR/$name")
+done
 
 # Verify MaktabSetup-SHA256SUMS.txt content matches the actual SHA-256 of the exe.
 "$PYTHON_BIN" - "$(native_path "$EXE_PATH")" "$(native_path "$SUMS_PATH")" <<'PY'
@@ -144,7 +158,7 @@ if state_output="$("$GH_BIN" release view "$TAG" --json isDraft --jq '.isDraft' 
     exit 1
   elif [[ "$state_output" == "true" ]]; then
     echo "Existing draft release found for $TAG; uploading assets and verifying before publish."
-    "$GH_BIN" release upload "$TAG" "$EXE_PATH" "$SUMS_PATH" --clobber
+    "$GH_BIN" release upload "$TAG" "${FILES[@]}" --clobber
   else
     echo "::error::Unexpected release state for $TAG: '$state_output'" >&2
     exit 1
@@ -158,14 +172,14 @@ else
       --verify-tag \
       --title "Maktab Setup $TAG" \
       --generate-notes
-    "$GH_BIN" release upload "$TAG" "$EXE_PATH" "$SUMS_PATH" --clobber
+    "$GH_BIN" release upload "$TAG" "${FILES[@]}" --clobber
   else
     echo "::error::Failed to query release state for $TAG: $err_text" >&2
     exit 1
   fi
 fi
 
-# Verify the release is STILL a draft and carries BOTH required assets BEFORE promotion.
+# Verify the release is STILL a draft and carries EVERY asset BEFORE promotion.
 draft_check="$("$GH_BIN" release view "$TAG" --json isDraft --jq '.isDraft' 2>"$err_tmp" || true)"
 draft_check="${draft_check//$'\r'/}"
 if [[ "$draft_check" == "false" ]]; then
@@ -173,16 +187,26 @@ if [[ "$draft_check" == "false" ]]; then
   exit 1
 fi
 assets="$("$GH_BIN" release view "$TAG" --json assets --jq '.assets[].name')"
+assets="${assets//$'\r'/}"
 echo "Draft release assets for $TAG:"
 echo "$assets"
-if ! grep -qx 'MaktabSetup-windows-x64.exe' <<< "$assets"; then
-  echo "::error::Release $TAG is missing required asset MaktabSetup-windows-x64.exe" >&2
-  exit 1
-fi
-if ! grep -qx 'MaktabSetup-SHA256SUMS.txt' <<< "$assets"; then
-  echo "::error::Release $TAG is missing required asset MaktabSetup-SHA256SUMS.txt" >&2
-  exit 1
-fi
+for name in "${ASSETS[@]}"; do
+  if ! grep -qxF "$name" <<< "$assets"; then
+    echo "::error::Release $TAG is missing required asset $name" >&2
+    exit 1
+  fi
+done
+
+# What people will download is what was tested and signed.
+check_dir="$(mktemp -d)"
+trap 'rm -rf "$err_tmp" "$check_dir"' EXIT
+"$GH_BIN" release download "$TAG" --dir "$(native_path "$check_dir")"
+for name in "${ASSETS[@]}"; do
+  if ! cmp "$ASSETS_DIR/$name" "$check_dir/$name"; then
+    echo "::error::Uploaded asset $name differs from the tested file" >&2
+    exit 1
+  fi
+done
 
 "$GH_BIN" release edit "$TAG" --draft=false "$latest_flag"
 echo "Published Maktab Setup $TAG ($latest_flag)."

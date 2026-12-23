@@ -85,18 +85,15 @@ component Chooser inherits Rectangle {
     property <int> current;
 
     function pick(i: int) {
-        list.close();
+        menu.close();
         if i >= 0 && i < root.options.length && i != root.index { root.chosen(i); }
         focus.focus();
     }
     function show-list() {
         if root.enabled {
             root.current = root.index;
-            list.show();
+            menu.show();
         }
-    }
-    function reveal() {
-        scroll.content-y = clamp(scroll.content-y, scroll.height - (root.current + 1) * 30px, -root.current * 30px);
     }
 
     height: 30px;
@@ -146,12 +143,15 @@ component Chooser inherits Rectangle {
     area := TouchArea { clicked => { root.show-list(); } }
     if focus.has-focus: Ring { }
 
-    list := PopupWindow {
+    menu := PopupWindow {
         y: root.upwards ? -root.list-height - 4px : root.height + 4px;
         width: root.width;
         height: root.list-height;
         close-policy: close-on-click-outside;
-        Rectangle {
+        sheet := Rectangle {
+            function reveal() {
+                scroll.content-y = clamp(scroll.content-y, scroll.height - (root.current + 1) * 30px, -root.current * 30px);
+            }
             background: Tokens.popover;
             border-radius: 8px;
             border-width: 1px;
@@ -160,7 +160,7 @@ component Chooser inherits Rectangle {
             accessible-label: root.label;
             accessible-item-count: root.options.length;
             keys := FocusScope {
-                init => { self.focus(); root.reveal(); }
+                init => { self.focus(); sheet.reveal(); }
                 key-pressed(e) => {
                     if e.text == Key.Escape || e.text == Key.Tab || e.text == Key.Backtab { root.pick(-1); return accept; }
                     if e.text == Key.Return || e.text == " " { root.pick(root.current); return accept; }
@@ -169,7 +169,7 @@ component Chooser inherits Rectangle {
                     else if e.text == Key.Home { root.current = 0; }
                     else if e.text == Key.End { root.current = root.options.length - 1; }
                     else { return reject; }
-                    root.reveal();
+                    sheet.reveal();
                     return accept;
                 }
             }

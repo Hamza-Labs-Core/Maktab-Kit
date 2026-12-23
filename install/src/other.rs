@@ -159,24 +159,32 @@ fn launcher_digest(recover: &Path) -> Option<[u8; 32]> {
         .flatten()
 }
 
+/// Whether the launcher is the installed program.
+#[cfg(target_os = "linux")]
+pub(crate) fn launcher_is_current(paths: &AppPaths, dir: &Path) -> bool {
+    launcher_digest(&paths.recover_launcher(dir)).is_some_and(|digest| {
+        owned_tree::sha256_regular_file(&paths.executable(dir)).ok() == Some(digest)
+    })
+}
+
 /// Replaces an existing launcher that is provably an earlier release's
 /// program, and leaves any other for registration to report. Setup calls this
-/// before it retires the backups, which are the proof. Returns the path of a
-/// launcher that was set aside because it could not be removed.
+/// before it retires the backups, which are the proof. A launcher that could
+/// not be removed is set aside and its new path added to `kept`.
 #[cfg(target_os = "linux")]
 pub(crate) fn refresh_recover_launcher(
     paths: &AppPaths,
     dir: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let Some(digest) = launcher_digest(&paths.recover_launcher(dir)) else {
-        return Ok(None);
-    };
-    if owned_tree::sha256_regular_file(&paths.executable(dir)).ok() == Some(digest)
-        || !is_earlier_program(paths, dir, digest)
-    {
-        return Ok(None);
+    kept: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    match launcher_digest(&paths.recover_launcher(dir)) {
+        Some(digest)
+            if !launcher_is_current(paths, dir) && is_earlier_program(paths, dir, digest) =>
+        {
+            swap_launcher(paths, dir, Some(digest), kept)
+        }
+        _ => Ok(()),
     }
-    swap_launcher(paths, dir, Some(digest))
 }
 
 /// Puts the stable launcher in place and retires the previous one if it is an
@@ -186,22 +194,30 @@ pub(crate) fn publish_recover_launcher(
     paths: &AppPaths,
     dir: &Path,
 ) -> Result<Option<PathBuf>, String> {
-    let digest = launcher_digest(&paths.recover_launcher(dir));
-    if digest.is_some() && digest == owned_tree::sha256_regular_file(&paths.executable(dir)).ok() {
+    if launcher_is_current(paths, dir) {
         return Ok(None);
     }
-    let owned = digest.filter(|digest| is_earlier_program(paths, dir, *digest));
-    swap_launcher(paths, dir, owned)
+    let owned = launcher_digest(&paths.recover_launcher(dir))
+        .filter(|digest| is_earlier_program(paths, dir, *digest));
+    let mut kept = Vec::new();
+    let result = swap_launcher(paths, dir, owned, &mut kept);
+    let kept = kept.pop();
+    match (result, kept) {
+        (Ok(()), kept) => Ok(kept),
+        (Err(e), Some(aside)) => Err(format!("Kept: {}. {e}", aside.display())),
+        (Err(e), None) => Err(e),
+    }
 }
 
 /// Replaces the launcher. The old one is removed only if it still has the
-/// `owned` digest; otherwise it is set aside and its new path returned.
+/// `owned` digest; otherwise it is set aside and added to `kept`.
 #[cfg(target_os = "linux")]
 fn swap_launcher(
     paths: &AppPaths,
     dir: &Path,
     owned: Option<[u8; 32]>,
-) -> Result<Option<PathBuf>, String> {
+    kept: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let base = dir.parent().ok_or("Missing install parent directory")?;
     let exe = paths.executable(dir);
     let recover = paths.recover_launcher(dir);
@@ -212,19 +228,14 @@ fn swap_launcher(
     if std::fs::hard_link(&exe, &launcher).is_err() {
         std::fs::copy(&exe, &launcher).map_err(|e| e.to_string())?;
     }
-    let mut kept = None;
     if std::fs::symlink_metadata(&recover).is_ok()
         && owned.is_none_or(|digest| fs_ops::remove_verified(&recover, digest).is_err())
     {
         let aside = owned_tree::collision_free_path(&recover);
         fs_ops::rename(&recover, &aside).map_err(|e| e.to_string())?;
-        kept = Some(aside);
+        kept.push(aside);
     }
-    fs_ops::rename(&launcher, &recover).map_err(|e| match &kept {
-        Some(aside) => format!("Kept: {}. {e}", aside.display()),
-        None => e.to_string(),
-    })?;
-    Ok(kept)
+    fs_ops::rename(&launcher, &recover).map_err(|e| e.to_string())
 }
 
 /// Writes the menu entry. An entry an official setup wrote is replaced; any
@@ -548,7 +559,7 @@ mod tests {
                 }
                 std::fs::write(&recover, launcher).unwrap();
                 let aside = owned_tree::collision_free_path(&recover);
-                assert_eq!(refresh_recover_launcher(&paths, &dir).unwrap(), None);
+                refresh_recover_launcher(&paths, &dir, &mut Vec::new()).unwrap();
                 let early = std::fs::read_to_string(&recover).unwrap();
                 assert_eq!(early, if ours { "two" } else { launcher });
                 let kept = publish_recover_launcher(&paths, &dir).unwrap();
@@ -569,7 +580,7 @@ mod tests {
         std::fs::write(&target, "one").unwrap();
         std::os::unix::fs::symlink(&target, &recover).unwrap();
         let aside = owned_tree::collision_free_path(&recover);
-        assert_eq!(refresh_recover_launcher(&paths, &dir).unwrap(), None);
+        refresh_recover_launcher(&paths, &dir, &mut Vec::new()).unwrap();
         assert!(recover.is_symlink());
         assert_eq!(
             publish_recover_launcher(&paths, &dir).unwrap().as_ref(),
@@ -590,10 +601,9 @@ mod tests {
         assert!(checked.is_some_and(|digest| is_earlier_program(&paths, &dir, digest)));
         std::fs::write(&recover, "mine").unwrap();
         let aside = owned_tree::collision_free_path(&recover);
-        assert_eq!(
-            swap_launcher(&paths, &dir, checked).unwrap().as_ref(),
-            Some(&aside)
-        );
+        let mut kept = Vec::new();
+        swap_launcher(&paths, &dir, checked, &mut kept).unwrap();
+        assert_eq!(kept, std::slice::from_ref(&aside));
         assert_eq!(std::fs::read(&aside).unwrap(), b"mine");
         assert_eq!(std::fs::read(&recover).unwrap(), b"two");
     }
@@ -604,7 +614,9 @@ mod tests {
         let (_temp, paths, dir, recover) = updated_install();
         std::fs::write(&recover, "one").unwrap();
         std::fs::remove_file(paths.executable(&dir)).unwrap();
-        assert!(swap_launcher(&paths, &dir, launcher_digest(&recover)).is_err());
+        let mut kept = Vec::new();
+        assert!(swap_launcher(&paths, &dir, launcher_digest(&recover), &mut kept).is_err());
+        assert!(kept.is_empty());
         assert_eq!(std::fs::read(&recover).unwrap(), b"one");
     }
 

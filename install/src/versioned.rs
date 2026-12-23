@@ -463,6 +463,11 @@ fn replaceable(paths: &AppPaths, current: &Path) -> Result<(), String> {
     paths.is_managed_folder(current)
 }
 
+/// Starts the report of a launcher that `switch` could not renew. Registration
+/// tries again, and the report is dropped if that worked.
+#[cfg(target_os = "linux")]
+const START_FILE_ERROR: &str = "Could not renew the start file: ";
+
 fn switch(
     paths: &AppPaths,
     expected_version: &str,
@@ -651,12 +656,15 @@ fn switch(
         }
     }
     result?;
+    #[cfg(any(test, feature = "fault-injection"))]
+    if std::env::var_os("BAREED_TEST_SWAP_CRASH_AFTER_SWAP").is_some() {
+        std::process::exit(9);
+    }
     #[cfg(not(target_os = "macos"))]
     {
         #[cfg(target_os = "linux")]
-        match crate::platform::refresh_recover_launcher(paths, current) {
-            Ok(aside) => kept.extend(aside),
-            Err(e) => sweep_errors.push(e),
+        if let Err(e) = crate::platform::refresh_recover_launcher(paths, current, &mut kept) {
+            sweep_errors.push(format!("{START_FILE_ERROR}{e}"));
         }
         // Capture all receipts before retiring any. Multiple backups may
         // share the same executable hash. Only act after registration succeeds.
@@ -998,8 +1006,12 @@ pub fn run_bounded_typed(
     stage.finish_cleanup(&mut kept, &mut sweep_errors);
     kept.sort();
     kept.dedup();
-    let kept_notice = format_kept_notice(&kept, &sweep_errors);
     let post_notice = post_register(dir);
+    #[cfg(target_os = "linux")]
+    if crate::platform::launcher_is_current(paths, dir) {
+        sweep_errors.retain(|e| !e.starts_with(START_FILE_ERROR));
+    }
+    let kept_notice = format_kept_notice(&kept, &sweep_errors);
     let combined = match (kept_notice, post_notice) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
         (Some(a), None) => Some(a),
@@ -1302,6 +1314,10 @@ pub mod tests {
     #[test]
     fn launcher_of_an_unlisted_release_is_replaced_silently_and_others_reported() {
         let paths = AppPaths::bareed();
+        if let Some(dir) = std::env::var_os("BAREED_TEST_SWAP_ROOT") {
+            maintenance_setup(Path::new(&dir), "0.6.66", |_| None);
+            unreachable!("setup stops right after the swap");
+        }
         let register = |dir: &Path| {
             crate::platform::publish_recover_launcher(&AppPaths::bareed(), dir)
                 .unwrap()
@@ -1352,9 +1368,20 @@ pub mod tests {
             match case {
                 // Setup stopped after the swap, before it renewed the launcher.
                 "interrupted" => {
-                    maintenance_setup(&current, "0.6.66", |_| None);
-                    replace_launcher("0.6.65");
+                    let status = maktab_kit::update::command_without_console(
+                        std::env::current_exe().unwrap(),
+                    )
+                    .args([
+                        "--exact",
+                        "versioned::tests::launcher_of_an_unlisted_release_is_replaced_silently_and_others_reported",
+                    ])
+                    .env("BAREED_TEST_SWAP_ROOT", &current)
+                    .env("BAREED_TEST_SWAP_CRASH_AFTER_SWAP", "1")
+                    .status()
+                    .unwrap();
+                    assert_eq!(status.code(), Some(9));
                     assert_eq!(fs::read(paths.executable(&current)).unwrap(), b"0.6.66");
+                    assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
                 }
                 "edited" => {
                     fs::write(paths.executable(&current), "my build").unwrap();
@@ -1395,6 +1422,43 @@ pub mod tests {
                     b"0.6.65"
                 };
                 assert_eq!(fs::read(&aside).unwrap(), old);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_launcher_that_could_not_be_renewed_is_reported_only_if_registration_fails_too() {
+        let paths = AppPaths::bareed();
+        for renewed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let current = tmp.path().join("current");
+            let recover = paths.recover_launcher(&current);
+            let register = |dir: &Path| {
+                crate::platform::publish_recover_launcher(&AppPaths::bareed(), dir)
+                    .unwrap()
+                    .map(|kept| kept.display().to_string())
+            };
+            maintenance_setup(&current, "0.6.65", register);
+            let fault = fs_ops::FaultGuard::install(
+                Some(recover.clone()),
+                fs_ops::FaultMode::ErrorKindAt(
+                    1,
+                    fs_ops::InjectedErrorKind::PersistentAccessDenied,
+                ),
+            );
+            let notice = maintenance_setup(&current, "0.6.66", |dir| {
+                assert!(fault.fired());
+                drop(fault);
+                if renewed { register(dir) } else { None }
+            });
+            if renewed {
+                assert_eq!(notice, None);
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.66");
+            } else {
+                let notice = notice.unwrap();
+                assert!(notice.starts_with(START_FILE_ERROR), "{notice}");
+                assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
             }
         }
     }

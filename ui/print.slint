@@ -355,15 +355,15 @@ component Switch inherits Rectangle {
 }
 
 component Row inherits VerticalLayout {
-    in property <PrintRow> row;
+    in property <PrintRow> entry;
     in property <length> window-height;
-    if row.heading != "": Rectangle {
+    if root.entry.heading != "": Rectangle {
         height: 38px;
         Text {
             y: 12px;
             width: 100%;
             height: 20px;
-            text: row.heading;
+            text: root.entry.heading;
             color: Tokens.ink-body;
             font-size: 11.5px;
             font-weight: 600;
@@ -372,8 +372,8 @@ component Row inherits VerticalLayout {
             accessible-role: text;
         }
     }
-    if row.shown: Rectangle {
-        height: row.error != "" ? 56px : 38px;
+    if root.entry.shown: Rectangle {
+        height: root.entry.error != "" ? 56px : 38px;
         property <length> name-width: 104px;
         property <length> value-x: Tokens.rtl ? 0px : self.name-width;
         property <length> value-width: self.width - self.name-width;
@@ -382,7 +382,7 @@ component Row inherits VerticalLayout {
             y: 4px;
             width: parent.name-width - 8px;
             height: 30px;
-            text: row.label;
+            text: root.entry.label;
             color: Tokens.ink-secondary;
             font-size: 12.5px;
             overflow: elide;
@@ -391,45 +391,45 @@ component Row inherits VerticalLayout {
             // The control says it.
             accessible-role: none;
         }
-        if row.kind == PrintRowKind.choice: Chooser {
+        if root.entry.kind == PrintRowKind.choice: Chooser {
             x: parent.value-x;
             y: 4px;
             width: parent.value-width;
-            label: row.label;
-            options: row.options;
-            index: row.index;
-            enabled: row.enabled;
+            label: root.entry.label;
+            options: root.entry.options;
+            index: root.entry.index;
+            enabled: root.entry.enabled;
             window-height: root.window-height;
-            chosen(i) => { PrintState.choose(row.id, i); }
+            chosen(i) => { PrintState.choose(root.entry.id, i); }
         }
-        if row.kind == PrintRowKind.text || row.kind == PrintRowKind.number: Field {
+        if root.entry.kind == PrintRowKind.text || root.entry.kind == PrintRowKind.number: Field {
             x: parent.value-x;
             y: 4px;
             width: parent.value-width;
-            label: row.label;
-            value: row.text;
-            hint: row.hint;
-            error: row.error;
-            number: row.kind == PrintRowKind.number;
-            enabled: row.enabled;
-            written(text) => { PrintState.write(row.id, text); }
-            stepped(up) => { PrintState.step(row.id, up); }
+            label: root.entry.label;
+            value: root.entry.text;
+            hint: root.entry.hint;
+            error: root.entry.error;
+            number: root.entry.kind == PrintRowKind.number;
+            enabled: root.entry.enabled;
+            written(text) => { PrintState.write(root.entry.id, text); }
+            stepped(up) => { PrintState.step(root.entry.id, up); }
         }
-        if row.kind == PrintRowKind.switch: Switch {
+        if root.entry.kind == PrintRowKind.switch: Switch {
             x: parent.value-x;
             y: 4px;
             width: parent.value-width;
-            label: row.label;
-            on: row.checked;
-            enabled: row.enabled;
-            switched(on) => { PrintState.switch(row.id, on); }
+            label: root.entry.label;
+            on: root.entry.checked;
+            enabled: root.entry.enabled;
+            switched(on) => { PrintState.switch(root.entry.id, on); }
         }
-        if row.error != "": Text {
+        if root.entry.error != "": Text {
             x: parent.value-x;
             y: 36px;
             width: parent.value-width;
             height: 18px;
-            text: row.error;
+            text: root.entry.error;
             color: Tokens.err-ink;
             font-size: 11.5px;
             overflow: elide;
@@ -510,8 +510,8 @@ export component PrintPanel inherits Rectangle {
                     width: pane.width - 2 * root.pad;
                     alignment: start;
                     padding-bottom: 12px;
-                    for row in PrintState.rows: Row {
-                        row: row;
+                    for entry in PrintState.rows: Row {
+                        entry: entry;
                         window-height: root.absolute-position.y + root.height;
                     }
                 }

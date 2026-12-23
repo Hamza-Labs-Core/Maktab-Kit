@@ -283,6 +283,41 @@ fn key_name(registry_key: &str) -> Option<String> {
     Some(format!(r"{}\{registry_key}", uninstall_parent()?))
 }
 
+pub(crate) fn register_shortcut(
+    target: &Path,
+    icon: &Path,
+    description: String,
+    folder: &Path,
+    link: PathBuf,
+) -> Result<(), String> {
+    let _pins = maktab_kit::update::fs_ops::pin_parents(&link).map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(&link).is_ok() && !remove_owned_shortcut(&link, target)? {
+        return Err(format!("Kept existing shortcut {}", link.display()));
+    }
+    let (exe, icon, link, dir) = (
+        target.to_path_buf(),
+        icon.to_path_buf(),
+        link,
+        folder.to_path_buf(),
+    );
+    // COM wants a thread whose apartment it can own for the call.
+    std::thread::spawn(move || {
+        let parent = link.parent().ok_or("Missing shortcut parent")?;
+        // The shell stores a relative target based on the save directory.
+        // A staging subdirectory would leave one extra ".." after publication.
+        let staged = tempfile::Builder::new()
+            .suffix(".lnk")
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        shortcut::create(&exe, &icon, &description, &staged, &dir)?;
+        staged.persist_noclobber(&link).map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })
+    .join()
+    .map_err(|_| "The shortcut writer stopped.".to_string())?
+}
+
 /// Write the Start menu shortcut and the Installed apps entry. Both are
 /// attempted; the error names what failed.
 pub fn register(entry: &Entry) -> Result<(), String> {
@@ -298,30 +333,7 @@ pub fn register(entry: &Entry) -> Result<(), String> {
         if uninstall_parent().is_some_and(|p| p != UNINSTALL_KEY) {
             std::fs::create_dir_all(link.parent().unwrap()).map_err(|e| e.to_string())?;
         }
-        let _pins = maktab_kit::update::fs_ops::pin_parents(&link).map_err(|e| e.to_string())?;
-        if std::fs::symlink_metadata(&link).is_ok() && !remove_owned_shortcut(&link, entry.exe)? {
-            return Err(format!("Kept existing shortcut {}", link.display()));
-        }
-        let (exe, icon, link, dir) = (
-            entry.exe.to_path_buf(),
-            icon.to_path_buf(),
-            link,
-            entry.dir.to_path_buf(),
-        );
-        // COM wants a thread whose apartment it can own for the call.
-        std::thread::spawn(move || {
-            let parent = link.parent().ok_or("Missing shortcut parent")?;
-            let stage = tempfile::tempdir_in(parent)
-                .map_err(|e| e.to_string())?
-                .keep();
-            let staged = stage.join("shortcut.lnk");
-            shortcut::create(&exe, &icon, &description, &staged, &dir)?;
-            maktab_kit::update::fs_ops::rename(&staged, &link).map_err(|e| e.to_string())?;
-            let _ = maktab_kit::update::fs_ops::remove_dir(&stage);
-            Ok::<(), String>(())
-        })
-        .join()
-        .map_err(|_| "The shortcut writer stopped.".to_string())?
+        register_shortcut(entry.exe, icon, description, entry.dir, link)
     }) {
         failed.push(format!("Start menu shortcut: {e}"));
     }
@@ -721,6 +733,9 @@ mod shortcut {
         {
             return Err("Refusing to write shortcut through a symlink or directory.".into());
         }
+        // Avoid concurrent shell initialization/teardown in parallel tests.
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             check(
                 CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32),

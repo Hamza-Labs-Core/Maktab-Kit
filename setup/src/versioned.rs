@@ -233,6 +233,7 @@ fn clean_or_park_dir(
 /// Drops a staged directory through G1 (`owned_tree::remove_owned_tree`) rather
 /// than `tempfile::TempDir`'s `fs::remove_dir_all`.
 struct OwnedStageGuard {
+    original: maktab_kit::update::uninstall::CreatedDirectory,
     path: Option<PathBuf>,
     paths: AppPaths,
     payload_subdir: String,
@@ -249,6 +250,7 @@ impl OwnedStageGuard {
     ) -> io::Result<Self> {
         let path = fs_ops::temp_dir_in(base, prefix)?;
         Ok(Self {
+            original: maktab_kit::update::uninstall::CreatedDirectory::observe(&path)?,
             path: Some(path),
             paths: paths.clone(),
             payload_subdir: payload_subdir.to_owned(),
@@ -265,13 +267,30 @@ impl OwnedStageGuard {
     /// dropping errors silently in `Drop`.
     fn finish_cleanup(mut self, kept: &mut Vec<PathBuf>, sweep_errors: &mut Vec<String>) {
         if let Some(dir) = self.path.take() {
+            if !self.original.still_at(&dir) {
+                kept.push(dir);
+                return;
+            }
             match clean_stage_wrapper(
                 &self.paths,
                 &dir,
                 &self.payload_subdir,
                 &self.uninstaller_name,
             ) {
-                Ok(stage_kept) => kept.extend(stage_kept),
+                Ok(stage_kept) => {
+                    // The payload was renamed out, so no verified files remain
+                    // to prove ownership to the generic stale-stage sweeper.
+                    // Only this guard knows it just created the wrapper.
+                    if stage_kept.is_empty()
+                        && self.original.still_at(&dir)
+                        && let Err(e) = fs_ops::remove_dir(&dir)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        sweep_errors.push(format!("Could not remove {}: {e}", dir.display()));
+                        kept.push(dir);
+                    }
+                    kept.extend(stage_kept);
+                }
                 Err(err_msg) => {
                     kept.push(dir);
                     sweep_errors.push(err_msg);
@@ -287,6 +306,7 @@ impl Drop for OwnedStageGuard {
             return;
         }
         if let Some(dir) = self.path.take()
+            && self.original.still_at(&dir)
             && let Err(e) = clean_stage_wrapper(
                 &self.paths,
                 &dir,
@@ -423,6 +443,41 @@ fn restore_aside(
     Ok(())
 }
 
+// A completed uninstall can leave only notes. This permits replacement
+// with a verified payload, never launching or trusting a loose executable.
+fn replaceable(paths: &AppPaths, current: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos")
+        && plain(current, true)
+        && matches!(fs::symlink_metadata(paths.executable(current)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    paths.is_managed_folder(current)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pending_backups(paths: &AppPaths, base: &Path, previous: &Path) -> Vec<PathBuf> {
+    let prefix = format!(".{}-rollback-", paths.stem);
+    let mut dirs = vec![
+        previous.to_owned(),
+        base.join(format!(".{}-rollback", paths.stem)),
+    ];
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix(&prefix))
+                .is_some_and(|id| id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs.retain(|dir| plain(dir, true));
+    dirs
+}
+
 fn switch(
     paths: &AppPaths,
     expected_version: &str,
@@ -449,26 +504,24 @@ fn switch(
         // N5: Separate "is this our folder" from "which version". An
         // unreadable/missing version marker must NOT block an update; refuse a
         // downgrade ONLY when both versions are known.
-        paths.is_managed_folder(current)?;
+        replaceable(paths, current)?;
         if let Some(cur_ver) = paths.read_disk_version(current)
             && cur_ver > desired
         {
             return Err("A newer version is already installed.".into());
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let pending = pending_backups(paths, base, &previous);
+    #[cfg(target_os = "macos")]
+    let pending = [previous.clone()];
     if !current_exists
-        && (previous.try_exists().map_err(|e| e.to_string())? || previous.is_symlink())
-        && paths.is_managed_folder(&previous).is_ok()
+        && pending.iter().any(|dir| {
+            paths.is_managed_folder(dir).is_ok()
+                && paths.read_disk_version(dir).is_some_and(|v| v > desired)
+        })
     {
-        // If `previous` is a valid managed backup, enforce downgrade guard
-        // against it before committing; if `previous` is half-deleted debris
-        // or doubtful user files (no executable), do NOT block fresh install —
-        // after commit we park it aside into `.{stem}-kept-*` and report it!
-        if let Some(prev_ver) = paths.read_disk_version(&previous)
-            && prev_ver > desired
-        {
-            return Err("A newer version is already installed.".into());
-        }
+        return Err("A newer version is already installed.".into());
     }
 
     let mut hold_fn =
@@ -501,6 +554,9 @@ fn switch(
         &mut sweep_errors,
     )
     .map_err(|e| e.to_string())?;
+    // On Windows/Linux install the staged payload directly into a rename
+    // gap. Retain every backup until registration succeeds, even if locked.
+    #[cfg(target_os = "macos")]
     if !current.try_exists().map_err(|e| e.to_string())?
         && (previous.try_exists().map_err(|e| e.to_string())? || previous.is_symlink())
     {
@@ -549,6 +605,13 @@ fn switch(
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    let previous = if matches!(fs::symlink_metadata(&previous), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        previous
+    } else {
+        base.join(format!(".{}-rollback-{}", paths.stem, random_suffix_6()))
+    };
     let result = replace(
         paths,
         base,
@@ -602,6 +665,21 @@ fn switch(
         }
     }
     result?;
+    #[cfg(not(target_os = "macos"))]
+    for dir in pending {
+        let policy = versioned_tree_policy(paths, uninstaller_name);
+        let carry = owned_tree::carry_over_unowned_from_backup(&dir, current, &policy);
+        kept.extend(carry.renamed_collisions);
+        if !carry.left_in_old.is_empty() || !carry.errors.is_empty() {
+            // Leave the manifest and all remaining entries for the next run.
+            kept.extend(carry.left_in_old);
+            sweep_errors.extend(carry.errors);
+            continue;
+        }
+        if let Err(e) = remove_owned_tree(&dir, &policy) {
+            sweep_errors.push(format!("{}: {e}", dir.display()));
+        }
+    }
     Ok((kept, sweep_errors))
 }
 
@@ -618,11 +696,13 @@ fn replace(
     hold: Hold<'_>,
     kept: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = base;
     let mut hold_commit =
         |path: &Path, stoppable: bool, tries: u32| -> bool { hold(path, stoppable, tries) };
     let upgrade = current.try_exists().map_err(|e| e.to_string())? || current.is_symlink();
     if upgrade {
-        paths.is_managed_folder(current)?;
+        replaceable(paths, current)?;
         if let Some(cur_ver) = paths.read_disk_version(current)
             && cur_ver > *desired
         {
@@ -631,6 +711,7 @@ fn replace(
         // G1/W1/W2: Clean `previous` via owned_tree; any unknown/modified file
         // (e.g. `archive.db`) or half-deleted debris is moved aside to
         // `.{stem}-kept-*` instead of destroyed or blocking the update.
+        #[cfg(target_os = "macos")]
         if previous.try_exists().map_err(|e| e.to_string())? || previous.is_symlink() {
             settle(previous, false, &mut hold_commit, || {
                 clean_or_park_dir(paths, base, previous, uninstaller_name, kept)
@@ -1037,6 +1118,207 @@ mod tests {
             tar.finish().unwrap();
         }
         buf
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn maintenance_setup(
+        dir: &Path,
+        version: &str,
+        register: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<String> {
+        let paths = AppPaths::bareed();
+        let result = run_bounded(
+            &paths,
+            dir,
+            &tar_gz_payload(&paths, version),
+            "app",
+            version,
+            "BareedUninstall.exe",
+            &AtomicBool::new(false),
+            false,
+            None,
+            register,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(paths.managed_version(dir).unwrap().to_string(), version);
+        assert_eq!(fs::read(paths.executable(dir)).unwrap(), version.as_bytes());
+        result
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn maintenance_legacy_reinstall_with_only_a_personal_file() {
+        for relative in ["mine.pdf", "documents/nested/mine.pdf"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("current");
+            let note = dir.join(relative);
+            fs::create_dir_all(note.parent().unwrap()).unwrap();
+            fs::write(&note, b"personal").unwrap();
+            maintenance_setup(&dir, "0.6.59", |_| None);
+            assert_eq!(fs::read(note).unwrap(), b"personal");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn maintenance_resumes_folder_swap_and_partial_personal_transfer() {
+        for gap in ["folder", "transfer"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("current");
+            let previous = AppPaths::bareed().previous(&dir);
+            maintenance_setup(&dir, "0.6.56", |_| None);
+            fs::create_dir(dir.join("docs")).unwrap();
+            fs::write(dir.join("docs/b.pdf"), b"b").unwrap();
+            fs::write(dir.join("a.pdf"), b"a").unwrap();
+            fs::rename(&dir, &previous).unwrap();
+            if gap == "transfer" {
+                fixture(&AppPaths::bareed(), &dir, "0.6.57");
+                fs::rename(previous.join("a.pdf"), dir.join("a.pdf")).unwrap();
+            }
+            maintenance_setup(&dir, "0.6.58", |_| None);
+            assert_eq!(fs::read(dir.join("a.pdf")).unwrap(), b"a");
+            assert_eq!(fs::read(dir.join("docs/b.pdf")).unwrap(), b"b");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_busy_backups_never_block_setup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("current");
+        maintenance_setup(&dir, "0.6.56", |_| None);
+        let previous = AppPaths::bareed().previous(&dir);
+        fs::create_dir(&previous).unwrap();
+        maintenance_setup(&dir, "0.6.57", |_| None);
+        let mut locks = Vec::new();
+        for (backup, name) in [
+            (previous, "one.pdf"),
+            (root.path().join(".bareed-rollback"), "two.pdf"),
+        ] {
+            fs::create_dir_all(&backup).unwrap();
+            let file = backup.join(name);
+            fs::write(&file, name).unwrap();
+            locks.push(
+                fs::File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(file)
+                    .unwrap(),
+            );
+            maintenance_setup(&dir, "0.6.58", |_| None);
+        }
+        maintenance_setup(&dir, "0.6.59", |_| None);
+        drop(locks);
+        maintenance_setup(&dir, "0.6.60", |_| None);
+        for name in ["one.pdf", "two.pdf"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn maintenance_empty_replacement_stage_is_not_ours() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = OwnedStageGuard::create(
+            tmp.path(),
+            ".bareed-stage-",
+            &AppPaths::bareed(),
+            "app",
+            "BareedUninstall.exe",
+        )
+        .unwrap();
+        let dir = guard.path().to_owned();
+        fs::rename(&dir, tmp.path().join("original")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let mut kept = Vec::new();
+        guard.finish_cleanup(&mut kept, &mut Vec::new());
+        assert!(dir.is_dir() && kept.contains(&dir));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_setup_immediately_after_clean_uninstall() {
+        use maktab_kit::update::uninstall::{self, AppUninstallConfig, Plan, Scope};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Programs/Bareed");
+        let dir = base.join("current");
+        maintenance_setup(&dir, "0.6.57", |_| None);
+        let plan = Plan {
+            config: AppUninstallConfig::bareed("0.6.57"),
+            dir: dir.clone(),
+            scope: Scope::isolated(),
+            start_menu: None,
+            profile: tmp.path().join("profile"),
+            packages: None,
+            worker: tmp.path().join("worker"),
+            delete_data: false,
+            say: uninstall::english,
+        };
+        let done = uninstall::run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert!(
+            !base.exists(),
+            "{done:?}, remaining entries: {:?}",
+            fs::read_dir(&base).unwrap().collect::<Vec<_>>()
+        );
+        maintenance_setup(&dir, "0.6.58", |_| None);
+        fs::write(dir.join("mine.pdf"), b"mine").unwrap();
+        uninstall::run(&plan, &AtomicBool::new(false), None, |_, _| {}).unwrap();
+        assert_eq!(fs::read(dir.join("mine.pdf")).unwrap(), b"mine");
+        maintenance_setup(&dir, "0.6.59", |_| None);
+        assert_eq!(fs::read(dir.join("mine.pdf")).unwrap(), b"mine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_own_shortcut_can_be_verified_after_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Programs/Bareed/current");
+        let menu = tmp.path().join("Start Menu/Programs");
+        fs::create_dir_all(&menu).unwrap();
+        let link = menu.join("Bareed.lnk");
+        let exe = AppPaths::bareed().executable(&dir);
+        for version in ["0.6.57", "0.6.58"] {
+            let notice = maintenance_setup(&dir, version, |current| {
+                crate::platform::register_shortcut(
+                    &exe,
+                    &exe,
+                    "Bareed".into(),
+                    current,
+                    link.clone(),
+                )
+                .err()
+            });
+            assert!(notice.is_none(), "{notice:?}");
+            assert!(maktab_kit::update::uninstall::shortcut_opens(&link, &exe));
+        }
+        assert!(crate::platform::remove_owned_shortcut(&link, &exe).unwrap());
+        assert!(!link.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn maintenance_foreign_shortcut_survives_setup_and_update() {
+        use crate::platform::register_shortcut;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("current");
+        let link = root.path().join("Bareed.lnk");
+        let other = root.path().join("Other.exe");
+        fs::write(&other, b"foreign").unwrap();
+        register_shortcut(&other, &other, "Other".into(), root.path(), link.clone()).unwrap();
+        let original = fs::read(&link).unwrap();
+        for version in ["0.6.57", "0.6.58"] {
+            let notice = maintenance_setup(&dir, version, |current| {
+                let exe = AppPaths::bareed().executable(current);
+                register_shortcut(&exe, &exe, "Bareed".into(), current, link.clone()).err()
+            })
+            .unwrap();
+            assert!(
+                notice.contains("Kept existing shortcut") && notice.contains("Bareed.lnk"),
+                "{notice}"
+            );
+            assert_eq!(fs::read(&link).unwrap(), original);
+        }
     }
 
     #[test]
@@ -1642,6 +1924,15 @@ mod tests {
             )
             .unwrap();
             assert_eq!(paths.managed_version(&dir).unwrap().to_string(), "0.6.58");
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = notice;
+                assert_eq!(
+                    fs::read(dir.join("half-deleted-debris.dat")).unwrap(),
+                    b"partial"
+                );
+            }
+            #[cfg(target_os = "macos")]
             assert!(
                 notice
                     .as_deref()

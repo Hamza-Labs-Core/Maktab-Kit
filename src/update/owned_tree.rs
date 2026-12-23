@@ -3140,6 +3140,18 @@ mod tests {
         // Pinned by function (NOT count per file) so moving or adding a call in
         // ANY other production function immediately fails CI.
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
+            (
+                ("suite-setup/src/platform.rs", "cleanup_app_stage_dir"),
+                ["remove_dir"].into(),
+            ),
+            (
+                ("suite-setup/src/platform.rs", "remove_stage_controls"),
+                ["remove_dir", "remove_file"].into(),
+            ),
+            (
+                ("suite-setup/src/engine.rs", "discard"),
+                ["remove_file"].into(),
+            ),
             // Core fs_ops wrapper primitives (the single injectable layer)
             (
                 ("src/update/fs_ops.rs", "mutate_entry"),
@@ -3160,6 +3172,23 @@ mod tests {
                 ("src/update/verify.rs", "remember_release"),
                 ["replace"].into(),
             ),
+            // Per-user update window records and empty peer requests only.
+            // These operations never target the install tree or documents.
+            (("src/update/reopen.rs", "drop"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "poll"),
+                ["remove_file", "rename"].into(),
+            ),
+            (("src/update/reopen.rs", "peers"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "dispatch"),
+                ["remove_file", "rename"].into(),
+            ),
+            (
+                ("src/update/reopen.rs", "claim"),
+                ["remove_file", "rename"].into(),
+            ),
+            (("src/update/reopen.rs", "scan"), ["remove_file"].into()),
             // Atomic staging & verified handoff helpers
             (("src/update/handoff.rs", "drop"), ["remove_dir"].into()),
             (
@@ -3207,7 +3236,7 @@ mod tests {
                 ["remove_file"].into(),
             ),
             (
-                ("src/update/net.rs", "download_verified_asset"),
+                ("src/update/net.rs", "download_verified_asset_with_progress"),
                 ["remove_file", "rename"].into(),
             ),
             (("src/update/net.rs", "load"), ["rename"].into()),
@@ -3430,7 +3459,9 @@ mod tests {
                         ));
                     }
                     let mut ops_here: Vec<&str> = Vec::new();
-                    if trimmed.contains("::remove_verified(")
+                    if trimmed.contains("::remove_observed(")
+                        || trimmed.contains("::remove_observed,")
+                        || trimmed.contains("::remove_verified(")
                         || trimmed.contains("::remove_verified,")
                         || trimmed.contains("::remove_file(")
                         || trimmed.contains(".remove_file(")

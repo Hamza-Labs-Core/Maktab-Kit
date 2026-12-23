@@ -578,7 +578,7 @@ type FileIdentity = (u64, [u8; 16]);
 type FileIdentity = (u64, u64);
 
 #[cfg(windows)]
-fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
+pub(super) fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -602,7 +602,7 @@ fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
 }
 
 #[cfg(unix)]
-fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
+pub(super) fn file_id(file: &fs::File) -> io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata()?;
     Ok((meta.dev(), meta.ino()))

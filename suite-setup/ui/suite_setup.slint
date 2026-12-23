@@ -1,0 +1,1406 @@
+// SPDX-License-Identifier: MPL-2.0
+// Maktab Suite Setup window (MaktabSetup-windows-x64.exe):
+// 680x560 frameless installer fitting inside 1366x768 @ 125% work areas with
+// scrollable app list, always-reachable footer, trailing-edge mirrored artwork
+// (never overlapping text or controls in EN or AR), expandable/copyable
+// per-app error reasons, full WCAG AA light/dark contrast, and accessible
+// keyboard/screen-reader semantics (mixed checkbox state, live announcements,
+// prompt focus management, Arabic RTL tab order).
+
+import { Tokens } from "@maktab-kit/tokens.slint";
+export { Tokens }
+
+export global AppIcons {
+    out property <image> bareed: @image-url("@maktab-kit/icons/suite/bareed.svg");
+    out property <image> nosos: @image-url("@maktab-kit/icons/suite/nosos.svg");
+    out property <image> jadawel: @image-url("@maktab-kit/icons/suite/jadawel.svg");
+    out property <image> wathaeq: @image-url("@maktab-kit/icons/suite/wathaeq.svg");
+    out property <image> rosoom: @image-url("@maktab-kit/icons/suite/rosoom.svg");
+    out property <image> shara2e7: @image-url("@maktab-kit/icons/suite/shara2e7.svg");
+}
+
+export struct AppRowData {
+    id: string,
+    name-en: string,
+    name-ar: string,
+    desc-en: string,
+    desc-ar: string,
+    accent: color,
+    icon: image,
+    checked: bool,
+    can-select: bool,
+    size-text: string,
+    version-text: string,
+    badge-text: string,
+    // 0=neutral, 1=update, 2=installed, 3=done, 4=warn, 5=fail
+    badge-tone: int,
+    show-progress: bool,
+    progress: float,
+    progress-meta: string,
+    is-failed: bool,
+    is-blocked: bool,
+    error-detail: string,
+    error-summary: string,
+    download-url: string,
+    expanded: bool,
+}
+
+export enum SuitePhase {
+    Checking,
+    Ready,
+    Running,
+    OpenApp,
+    UnknownVersion,
+    PartialFail,
+    Cancelled,
+    Offline,
+    Done,
+}
+
+/// Horizontal row that automatically mirrors right-to-left when `Tokens.rtl` is true.
+component Row inherits FlexboxLayout {
+    in property <bool> rtl: Tokens.rtl;
+    flex-direction: root.rtl ? row-reverse : row;
+    flex-wrap: no-wrap;
+    cross-axis-alignment: center;
+}
+
+component AccentCheckbox inherits FocusScope {
+    in property <bool> checked: true;
+    in property <bool> indeterminate: false;
+    in property <bool> disabled: false;
+    in property <bool> rtl: Tokens.rtl;
+    in property <color> accent: #4a6be0;
+    in property <color> box-bg;
+    in property <color> box-border;
+    in property <color> focus-ring: #6d8ef0;
+    in property <string> label-text: "";
+    in property <color> mark: #111318;
+    callback toggled();
+
+    width: 18px;
+    height: 18px;
+    enabled: !root.disabled;
+    accessible-role: checkbox;
+    accessible-label: root.label-text;
+    accessible-checked: root.checked;
+    accessible-value: root.indeterminate ? "mixed" : (root.checked ? "checked" : "unchecked");
+    accessible-description: root.indeterminate
+        ? (root.rtl ? "محدد جزئياً" : "Partially selected")
+        : "";
+    accessible-enabled: !root.disabled;
+    accessible-action-default => { if !root.disabled { root.toggled(); } }
+
+    key-pressed(ev) => {
+        if !root.disabled && (ev.text == " " || ev.text == Key.Return) {
+            root.toggled();
+            return accept;
+        }
+        reject
+    }
+
+    Rectangle {
+        width: 19px;
+        height: 19px;
+        x: 0px;
+        y: 0px;
+        border-radius: 4px;
+        background: (root.checked || root.indeterminate) ? root.accent : root.box-bg;
+        border-width: root.has-focus ? 2px : 1.5px;
+        border-color: root.has-focus ? root.focus-ring : ((root.checked || root.indeterminate) ? root.accent : root.box-border);
+        opacity: root.disabled && !root.checked ? 0.65 : 1.0;
+
+        if root.checked: Image {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 15px;
+            height: 15px;
+            source: @image-url("tick.svg");
+            colorize: root.mark;
+            accessible-role: none;
+        }
+
+        if !root.checked && root.indeterminate: Rectangle {
+            width: 8px;
+            height: 2px;
+            x: 4px;
+            y: 7px;
+            border-radius: 1px;
+            background: root.mark;
+        }
+    }
+
+    TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component SuiteButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    in property <bool> show-moon: false;
+    in property <bool> disabled: false;
+    in property <bool> dark: false;
+    in property <color> bg;
+    in property <color> bg-hover;
+    in property <color> border-col;
+    in property <color> fg;
+    in property <color> focus-ring: #6d8ef0;
+    callback clicked();
+
+    height: root.compact ? 26px : 36px;
+    min-width: root.compact ? 60px : 80px;
+    enabled: !root.disabled;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => { if !root.disabled { root.clicked(); } }
+
+    key-pressed(ev) => {
+        if !root.disabled && (ev.text == " " || ev.text == Key.Return) {
+            root.clicked();
+            return accept;
+        }
+        reject
+    }
+
+    ta := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Rectangle {
+        border-radius: root.compact ? 6px : 7px;
+        background: ta.has-hover && !root.disabled ? root.bg-hover : root.bg;
+        border-width: root.has-focus ? 2px : (root.primary ? 0px : 1px);
+        border-color: root.has-focus ? root.focus-ring : root.border-col;
+        opacity: root.disabled ? 0.55 : 1.0;
+
+        HorizontalLayout {
+            padding-left: root.compact ? 10px : 14px;
+            padding-right: root.compact ? 10px : 14px;
+            alignment: center;
+
+            spacing: root.show-moon ? 5px : 0px;
+            if root.show-moon: Rectangle {
+                width: 16px;
+                Image {
+                    source: @image-url("moon.svg");
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    colorize: root.fg;
+                    accessible-role: none;
+                }
+            }
+            Text {
+                text: root.label;
+                color: root.fg;
+                font-size: root.compact ? 11px : 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+export component SuiteSetup inherits Window {
+    in-out property <bool> dark <=> Tokens.dark;
+    in-out property <bool> rtl <=> Tokens.rtl;
+    in-out property <SuitePhase> phase: SuitePhase.Ready;
+    in-out property <[AppRowData]> apps: [];
+
+    in-out property <bool> all-checked: true;
+    in-out property <bool> some-checked: true;
+    in-out property <int> selected-count: 5;
+    in-out property <int> selectable-count: 5;
+    in-out property <int> actionable-count: 5;
+    in-out property <string> destination: "%LOCALAPPDATA%\\Programs";
+    in-out property <string> total-size-text: "—";
+
+    in-out property <float> overall-progress: 0.0;
+    in-out property <string> overall-status: "";
+    in-out property <string> overall-pct-text: "0%";
+
+    // Inline banner strings & prompt state
+    in-out property <string> banner-title: "";
+    in-out property <string> banner-desc: "";
+    in-out property <string> banner-primary-label: "";
+    in-out property <string> all-errors-text: "";
+    in-out property <bool> is-cancelling: false;
+    in-out property <bool> show-download-latest: false;
+
+    in-out property <bool> can-cancel: true;
+    in-out property <bool> has-retryable: false;
+    in-out property <bool> has-installed-to-open: false;
+    in-out property <bool> primary-enabled: true;
+    in-out property <bool> selection-locked: false;
+
+    // M6: Derived from Rust's single `evaluate_suite_presentation` function so
+    // summary, button labels, retry action, and exit code can never drift apart.
+    in-out property <string> selection-summary: "";
+    in-out property <string> primary-button-label: "";
+    in-out property <string> secondary-button-label: "";
+    in-out property <string> retry-button-label: "";
+
+    callback toggle-app(int);
+    callback toggle-expand(int);
+    callback toggle-all();
+    callback toggle-theme();
+    callback toggle-lang();
+    callback start-install();
+    callback retry-failed();
+    callback retry-online();
+    callback open-official-download();
+    callback open-app-download(string);
+    callback close-open-app();
+    callback skip-open-app();
+    callback open-installed-apps();
+    callback open-one(int);
+    callback cancel-or-close();
+    callback drag();
+    callback minimize-window();
+
+    // Y2: Scroll the app list so row `index` (and its expanded error) is visible.
+    public function scroll-to-row(index: int) {
+        if index <= 0 {
+            app-list-flick.content-y = 0px;
+        } else {
+            app-list-flick.content-y = -Math.min(
+                index * 62px,
+                Math.max(0px, app-list-flick.content-height - app-list-flick.height)
+            );
+        }
+    }
+
+    // S13: Focus management helpers moving keyboard focus into and out of prompts.
+    public function focus-prompt() {
+        if root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion {
+            prompt-primary-btn.focus();
+        } else if root.phase == SuitePhase.Offline {
+            offline-retry-btn.focus();
+        }
+    }
+
+    public function focus-primary() {
+        if root.has-retryable && (root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Ready) {
+            retry-btn.focus();
+        } else {
+            primary-btn.focus();
+        }
+    }
+
+    changed phase => {
+        if root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Offline {
+            root.focus-prompt();
+        } else if root.phase == SuitePhase.Done || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Ready {
+            root.focus-primary();
+        }
+    }
+
+    // Palette (WCAG AA light & dark)
+    property <color> win-bg: root.dark ? #111318 : #ffffff;
+    property <color> win-chrome: root.dark ? #181c24 : #f2f5fa;
+    property <color> win-art-bg: root.dark ? #141821 : #fafbfd;
+    property <color> win-surface: root.dark ? #111318 : #fafbfd;
+    property <color> win-surface-hover: root.dark ? #222733 : #eff3fc;
+    property <color> win-border: root.dark ? #323948 : #c9d1dc;
+    property <color> win-hairline: root.dark ? #282e39 : #dce1ea;
+    property <color> win-text: root.dark ? #f3f5f9 : #111622;
+    property <color> win-muted: root.dark ? #b6bfce : #465269;
+    property <color> win-track: root.dark ? #303644 : #dde6fa;
+
+    property <color> maktab-accent: root.dark ? #a78bfa : #6339b8;
+    property <color> maktab-btn: root.dark ? #f3f5f9 : #151923;
+    property <color> maktab-btn-hover: root.dark ? #e0e4ea : #2d3442;
+    property <color> maktab-btn-text: root.dark ? #0b1020 : #ffffff;
+
+    property <color> err-fg: root.dark ? #ff9292 : #a4162b;
+    property <color> err-bg: root.dark ? #2a1418 : #fef2f2;
+    property <color> err-border: root.dark ? #5c232c : #fecaca;
+
+    property <color> warn-fg: root.dark ? #fbbf24 : #8b3a08;
+    property <color> warn-bg: root.dark ? #292010 : #fffbeb;
+    property <color> warn-border: root.dark ? #574118 : #fde68a;
+
+    property <color> ok-fg: root.dark ? #34d399 : #066345;
+    property <color> ok-bg: root.dark ? #0f2620 : #ecfdf5;
+    property <color> ok-border: root.dark ? #1e4d3f : #a7f3d0;
+
+    property <bool> is-busy: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Checking;
+    property <bool> is-finished: root.phase == SuitePhase.Done || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled;
+    property <bool> is-selection-frozen: root.selection-locked || root.is-busy || root.is-finished || root.phase == SuitePhase.Offline;
+    property <bool> show-overall: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Done;
+    property <bool> show-banner: root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Offline || root.is-cancelling || root.show-download-latest;
+
+    out property <string> window-heading: root.rtl ? "إعداد مكتب" : "Maktab Setup";
+    property <string> effective-primary-label:
+        root.primary-button-label != "" ? root.primary-button-label :
+        root.is-finished ?
+            (root.rtl ? "فتح التطبيقات المثبّتة" : "Open installed apps") :
+        root.phase == SuitePhase.Running ?
+            (root.is-cancelling
+                ? (root.rtl ? "جارٍ الإلغاء…" : "Cancelling…")
+                : (root.rtl ? "جارٍ التثبيت…" : "Installing…")) :
+        root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion ?
+            (root.rtl ? "متوقف مؤقتاً" : "Paused") :
+        root.phase == SuitePhase.Checking ?
+            (root.rtl ? "جارٍ التحقق…" : "Checking…") :
+            (root.rtl ?
+                "تثبيت وتحديث المحدد (" + root.actionable-count + ")" :
+                "Install & update selected (" + root.actionable-count + ")");
+
+    property <string> effective-secondary-label:
+        root.secondary-button-label != "" ? root.secondary-button-label :
+        (root.is-finished || root.phase == SuitePhase.Offline) ?
+            (root.rtl ? "إغلاق" : "Close") :
+            (root.rtl ? "إلغاء" : "Cancel");
+
+    property <string> effective-retry-label:
+        root.retry-button-label != "" ? root.retry-button-label :
+        (root.rtl ? "إعادة المحاولة" : "Retry incomplete");
+
+    property <string> effective-selection-summary:
+        root.selection-summary != "" ? root.selection-summary :
+        (root.rtl ?
+            (root.selected-count + "/" + root.selectable-count + " محدد · " + root.total-size-text + " تنزيل") :
+            (root.selected-count + "/" + root.selectable-count + " selected · " + root.total-size-text + " download"));
+
+    // S13: Live status announcement exposed for screen readers.
+    out property <string> live-announcement:
+        root.is-cancelling ?
+            (root.rtl ? "جارٍ الإلغاء — سيكتمل التطبيق الحالي ولن تبدأ بقية التطبيقات." : "Cancelling — the current app will finish and the remaining apps will not start.") :
+        root.banner-title != "" && root.show-banner ?
+            (root.banner-title + " " + root.banner-desc) :
+        root.overall-status != "" ?
+            root.overall-status :
+            root.effective-selection-summary;
+
+    // Layout geometry probes for automated V3/V4/S8/S13/Y1-Y4/Z10/small-screen assertions.
+    out property <length> layout-window-width: root.width;
+    out property <length> layout-window-height: root.height;
+    out property <length> layout-header-y: header-band.y;
+    out property <length> layout-header-height: header-band.height;
+    out property <length> layout-header-width: header-band.width;
+    out property <length> layout-banner-y: banner-section.y;
+    out property <length> layout-banner-height: banner-section.height;
+    out property <length> layout-list-y: list-section.y;
+    out property <length> layout-text-x: header-text.x;
+    out property <length> layout-text-width: header-text.width;
+    out property <length> layout-controls-x: header-controls.x;
+    out property <length> layout-controls-y: header-controls.y;
+    out property <length> layout-controls-width: header-controls.width;
+    out property <length> layout-controls-height: header-controls.height;
+    out property <length> layout-artwork-x: header-artwork.x;
+    out property <length> layout-artwork-y: header-artwork.y;
+    out property <length> layout-artwork-width: header-artwork.width;
+    out property <length> layout-footer-y: suite-footer.y;
+    out property <length> layout-footer-height: suite-footer.height;
+    out property <length> layout-list-viewport-y: app-list-flick.content-y;
+    out property <length> layout-list-height: app-list-flick.height;
+    out property <length> layout-list-content-height: app-list-flick.content-height;
+    out property <length> layout-banner-card-width: banner-card.width;
+    out property <length> layout-banner-actions-x: banner-actions.x;
+    out property <length> layout-banner-actions-width: banner-actions.width;
+    out property <bool> probe-prompt-focused: prompt-primary-btn.has-focus || offline-retry-btn.has-focus;
+    out property <bool> probe-primary-focused: primary-btn.has-focus || retry-btn.has-focus;
+    out property <bool> probe-minimize-focused: min-btn.has-focus;
+    out property <bool> probe-close-focused: close-btn.has-focus;
+    out property <bool> probe-select-all-focused: select-all-cb.has-focus;
+    out property <bool> probe-cancel-focused: cancel-btn.has-focus;
+    out property <bool> probe-select-all-disabled: select-all-cb.disabled;
+    out property <string> probe-select-all-value: select-all-cb.accessible-value;
+
+    title: root.window-heading;
+    no-frame: true;
+    // Y1: Normal default height (650px) displays all 6 rows comfortably;
+    // small screens (e.g. 1366x768 @ 125%) clamp via `clamp_to_work_area`.
+    preferred-width: 680px;
+    preferred-height: 650px;
+    min-height: 0px;
+    min-width: 0px;
+    background: root.win-bg;
+    default-font-family: "Alexandria";
+
+    // Hidden screen-reader live announcement target.
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        accessible-role: text;
+        accessible-label: root.live-announcement;
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: root.win-bg;
+        border-width: 1px;
+        border-color: root.win-border;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+
+            // 1. Custom 32px Windows Titlebar (V8: clean title only, no filename)
+            Rectangle {
+                height: 32px;
+                background: root.win-chrome;
+
+                TouchArea {
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                            root.drag();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: root.rtl ? parent.width - 12px - self.width : 12px;
+                    y: 0px;
+                    height: parent.height;
+                    width: 240px;
+
+                    Image {
+                        source: @image-url("@maktab-kit/icons/suite/maktab.svg");
+                        width: 16px;
+                        height: 16px;
+                        x: root.rtl ? parent.width - 16px : 0px;
+                        y: 8px;
+                        accessible-role: none;
+                    }
+
+                    Text {
+                        x: root.rtl ? 0px : 24px;
+                        y: 0px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: root.window-heading;
+                        color: root.win-muted;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        horizontal-alignment: root.rtl ? right : left;
+                        vertical-alignment: center;
+                    }
+                }
+
+                min-btn := FocusScope {
+                    x: root.rtl ? 40px : parent.width - 68px;
+                    y: 5px;
+                    width: 28px;
+                    height: 22px;
+                    accessible-role: button;
+                    accessible-label: root.rtl ? "تصغير" : "Minimize";
+                    accessible-action-default => { root.minimize-window(); }
+
+                    key-pressed(ev) => {
+                        if ev.text == " " || ev.text == Key.Return {
+                            root.minimize-window();
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    min-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.minimize-window(); }
+                    }
+
+                    Rectangle {
+                        border-radius: 4px;
+                        border-width: min-btn.has-focus ? 2px : 0px;
+                        border-color: root.maktab-accent;
+                        background: min-ta.has-hover ? root.win-surface-hover : transparent;
+
+                        Image {
+                            source: @image-url("minimize.svg");
+                            width: 14px;
+                            height: 14px;
+                            colorize: root.win-text;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                close-btn := FocusScope {
+                    x: root.rtl ? 8px : parent.width - 36px;
+                    y: 5px;
+                    width: 28px;
+                    height: 22px;
+                    accessible-role: button;
+                    accessible-label: root.rtl ? "إغلاق" : "Close";
+                    accessible-action-default => { root.cancel-or-close(); }
+
+                    key-pressed(ev) => {
+                        if ev.text == " " || ev.text == Key.Return {
+                            root.cancel-or-close();
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cancel-or-close(); }
+                    }
+
+                    Rectangle {
+                        border-radius: 4px;
+                        border-width: close-btn.has-focus ? 2px : 0px;
+                        border-color: root.maktab-accent;
+                        background: close-ta.has-hover ? #dc2626 : transparent;
+
+                        Image {
+                            source: @image-url("close.svg");
+                            width: 14px;
+                            height: 14px;
+                            colorize: close-ta.has-hover ? #ffffff : root.win-text;
+                            accessible-role: none;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: root.win-hairline;
+                }
+            }
+
+            // 2. Top Header Band: disjoint start text, trailing controls, and mirrored trailing artwork (V3)
+            header-band := Rectangle {
+                height: 114px;
+                background: root.win-art-bg;
+                clip: true;
+
+                // App icon anchored to start edge.
+                Image {
+                    source: @image-url("@maktab-kit/icons/suite/maktab.svg");
+                    width: 48px;
+                    height: 48px;
+                    x: root.rtl ? parent.width - 73px : 25px;
+                    y: 11px;
+                    accessible-role: none;
+                }
+
+                // Title & tagline strictly bounded away from trailing controls & artwork.
+                header-text := Rectangle {
+                    width: parent.width - 288px;
+                    height: 65px;
+                    x: root.rtl ? parent.width - 87px - self.width : 87px;
+                    y: 3px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Row {
+                            rtl: root.rtl;
+                            spacing: 9px;
+                            Text { text: root.window-heading; color: root.win-text; font-size: 20px; font-weight: 800; }
+                            Text { text: root.rtl ? "6 تطبيقات" : "6 apps"; color: root.win-muted; font-size: 12px; vertical-alignment: center; }
+                        }
+                        Text {
+                            text: root.rtl ? "ثبّت تطبيقات مكتب لسطح المكتب أو حدّثها من نافذة واحدة." : "Install or update the Maktab desktop apps in one place.";
+                            color: root.win-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-alignment: root.rtl ? right : left;
+                        }
+                    }
+                }
+
+                header-artwork := Rectangle {
+                    x: root.rtl ? 0px : parent.width - self.width;
+                    width: 188px;
+                    height: 68px;
+                    y: 1px;
+                    clip: true;
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 3px;
+                        width: 182px; height: 8px; border-radius: 4px;
+                        background: #8b5cf6.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #8b5cf6.with-alpha(0.48); }
+                    }
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 14px;
+                        width: 165px; height: 8px; border-radius: 4px;
+                        background: #397cf6.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #397cf6.with-alpha(0.48); }
+                    }
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 25px;
+                        width: 190px; height: 8px; border-radius: 4px;
+                        background: #10b981.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #10b981.with-alpha(0.48); }
+                    }
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 36px;
+                        width: 170px; height: 8px; border-radius: 4px;
+                        background: #f97316.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #f97316.with-alpha(0.48); }
+                    }
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 47px;
+                        width: 196px; height: 8px; border-radius: 4px;
+                        background: #06b6d4.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #06b6d4.with-alpha(0.48); }
+                    }
+                    Rectangle {
+                        x: root.rtl ? -8px : parent.width - self.width + 8px;
+                        y: 58px;
+                        width: 179px; height: 8px; border-radius: 4px;
+                        background: #e11d48.with-alpha(root.dark ? 0.24 : 0.22);
+                        Rectangle { x: root.rtl ? parent.width - 7px : 1px; y: 1px; width: 6px; height: 6px; border-radius: 3px; background: #e11d48.with-alpha(0.48); }
+                    }
+                }
+
+                // Trailing theme & language toggles pinned strictly at top trailing corner.
+                header-controls := HorizontalLayout {
+                    y: 9px;
+                    height: 26px;
+                    width: self.preferred-width;
+                    x: root.rtl ? 20px : parent.width - 20px - self.width;
+                    spacing: 6px;
+
+                    if root.rtl: SuiteButton {
+                        compact: true;
+                        dark: root.dark;
+                        label: "English";
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => { root.toggle-lang(); }
+                    }
+
+                    SuiteButton {
+                        compact: true;
+                        dark: root.dark;
+                        show-moon: !root.dark;
+                        label: root.dark ? (root.rtl ? "فاتح ☼" : "☼  Light") : (root.rtl ? "داكن" : "Dark");
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => { root.toggle-theme(); }
+                    }
+
+                    if !root.rtl: SuiteButton {
+                        compact: true;
+                        dark: root.dark;
+                        label: "العربية";
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => { root.toggle-lang(); }
+                    }
+                }
+
+                Rectangle {
+                    y: 70px; height: 44px; width: 100%; background: root.win-chrome;
+                    Rectangle { y: 0px; height: 1px; width: 100%; background: root.win-hairline; }
+                }
+                    if root.show-overall: VerticalLayout {
+                        x: 0px; width: parent.width; y: 79px; height: 35px;
+                        spacing: 4px;
+
+                        Row {
+                            rtl: root.rtl;
+                            alignment: space-between;
+                            padding-left: 25px;
+                            padding-right: 25px;
+
+                            Text {
+                                text: root.overall-status;
+                                color: root.phase == SuitePhase.PartialFail ? root.err-fg : root.win-text;
+                                font-size: 12px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: root.overall-pct-text;
+                                color: root.win-text;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 3px;
+                            border-radius: 3px;
+                            background: root.win-track;
+                            clip: true;
+                            accessible-role: progress-indicator;
+                            accessible-label: root.rtl ? "التقدم الإجمالي" : "Overall progress";
+                            accessible-value-minimum: 0;
+                            accessible-value-maximum: 100;
+                            accessible-value: Math.round(root.overall-progress * 100);
+
+                            Rectangle {
+                                x: root.rtl ? parent.width - self.width : 0px;
+                                height: 100%;
+                                width: parent.width * Math.max(0.0, Math.min(1.0, root.overall-progress));
+                                border-radius: 3px;
+                                background:
+                                    root.phase == SuitePhase.Done ? root.ok-fg :
+                                    root.phase == SuitePhase.PartialFail ? root.err-fg :
+                                    (root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion) ? root.warn-fg :
+                                    (root.dark ? #ffa34d : #9a4500);
+                            }
+                        }
+                    }
+
+                // Select-all & count/size summary bar (V7: counts/size always agree with CTA)
+                Rectangle {
+                    visible: !root.show-overall;
+                    x: 25px;
+                    y: 80px;
+                    width: parent.width - 50px;
+                    height: 24px;
+
+                    select-all-cb := AccentCheckbox {
+                        x: root.rtl ? parent.width - 18px : 0px;
+                        y: 3px;
+                        checked: root.all-checked;
+                        indeterminate: !root.all-checked && root.some-checked;
+                        disabled: root.is-selection-frozen || root.selectable-count == 0;
+                        rtl: root.rtl;
+                        accent: root.maktab-btn;
+                        mark: root.maktab-btn-text;
+                        box-bg: root.win-bg;
+                        box-border: root.win-border;
+                        label-text: root.rtl ? "تحديد جميع التطبيقات المتاحة" : "Select all available apps";
+                        toggled => { root.toggle-all(); }
+                    }
+
+                    Text {
+                        x: root.rtl ? parent.width - 26px - self.preferred-width : 26px;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.rtl ? "تحديد جميع المتاح" : "Select all available";
+                        color: root.win-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: root.rtl ? 0px : parent.width - self.preferred-width;
+                        y: 0px;
+                        height: parent.height;
+                        text: root.effective-selection-summary;
+                        color: root.win-muted;
+                        font-size: 12px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    width: 100%;
+                    background: root.win-hairline;
+                }
+            }
+
+            // 3. Inline State Banner (Open-App / Unknown-Version / Cancelling / Partial-Fail / Offline)
+            banner-section := Rectangle {
+                visible: root.show-banner;
+                height: root.show-banner ? banner-inner.preferred-height + 8px : 0px;
+                background: transparent;
+                clip: true;
+
+                banner-inner := VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 8px;
+                    padding-bottom: 0px;
+
+                    banner-card := Rectangle {
+                        border-radius: 7px;
+                        background: (root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Cancelled || root.is-cancelling) ? root.warn-bg : root.err-bg;
+                        border-width: 1px;
+                        border-color: (root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Cancelled || root.is-cancelling) ? root.warn-border : root.err-border;
+
+                        Row {
+                            rtl: root.rtl;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                Text {
+                                    text: root.is-cancelling
+                                        ? (root.rtl ? "جارٍ الإلغاء…" : "Cancelling…")
+                                        : root.banner-title;
+                                    color: root.win-text;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+
+                                Text {
+                                    text: root.is-cancelling
+                                        ? (root.rtl
+                                            ? "سيكتمل التطبيق الحالي ولن تبدأ بقية التطبيقات."
+                                            : "This app will finish and the remaining apps won't start.")
+                                        : root.banner-desc;
+                                    color: root.win-muted;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: root.rtl ? right : left;
+                                }
+                            }
+
+                            // Y4: Single trailing action slot so invisible sibling widgets
+                            // never push OpenApp's "Close & continue" away from the edge!
+                            banner-actions := Rectangle {
+                                property <bool> is-prompt: (root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion) && !root.is-cancelling;
+                                property <bool> is-offline: root.phase == SuitePhase.Offline && !root.is-cancelling;
+                                property <bool> is-upgrade: root.show-download-latest && !self.is-prompt && !self.is-offline && !root.is-cancelling;
+                                property <bool> is-copy-all: root.phase == SuitePhase.PartialFail && root.all-errors-text != "" && !self.is-upgrade && !root.is-cancelling;
+
+                                height: 26px;
+                                width: self.is-prompt ? prompt-btns-row.preferred-width
+                                    : self.is-offline ? offline-retry-btn.preferred-width
+                                    : self.is-upgrade ? upgrade-btn.preferred-width
+                                    : self.is-copy-all ? copy-all-btn.preferred-width
+                                    : 0px;
+
+                                prompt-btns-row := Row {
+                                    visible: parent.is-prompt;
+                                    x: 0px;
+                                    y: 0px;
+                                    width: self.visible ? self.preferred-width : 0px;
+                                    height: 26px;
+                                    rtl: root.rtl;
+                                    spacing: 6px;
+
+                                    SuiteButton {
+                                        visible: parent.visible;
+                                        disabled: !self.visible;
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "تخطي" : "Skip";
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.skip-open-app(); }
+                                    }
+
+                                    prompt-primary-btn := SuiteButton {
+                                        visible: parent.visible;
+                                        disabled: !self.visible;
+                                        compact: true;
+                                        primary: true;
+                                        dark: root.dark;
+                                        label: root.banner-primary-label != ""
+                                            ? root.banner-primary-label
+                                            : (root.rtl ? "إغلاق ومتابعة" : "Close & continue");
+                                        bg: root.maktab-btn;
+                                        bg-hover: root.maktab-btn-hover;
+                                        border-col: transparent;
+                                        fg: root.maktab-btn-text;
+                                        clicked => { root.close-open-app(); }
+                                    }
+                                }
+
+                                offline-retry-btn := SuiteButton {
+                                    visible: parent.is-offline;
+                                    x: 0px;
+                                    y: 0px;
+                                    width: self.visible ? self.preferred-width : 0px;
+                                    disabled: !self.visible;
+                                    compact: true;
+                                    dark: root.dark;
+                                    label: root.rtl ? "إعادة المحاولة" : "Retry";
+                                    bg: root.win-bg;
+                                    bg-hover: root.win-surface-hover;
+                                    border-col: root.win-border;
+                                    fg: root.win-text;
+                                    clicked => { root.retry-online(); }
+                                }
+
+                                // Z8: Download latest Maktab Setup button (rotated key / newer schema / newer release)
+                                upgrade-btn := SuiteButton {
+                                    visible: parent.is-upgrade;
+                                    x: 0px;
+                                    y: 0px;
+                                    width: self.visible ? self.preferred-width : 0px;
+                                    disabled: !self.visible;
+                                    compact: true;
+                                    primary: true;
+                                    dark: root.dark;
+                                    label: root.rtl ? "تنزيل أحدث إعداد مكتب" : "Download latest Maktab Setup";
+                                    bg: root.maktab-btn;
+                                    bg-hover: root.maktab-btn-hover;
+                                    border-col: transparent;
+                                    fg: root.maktab-btn-text;
+                                    clicked => { root.open-official-download(); }
+                                }
+
+                                // S12: Copy all failure reasons in one click.
+                                copy-all-btn := SuiteButton {
+                                    visible: parent.is-copy-all;
+                                    x: 0px;
+                                    y: 0px;
+                                    width: self.visible ? self.preferred-width : 0px;
+                                    disabled: !self.visible;
+                                    compact: true;
+                                    dark: root.dark;
+                                    label: root.rtl ? "نسخ التفاصيل" : "Copy details";
+                                    bg: root.win-bg;
+                                    bg-hover: root.win-surface-hover;
+                                    border-col: root.win-border;
+                                    fg: root.win-text;
+                                    clicked => {
+                                        all-err-input.select-all();
+                                        all-err-input.copy();
+                                        all-err-input.clear-selection();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Off-screen selectable copy source for "Copy all".
+                all-err-input := TextInput {
+                    visible: false;
+                    width: 0px;
+                    height: 0px;
+                    read-only: true;
+                    text: root.all-errors-text;
+                }
+            }
+
+            // 4. Scrollable Six-App List (Y1: visible scrollbar + bottom fade when overflowing)
+            list-section := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                app-list-flick := Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.width;
+                    content-height: app-list-col.preferred-height;
+                    mouse-drag-pan-enabled: false;
+
+                    app-list-col := VerticalLayout {
+                        width: parent.width;
+                        padding: 0px;
+                        spacing: 0px;
+                        accessible-role: list;
+                        accessible-label: root.rtl ? "تطبيقات مكتب" : "Maktab applications";
+
+                    for app[idx] in root.apps: Rectangle {
+                        property <bool> offer-open: root.is-finished && !app.is-failed && (app.badge-tone == 2 || app.badge-tone == 3);
+                        min-height: Math.max(60px, app-list-flick.height / 6);
+                        background: app.is-failed ? root.err-bg : (app.is-blocked ? root.warn-bg : root.win-surface);
+                        Rectangle { height: 1px; width: 100%; y: parent.height - 1px; background: root.win-hairline; }
+                        if app.checked: Rectangle { x: root.rtl ? parent.width - 4px : 0px; width: 4px; height: parent.height - 1px; background: app.accent; }
+                        VerticalLayout {
+                            alignment: center;
+                            padding-left: 25px;
+                            padding-right: 25px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
+                            spacing: 3px;
+                            Row {
+                                rtl: root.rtl;
+                                spacing: 10px;
+                                alignment: space-between;
+
+                                Row {
+                                    rtl: root.rtl;
+                                    horizontal-stretch: 1;
+                                    spacing: 10px;
+
+                                    if root.show-overall: Rectangle {
+                                        width: 18px;
+                                        height: 18px;
+                                        accessible-role: text;
+                                        accessible-label: (root.rtl ? app.name-ar : app.name-en) + " — " + app.badge-text;
+                                        Rectangle {
+                                            width: 13px; height: 13px; border-radius: 7px;
+                                            border-width: 1px;
+                                            border-color: app.is-failed ? root.err-fg : app.badge-tone == 3 ? root.ok-fg : root.win-muted;
+                                            background: app.progress > 0 && app.progress < 1 ? app.accent : transparent;
+                                            Text {
+                                                text: app.is-failed ? "!" : app.badge-tone == 3 || app.badge-tone == 2 ? "✓" : "";
+                                                color: parent.border-color;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                font-size: 10px;
+                                            }
+                                        }
+                                    }
+                                    if !root.show-overall: AccentCheckbox {
+                                        checked: app.checked;
+                                        disabled: root.is-selection-frozen || !app.can-select;
+                                        rtl: root.rtl;
+                                        accent: app.accent;
+                                        box-bg: root.win-bg;
+                                        box-border: root.win-border;
+                                        focus-ring: app.accent;
+                                        label-text: (root.rtl ? app.name-ar : app.name-en) + " — " + app.badge-text;
+                                        toggled => { root.toggle-app(idx); }
+                                    }
+
+                                    Image {
+                                        source: app.icon;
+                                        width: 34px;
+                                        height: 34px;
+                                        accessible-role: none;
+                                    }
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+
+                                        Row {
+                                            rtl: root.rtl;
+                                            spacing: 7px;
+                                            Text { text: root.rtl ? app.name-ar : app.name-en; color: app.badge-tone == 2 ? root.win-muted : root.win-text; font-size: 14px; font-weight: 800; }
+                                            Text { text: app.version-text; color: root.win-muted; font-size: 11px; font-weight: 500; vertical-alignment: center; }
+                                        }
+
+                                        Text {
+                                            text: root.rtl ? app.desc-ar : app.desc-en;
+                                            color: root.win-muted;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                            horizontal-alignment: root.rtl ? right : left;
+                                        }
+                                    }
+                                }
+
+                                Row {
+                                    rtl: root.rtl;
+                                    spacing: 8px;
+
+                                    if app.download-url != "": SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "صفحة التنزيل" : "Download";
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.open-app-download(app.download-url); }
+                                    }
+
+                                    if app.error-detail != "": SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: app.expanded
+                                            ? (root.rtl ? "إخفاء" : "Hide")
+                                            : (root.rtl ? "التفاصيل" : "Details");
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.toggle-expand(idx); }
+                                    }
+
+                                    Rectangle {
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        background:
+                                            app.badge-tone == 3 ? root.ok-bg :
+                                            app.badge-tone == 4 ? root.warn-bg :
+                                            app.badge-tone == 5 ? root.err-bg :
+                                            app.badge-tone == 1 ? (root.dark ? #2d204a : #f3e8ff) :
+                                            app.badge-tone == 2 ? transparent : root.win-chrome;
+                                        border-width: 1px;
+                                        border-color:
+                                            app.badge-tone == 3 ? root.ok-border :
+                                            app.badge-tone == 4 ? root.warn-border :
+                                            app.badge-tone == 5 ? root.err-border :
+                                            app.badge-tone == 1 ? (root.dark ? #5b3aa3 : #d8b4fe) :
+                                            app.badge-tone == 2 ? transparent :
+                                            root.win-border;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+
+                                            Text {
+                                                text: app.badge-text;
+                                                color:
+                                                    app.badge-tone == 3 ? root.ok-fg :
+                                                    app.badge-tone == 4 ? root.warn-fg :
+                                                    app.badge-tone == 5 ? root.err-fg :
+                                                    app.badge-tone == 1 ? (root.dark ? #c4b5fd : #6d28d9) :
+                                                    app.badge-tone == 2 ? root.win-muted :
+                                                    root.win-muted;
+                                                font-size: 10.5px;
+                                                font-weight: 500;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    if offer-open: SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "فتح" : "Open";
+                                        accessible-label: root.rtl ? "فتح " + app.name-ar : "Open " + app.name-en;
+                                        bg: root.win-bg;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => { root.open-one(idx); }
+                                    }
+                                    if !offer-open: Text {
+                                        min-width: 52px;
+                                        text: app.size-text;
+                                        color: root.win-muted;
+                                        font-size: 11px;
+                                        horizontal-alignment: root.rtl ? left : right;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            // S9: Real streamed progress bar (never shown with an invented 45% on failure)
+                            if app.show-progress && app.progress < 1 && app.progress > 0: HorizontalLayout {
+                                padding-left: root.rtl ? 0px : 28px;
+                                padding-right: root.rtl ? 28px : 0px;
+                                spacing: 8px;
+
+                                if root.rtl && app.progress-meta != "": Text {
+                                    text: app.progress-meta;
+                                    color: root.win-muted;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 140px;
+                                    height: 5px;
+                                    y: 4px;
+                                    border-radius: 2.5px;
+                                    background: root.win-track;
+                                    clip: true;
+                                    accessible-role: progress-indicator;
+                                    accessible-label: (root.rtl ? app.name-ar : app.name-en);
+                                    accessible-value-minimum: 0;
+                                    accessible-value-maximum: 100;
+                                    accessible-value: Math.round(app.progress * 100);
+
+                                    Rectangle {
+                                        x: root.rtl ? parent.width - self.width : 0px;
+                                        height: 100%;
+                                        width: parent.width * Math.max(0.0, Math.min(1.0, app.progress));
+                                        border-radius: 2.5px;
+                                        background: app.accent;
+                                    }
+                                }
+
+                                if !root.rtl && app.progress-meta != "": Text {
+                                    text: app.progress-meta;
+                                    color: root.win-muted;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // S12: Full expandable, selectable & copyable per-app error reason (no 150px cutoff!)
+                            if app.error-detail != "" && app.expanded: Rectangle {
+                                border-radius: 5px;
+                                background: root.win-bg;
+                                border-width: 1px;
+                                border-color: app.is-failed ? root.err-border : root.warn-border;
+
+                                Row {
+                                    rtl: root.rtl;
+                                    padding: 8px;
+                                    spacing: 8px;
+                                    alignment: space-between;
+
+                                    row-err-input := TextInput {
+                                        width: 0px;
+                                        height: 0px;
+                                        text: app.error-detail;
+                                        read-only: true;
+                                        accessible-role: none;
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: app.error-summary;
+                                        wrap: word-wrap;
+                                        font-size: 11px;
+                                        color: app.is-failed ? root.err-fg : root.warn-fg;
+                                        horizontal-alignment: root.rtl ? right : left;
+                                    }
+                                    SuiteButton {
+                                        compact: true;
+                                        dark: root.dark;
+                                        label: root.rtl ? "نسخ التفاصيل" : "Copy details";
+                                        bg: root.win-surface;
+                                        bg-hover: root.win-surface-hover;
+                                        border-col: root.win-border;
+                                        fg: root.win-text;
+                                        clicked => {
+                                            row-err-input.select-all();
+                                            row-err-input.copy();
+                                            row-err-input.clear-selection();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+
+                // Y1: Clear trailing-edge scrollbar thumb when list overflows.
+                if app-list-flick.content-height > app-list-flick.height + 2px: Rectangle {
+                    x: root.rtl ? 5px : parent.width - 10px;
+                    y: 6px;
+                    width: 5px;
+                    height: parent.height - 12px;
+                    border-radius: 2.5px;
+                    background: root.win-track;
+                    opacity: 0.7;
+
+                    Rectangle {
+                        width: 100%;
+                        height: Math.max(24px, parent.height * (app-list-flick.height / app-list-flick.content-height));
+                        y: (parent.height - self.height) * Math.min(1.0, Math.max(0.0, (-app-list-flick.content-y) / Math.max(1px, app-list-flick.content-height - app-list-flick.height)));
+                        border-radius: 2.5px;
+                        background: root.maktab-accent;
+                    }
+                }
+
+                // Y1: Bottom edge fade hinting more rows below when not scrolled to the end.
+                if app-list-flick.content-height > app-list-flick.height + 2px && (-app-list-flick.content-y) < (app-list-flick.content-height - app-list-flick.height - 4px): Rectangle {
+                    x: 0px;
+                    y: parent.height - 20px;
+                    width: 100%;
+                    height: 20px;
+                    background: @linear-gradient(180deg, transparent 0%, root.win-bg 100%);
+                }
+            }
+
+            // 5. Suite Footer (Always reachable at bottom of window: Overall progress + Notice + Cancel / Retry / Primary CTA)
+            suite-footer := Rectangle {
+                height: 74px;
+                vertical-stretch: 0;
+                background: root.win-chrome;
+
+                Rectangle {
+                    y: 0px;
+                    height: 1px;
+                    width: 100%;
+                    background: root.win-hairline;
+                }
+
+                VerticalLayout {
+                    padding-left: 25px;
+                    padding-right: 25px;
+                    padding-top: 18px;
+                    padding-bottom: 18px;
+                    spacing: 8px;
+
+
+                    Row {
+                        rtl: root.rtl;
+                        alignment: space-between;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text { text: root.destination; font-size: 11px; font-weight: 600; color: root.win-muted; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
+                            Text { text: root.phase == SuitePhase.Done ? (root.rtl ? "تجد التطبيقات المثبّتة في قائمة ابدأ" : "Find installed apps in your Start menu") : root.rtl ? "لحسابك فقط · دون كلمة مرور المسؤول" : "For your account · No administrator password"; color: root.win-muted; font-size: 10.5px; overflow: elide; horizontal-alignment: root.rtl ? right : left; }
+                        }
+                        Row {
+                            rtl: root.rtl;
+                            spacing: 0px;
+
+                            cancel-btn := SuiteButton {
+                                dark: root.dark;
+                                visible: root.phase != SuitePhase.Done;
+                                min-width: self.visible ? 80px : 0px;
+                                max-width: self.visible ? 240px : 0px;
+                                disabled: !self.visible || (root.is-busy && !root.can-cancel);
+                                label: root.effective-secondary-label;
+                                bg: root.win-bg;
+                                bg-hover: root.win-surface-hover;
+                                border-col: root.win-border;
+                                fg: root.win-text;
+                                clicked => { root.cancel-or-close(); }
+                            }
+
+                            if cancel-btn.visible && retry-btn.visible: Rectangle { width: 8px; }
+                            retry-btn := SuiteButton {
+                                visible: root.has-retryable && (root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Ready);
+                                min-width: self.visible ? 80px : 0px;
+                                max-width: self.visible ? 240px : 0px;
+                                disabled: !self.visible;
+                                danger: true;
+                                dark: root.dark;
+                                label: root.phase == SuitePhase.PartialFail ? (root.rtl ? "إعادة المحاولة" : "Try again") : root.effective-retry-label;
+                                bg: root.err-bg;
+                                bg-hover: root.err-border;
+                                border-col: root.err-border;
+                                fg: root.err-fg;
+                                clicked => { root.retry-failed(); }
+                            }
+
+                            if (cancel-btn.visible || retry-btn.visible) && primary-btn.visible: Rectangle { width: 8px; }
+                            primary-btn := SuiteButton {
+                                primary: true;
+                                dark: root.dark;
+                                visible: !root.is-busy && root.phase != SuitePhase.Offline && root.phase != SuitePhase.PartialFail;
+                                min-width: self.visible ? 80px : 0px;
+                                max-width: self.visible ? 280px : 0px;
+                                disabled: !self.visible || !root.primary-enabled;
+                                label: root.phase == SuitePhase.Done ? (root.rtl ? "تم" : "Done") : root.effective-primary-label;
+                                bg: root.maktab-btn;
+                                bg-hover: root.maktab-btn-hover;
+                                border-col: transparent;
+                                fg: root.maktab-btn-text;
+                                clicked => {
+                                    if root.phase == SuitePhase.Done {
+                                        root.cancel-or-close();
+                                    } else if root.is-finished {
+                                        root.open-installed-apps();
+                                    } else {
+                                        root.start-install();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

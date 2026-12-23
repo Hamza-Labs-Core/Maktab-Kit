@@ -216,6 +216,7 @@ component SuiteButton inherits FocusScope {
 }
 
 export component SuiteSetup inherits Window {
+    icon: @image-url("@maktab-kit/icons/suite/maktab.svg");
     in-out property <bool> dark <=> Tokens.dark;
     in-out property <bool> rtl <=> Tokens.rtl;
     in-out property <SuitePhase> phase: SuitePhase.Ready;

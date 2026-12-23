@@ -23,6 +23,15 @@ foreach ($layout in 'flat', 'versioned') {
     'fn main() {}' | Set-Content "$stage.rs" -Encoding utf8
     rustc --crate-name fixture "$stage.rs" -o "$stage/$env:APP.exe"
     if ($LASTEXITCODE) { throw 'Building the fixture app failed' }
+    # As in a release: a program without an icon gets one, and still works.
+    $icon = "$PSScriptRoot/../../suite-setup/icons/maktab.ico"
+    python "$PSScriptRoot/check_icons.py" "$stage/$env:APP.exe" 2>$null
+    if (!$LASTEXITCODE) { throw 'The icon check accepts a program without an icon' }
+    python "$PSScriptRoot/embed_icon.py" "$stage/$env:APP.exe" $icon
+    python "$PSScriptRoot/check_icons.py" "$stage/$env:APP.exe" $icon
+    if ($LASTEXITCODE) { throw 'The program did not get its icon' }
+    & "$stage/$env:APP.exe"
+    if ($LASTEXITCODE) { throw 'The program with an icon does not start' }
     $stream = [IO.File]::Create("$stage/$env:APP.ico")
     try { [Drawing.SystemIcons]::Application.Save($stream) } finally { $stream.Dispose() }
     if ($versioned) {

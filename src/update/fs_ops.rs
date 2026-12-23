@@ -716,6 +716,47 @@ pub fn temp_dir_in(base: &Path, prefix: &str) -> io::Result<PathBuf> {
     Ok(dir.keep())
 }
 
+/// Whether `path` was removed but still has its name, because another program
+/// has it open. Looking it up can succeed then, but opening it cannot.
+pub fn being_removed(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .is_err_and(|e| e.raw_os_error() == Some(5))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// A name in `base` that nothing has: `prefix` and six random characters.
+pub fn vacant_name(base: &Path, prefix: &str) -> io::Result<PathBuf> {
+    const LETTERS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    for _ in 0..100 {
+        let mut bytes = [0u8; 6];
+        getrandom::fill(&mut bytes).map_err(|_| io::Error::other("no random name"))?;
+        let suffix: String = bytes
+            .iter()
+            .map(|b| char::from(LETTERS[usize::from(b % 32)]))
+            .collect();
+        let path = base.join(format!("{prefix}{suffix}"));
+        // One that cannot be looked at is there.
+        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Ok(path);
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
 /// Opens (creating if needed) a lock file through the fault layer.
 #[inline]
 pub fn open_lock(path: &Path) -> io::Result<fs::File> {

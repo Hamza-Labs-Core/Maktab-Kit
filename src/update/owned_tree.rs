@@ -3695,6 +3695,20 @@ mod tests {
                 ("setup/src/versioned.rs", "switch"),
                 ["rename", "remove_file"].into(),
             ),
+            // The worker's own file and folder, the launcher's and earlier
+            // workers' files by digest.
+            (
+                ("src/update/uninstall.rs", "leave"),
+                ["remove_file", "rename", "remove_dir"].into(),
+            ),
+            (
+                ("src/update/uninstall.rs", "finish"),
+                ["remove_file"].into(),
+            ),
+            (
+                ("src/update/uninstall.rs", "sweep_workers_in"),
+                ["remove_file"].into(),
+            ),
             (
                 ("src/update/uninstall.rs", "retire_unused_lock"),
                 ["SetFileInformationByHandle"].into(),

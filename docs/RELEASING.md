@@ -27,6 +27,9 @@ An app adds **two files** and changes **one**:
 | `packaging/notes/v<version>.md` | new: the release notes for that version |
 | `Cargo.toml` (and `Cargo.lock`) | the version bump |
 
+The workflow puts the `.ico` into `<App>.exe` if the app's own build did not,
+and fails if `<App>.exe`, `uninstall.exe` or the setup lacks one of its sizes.
+
 The app needs an `.ico` and a logo (`.png` or `.svg`) in the repository; every
 suite app already has `assets/<app>.ico` and `assets/logo.png`. The app's own
 code does not change.
@@ -56,11 +59,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.13
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.14
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.13                 # the same ref as in `uses:`
+      kit-ref: v0.9.14                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -161,7 +164,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.13
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.14
   with:
     files: |
       dist/app/App.exe
@@ -201,6 +204,9 @@ folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
 - Running a newer setup over an installed app updates it: the new folder is
   unpacked beside the old one and swapped in, so a failure leaves the
   previous version in place. If the app is open, setup asks to close it.
+- Setup waits up to 20 seconds for another setup or uninstall of the app, and up
+  to 30 seconds for a folder that was just removed but is still in use. Then it
+  says so and changes nothing.
 - The window is Arabic or English (following Windows; the globe button
   switches), light or dark (following Windows), using one shared polished
   layout branded by each app's own color (light/dark WCAG AA shades derived
@@ -217,7 +223,9 @@ folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
   and relaunch guard; `--lang=ar|en` picks the language.
 - Uninstalling removes the folder, the shortcut and the entry. The user's
   documents and the app's settings are never touched unless the user explicitly
-  opts in (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
+  opts in. The uninstaller runs from a copy in `%TEMP%`, which cannot delete
+  itself: it stays as `<App>Uninstall-<sha256>.exe` until the app's next setup or
+  uninstall removes it (the lightweight `maktab-uninstall` Windows TaskDialog binary shares
   `maktab_kit::update::uninstall` with zero UI-toolkit overhead).
 
 To see the window: `cargo test -p maktab-setup -- --ignored --exact tests::screenshots`
@@ -269,7 +277,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.13", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.14", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -407,6 +415,10 @@ state and app floors first:
   `release: [created, edited, published]` event (including drafts before
   promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
   `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
+
+`suite-setup/icons/maktab.ico` and `maktab.icns` are made from
+`ui/icons/suite/maktab.svg` by `suite-setup/icons/make.mjs`. The build embeds the
+`.ico`, and the workflow fails if the built program or Mac app lacks its icon.
 
 ### Maktab Setup on Linux and macOS
 

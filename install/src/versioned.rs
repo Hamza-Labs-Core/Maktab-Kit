@@ -653,9 +653,11 @@ fn switch(
     result?;
     #[cfg(not(target_os = "macos"))]
     {
-        // If this fails, registration tries again and reports it.
         #[cfg(target_os = "linux")]
-        let _ = crate::platform::refresh_recover_launcher(paths, current);
+        match crate::platform::refresh_recover_launcher(paths, current) {
+            Ok(aside) => kept.extend(aside),
+            Err(e) => sweep_errors.push(e),
+        }
         // Capture all receipts before retiring any. Multiple backups may
         // share the same executable hash. Only act after registration succeeds.
         let backups: Vec<_> = upgrade
@@ -1305,7 +1307,16 @@ pub mod tests {
                 .unwrap()
                 .map(|kept| format!("Kept: {}.", kept.display()))
         };
-        for case in ["manifest", "receipt", "interrupted", "edited", "personal"] {
+        for case in [
+            "manifest",
+            "receipt",
+            "interrupted",
+            "edited",
+            "damaged record",
+            "removal fails",
+            "personal",
+        ] {
+            let reported = matches!(case, "removal fails" | "personal");
             let tmp = tempfile::tempdir().unwrap();
             let current = tmp.path().join("current");
             let recover = paths.recover_launcher(&current);
@@ -1349,15 +1360,23 @@ pub mod tests {
                     fs::write(paths.executable(&current), "my build").unwrap();
                     replace_launcher("my build");
                 }
+                "damaged record" => {
+                    fs::write(current.join(owned_tree::INSTALL_MANIFEST), "damaged").unwrap();
+                }
                 "personal" => replace_launcher("mine"),
                 _ => {}
             }
+            // The first change to the launcher is its removal.
+            let fault = (case == "removal fails").then(|| {
+                fs_ops::FaultGuard::install(Some(recover.clone()), fs_ops::FaultMode::ErrorAt(1))
+            });
             let notice = maintenance_setup(&current, "0.6.67", register).unwrap_or_default();
+            assert!(fault.is_none_or(|fault| fault.fired()));
             assert_eq!(fs::read(&recover).unwrap(), b"0.6.67", "{case}");
-            assert_eq!(aside.exists(), case == "personal", "{case}: {notice}");
+            assert_eq!(aside.exists(), reported, "{case}: {notice}");
             assert_eq!(
                 notice.contains(".bareed-recover"),
-                case == "personal",
+                reported,
                 "{case}: {notice}"
             );
             if case == "receipt" {
@@ -1369,8 +1388,13 @@ pub mod tests {
                 assert_eq!(fs::read(copy).unwrap(), b"my build");
                 assert!(notice.contains("Bareed (kept)"), "{notice}");
             }
-            if case == "personal" {
-                assert_eq!(fs::read(&aside).unwrap(), b"mine");
+            if reported {
+                let old: &[u8] = if case == "personal" {
+                    b"mine"
+                } else {
+                    b"0.6.65"
+                };
+                assert_eq!(fs::read(&aside).unwrap(), old);
             }
         }
     }

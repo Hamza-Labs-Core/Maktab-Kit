@@ -140,10 +140,6 @@ fn read_small(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn digest_hex(digest: &[u8]) -> String {
-    maktab_kit::update::verify::encode_hex(digest)
-}
-
 /// Removes the files the note describes. The caller holds the folder's lock.
 fn remove_noted_download(stage: &Path, note: &[u8]) -> Option<()> {
     // A line cut short by a crash does not parse and proves nothing.
@@ -166,12 +162,14 @@ fn remove_noted_download(stage: &Path, note: &[u8]) -> Option<()> {
         let _pins = fs_ops::pin_parents(&path).ok()?;
         if let Some(mut file) = open_plain(&path) {
             let length = file.metadata().ok()?.len();
+            let whole = length == size
+                && maktab_kit::update::verify::decode_hex(sha256)
+                    .is_ok_and(|digest| fs_ops::remove_verified(&path, digest).is_ok());
             let same_file = file_id.is_some() && identity(&file) == file_id && length <= size;
-            let mut hash = Sha256::new();
-            io::copy(&mut file, &mut hash).ok()?;
-            let digest: [u8; 32] = hash.finalize().into();
-            if length == 0 || same_file || digest_hex(&digest).eq_ignore_ascii_case(sha256) {
-                let _ = fs_ops::remove_observed(&path, digest, &file);
+            if !whole && (length == 0 || same_file) {
+                let mut hash = Sha256::new();
+                io::copy(&mut file, &mut hash).ok()?;
+                let _ = fs_ops::remove_observed(&path, hash.finalize().into(), &file);
             }
         }
         if fs::symlink_metadata(&path).is_err()

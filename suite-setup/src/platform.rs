@@ -6,6 +6,12 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 /// Z6: Single-instance per-user guard.
@@ -307,7 +313,7 @@ fn has_valid_stage_marker(dir: &Path) -> bool {
 ///   symlinked, or locked by another process).
 /// - Deletes ONLY downloads that [`crate::stage`] can prove are ours, then
 ///   removes empty directories — NO recursive delete.
-pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
+pub fn cleanup_stale_staging_dirs(temp_root: &Path, stop: &AtomicBool) -> usize {
     #[cfg(unix)]
     let temp_root = &maktab_kit::update::fs_ops::resolve_user_path(temp_root);
     #[cfg(unix)]
@@ -317,14 +323,17 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
     let Ok(entries) = fs::read_dir(temp_root) else {
         return 0;
     };
+    // Listed first, so folders of downloads that start meanwhile are left out.
+    let left: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| is_generated_stage_dir_name(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .collect();
     let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !is_generated_stage_dir_name(&name_str) {
-            continue;
+    for path in left {
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -360,6 +369,33 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
         }
     }
     removed
+}
+
+/// Cleans folders of earlier runs without holding up this one.
+pub struct BackgroundCleanup {
+    stop: Arc<AtomicBool>,
+    done: mpsc::Receiver<()>,
+}
+
+impl BackgroundCleanup {
+    pub fn start(temp_root: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            cleanup_stale_staging_dirs(&temp_root, &stopped);
+            let _ = tx.send(());
+        });
+        Self { stop, done }
+    }
+}
+
+impl Drop for BackgroundCleanup {
+    /// Finishes the folder at hand if that is quick. The next start does the rest.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.done.recv_timeout(Duration::from_millis(200));
+    }
 }
 
 /// Z8: Opens the official HTTPS Maktab Setup download URL in the user's browser.

@@ -49,13 +49,17 @@ use semver::Version;
 use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
 use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
 use std::{
+    cell::RefCell,
     env,
+    path::PathBuf,
     process::ExitCode,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 slint::include_modules!();
@@ -115,10 +119,6 @@ fn main() -> ExitCode {
         }
     };
 
-    // Z7: Clean up orphaned `maktab-suite-stage-*` folders from prior crashes
-    // (skipping symlinks/junctions and any locked active staging directory).
-    let _ = platform::cleanup_stale_staging_dirs(&temp);
-
     #[cfg(unix)]
     if uninstall {
         let Some([id]) = cli.apps.as_deref().filter(|_| cli.quiet) else {
@@ -138,10 +138,11 @@ fn main() -> ExitCode {
     }
 
     if cli.quiet {
+        let _cleanup = platform::BackgroundCleanup::start(temp);
         return run_quiet(&cli, lang);
     }
 
-    run_window(&cli, lang)
+    run_window(&cli, lang, temp)
 }
 
 fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
@@ -182,7 +183,7 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         allow_close: cli.close,
     };
     let summary = engine.run_batch_with_cancel(lang, false, &cancel, &mut observer);
-    engine::wait_for_stages(std::time::Duration::from_secs(1));
+    engine::wait_for_stages(Duration::from_secs(1));
     let final_pres = engine::quiet_result(
         &engine.entries,
         cli.apps.as_deref(),
@@ -346,6 +347,8 @@ struct UiSnapshot {
     activity: OverallActivity,
     banner: ActiveBanner,
     cancelling: bool,
+    /// Cancel came after a setup had started, so that one still finishes.
+    finishing: bool,
 }
 
 impl UiSnapshot {
@@ -359,6 +362,7 @@ impl UiSnapshot {
             activity: OverallActivity::None,
             banner: ActiveBanner::None,
             cancelling: false,
+            finishing: false,
         }
     }
 
@@ -505,10 +509,12 @@ fn downloaded_percent(part: f32, rtl: bool) -> String {
     }
 }
 
-/// What happens after Cancel: a running setup is left to finish.
-fn cancel_note(entries: &[AppEntry], rtl: bool) -> String {
-    let running = entries
+/// What happens after Cancel: a setup that has started is left to finish.
+fn cancel_note(snap: &UiSnapshot, rtl: bool) -> String {
+    let running = snap
+        .entries
         .iter()
+        .filter(|_| snap.finishing)
         .find(|e| e.run_state == AppRunState::Installing);
     match (running, rtl) {
         (Some(app), false) => format!(
@@ -621,13 +627,13 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_has_installed_to_open(pres.has_installed_to_open);
     ui.set_selection_locked(pres.selection_locked);
     ui.set_is_cancelling(snap.cancelling);
-    ui.set_cancel_note(cancel_note(&snap.entries, rtl).into());
+    ui.set_cancel_note(cancel_note(snap, rtl).into());
 
     let pct_clamped = snap.overall_progress.clamp(0.0, 1.0);
     ui.set_overall_progress(pct_clamped);
     ui.set_overall_pct_text(format!("{:.0}%", pct_clamped * 100.0).into());
 
-    // A run that stopped early is measured in installed apps: its downloads may
+    // A run that stopped early is measured in finished apps: its downloads may
     // all have arrived, and a full bar would read as finished.
     if matches!(
         pres.phase,
@@ -638,9 +644,9 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         ui.set_overall_progress(done as f32 / total.max(1) as f32);
         ui.set_overall_pct_text(
             if rtl {
-                format!("اكتمل تثبيت {done} من {total}")
+                format!("اكتمل {done} من {total}")
             } else {
-                format!("{done} of {total} installed")
+                format!("{done} of {total} done")
             }
             .into(),
         );
@@ -680,7 +686,16 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
                     .into(),
                 );
             }
-            running_status(&snap.entries, rtl)
+            if snap.cancelling && !snap.finishing {
+                if rtl {
+                    "جارٍ الإلغاء…"
+                } else {
+                    "Cancelling…"
+                }
+                .into()
+            } else {
+                running_status(&snap.entries, rtl)
+            }
         }
         _ => pres.overall_status,
     };
@@ -983,10 +998,12 @@ impl ActiveRun {
         self.id.load(Ordering::Acquire) == id
     }
 
-    fn cancel_current(&self) {
+    /// Returns whether a setup has started that will still finish.
+    fn cancel_current(&self) -> bool {
         let slot = self.current.lock().unwrap();
         slot.0.request_cancel();
         slot.1.cancel_and_wake();
+        slot.0.installer_running()
     }
 
     fn respond_prompt(&self, decision: OpenAppDecision) {
@@ -1363,7 +1380,7 @@ fn spawn_install(
     });
 }
 
-fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
+fn run_window(cli: &CliArgs, initial_lang: Lang, temp: PathBuf) -> ExitCode {
     let ui = match SuiteSetup::new() {
         Ok(ui) => ui,
         Err(e) => {
@@ -1645,7 +1662,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 drop(snap);
                 let _ = slint::quit_event_loop();
             } else {
-                run_cancel.cancel_current();
+                snap.finishing = run_cancel.cancel_current();
                 ui.set_can_cancel(false);
                 render_snapshot(&ui, &snap, lang);
             }
@@ -1665,7 +1682,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 run_close.cancel_current();
                 return slint::CloseRequestResponse::HideWindow;
             }
-            run_close.cancel_current();
+            snap.finishing = run_close.cancel_current();
             ui.set_can_cancel(false);
             render_snapshot(&ui, &snap, lang);
             return slint::CloseRequestResponse::KeepWindowShown;
@@ -1682,11 +1699,18 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         false,
     );
     let _ = platform::fit_and_center_window(ui.window(), DEFAULT_WIN_W, DEFAULT_WIN_H);
+    // Leftovers of earlier runs are cleaned once the window is up.
+    let cleanup = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&cleanup);
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        *slot.borrow_mut() = Some(platform::BackgroundCleanup::start(temp));
+    });
     if let Err(e) = ui.run() {
         eprintln!("Maktab Setup window error: {e}");
         return ExitCode::FAILURE;
     }
-    engine::wait_for_stages(std::time::Duration::from_secs(1));
+    engine::wait_for_stages(Duration::from_secs(1));
+    drop(cleanup.take());
     // O5: Interactive window returns the authoritative exit code of its final
     // presentation state (including Cancelled=3 when closed while Checking).
     let final_lang = Lang::from_rtl(ui.get_rtl());

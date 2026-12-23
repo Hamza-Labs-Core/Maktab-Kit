@@ -17,6 +17,7 @@ use crate::{
     stage::{Note, download_paths, open_plain},
 };
 mod pipeline;
+pub mod space;
 pub use pipeline::BatchProgress;
 use pipeline::{Batch, BatchMeter};
 
@@ -69,6 +70,12 @@ impl SuiteCancel {
         if let Some(gate) = self.active_gate.lock().unwrap().as_ref() {
             let _ = gate.request_cancel();
         }
+    }
+
+    /// Whether a setup has started that a cancel can no longer stop.
+    pub fn installer_running(&self) -> bool {
+        let gate = self.active_gate.lock().unwrap();
+        gate.as_ref().is_some_and(|gate| gate.is_committing())
     }
 
     pub fn is_cancelled(&self) -> bool {

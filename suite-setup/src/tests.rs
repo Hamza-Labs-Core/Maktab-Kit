@@ -2934,7 +2934,7 @@ fn z7_startup_cleans_stale_staging_dirs_skips_active_and_symlinks_and_reports_io
         assert!(out.status.success());
     }
 
-    let cleaned = platform::cleanup_stale_staging_dirs(temp.path());
+    let cleaned = platform::cleanup_stale_staging_dirs(temp.path(), &AtomicBool::new(false));
     assert_eq!(cleaned, 1, "only stale_clean should be completely removed");
     assert!(!stale_clean.exists(), "M1: valid stale dir must be cleaned");
     assert!(
@@ -3866,6 +3866,10 @@ fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
 
     let mut stop_install = running_snapshot();
     stop_install.cancelling = true;
+    stop_install.finishing = true;
+    // Cancelled while its file was still being checked: it never starts.
+    let mut stop_check = running_snapshot();
+    stop_check.cancelling = true;
     let mut stop_download = running_snapshot();
     stop_download.entries[1].run_state = AppRunState::Ready;
     stop_download.cancelling = true;
@@ -3877,6 +3881,7 @@ fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
         ("cancelled", cancelled),
         ("question", question),
         ("cancelling-install", stop_install),
+        ("cancelling-check", stop_check),
         ("cancelling-download", stop_download),
     ];
     for (_, snap) in &mut states {
@@ -3911,11 +3916,11 @@ fn the_window_never_says_more_than_what_is_true() {
                 }
                 "failed" | "full-disk" => {
                     assert!((bar - 5.0 / 6.0).abs() < 0.001, "{name}: {bar}");
-                    assert_eq!(beside, word("5 of 6 installed", "اكتمل تثبيت 5 من 6"));
+                    assert_eq!(beside, word("5 of 6 done", "اكتمل 5 من 6"));
                 }
                 "cancelled" => {
                     assert!((bar - 2.0 / 6.0).abs() < 0.001, "{name}: {bar}");
-                    assert_eq!(beside, word("2 of 6 installed", "اكتمل تثبيت 2 من 6"));
+                    assert_eq!(beside, word("2 of 6 done", "اكتمل 2 من 6"));
                 }
                 "question" => {
                     assert_eq!(button, word("Waiting for your answer", "بانتظار ردّك"));
@@ -3924,7 +3929,7 @@ fn the_window_never_says_more_than_what_is_true() {
                     spoken.contains(word("Nosos will finish installing", "سيكتمل تثبيت نصوص")),
                     "{spoken}"
                 ),
-                "cancelling-download" => assert!(
+                "cancelling-check" | "cancelling-download" => assert!(
                     spoken.contains(word("Nothing more will be installed", "لن يُثبَّت شيء آخر")),
                     "{spoken}"
                 ),

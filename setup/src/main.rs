@@ -33,7 +33,7 @@ mod versioned;
 
 use install::{Error, Layout};
 use maktab_kit::update::{
-    closing::{CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
+    closing::{self, CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
     install_paths::{AppPaths, InstallLayout, LAUNCH_WAIT, UPDATE_FAILED},
 };
 use slint::ComponentHandle;
@@ -43,7 +43,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -1388,16 +1391,62 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
     }
 }
 
+/// An in-app update has nobody left to press "try again": the app that started
+/// it is closed. While another window of the app is open, say so and go on once
+/// it is gone. `stop` returns the plain error, which offers a manual retry.
+fn install_when_closed<T>(
+    exe: &Path,
+    pause: Duration,
+    stop: &dyn Fn() -> bool,
+    waiting: &mut dyn FnMut(bool),
+    mut install: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    loop {
+        // Look first, so waiting does not unpack the files again and again.
+        let result = if closing::is_exe_in_use(exe) {
+            Err(Error::AppOpen)
+        } else {
+            waiting(false);
+            install()
+        };
+        match result {
+            Err(Error::AppOpen | Error::MustCloseManually) if !stop() => {
+                waiting(true);
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn close_others_message(rtl: bool) -> String {
+    if rtl {
+        format!("أغلق نوافذ «{APP_AR}» الأخرى، وسيُستأنف التحديث تلقائيًا.")
+    } else {
+        format!("Close the other {APP} windows. The update will then continue.")
+    }
+}
+
 fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     let layout = match flat_layout() {
         Ok(layout) => layout,
         Err(e) => return fail(&e),
     };
     let allow_close = args.close;
-    let do_install = move || -> (Result<Option<String>, Error>, Option<String>) {
-        let gate = CancelGate::new();
+    let do_install = move |stop: &dyn Fn() -> bool,
+                           waiting: &mut dyn FnMut(bool)|
+          -> (Result<Option<String>, Error>, Option<String>) {
         // X6: Uses the exact same unified close + install routine as `--quiet`.
-        let res = install_flat(&layout, allow_close, &gate, &mut |_, _| {}, || {});
+        let res = install_when_closed(
+            &layout.exe(),
+            Duration::from_millis(500),
+            stop,
+            waiting,
+            || {
+                let gate = CancelGate::new();
+                install_flat(&layout, allow_close, &gate, &mut |_, _| {}, || {})
+            },
+        );
         if let Ok(ref notice) = res {
             if let Some(notice) = notice {
                 eprintln!("{APP} installed. {notice}");
@@ -1444,7 +1493,7 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     // Try showing the compact "Updating <App>…" window; if headless (e.g. CI
     // without a display), run directly without delaying or failing.
     let Ok(ui) = Setup::new() else {
-        let (res, relaunch_notice) = do_install();
+        let (res, relaunch_notice) = do_install(&|| true, &mut |_| {});
         return finish_relaunch(res, relaunch_notice);
     };
     ui.set_dark(args.dark.unwrap_or_else(platform::dark));
@@ -1457,17 +1506,36 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     ui.set_updating(true);
     ui.set_phase(Phase::Busy);
     ui.set_can_cancel(false);
-    ui.window()
-        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    // Closing the window gives up only while it waits for the app to close.
+    let stop = Arc::new(AtomicBool::new(false));
+    let is_waiting = Arc::new(AtomicBool::new(false));
+    ui.window().on_close_requested({
+        let (stop, is_waiting) = (stop.clone(), is_waiting.clone());
+        move || {
+            stop.store(is_waiting.load(Ordering::Acquire), Ordering::Release);
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    });
     platform::center_window(ui.window(), 340.0, 112.0);
     if ui.show().is_err() {
-        let (res, relaunch_notice) = do_install();
+        let (res, relaunch_notice) = do_install(&|| true, &mut |_| {});
         return finish_relaunch(res, relaunch_notice);
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let outcome = do_install();
+        let outcome = do_install(&|| stop.load(Ordering::Acquire), &mut |now| {
+            if is_waiting.swap(now, Ordering::AcqRel) != now {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_progress_text(if now {
+                        close_others_message(ui.get_rtl()).into()
+                    } else {
+                        Default::default()
+                    });
+                });
+            }
+        });
         let _ = tx.send(outcome);
         let _ = slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
@@ -2133,6 +2201,52 @@ mod tests {
                 Some(&semver::Version::new(0, 6, 10))
             ));
         }
+    }
+
+    #[test]
+    fn an_update_waits_until_the_app_is_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("App.exe");
+        let shown = std::cell::RefCell::new(Vec::new());
+        let mut tries = 0;
+        let result = install_when_closed(
+            &exe,
+            Duration::ZERO,
+            &|| false,
+            &mut |now| shown.borrow_mut().push(now),
+            || {
+                tries += 1;
+                match tries {
+                    1 => Err(Error::AppOpen),
+                    2 => Err(Error::MustCloseManually),
+                    _ => Ok("installed"),
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), "installed");
+        assert_eq!(*shown.borrow(), [false, true, false, true, false]);
+
+        // Giving up, or having no window to say so, returns the plain error.
+        let result = install_when_closed(&exe, Duration::ZERO, &|| true, &mut |_| {}, || {
+            Err::<(), _>(Error::AppOpen)
+        });
+        assert!(matches!(result, Err(Error::AppOpen)));
+        // Other errors are not waited for.
+        let result = install_when_closed(&exe, Duration::ZERO, &|| false, &mut |_| {}, || {
+            Err::<(), _>(Error::Other("disk".into()))
+        });
+        assert!(matches!(result, Err(Error::Other(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_program_is_noticed_before_unpacking() {
+        // This test program is running, like a second window of the app.
+        let exe = env::current_exe().unwrap();
+        let result = install_when_closed(&exe, Duration::ZERO, &|| true, &mut |_| {}, || {
+            unreachable!("must not unpack while the app is open") as Result<(), Error>
+        });
+        assert!(matches!(result, Err(Error::AppOpen)));
     }
 
     #[test]

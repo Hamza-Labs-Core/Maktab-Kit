@@ -1213,7 +1213,7 @@ fn resolve_path_following_symlinks(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+pub(super) fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
     #[derive(PartialEq, Eq)]
     enum NormComp {
         Disk(u8),
@@ -1262,7 +1262,7 @@ fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+pub(super) fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
     candidate.starts_with(base)
 }
 

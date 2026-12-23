@@ -298,24 +298,71 @@ compatible with Bareed's `release.json`.
    if let Some(staged) = updater.check_and_stage(&asked)? {
        // Show UpdateBanner (UpdatePhase::Available) with
        // updater.config().format_status(&StatusState::Available(staged.version.clone()), lang)
-       // When the user clicks "Update now" and unsaved documents are saved:
-       #[cfg(windows)]
-       {
-           // Launches <App>Setup-<ver>-windows-x64.exe --quiet --lang=ar|en --wait-pid <pid> --relaunch from %TEMP%;
-           // then exit the app so setup waits for exit, swaps %LOCALAPPDATA%\Programs\<App>, relaunches on success,
-           // or opens the setup error window on failure.
-           updater.handoff_windows_in_app(&staged, Lang::from_rtl(is_rtl))?;
-       }
-       #[cfg(not(windows))]
-       {
-           updater.handoff_unix_archive(&staged, Some(std::path::Path::new("nosos")))?;
-       }
+       // When the user clicks "Update now", see "Updating every window" below.
    }
    ```
    In `.slint`, import `UpdateBanner`, `UpdatePhase`, and `KitText` from
    `@maktab-kit/kit.slint`, place `UpdateBanner` below `TitleBar`, and add a
    `PaletteItem` / menu action using `KitText.check-for-updates` ("Check for
    updates" / "التحقق من وجود تحديثات") wired to `check-updates`.
+
+### Updating every window
+
+Each window of an app is its own process, and Windows cannot replace a program
+that any of them runs. `maktab_kit::update::peers` asks them all first:
+
+```rust
+use maktab_kit::update::{peers::{self, Request}, reopen, Lang};
+
+// main: only a plain start brings documents back.
+let args: Vec<_> = std::env::args_os().skip(1).collect();
+let (window, failed) = reopen::plain_start(&args, default_update_config);
+
+// Every window, once, when it is created. Keep `watch` as long as the window.
+let watch = peers::watch(&config, move |request| match request {
+    // Save, or show the save question and keep `answer` until it is settled.
+    // After `ready`, block editing. Dropping `answer` refuses.
+    Request::Prepare(answer) => answer.ready(Some((path, view))),
+    // Nothing closes: dismiss the question and allow editing again.
+    Request::Release => {}
+    // Everyone agreed: exit without asking.
+    Request::Close => { let _ = slint::quit_event_loop(); }
+});
+
+// "Update now", on a worker thread:
+let initiator = watch.initiator();
+match initiator.install(&staged, lang, Path::new("nosos"), &cancel,
+    &mut |step| show(step.message(&config, lang)), || Ok(()))
+{
+    // Windows: setup is waiting for this process. Exit now.
+    Ok(handoff) => { handoff.accepted(); quit(); }
+    // The window is open and usable. Unix gets here only on failure.
+    Err(stopped) => show(stopped.message(&config, lang)),
+}
+```
+
+- The updating window is asked through the same handler, so it needs no save
+  check of its own. It leaves last.
+- A copy that never registered, such as an older version or a running command,
+  cannot be asked. The updating window stays open and says to close it, then
+  goes on by itself.
+- On Unix the archive is swapped in when the others are gone and the new
+  version takes over the same process. Do not start it separately.
+- If installing fails after the others closed, they are opened again. If
+  nobody is left to do that, because setup failed or the updating window died,
+  the next plain start of either version brings the documents back.
+- A document that cannot be reached, or a record that is busy, waits for a
+  later plain start, for up to 24 hours.
+- Starting the app with one file drops a waiting record of that document, so it
+  does not open twice. Call `reopen::opened(&config, path)` to do the same for
+  a document opened from inside the app.
+- If records cannot be saved, nobody is told to close. The user closes the
+  other windows by hand and the update goes on.
+- `cargo test --features update --lib whatever_happens` runs random kills,
+  hangs and busy files. `MAKTAB_PEER_ROUNDS` sets the number of rounds and
+  `MAKTAB_PEER_SEED` repeats the kind of round a failure names; timing differs.
+- Setup started with `--relaunch` also waits while the app is open instead of
+  failing. This covers updates started by versions without this code.
 
 ### Not yet
 

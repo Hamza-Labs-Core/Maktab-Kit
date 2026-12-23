@@ -3452,24 +3452,29 @@ mod tests {
                 ("src/update/verify.rs", "remember_release"),
                 ["replace"].into(),
             ),
-            // Per-user update window records and empty peer requests only.
+            // Per-user update window records, requests and answers only.
             // These operations never target the install tree or documents.
+            (("src/update/reopen.rs", "store"), ["replace"].into()),
+            (("src/update/reopen.rs", "put_back"), ["rename"].into()),
             (
-                ("src/update/reopen.rs", "begin_attempt"),
-                ["replace"].into(),
+                ("src/update/peers.rs", "delete_request"),
+                ["remove_file"].into(),
             ),
-            (("src/update/reopen.rs", "drop"), ["remove_file"].into()),
+            (("src/update/reopen.rs", "cancel"), ["remove_file"].into()),
             (
-                ("src/update/reopen.rs", "poll"),
-                ["remove_file", "rename"].into(),
-            ),
-            (("src/update/reopen.rs", "peers"), ["remove_file"].into()),
-            (
-                ("src/update/reopen.rs", "expire_replies"),
+                ("src/update/reopen.rs", "restore_child"),
                 ["remove_file"].into(),
             ),
             (
-                ("src/update/reopen.rs", "dispatch"),
+                ("src/update/peers.rs", "new"),
+                ["remove_file", "rename"].into(),
+            ),
+            (("src/update/peers.rs", "drop"), ["remove_file"].into()),
+            (("src/update/peers.rs", "others"), ["remove_file"].into()),
+            (("src/update/peers.rs", "sweep"), ["remove_file"].into()),
+            (("src/update/reopen.rs", "drop"), ["remove_file"].into()),
+            (
+                ("src/update/reopen.rs", "reserve"),
                 ["remove_file", "rename"].into(),
             ),
             (

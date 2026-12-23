@@ -39,6 +39,8 @@ pub mod install_paths;
 pub mod net;
 pub mod owned_tree;
 #[cfg(feature = "update")]
+pub mod peers;
+#[cfg(feature = "update")]
 pub mod reopen;
 #[cfg(feature = "update")]
 pub mod schedule;

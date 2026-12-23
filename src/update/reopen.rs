@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One record per window. Keep the guard until setup accepts the handoff.
-//! Only the requested release may restore a record, including on Windows
-//! where setup can be cancelled after the old process has exited.
+//!
+//! A record counts once the window that wrote it is gone. The release it was
+//! written for restores it, and so does any other release that starts while
+//! nobody is updating: then the update did not happen. A start first renames a
+//! record to its own reservation, so dying halfway never loses the document.
+//! A window that was told to close may take a moment to exit. A start in that
+//! moment skips its record, and the next one restores it. A window that was
+//! released owns its document again: if it dies later, that is an ordinary
+//! crash, and nothing is reopened.
+//! There is no other state: a window that stays open deletes its own record,
+//! and nobody deletes the record of another window that may still be needed.
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -13,14 +23,29 @@ use std::{
 const LIMIT: u64 = 64 * 1024;
 const VIEW: usize = 8192;
 const PREFIX: &str = "update-window-";
+// Long enough for a record that was busy, or for setup waiting on an open
+// file, to reach the next plain start.
+const EXPIRY: u64 = 24 * 60 * 60;
+/// A window started for a reservation claims it well within this time.
+const ABANDONED: u64 = 60;
+/// A scan spends up to a second on busy files.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(1400);
 
 #[derive(Serialize, Deserialize)]
 struct Record {
     app: String,
     version: String,
     created: u64,
+    /// The release that wrote this. Without it, only `version` may restore.
     #[serde(default)]
-    attempt: Option<[u8; 16]>,
+    from: Option<String>,
+    /// The registered window that wrote this. It owns the document while open.
+    #[serde(default)]
+    window: Option<String>,
+    /// The attempt it belongs to, numbered by the time that began. Of one
+    /// document, the latest attempt counts.
+    #[serde(default)]
+    session: u64,
     path: PathBuf,
     view: String,
     #[cfg(windows)]
@@ -47,7 +72,7 @@ fn linked(m: &fs::Metadata) -> bool {
     }
 }
 
-fn directory(dir: &Path, create: bool) -> io::Result<()> {
+pub(super) fn directory(dir: &Path, create: bool) -> io::Result<()> {
     if !dir.is_absolute()
         || dir
             .components()
@@ -118,7 +143,19 @@ impl Drop for Pending {
             && let Some(dir) = p.parent()
             && directory(dir, false).is_ok()
         {
-            let _ = fs::remove_file(p);
+            let _ = retry_busy(claim_deadline(), || fs::remove_file(&p));
+        }
+    }
+}
+impl Pending {
+    /// Delete the record without waiting. Returns the guard to try again.
+    pub(super) fn cancel(mut self) -> Option<Self> {
+        match fs::remove_file(self.0.as_ref()?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Some(self),
+            _ => {
+                self.0 = None;
+                None
+            }
         }
     }
 }
@@ -234,34 +271,84 @@ pub fn prepare(
     path: &Path,
     view: &str,
 ) -> io::Result<Pending> {
-    directory(dir, true)?;
-    prepare_for(
-        dir,
-        app,
-        version,
-        path,
-        view,
-        current_attempt(dir, app, version)?,
-    )
+    prepare_for(dir, app, version, path, view, &Origin::default())
 }
 
-fn prepare_for(
+/// Whether records can be written now.
+pub(super) fn writable(dir: &Path) -> io::Result<()> {
+    private(dir, b"").map(|_| ())
+}
+
+/// A complete file that only this user can read, still under a temporary name.
+fn private(dir: &Path, data: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    directory(dir, true)?;
+    #[cfg(windows)]
+    let mut file = private_file(dir)?;
+    #[cfg(not(windows))]
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+pub(super) fn publish(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let file = private(dir, &serde_json::to_vec(value)?)?;
+    store(file, path, true)
+}
+
+/// Give a complete file its name. A scanner can hold a new file for a moment.
+fn store(file: tempfile::NamedTempFile, path: &Path, replace: bool) -> io::Result<()> {
+    let mut file = Some(file);
+    retry_busy(claim_deadline(), || {
+        let next = file.take().ok_or(io::ErrorKind::NotFound)?;
+        let result = if replace {
+            next.persist(path)
+        } else {
+            next.persist_noclobber(path)
+        };
+        result.map(|_| ()).map_err(|e| {
+            file = Some(e.file);
+            e.error
+        })
+    })
+}
+
+/// Where a record comes from.
+#[derive(Default)]
+pub(super) struct Origin<'a> {
+    pub from: Option<&'a str>,
+    pub window: Option<&'a str>,
+    pub session: u64,
+}
+
+/// Later sessions get higher numbers.
+pub(super) fn new_session() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
+pub(super) fn prepare_for(
     dir: &Path,
     app: &str,
     version: &str,
     path: &Path,
     view: &str,
-    attempt: Option<[u8; 16]>,
+    origin: &Origin,
 ) -> io::Result<Pending> {
     let view = if view.len() > VIEW { "" } else { view };
     if !path.is_absolute() || path.as_os_str().len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let data = serde_json::to_vec(&Record {
+    let record = Record {
         app: app.into(),
         version: version.into(),
         created: now(),
-        attempt,
+        from: origin.from.map(Into::into),
+        window: origin.window.map(Into::into),
+        session: origin.session,
         path: path.into(),
         view: view.into(),
         #[cfg(windows)]
@@ -270,33 +357,65 @@ fn prepare_for(
         } else {
             Vec::new()
         },
-    })?;
+    };
+    write(dir, &record)
+}
+
+fn write(dir: &Path, record: &Record) -> io::Result<Pending> {
+    let data = serde_json::to_vec(record)?;
     if data.len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    directory(dir, true)?;
-    #[cfg(windows)]
-    let mut file = private_file(dir)?;
-    #[cfg(not(windows))]
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&data)?;
-    file.as_file().sync_all()?;
+    let file = private(dir, &data)?;
+    // A window has one record, whatever happened to an earlier one.
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("random identifier unavailable"))?;
+    if let Some(window) = &record.window {
+        use sha2::{Digest, Sha256};
+        bytes.copy_from_slice(&Sha256::digest(window.as_bytes())[..16]);
+    } else {
+        getrandom::fill(&mut bytes)
+            .map_err(|_| io::Error::other("random identifier unavailable"))?;
+    }
     let id = u128::from_le_bytes(bytes);
     let p = dir.join(format!("{PREFIX}{id:032x}.json"));
-    file.persist_noclobber(&p)?;
+    store(file, &p, record.window.is_some())?;
     Ok(Pending(Some(p), Vec::new()))
 }
 
-fn read(path: &Path) -> Option<Record> {
-    read_json(path)
+/// Why a file gave no answer. Only what is in it can be damaged: any other
+/// failure may pass, and the file is kept.
+#[derive(Debug, PartialEq)]
+pub(super) enum Unreadable {
+    Busy,
+    Damaged,
+    Missing,
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let m = path.symlink_metadata().ok()?;
+fn read(path: &Path, deadline: std::time::Instant) -> Result<Record, Unreadable> {
+    read_json(path, deadline)
+}
+
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<T, Unreadable> {
+    let mut data = None;
+    match retry_busy(deadline, || {
+        data = read_private(path)?;
+        Ok(())
+    }) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Unreadable::Missing),
+        Err(_) => return Err(Unreadable::Busy),
+        Ok(()) => {}
+    }
+    data.and_then(|data| serde_json::from_slice(&data).ok())
+        .ok_or(Unreadable::Damaged)
+}
+
+fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let m = path.symlink_metadata()?;
     if !m.is_file() || linked(&m) || m.len() > LIMIT {
-        return None;
+        return Ok(None);
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -310,17 +429,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = opts.open(path).ok()?;
-    let m = file.metadata().ok()?;
+    let file = opts.open(path)?;
+    let m = file.metadata()?;
     if !m.is_file() || linked(&m) {
-        return None;
+        return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid has no preconditions.
         if m.nlink() != 1 || m.mode() & 0o077 != 0 || m.uid() != unsafe { libc::geteuid() } {
-            return None;
+            return Ok(None);
         }
     }
     #[cfg(windows)]
@@ -333,19 +452,17 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
         // SAFETY: file owns the handle through this call. The OS writes the
         // entire output structure on success, which we check before reading.
         unsafe {
-            if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0
-                || info.assume_init().nNumberOfLinks != 1
-            {
-                return None;
+            if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.assume_init().nNumberOfLinks != 1 {
+                return Ok(None);
             }
         }
     }
     let mut data = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut data).ok()?;
-    if data.len() as u64 > LIMIT {
-        return None;
-    }
-    serde_json::from_slice(&data).ok()
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= LIMIT).then_some(data))
 }
 
 #[cfg(windows)]
@@ -452,277 +569,131 @@ fn allowed(r: &Record) -> bool {
     r.path.is_absolute()
 }
 
-// No document filesystem calls under the claim lock. Mapped drives and
-// Unix mounts can also be offline, so bound the probe for every path.
-fn document(r: &Record) -> bool {
-    if !allowed(r) {
-        return false;
-    }
-    let path = r.path.clone();
-    probe(
-        move || path.symlink_metadata(),
-        std::time::Duration::from_millis(350),
-    )
+/// Turn reservations into windows to open. The second result reports that some
+/// did not come back.
+///
+/// Claims are made under the lock: Windows can report two renames of one file
+/// as done. But no document filesystem calls under it. Mapped drives and Unix
+/// mounts can also be offline, so all probes share one time limit. Only a
+/// path that is no document is dropped. One that cannot be reached goes back
+/// to wait for the next plain start, until it expires.
+fn documents(records: Vec<(PathBuf, Record)>) -> (Vec<Window>, bool) {
+    probed_documents(records, |path| path.symlink_metadata())
 }
-fn probe(
-    check: impl FnOnce() -> io::Result<fs::Metadata> + Send + 'static,
-    timeout: std::time::Duration,
-) -> bool {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new()
-        .spawn(move || {
-            let _ = tx.send(check());
+
+type Check = fn(&Path) -> io::Result<fs::Metadata>;
+
+fn probed_documents(records: Vec<(PathBuf, Record)>, check: Check) -> (Vec<Window>, bool) {
+    let probes: Vec<_> = records
+        .into_iter()
+        .map(|(file, r)| {
+            let (tx, found) = std::sync::mpsc::sync_channel(1);
+            if allowed(&r) {
+                let path = r.path.clone();
+                // Without a thread the sender is dropped, which counts as slow.
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _ = tx.send(probe(&path, check));
+                });
+            } else {
+                let _ = tx.send(Probe::Unusable);
+            }
+            (file, r, found)
         })
-        .is_err()
-    {
-        return false;
+        .collect();
+    let deadline = claim_deadline();
+    let mut windows = Vec::new();
+    let mut failed = false;
+    let probed: Vec<_> = probes
+        .into_iter()
+        .map(|(file, r, found)| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            (
+                file,
+                r,
+                found.recv_timeout(left).unwrap_or(Probe::Unreachable),
+            )
+        })
+        .collect();
+    let Some(dir) = probed.first().and_then(|(file, ..)| file.parent()) else {
+        return (windows, failed);
+    };
+    // The others hold it for about a second at most.
+    let lock = scan_lock(dir, std::time::Duration::from_secs(5));
+    for (file, r, found) in &probed {
+        let done = match found {
+            // Open it only when nobody can find the record again.
+            _ if lock.is_err() => false,
+            Probe::Usable if claim(file) => {
+                windows.push((r.path.clone(), r.view.clone()));
+                continue;
+            }
+            Probe::Unusable => claim(file),
+            Probe::Usable | Probe::Unreachable => false,
+        };
+        if !done {
+            put_back(file);
+        }
+        failed = true;
     }
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(m)) => m.is_file() && !linked(&m),
-        Ok(Err(e)) => e.kind() == io::ErrorKind::NotFound,
-        Err(_) => false,
+    (windows, failed)
+}
+
+#[derive(Debug, PartialEq)]
+enum Probe {
+    Usable,
+    Unusable,
+    Unreachable,
+}
+
+fn probe(path: &Path, check: Check) -> Probe {
+    match check(path) {
+        Ok(m) if m.is_file() && !linked(&m) => Probe::Usable,
+        Ok(_) => Probe::Unusable,
+        // The app says that the document is missing.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !volume_missing(path) => Probe::Usable,
+        Err(_) => Probe::Unreachable,
     }
 }
 
-fn record_dir(config: &super::UpdateConfig) -> PathBuf {
+/// Whether the drive, share or mount of a missing document is itself missing.
+fn volume_missing(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.ancestors()
+            .last()
+            .is_none_or(|root| root.metadata().is_err())
+    }
+    #[cfg(not(windows))]
+    {
+        ["/media", "/run/media", "/mnt", "/Volumes"]
+            .iter()
+            .any(|mounts| path.starts_with(mounts))
+            && path.parent().is_none_or(|dir| dir.metadata().is_err())
+    }
+}
+
+pub(super) fn record_dir(config: &super::UpdateConfig) -> PathBuf {
     config.staging_dir.join("reopen")
 }
 
-// A window advertises only an empty random file. Document state is sampled
-// on the UI thread only when another process requests an update.
-#[cfg(any(test, feature = "slint"))]
-struct Peer {
-    live: tempfile::NamedTempFile,
-    app: String,
-}
-#[cfg(any(test, feature = "slint"))]
-impl Peer {
-    fn new(config: &super::UpdateConfig) -> io::Result<Self> {
-        let dir = config.staging_dir.join("windows");
-        directory(&dir, true)?;
-        let live = tempfile::Builder::new()
-            .prefix("live-")
-            .rand_bytes(24)
-            .tempfile_in(dir)?;
-        live.as_file().try_lock().map_err(io::Error::from)?;
-        Ok(Self {
-            live,
-            app: config.app_name.clone(),
-        })
-    }
-
-    fn poll(&self, snapshot: impl FnOnce() -> Option<Window>) {
-        let request = self.live.path().with_extension("ask");
-        let Some(dir) = request.parent() else { return };
-        if directory(dir, false).is_err()
-            || !request
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
-        {
-            return;
-        }
-        let reply = || -> io::Result<()> {
-            if let Some((path, view)) = snapshot() {
-                let guard = prepare(dir, &self.app, "peer", &std::path::absolute(path)?, &view)?;
-                fs::rename(guard.0.as_ref().unwrap(), &request)?;
-            } else {
-                fs::remove_file(&request)?;
-            }
-            Ok(())
-        };
-        if reply().is_err() {
-            tracing::warn!("Could not save another update window");
-        }
-    }
-}
-
-#[cfg(any(test, feature = "slint"))]
-impl Drop for Peer {
-    fn drop(&mut self) {
-        let p = self.live.path().with_extension("ask");
-        if p.parent().is_some_and(|d| directory(d, false).is_ok())
-            && p.symlink_metadata()
-                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
-        {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-/// Keep the timer alive for the lifetime of this window.
-#[cfg(feature = "slint")]
-pub fn watch(
-    config: &super::UpdateConfig,
-    snapshot: impl Fn() -> Option<Window> + 'static,
-) -> Option<slint::Timer> {
-    let peer = Peer::new(config)
-        .map_err(|_| tracing::warn!("Could not register update window"))
-        .ok()?;
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        std::time::Duration::from_millis(150),
-        move || peer.poll(&snapshot),
-    );
-    Some(timer)
-}
-
-fn live_name(name: &str) -> bool {
-    name.starts_with("live-")
-        && name.len() == 29
-        && name[5..].bytes().all(|c| c.is_ascii_alphanumeric())
-}
-
-// A crashed responder can leave a completed reply. The name alone is
-// insufficient evidence: require a private record for this app and protocol.
-fn expire_replies(config: &super::UpdateConfig) {
-    let dir = config.staging_dir.join("windows");
-    if directory(&dir, false).is_err() {
-        return;
-    }
-    let Ok(entries) = dir.read_dir() else { return };
-    for e in entries.take(MAX_SCAN * 2).flatten() {
-        let path = e.path();
-        if e.file_name()
-            .to_str()
-            .and_then(|s| s.strip_suffix(".ask"))
-            .is_some_and(live_name)
-            && let Some(r) = read(&path)
-            && r.app == config.app_name
-            && r.version == "peer"
-            && now().saturating_sub(r.created) > 900
-        {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn peers(config: &super::UpdateConfig) -> Vec<Window> {
-    let dir = config.staging_dir.join("windows");
-    if directory(&dir, false).is_err() {
-        return vec![];
-    }
-    let Ok(entries) = dir.read_dir() else {
-        return vec![];
-    };
-    let mut waiting = Vec::new();
-    for e in entries.take(MAX_SCAN * 2).flatten() {
-        let path = e.path();
-        if !e.file_name().to_str().is_some_and(live_name)
-            || !path
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
-        {
-            continue;
-        }
-        let ask = path.with_extension("ask");
-        if fs::File::create_new(&ask).is_ok() {
-            waiting.push(ask)
-        }
-    }
-    let mut replies = vec![];
-    // Runs on the handoff worker. A hung or closing peer cannot hold setup.
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(900);
-    while !waiting.is_empty() {
-        waiting.retain(|ask| {
-            if !ask.symlink_metadata().is_ok_and(|m| m.len() > 0) {
-                return ask.symlink_metadata().is_ok();
-            }
-            if let Some(r) = read(ask)
-                && r.app == config.app_name
-                && r.version == "peer"
-            {
-                replies.push((r.path, r.view))
-            }
-            let _ = fs::remove_file(ask);
-            false
-        });
-        if std::time::Instant::now() >= until {
-            break;
-        }
-        if !waiting.is_empty() {
-            std::thread::park_timeout(std::time::Duration::from_millis(15));
-        }
-    }
-    for ask in waiting {
-        let _ = fs::remove_file(ask);
-    }
-    replies
-}
-
-fn attempt_path(dir: &Path, app: &str, version: &str) -> PathBuf {
-    use sha2::{Digest, Sha256};
-    let key = Sha256::digest(format!("{app}\0{version}").as_bytes());
-    dir.join(format!(".attempt-{key:x}"))
-}
-
-fn current_attempt(dir: &Path, app: &str, version: &str) -> io::Result<Option<[u8; 16]>> {
-    let path = attempt_path(dir, app, version);
-    if path.with_extension("pending").symlink_metadata().is_ok() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-        Ok(_) => read_json(&path)
-            .map(Some)
-            .ok_or(io::ErrorKind::InvalidData.into()),
-    }
-}
-
-// One atomic switch invalidates a cancelled attempt even when its files
-// cannot be renamed. Distinct windows in this attempt may share a document.
-fn begin_attempt(dir: &Path, app: &str, version: &str) -> io::Result<[u8; 16]> {
-    directory(dir, true)?;
-    let _lock = scan_lock(dir, app, version)?;
-    // If publishing fails, even a locked previous marker must stop being
-    // authoritative. A later successful attempt clears this empty flag.
-    let marker = attempt_path(dir, app, version);
-    let pending = marker.with_extension("pending");
-    match fs::File::create_new(&pending) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let m = pending.symlink_metadata()?;
-            if linked(&m) || !m.is_file() || m.len() != 0 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    let mut id = [0; 16];
-    getrandom::fill(&mut id).map_err(|_| io::Error::other("random identifier unavailable"))?;
-    #[cfg(windows)]
-    let mut file = private_file(dir)?;
-    #[cfg(not(windows))]
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut file, &id)?;
-    file.as_file().sync_all()?;
-    file.persist(marker)?;
-    if !claim(&pending) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    Ok(id)
-}
-
-/// Run the installer only after publishing the current saved window.
-/// The staging directory is private to this app and survives replacement.
+/// Save one window's record, then run the installer. This does not look at the
+/// app's other windows; [`super::peers::Initiator`] does, and apps use that.
 pub fn handoff(
     config: &super::UpdateConfig,
     version: &str,
     window: Option<(PathBuf, String)>,
     install: impl FnOnce() -> Result<(), super::UpdateError>,
 ) -> Result<Pending, super::UpdateError> {
-    expire_replies(config);
     let dir = record_dir(config);
     let mut pending = Pending(None, Vec::new());
-    let Ok(attempt) = begin_attempt(&dir, &config.app_name, version) else {
-        tracing::warn!("Could not start window recovery for the update");
-        install()?;
-        return Ok(pending);
+    // Without a window to watch, only the new version may restore this.
+    let origin = Origin {
+        session: new_session(),
+        ..Origin::default()
     };
-    for (path, view) in window.into_iter().chain(peers(config)) {
+    if let Some((path, view)) = window {
         match std::path::absolute(path)
-            .and_then(|p| prepare_for(&dir, &config.app_name, version, &p, &view, Some(attempt)))
+            .and_then(|p| prepare_for(&dir, &config.app_name, version, &p, &view, &origin))
         {
             Ok(record) => pending.1.push(record),
             Err(_) => tracing::warn!("Could not save window state for the update"),
@@ -732,24 +703,106 @@ pub fn handoff(
     Ok(pending)
 }
 
-const CHILD: &str = "MAKTAB_UPDATE_WINDOW";
+pub(super) const CHILD: &str = "MAKTAB_UPDATE_WINDOW";
+const CHILD_PREFIX: &str = "child-";
 const MAX_SCAN: usize = 256;
-type Window = (PathBuf, String);
+pub(super) type Window = (PathBuf, String);
+
+/// Open the windows that closed for `session`, whose update did not happen.
+/// What cannot be opened now keeps its record for the next plain start.
+pub(super) fn give_back(
+    config: &super::UpdateConfig,
+    version: &str,
+    session: u64,
+    launch: impl Fn(&str) -> io::Result<()>,
+) {
+    let dir = record_dir(config);
+    let app = &config.app_name;
+    let mut reserved = Vec::new();
+    {
+        let Ok(_lock) = scan_lock(&dir, LOCK_WAIT) else {
+            return;
+        };
+        let deadline = claim_deadline();
+        for path in dir.read_dir().into_iter().flatten().flatten() {
+            let path = path.path();
+            if let Some(id) = record_id(&path, PREFIX)
+                && let Ok(r) = read(&path, deadline)
+                && usable(&r, app)
+                && r.version == version
+                && r.session == session
+                && !still_open(&dir, &r)
+                && let Some(file) = reserve(&path, id, deadline)
+            {
+                reserved.push((file, id.to_owned()));
+            }
+        }
+    }
+    for (file, id) in reserved {
+        if launch(&id).is_err() {
+            put_back(&file);
+        }
+    }
+}
+
+/// Start this program again for one reserved record.
+pub(super) fn launch_window(id: &str) -> io::Result<()> {
+    super::command_without_console(std::env::current_exe()?)
+        .env(CHILD, id)
+        .spawn()?;
+    Ok(())
+}
 
 /// Only an argument-free launch is eligible. Leave explicit requests entirely
 /// to the app parser, including commands, options with values and dash names.
 /// The second result asks the app to display its one-line recovery notice.
-pub fn plain_start<T>(
+pub fn plain_start<T: AsRef<std::ffi::OsStr>>(
     args: &[T],
     config: impl FnOnce() -> Result<super::UpdateConfig, super::UpdateError>,
 ) -> (Option<Window>, bool) {
     if !args.is_empty() {
+        // A lone argument that names a file is a document opened by hand.
+        if let [arg] = args
+            && Path::new(arg).is_file()
+            && let Ok(config) = config()
+        {
+            opened(&config, Path::new(arg));
+        }
         return (None, false);
     }
     let Ok(config) = config() else {
         return (None, false);
     };
     restore(&config)
+}
+
+/// The user opened this document by hand. If a window that closed for a failed
+/// update had it, do not open it a second time at the next plain start.
+pub fn opened(config: &super::UpdateConfig, path: &Path) {
+    let dir = record_dir(config);
+    let Ok(path) = std::path::absolute(path) else {
+        return;
+    };
+    // Mostly there is no such folder, or it is empty.
+    if !waiting(&dir) || super::peers::updating(&dir) {
+        return;
+    }
+    let Ok(_lock) = scan_lock(&dir, std::time::Duration::from_millis(100)) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    for entry in dir.read_dir().into_iter().flatten().flatten() {
+        let file = entry.path();
+        if record_id(&file, PREFIX).is_some()
+            && let Ok(r) = read(&file, now)
+            && usable(&r, &config.app_name)
+            && (r.version == config.current_version || r.from.is_some())
+            && r.path == path
+            && !still_open(&dir, &r)
+        {
+            claim_until(&file, now);
+        }
+    }
 }
 
 pub fn startup(config: &super::UpdateConfig, explicit: bool) -> Option<Window> {
@@ -760,7 +813,6 @@ pub fn startup(config: &super::UpdateConfig, explicit: bool) -> Option<Window> {
 }
 
 fn restore(config: &super::UpdateConfig) -> (Option<Window>, bool) {
-    expire_replies(config);
     let dir = record_dir(config);
     if let Ok(id) = std::env::var(CHILD)
         && valid_id(&id)
@@ -771,40 +823,28 @@ fn restore(config: &super::UpdateConfig) -> (Option<Window>, bool) {
             return restore_child(config, &path);
         }
     }
-    dispatch(config, |id| {
-        std::process::Command::new(std::env::current_exe()?)
-            .env(CHILD, id)
-            .spawn()?;
-        Ok(())
-    })
+    dispatch(config, launch_window)
 }
 
 fn restore_child(config: &super::UpdateConfig, path: &Path) -> (Option<Window>, bool) {
-    let Some(r) = read(path) else {
-        claim(path);
-        return (None, true);
+    let r = match read(path, claim_deadline()) {
+        Ok(r) => r,
+        Err(Unreadable::Missing) => return (None, true),
+        Err(Unreadable::Damaged) => {
+            let _ = fs::remove_file(path);
+            return (None, true);
+        }
+        Err(Unreadable::Busy) => {
+            let _ = fs::File::create_new(path.with_extension("retry"));
+            return (None, true);
+        }
     };
-    if !matches_config(&r, &config.app_name, &config.current_version)
-        || current_attempt(
-            &record_dir(config),
-            &config.app_name,
-            &config.current_version,
-        )
-        .ok()
-            != Some(r.attempt)
-    {
+    // The reservation is for this process alone, whichever release it is.
+    if !usable(&r, &config.app_name) {
         return (None, true);
     }
-    if !claim(path) {
-        // Only this child can release its reservation. Plain starts must
-        // leave a dispatched window alone while its child is starting up.
-        let _ = fs::File::create_new(path.with_extension("retry"));
-        return (None, true);
-    }
-    if !document(&r) {
-        return (None, true);
-    }
-    (Some((r.path, r.view)), false)
+    let (mut windows, failed) = documents(vec![(path.into(), r)]);
+    (windows.pop(), failed)
 }
 
 fn dispatch(
@@ -820,42 +860,27 @@ fn dispatch(
         &dir,
         &config.app_name,
         &config.current_version,
+        deadline,
         |path, id, r| {
-            // Claim the first window directly. A failed rename must leave
-            // its original name visible to the next plain start.
-            if primary.is_none() {
-                if claim_until(path, deadline) {
-                    primary = Some(r);
-                } else {
-                    failed = true;
-                }
-                return;
-            }
-            let child = dir.join(format!("child-{id}.json"));
-            let reserved = if path == child {
-                fs::remove_file(path.with_extension("retry"))
-            } else {
-                retry_rename(deadline, || fs::rename(path, &child))
-            };
-            if reserved.is_ok() {
-                children.push((child, id.to_owned(), r));
-            } else {
-                failed = true;
+            // A failed rename leaves the record to the next plain start.
+            match reserve(path, id, deadline) {
+                Some(file) if primary.is_none() => primary = Some((file, r)),
+                Some(file) => children.push((file, id.to_owned(), r)),
+                None => failed = true,
             }
         },
     );
     failed |= scan_failed;
-    let first = primary.and_then(|r| {
-        if document(&r) {
-            Some((r.path, r.view))
-        } else {
+    let (mut first, unusable) = documents(primary.into_iter().collect());
+    let first = first.pop();
+    failed |= unusable;
+    for (file, id, r) in children {
+        if !allowed(&r) {
+            // Drops it, under the lock.
+            documents(vec![(file, r)]);
             failed = true;
-            None
-        }
-    });
-    for (child, id, r) in children {
-        if !allowed(&r) || launch(&id).is_err() {
-            let _ = fs::remove_file(child);
+        } else if launch(&id).is_err() {
+            put_back(&file);
             failed = true;
         }
     }
@@ -865,19 +890,19 @@ fn dispatch(
     (first, failed)
 }
 
-fn claim_deadline() -> std::time::Instant {
+pub(super) fn claim_deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(1)
 }
 
-fn retry_rename(
+pub(super) fn retry_busy(
     deadline: std::time::Instant,
-    mut rename: impl FnMut() -> io::Result<()>,
+    mut step: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     // Indexers can read a new file without sharing delete access. Use one
     // budget for the whole scan, and never delay an uncontended rename.
     loop {
-        match rename() {
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+        match step() {
+            Err(e) if super::closing::busy(&e) => {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     return Err(e);
@@ -895,31 +920,93 @@ fn claim(path: &Path) -> bool {
 
 fn claim_until(path: &Path, deadline: std::time::Instant) -> bool {
     let claimed = path.with_extension("claimed");
-    if retry_rename(deadline, || fs::rename(path, &claimed)).is_err() {
+    if retry_busy(deadline, || fs::rename(path, &claimed)).is_err() {
         return false;
     }
     let _ = fs::remove_file(claimed);
     true
 }
 
+/// Set a record aside for one window. The reservation is new even when the
+/// record is old, so that no other start takes it for an abandoned one.
+fn reserve(path: &Path, id: &str, deadline: std::time::Instant) -> Option<PathBuf> {
+    let file = path.with_file_name(format!("{CHILD_PREFIX}{id}.json"));
+    retry_busy(deadline, || {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(SystemTime::now())
+    })
+    .ok()?;
+    if path == file {
+        let retry = path.with_extension("retry");
+        match fs::remove_file(retry) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+    } else {
+        retry_busy(deadline, || fs::rename(path, &file)).ok()?;
+    }
+    Some(file)
+}
+
+/// Leave a reserved record to the next plain start.
+fn put_back(file: &Path) {
+    // Another start took it over, or its window did open.
+    if file
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return;
+    }
+    let moved = record_id(file, CHILD_PREFIX).is_some_and(|id| {
+        let record = file.with_file_name(format!("{PREFIX}{id}.json"));
+        retry_busy(claim_deadline(), || fs::rename(file, &record)).is_ok()
+    });
+    if !moved {
+        let _ = fs::File::create_new(file.with_extension("retry"));
+    }
+}
+
+/// The identifier in a record's or reservation's file name.
+fn record_id<'a>(path: &'a Path, prefix: &str) -> Option<&'a str> {
+    path.file_name()?
+        .to_str()?
+        .strip_prefix(prefix)?
+        .strip_suffix(".json")
+        .filter(|id| valid_id(id))
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn matches_config(r: &Record, app: &str, version: &str) -> bool {
-    r.app == app
-        && r.version == version
-        && r.view.len() <= VIEW
-        && r.created <= now() + 30
-        && now().saturating_sub(r.created) <= 900
+
+fn usable(r: &Record, app: &str) -> bool {
+    r.app == app && r.view.len() <= VIEW && r.created <= now() + 30 && !expired(r)
+}
+
+fn expired(r: &Record) -> bool {
+    now().saturating_sub(r.created) > EXPIRY
+}
+
+fn still_open(dir: &Path, r: &Record) -> bool {
+    r.window
+        .as_ref()
+        .is_some_and(|w| super::peers::window_open(dir, w))
+}
+
+fn older(m: &fs::Metadata, seconds: u64) -> bool {
+    m.modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() > seconds)
 }
 
 // Windows can report success to more than one delete/rename caller when
 // handles to the same record overlap. Serialize discovery as well as claiming.
 // A process exit releases this lock, even if setup interrupted a previous scan.
-fn scan_lock(dir: &Path, app: &str, version: &str) -> io::Result<fs::File> {
-    use sha2::{Digest, Sha256};
-    let key = Sha256::digest(format!("{app}\0{version}").as_bytes());
-    let path = dir.join(format!(".claim-{key:x}"));
+fn scan_lock(dir: &Path, wait: std::time::Duration) -> io::Result<fs::File> {
+    let path = dir.join(".claim");
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -939,8 +1026,7 @@ fn scan_lock(dir: &Path, app: &str, version: &str) -> io::Result<fs::File> {
     if !m.is_file() || linked(&m) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Let the current scanner exhaust its rename budget before retiring records.
-    let deadline = claim_deadline() + std::time::Duration::from_millis(400);
+    let deadline = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => break,
@@ -954,82 +1040,115 @@ fn scan_lock(dir: &Path, app: &str, version: &str) -> io::Result<fs::File> {
     Ok(file)
 }
 
-fn scan(dir: &Path, app: &str, version: &str, mut visit: impl FnMut(&Path, &str, Record)) -> bool {
+/// Whether there are records or reservations of any kind.
+fn waiting(dir: &Path) -> bool {
+    dir.read_dir().into_iter().flatten().flatten().any(|e| {
+        record_id(&e.path(), PREFIX)
+            .or(record_id(&e.path(), CHILD_PREFIX))
+            .is_some()
+    })
+}
+
+/// Visit the records this start may restore, each at most once. The result
+/// reports that some could not be looked at and wait for the next start.
+fn scan(
+    dir: &Path,
+    app: &str,
+    version: &str,
+    deadline: std::time::Instant,
+    mut visit: impl FnMut(&Path, &str, Record),
+) -> bool {
     if directory(dir, false).is_err() {
         return false;
     }
-    let lock = scan_lock(dir, app, version);
-    let retire = lock.is_err();
-    let Ok(attempt) = current_attempt(dir, app, version) else {
+    if !waiting(dir) {
+        return false;
+    }
+    let Ok(_lock) = scan_lock(dir, LOCK_WAIT) else {
         return true;
     };
-
     let Ok(entries) = dir.read_dir() else {
-        return false;
+        return true;
     };
+    let mut updating = None;
     let mut failed = false;
-    let mut valid = 0;
+    let mut found: Vec<(PathBuf, String, Record)> = Vec::new();
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
-            continue;
-        };
-        let Some(id) = stem
-            .strip_prefix(PREFIX)
-            .or_else(|| stem.strip_prefix("child-"))
-        else {
-            continue;
-        };
-        if !valid_id(id) {
-            continue;
-        }
         let path = entry.path();
-        let Some(r) = read(&path) else {
-            if path
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && !linked(&m))
-            {
-                let _ = fs::remove_file(path);
-                failed = true;
-            }
+        let child = record_id(&path, CHILD_PREFIX);
+        let Some(id) = child.or_else(|| record_id(&path, PREFIX)) else {
             continue;
         };
-        let child = stem.starts_with("child-");
+        let r = match read(&path, deadline) {
+            Ok(r) => r,
+            Err(Unreadable::Missing) => continue,
+            Err(why) => {
+                if let Ok(m) = path.symlink_metadata()
+                    && m.is_file()
+                    && !linked(&m)
+                {
+                    // Whoever holds it may let go before the next start.
+                    if why == Unreadable::Damaged || older(&m, EXPIRY) {
+                        let _ = fs::remove_file(path);
+                    }
+                    failed = true;
+                }
+                continue;
+            }
+        };
         let retry = path.with_extension("retry");
-        if now().saturating_sub(r.created) > 900
-            || (r.app == app && r.version == version && r.attempt != attempt)
-        {
-            if fs::remove_file(&path).is_ok() && child {
+        if expired(&r) {
+            if fs::remove_file(&path).is_ok() && child.is_some() {
                 let _ = fs::remove_file(retry);
             }
             continue;
         }
-        if !matches_config(&r, app, version)
-            || (child
-                && !retry
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0))
+        if !usable(&r, app)
+            || (r.version != version
+                && (r.from.is_none()
+                    || *updating.get_or_insert_with(|| super::peers::updating(dir))))
+            || still_open(dir, &r)
         {
             continue;
         }
-        if retire {
-            // Another startup had the full lock timeout to claim its records.
-            // Retire any leftovers rather than replay them on a later launch.
-            claim_until(&path, std::time::Instant::now());
-            failed = true;
-            continue;
-        }
-        visit(&path, id, r);
-        if child
-            && path
+        if child.is_some() {
+            // Leave a window that is starting up alone, but not one that
+            // failed to claim its record or never got that far.
+            let free = retry
                 .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            let _ = fs::remove_file(retry);
+                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
+                || path.symlink_metadata().is_ok_and(|m| older(&m, ABANDONED));
+            if !free {
+                continue;
+            }
         }
-        valid += 1;
-        if valid == MAX_SCAN {
+        found.push((path.clone(), id.to_owned(), r));
+        if found.len() == MAX_SCAN {
             break;
+        }
+    }
+    // The document may have been open again when a later update began. Records
+    // of `handoff` know no windows, so there the last call counts alone.
+    let group = |r: &Record| (r.from.is_some() || r.session == 0).then(|| r.path.clone());
+    let mut latest = HashMap::new();
+    for (_, _, r) in &found {
+        let latest = latest.entry(group(r)).or_insert(0);
+        *latest = r.session.max(*latest);
+    }
+    let mut stuck = HashSet::new();
+    found.retain(|(path, _, r)| {
+        let current = r.session == latest[&group(r)];
+        if !current && !claim_until(path, deadline) {
+            stuck.insert(group(r));
+        }
+        current
+    });
+    for (path, id, r) in found {
+        if stuck.contains(&group(&r)) {
+            // Restoring one now would bring the other back later.
+            failed = true;
+        } else {
+            visit(&path, &id, r);
         }
     }
     failed
@@ -1040,17 +1159,13 @@ pub fn take(dir: &Path, app: &str, version: &str, explicit: bool) -> Vec<Window>
     let mut windows = Vec::new();
     if !explicit {
         let deadline = claim_deadline();
-        scan(dir, app, version, |p, _, r| {
-            if claim_until(p, deadline) {
-                windows.push(r)
+        scan(dir, app, version, deadline, |p, id, r| {
+            if let Some(file) = reserve(p, id, deadline) {
+                windows.push((file, r))
             }
         });
     }
-    windows
-        .into_iter()
-        .filter(document)
-        .map(|r| (r.path, r.view))
-        .collect()
+    documents(windows).0
 }
 
 #[cfg(test)]
@@ -1074,6 +1189,31 @@ mod tests {
         }
         assert!(take(dir, "app", "2", true).is_empty());
         assert_eq!(take(dir, "app", "2", false).len(), MAX_SCAN);
+    }
+
+    /// Like a virus scanner that opens each new file without sharing deletes.
+    #[cfg(windows)]
+    #[test]
+    fn a_scanned_new_record_is_still_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        for replace in [false, true] {
+            let path = d.path().join("record");
+            let file = private(d.path(), b"new").unwrap();
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(file.path())
+                .unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                drop(held);
+            });
+            store(file, &path, replace).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            release.join().unwrap();
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -1139,7 +1279,7 @@ mod tests {
         let path = d.path().join("document");
         let pending = prepare(d.path(), "app", "2", &path, "").unwrap();
         let p = pending.0.as_ref().unwrap();
-        let mut record = read(p).unwrap();
+        let mut record = read(p, claim_deadline()).unwrap();
         record.created = now() + 2;
         fs::write(p, serde_json::to_vec(&record).unwrap()).unwrap();
         pending.accepted();
@@ -1182,30 +1322,232 @@ mod tests {
         assert!(take(&dir, "app", "2", false).is_empty());
     }
 
+    /// A slow disk, or a drive that is offline for now, costs no document.
     #[test]
-    fn old_release_lock_cannot_delay_restore() {
+    fn a_slow_document_waits_for_the_next_plain_start() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = review_config(d.path());
-        let dir = record_dir(&cfg);
-        prepare(&dir, "app", "2", &d.path().join("doc"), "")
-            .unwrap()
-            .accepted();
-        let held = scan_lock(&dir, "app", "1").unwrap();
-        assert!(startup(&cfg, false).is_some());
-        drop(held);
-        assert!(startup(&cfg, false).is_none());
+        let doc = d.path().join("doc");
+        let pending = prepare(d.path(), "app", "2", &doc, "view").unwrap();
+        let path = pending.0.as_ref().unwrap();
+        let record = read(path, claim_deadline()).unwrap();
+        let created = record.created;
+        let file = reserve(path, record_id(path, PREFIX).unwrap(), claim_deadline()).unwrap();
+        let slow = |path: &Path| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            path.symlink_metadata()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(
+            probed_documents(vec![(file, record)], slow),
+            (Vec::new(), true)
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        scan(d.path(), "app", "2", claim_deadline(), |_, _, r| {
+            assert_eq!(r.created, created);
+        });
+        let saved = take(d.path(), "app", "2", false);
+        assert_eq!(saved, [(doc, "view".to_owned())]);
+        assert!(take(d.path(), "app", "2", false).is_empty());
+    }
+
+    fn saved_at(dir: &Path, path: &Path) {
+        prepare(dir, "app", "2", path, "view").unwrap().accepted();
+    }
+
+    /// Every error but "not found" can pass: a drive that is not ready, a
+    /// network that is down, a folder that is locked for now.
+    #[test]
+    fn a_document_that_cannot_be_reached_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let doc = d.path().join("doc");
+        saved_at(d.path(), &doc);
+        let mut reserved = Vec::new();
+        scan(d.path(), "app", "2", claim_deadline(), |p, id, r| {
+            reserved.push((reserve(p, id, claim_deadline()).unwrap(), r));
+        });
+        let fails: Check = |_| Err(io::Error::other("not ready"));
+        assert_eq!(probed_documents(reserved, fails), (Vec::new(), true));
+        assert_eq!(
+            take(d.path(), "app", "2", false),
+            [(doc, "view".to_owned())]
+        );
+        assert!(take(d.path(), "app", "2", false).is_empty());
     }
 
     #[test]
-    fn unavailable_mount() {
-        let (_tx, rx) = std::sync::mpsc::channel::<()>();
-        assert!(!probe(
-            move || {
-                let _ = rx.recv();
-                Err(io::ErrorKind::TimedOut.into())
-            },
-            std::time::Duration::from_millis(10)
-        ));
+    fn a_document_on_a_missing_drive_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let doc = ('D'..='Z')
+            .rev()
+            .map(|c| PathBuf::from(format!(r"{c}:\doc")))
+            .find(|p| volume_missing(p))
+            .unwrap();
+        #[cfg(not(windows))]
+        let doc = PathBuf::from("/media/maktab-kit-no-such-drive/doc");
+        saved_at(d.path(), &doc);
+        for _ in 0..2 {
+            assert!(take(d.path(), "app", "2", false).is_empty());
+            let entries = d.path().read_dir().unwrap().flatten();
+            let kept = entries.filter(|e| record_id(&e.path(), PREFIX).is_some());
+            assert_eq!(kept.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_window_that_cannot_start_keeps_its_record() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        for name in ["A", "B"] {
+            saved_at(&record_dir(&cfg), &d.path().join(name));
+        }
+        let (first, failed) = dispatch(&cfg, |_| Err(io::ErrorKind::OutOfMemory.into()));
+        assert!(failed);
+        let (second, failed) = dispatch(&cfg, |_| unreachable!());
+        assert!(!failed);
+        let mut names = [first.unwrap().0, second.unwrap().0];
+        names.sort();
+        assert_eq!(names, ["A", "B"].map(|n| d.path().join(n)));
+        assert_eq!(dispatch(&cfg, |_| unreachable!()), (None, false));
+    }
+
+    /// The new window died before it claimed its record.
+    #[test]
+    fn an_abandoned_reservation_is_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        for name in ["A", "B"] {
+            saved_at(&record_dir(&cfg), &d.path().join(name));
+        }
+        let id = std::cell::RefCell::new(String::new());
+        let first = dispatch(&cfg, |child| {
+            *id.borrow_mut() = child.into();
+            Ok(())
+        });
+        assert!(first.0.is_some());
+        assert_eq!(startup(&cfg, false), None);
+        let file = record_dir(&cfg).join(format!("{CHILD_PREFIX}{}.json", id.borrow()));
+        let then = SystemTime::now() - std::time::Duration::from_secs(ABANDONED + 5);
+        let open = fs::File::options().write(true).open(file).unwrap();
+        open.set_modified(then).unwrap();
+        drop(open);
+        assert!(startup(&cfg, false).is_some());
+        assert_eq!(startup(&cfg, false), None);
+    }
+
+    fn peer(dir: &Path, name: &str, session: u64) -> Pending {
+        let origin = Origin {
+            from: Some("1"),
+            window: Some(name),
+            session,
+        };
+        let path = dir.join(name);
+        prepare_for(&dir.join("reopen"), "app", "2", &path, name, &origin).unwrap()
+    }
+
+    /// Nobody can read the first record while the second attempt begins.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_attempt_keeps_a_busy_record() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let first = peer(d.path(), "B", 1);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4)
+            .open(first.0.as_ref().unwrap())
+            .unwrap();
+        first.accepted();
+        peer(d.path(), "A", 2).accepted();
+        drop(held);
+        let dir = d.path().join("reopen");
+        let mut saved = take(&dir, "app", "2", false);
+        saved.sort();
+        assert_eq!(saved, ["A", "B"].map(|n| (d.path().join(n), n.into())));
+        assert!(take(&dir, "app", "2", false).is_empty());
+    }
+
+    /// Until they use `peers`, apps cannot tell whether an update is running.
+    #[test]
+    fn only_the_new_version_restores_a_handoff() {
+        let d = tempfile::tempdir().unwrap();
+        let mut old = review_config(d.path());
+        old.current_version = "1".into();
+        let window = Some((d.path().join("doc"), "view".to_owned()));
+        let mut taken = None;
+        handoff(&old, "2", window.clone(), || {
+            taken = startup(&old, false);
+            Ok(())
+        })
+        .unwrap()
+        .accepted();
+        let new = startup(&review_config(d.path()), false);
+        assert_eq!((taken, new), (None, window));
+    }
+
+    #[test]
+    fn a_document_opened_by_hand_does_not_open_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut old = review_config(d.path());
+        old.current_version = "1".into();
+        for name in ["A", "B"] {
+            fs::write(d.path().join(name), name).unwrap();
+            peer(d.path(), name, 1).accepted();
+        }
+        let by_hand = plain_start(&[d.path().join("A")], || Ok(old.clone()));
+        assert_eq!(by_hand, (None, false));
+        assert_eq!(startup(&old, false), Some((d.path().join("B"), "B".into())));
+        assert_eq!(startup(&old, false), None);
+    }
+
+    /// Two plain starts at once find a reservation whose window died.
+    #[test]
+    fn two_starts_open_an_abandoned_document_once() {
+        for _ in 0..50 {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("reopen");
+            let pending = peer(d.path(), "A", 1);
+            let path = pending.0.clone().unwrap();
+            pending.accepted();
+            let id = record_id(&path, PREFIX).unwrap();
+            let file = reserve(&path, id, claim_deadline()).unwrap();
+            let then = SystemTime::now() - std::time::Duration::from_secs(ABANDONED + 5);
+            let open = fs::File::options().write(true).open(file).unwrap();
+            open.set_modified(then).unwrap();
+            drop(open);
+            let start = std::sync::Barrier::new(2);
+            let opened: usize = std::thread::scope(|scope| {
+                let starts = [(); 2].map(|()| {
+                    scope.spawn(|| {
+                        start.wait();
+                        take(&dir, "app", "2", false).len()
+                    })
+                });
+                starts.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!(opened, 1);
+        }
+    }
+
+    /// Only content can be damaged. Here the system refuses to read it.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_keeps_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions. Root can read everything.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let pending = peer(d.path(), "A", 1);
+        let path = pending.0.clone().unwrap();
+        pending.accepted();
+        let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let dir = d.path().join("reopen");
+        assert!(take(&dir, "app", "2", false).is_empty());
+        mode(0o600);
+        assert_eq!(take(&dir, "app", "2", false).len(), 1);
     }
 
     #[test]
@@ -1220,16 +1562,17 @@ mod tests {
     }
 
     #[test]
-    fn held_release_does_not_replay() {
+    fn a_start_that_cannot_get_the_lock_leaves_the_record() {
         let d = tempfile::tempdir().unwrap();
         let cfg = review_config(d.path());
         let dir = record_dir(&cfg);
         prepare(&dir, "app", "2", &d.path().join("doc"), "")
             .unwrap()
             .accepted();
-        let held = scan_lock(&dir, "app", "2").unwrap();
+        let held = scan_lock(&dir, LOCK_WAIT).unwrap();
         assert_eq!(restore(&cfg), (None, true));
         drop(held);
+        assert!(startup(&cfg, false).is_some());
         assert!(startup(&cfg, false).is_none());
     }
 
@@ -1259,40 +1602,6 @@ mod tests {
             &fs::File::open(saved.0.as_ref().unwrap()).unwrap()
         ));
     }
-    #[test]
-    fn only_proven_expired_replies() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = review_config(d.path());
-        let dir = d.path().join("windows");
-        let reply = |id, app, age| {
-            let p = prepare(&dir, app, "peer", &d.path().join("doc"), "").unwrap();
-            let path = dir.join(format!("live-{id:024}.ask"));
-            let mut r = read(p.0.as_ref().unwrap()).unwrap();
-            r.created -= age;
-            fs::write(p.0.as_ref().unwrap(), serde_json::to_vec(&r).unwrap()).unwrap();
-            fs::rename(p.0.as_ref().unwrap(), &path).unwrap();
-            path
-        };
-        let old = reply(1, "app", 901);
-        let other = reply(2, "other", 901);
-        let current = reply(3, "app", 1);
-        let unknown = dir.join(format!("live-{:024}.ask", 4));
-        fs::write(&unknown, b"unrelated").unwrap();
-        assert!(startup(&cfg, false).is_none());
-        assert!(!old.exists() && other.exists() && current.exists() && unknown.exists());
-        let old = reply(5, "app", 901);
-        handoff(&cfg, "2", None, || Ok(())).unwrap().accepted();
-        assert!(!old.exists());
-    }
-    #[test]
-    fn one_deadline_for_all_peers() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = review_config(d.path());
-        let _peers: Vec<_> = (0..8).map(|_| Peer::new(&cfg).unwrap()).collect();
-        let start = std::time::Instant::now();
-        handoff(&cfg, "2", None, || Ok(())).unwrap().accepted();
-        assert!(start.elapsed() < std::time::Duration::from_secs(4));
-    }
     fn review_config(dir: &Path) -> super::super::UpdateConfig {
         super::super::UpdateConfig::with_dirs(
             "app",
@@ -1320,15 +1629,15 @@ mod tests {
             .unwrap();
             // Force both records into the same second, even on slow runners.
             let path = pending.1[0].0.as_ref().unwrap();
-            let mut record = read(path).unwrap();
+            let mut record = read(path, claim_deadline()).unwrap();
             record.created = tick;
             fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
             pending.accepted();
         }
-        assert_eq!(
-            take(&record_dir(&cfg), "app", "2", false),
-            vec![(d.path().join("current"), "current".into())]
-        );
+        // On a busy machine it may take the next plain start.
+        let mut saved = take(&record_dir(&cfg), "app", "2", false);
+        saved.extend(take(&record_dir(&cfg), "app", "2", false));
+        assert_eq!(saved, [(d.path().join("current"), "current".into())]);
     }
     #[cfg(windows)]
     fn deny_delete(path: &Path) -> fs::File {
@@ -1352,9 +1661,9 @@ mod tests {
         pending.accepted();
         let mut held = Some(deny_delete(&path));
         let mut restored = Vec::new();
-        scan(dir, "app", "2", |p, _, r| {
+        scan(dir, "app", "2", claim_deadline(), |p, _, r| {
             let dest = p.with_extension("claimed");
-            let result = retry_rename(claim_deadline(), || {
+            let result = retry_busy(claim_deadline(), || {
                 let result = fs::rename(p, &dest);
                 if held.take().is_some() {
                     assert_eq!(result.as_ref().unwrap_err().raw_os_error(), Some(32));
@@ -1381,6 +1690,30 @@ mod tests {
         assert_eq!(dispatch(&cfg, |_| unreachable!()), (None, true));
         drop(held);
         assert!(startup(&cfg, true).is_none());
+        assert_eq!(startup(&cfg, false), Some((doc, "view".into())));
+        assert!(startup(&cfg, false).is_none());
+    }
+
+    // Nobody else may even read the file. It must not count as damaged.
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_record_survives_until_the_next_plain_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let doc = d.path().join("current");
+        let pending = prepare(&record_dir(&cfg), "app", "2", &doc, "view").unwrap();
+        // FILE_SHARE_DELETE: reading fails while removing would succeed.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4)
+            .open(pending.0.as_ref().unwrap())
+            .unwrap();
+        pending.accepted();
+        let start = std::time::Instant::now();
+        assert_eq!(dispatch(&cfg, |_| unreachable!()), (None, true));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(900));
+        drop(held);
         assert_eq!(startup(&cfg, false), Some((doc, "view".into())));
         assert!(startup(&cfg, false).is_none());
     }
@@ -1423,34 +1756,6 @@ mod tests {
         assert!(take(&dir, "app", "2", false).is_empty());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn busy_attempt_marker_never_blocks_setup_or_replays_the_previous_view() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = review_config(d.path());
-        let dir = record_dir(&cfg);
-        let doc = d.path().join("doc");
-        let first = handoff(&cfg, "2", Some((doc.clone(), "old".into())), || Ok(())).unwrap();
-        let record = deny_delete(first.1[0].0.as_ref().unwrap());
-        first.accepted();
-        let marker = deny_delete(&attempt_path(&dir, "app", "2"));
-        let mut ran = false;
-        handoff(&cfg, "2", Some((doc.clone(), "new".into())), || {
-            ran = true;
-            Ok(())
-        })
-        .unwrap()
-        .accepted();
-        assert!(ran);
-        drop((marker, record));
-        assert!(take(&dir, "app", "2", false).is_empty());
-        handoff(&cfg, "2", Some((doc.clone(), "retry".into())), || Ok(()))
-            .unwrap()
-            .accepted();
-        assert_eq!(take(&dir, "app", "2", false), [(doc, "retry".into())]);
-        assert!(take(&dir, "app", "2", false).is_empty());
-    }
-
     #[test]
     fn damaged_before_valid() {
         let d = tempfile::tempdir().unwrap();
@@ -1463,40 +1768,6 @@ mod tests {
             .accepted();
         assert_eq!(take(dir, "app", "2", false).len(), 1);
         assert!(!dir.join(format!("{PREFIX}{:032x}.json", 0)).exists());
-    }
-    #[test]
-    fn one_initiator() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = review_config(d.path());
-        let doc = d.path().join("document");
-        let peer = Peer::new(&cfg).unwrap();
-        let other = doc.clone();
-        let worker = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while !peer.live.path().with_extension("ask").exists() {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::yield_now();
-            }
-            peer.poll(|| Some((other, "B".into())));
-        });
-        handoff(&cfg, "2", Some((doc.clone(), "A".into())), || Ok(()))
-            .unwrap()
-            .accepted();
-        worker.join().unwrap();
-        let mut views = Vec::new();
-        let (first, failed) = dispatch(&cfg, |id| {
-            let p = record_dir(&cfg).join(format!("child-{id}.json"));
-            let r = read(&p).unwrap();
-            assert_eq!(r.path, doc);
-            views.push(r.view);
-            assert!(claim(&p));
-            Ok(())
-        });
-        assert!(!failed);
-        views.push(first.unwrap().1);
-        views.sort();
-        assert_eq!(views, ["A", "B"]);
-        assert!(startup(&cfg, false).is_none());
     }
     #[cfg(windows)]
     #[test]
@@ -1587,11 +1858,11 @@ mod tests {
         let path = Path::new(r"\\server\share\ملف جديد.docx");
         prepare(&root, "app", "2", path, "").unwrap().accepted();
         let entry = root.read_dir().unwrap().next().unwrap().unwrap();
-        let mut r = read(&entry.path()).unwrap();
+        let mut r = read(&entry.path(), claim_deadline()).unwrap();
         let proof = std::mem::take(&mut r.network_proof);
-        assert!(!document(&r));
+        assert!(!allowed(&r));
         r.path = PathBuf::from(r"C:\CON");
-        assert!(!document(&r));
+        assert!(!allowed(&r));
         assert_eq!(
             protect(&proof, false).unwrap(),
             path.as_os_str().as_encoded_bytes()
@@ -1642,8 +1913,10 @@ mod tests {
             serde_json::to_vec(&Record {
                 app: "app".into(),
                 version: "2".into(),
-                created: now() - 901,
-                attempt: None,
+                created: now() - EXPIRY - 1,
+                from: None,
+                window: None,
+                session: 0,
                 path: path.clone(),
                 view: String::new(),
                 #[cfg(windows)]

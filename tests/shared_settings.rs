@@ -316,7 +316,7 @@ fn shut(folder: &Path) -> impl Drop {
         }
     }
     let file = folder.join("settings.json");
-    fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o0)).unwrap();
     Shut(file)
 }
 

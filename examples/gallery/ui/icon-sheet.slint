@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MPL-2.0
+// Every image icon of the kit (`Icons`) at 16, 20 and 24 px, beside its name,
+// for looking at the set as a whole. Drawn by `src/bin/icon_sheet.rs`; the
+// gallery does not show it, as its pictures are compared with a baseline.
+import { Icons, Tokens } from "@maktab-kit/kit.slint";
+
+struct SheetIcon { name: string, icon: image }
+
+component Drawn inherits Image {
+    in property <length> size;
+    width: root.size;
+    height: root.size;
+    colorize: Tokens.ink;
+}
+
+export component IconSheet inherits Window {
+    // `tests/icon_sheet.rs` checks that no icon is missing here.
+    out property <[SheetIcon]> icons: [
+        // rows:start
+        { name: "accept", icon: Icons.accept },
+        { name: "accounts", icon: Icons.accounts },
+        { name: "add-account", icon: Icons.add-account },
+        { name: "archive", icon: Icons.archive },
+        { name: "attach", icon: Icons.attach },
+        { name: "autoreply", icon: Icons.autoreply },
+        { name: "block-sender", icon: Icons.block-sender },
+        { name: "bold", icon: Icons.bold },
+        { name: "calendar", icon: Icons.calendar },
+        { name: "cancel", icon: Icons.cancel },
+        { name: "categorize", icon: Icons.categorize },
+        { name: "chevron-down", icon: Icons.chevron-down },
+        { name: "clear", icon: Icons.clear },
+        { name: "clock", icon: Icons.clock },
+        { name: "close", icon: Icons.close },
+        { name: "compose", icon: Icons.compose },
+        { name: "contrast", icon: Icons.contrast },
+        { name: "copy", icon: Icons.copy },
+        { name: "decline", icon: Icons.decline },
+        { name: "delete", icon: Icons.delete },
+        { name: "details", icon: Icons.details },
+        { name: "drafts", icon: Icons.drafts },
+        { name: "drop", icon: Icons.drop },
+        { name: "edit", icon: Icons.edit },
+        { name: "filter", icon: Icons.filter },
+        { name: "first", icon: Icons.first },
+        { name: "flag", icon: Icons.flag },
+        { name: "focused", icon: Icons.focused },
+        { name: "forward", icon: Icons.forward },
+        { name: "ignore", icon: Icons.ignore },
+        { name: "inbox", icon: Icons.inbox },
+        { name: "info", icon: Icons.info },
+        { name: "italic", icon: Icons.italic },
+        { name: "junk-options", icon: Icons.junk-options },
+        { name: "junk", icon: Icons.junk },
+        { name: "large", icon: Icons.large },
+        { name: "last", icon: Icons.last },
+        { name: "link", icon: Icons.link },
+        { name: "list", icon: Icons.list },
+        { name: "mail", icon: Icons.mail },
+        { name: "maximize", icon: Icons.maximize },
+        { name: "minimize", icon: Icons.minimize },
+        { name: "more", icon: Icons.more },
+        { name: "move-down", icon: Icons.move-down },
+        { name: "move-up", icon: Icons.move-up },
+        { name: "move", icon: Icons.move },
+        { name: "new-folder", icon: Icons.new-folder },
+        { name: "new", icon: Icons.new },
+        { name: "next", icon: Icons.next },
+        { name: "not-junk", icon: Icons.not-junk },
+        { name: "numbers", icon: Icons.numbers },
+        { name: "paste", icon: Icons.paste },
+        { name: "people", icon: Icons.people },
+        { name: "phishing", icon: Icons.phishing },
+        { name: "picture", icon: Icons.picture },
+        { name: "pin", icon: Icons.pin },
+        { name: "previous", icon: Icons.previous },
+        { name: "print", icon: Icons.print },
+        { name: "quick", icon: Icons.quick },
+        { name: "read", icon: Icons.read },
+        { name: "refresh", icon: Icons.refresh },
+        { name: "remove-account", icon: Icons.remove-account },
+        { name: "reply-all-rtl", icon: Icons.reply-all-rtl },
+        { name: "reply-all", icon: Icons.reply-all },
+        { name: "reply", icon: Icons.reply },
+        { name: "rules", icon: Icons.rules },
+        { name: "run", icon: Icons.run },
+        { name: "sent-rtl", icon: Icons.sent-rtl },
+        { name: "sent", icon: Icons.sent },
+        { name: "settings", icon: Icons.settings },
+        { name: "signature", icon: Icons.signature },
+        { name: "small", icon: Icons.small },
+        { name: "sort", icon: Icons.sort },
+        { name: "source", icon: Icons.source },
+        { name: "starred", icon: Icons.starred },
+        { name: "sweep", icon: Icons.sweep },
+        { name: "tasks", icon: Icons.tasks },
+        { name: "tentative", icon: Icons.tentative },
+        { name: "threads", icon: Icons.threads },
+        { name: "today", icon: Icons.today },
+        { name: "toggle", icon: Icons.toggle },
+        { name: "trash", icon: Icons.trash },
+        { name: "underline", icon: Icons.underline },
+        { name: "undo-rtl", icon: Icons.undo-rtl },
+        { name: "undo", icon: Icons.undo },
+        { name: "unread", icon: Icons.unread },
+        { name: "verified", icon: Icons.verified },
+        { name: "accessibility", icon: Icons.accessibility },
+        { name: "align-center", icon: Icons.align-center },
+        { name: "align-left", icon: Icons.align-left },
+        { name: "align-objects", icon: Icons.align-objects },
+        { name: "align-right", icon: Icons.align-right },
+        { name: "alt-text", icon: Icons.alt-text },
+        { name: "bring-forward", icon: Icons.bring-forward },
+        { name: "change-case", icon: Icons.change-case },
+        { name: "change-shape", icon: Icons.change-shape },
+        { name: "comment", icon: Icons.comment },
+        { name: "contents", icon: Icons.contents },
+        { name: "contents-rtl", icon: Icons.contents-rtl },
+        { name: "crop", icon: Icons.crop },
+        { name: "decorative-text", icon: Icons.decorative-text },
+        { name: "edit-text", icon: Icons.edit-text },
+        { name: "effects", icon: Icons.effects },
+        { name: "equation", icon: Icons.equation },
+        { name: "font", icon: Icons.font },
+        { name: "font-size", icon: Icons.font-size },
+        { name: "format-painter", icon: Icons.format-painter },
+        { name: "hide-toolbar", icon: Icons.hide-toolbar },
+        { name: "highlight", icon: Icons.highlight },
+        { name: "indents", icon: Icons.indents },
+        { name: "inspector", icon: Icons.inspector },
+        { name: "inspector-rtl", icon: Icons.inspector-rtl },
+        { name: "keep-toolbar", icon: Icons.keep-toolbar },
+        { name: "language", icon: Icons.language },
+        { name: "lock", icon: Icons.lock },
+        { name: "new-file", icon: Icons.new-file },
+        { name: "new-window", icon: Icons.new-window },
+        { name: "open", icon: Icons.open },
+        { name: "outline", icon: Icons.outline },
+        { name: "paper-size", icon: Icons.paper-size },
+        { name: "paragraph-ltr", icon: Icons.paragraph-ltr },
+        { name: "paragraph-rtl", icon: Icons.paragraph-rtl },
+        { name: "preview", icon: Icons.preview },
+        { name: "properties", icon: Icons.properties },
+        { name: "recolor", icon: Icons.recolor },
+        { name: "rotate-cw", icon: Icons.rotate-cw },
+        { name: "save", icon: Icons.save },
+        { name: "save-as", icon: Icons.save-as },
+        { name: "search", icon: Icons.search },
+        { name: "send-backward", icon: Icons.send-backward },
+        { name: "shape", icon: Icons.shape },
+        { name: "share", icon: Icons.share },
+        { name: "side-by-side", icon: Icons.side-by-side },
+        { name: "sidebar", icon: Icons.sidebar },
+        { name: "sidebar-rtl", icon: Icons.sidebar-rtl },
+        { name: "strikethrough", icon: Icons.strikethrough },
+        { name: "style-options", icon: Icons.style-options },
+        { name: "style-options-rtl", icon: Icons.style-options-rtl },
+        { name: "symbol", icon: Icons.symbol },
+        { name: "table", icon: Icons.table },
+        { name: "template", icon: Icons.template },
+        { name: "text-box", icon: Icons.text-box },
+        { name: "text-color", icon: Icons.text-color },
+        { name: "themes", icon: Icons.themes },
+        { name: "transparency", icon: Icons.transparency },
+        { name: "zoom-in", icon: Icons.zoom-in },
+        // rows:end
+    ];
+    out property <int> columns: 6;
+    out property <length> cell-width: 224px;
+    out property <length> cell-height: 36px;
+    out property <length> sheet-width: root.columns * root.cell-width + 16px;
+    out property <length> sheet-height: ceil(root.icons.length / root.columns) * root.cell-height + 16px;
+    preferred-width: root.sheet-width;
+    preferred-height: root.sheet-height;
+    background: Tokens.surface;
+
+    for entry[i] in root.icons: Rectangle {
+        x: 8px + mod(i, root.columns) * root.cell-width;
+        y: 8px + floor(i / root.columns) * root.cell-height;
+        width: root.cell-width;
+        height: root.cell-height;
+        Drawn { x: 4px; y: 10px; size: 16px; source: entry.icon; }
+        Drawn { x: 28px; y: 8px; size: 20px; source: entry.icon; }
+        Drawn { x: 56px; y: 6px; size: 24px; source: entry.icon; }
+        Text {
+            x: 90px;
+            width: parent.width - 94px;
+            height: parent.height;
+            text: entry.name;
+            color: Tokens.ink-body;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

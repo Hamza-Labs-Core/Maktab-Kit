@@ -609,6 +609,38 @@ pub fn remove_file(path: &Path) -> io::Result<()> {
     mutate_entry(path, None, None, false)
 }
 
+/// Deletes a read-only file, link or empty folder without changing the
+/// attribute, which a hard link elsewhere shares.
+#[cfg(windows)]
+pub fn remove_read_only(path: &Path) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    #[cfg(any(test, feature = "fault-injection"))]
+    inject::before_op("remove_file", path)?;
+    let _parents = pin_parents(path)?;
+    let file = fs::File::options()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: the handle is open and this is the exact disposition layout.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn remove_dir(path: &Path) -> io::Result<()> {
     mutate_entry(path, None, None, true)
 }

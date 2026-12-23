@@ -243,6 +243,14 @@ pub fn registered_at(key: &str, dir: &Path) -> bool {
     })
 }
 
+/// Whether Installed apps has the app, but not at `dir`, or without saying where.
+pub fn registered_elsewhere(key: &str, dir: &Path) -> bool {
+    uninstall_parent().is_none_or(|parent| {
+        maktab_kit::update::uninstall::registry::entry_present(&parent, key)
+            && !registered_at(key, dir)
+    })
+}
+
 /// Whether Installed apps shows `version` at `install_location` and the Start
 /// menu has an entry with the app's name. Any entry counts, because `register`
 /// keeps one that is not ours.

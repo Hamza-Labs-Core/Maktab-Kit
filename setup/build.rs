@@ -200,8 +200,10 @@ fn main() {
         "MAKTAB_SETUP_DELETES_DATA must be 'true' or 'false'"
     );
     assert!(
-        deletes_data == "false" || layout_mode == "flat" && !app.eq_ignore_ascii_case("Programs"),
-        "MAKTAB_SETUP_DELETES_DATA is only for the flat layout"
+        deletes_data == "false"
+            || layout_mode == "flat"
+                && ["Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7"].contains(&app.as_str()),
+        "MAKTAB_SETUP_DELETES_DATA is only for the suite's own apps with the flat layout"
     );
     let registry_key = var("MAKTAB_SETUP_REGISTRY_KEY").unwrap_or_else(|| {
         if is_bareed {

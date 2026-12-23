@@ -2060,20 +2060,118 @@ pub fn remove_non_install_tree_collecting_kept(
     Ok(())
 }
 
+/// What there is to tell after deleting a data folder.
+#[derive(Debug, Default)]
+pub struct DeletedData {
+    /// Where the links in it lead: only the links are gone. Also a file with
+    /// the folder's name, which stays.
+    pub kept: Vec<PathBuf>,
+    /// What could not be deleted, and why.
+    pub left: Vec<(PathBuf, io::Error)>,
+}
+
 /// Deletes an app's whole data folder, once the user has asked for it. Links
-/// are not followed: only the link goes, and the place it leads to is returned.
-/// So is a file where the folder should be, which stays.
-pub fn delete_data_folder(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let meta = match fs::symlink_metadata(folder) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        other => other?,
-    };
-    if !meta.is_dir() && !super::owned_tree::is_symlink_or_reparse(&meta) {
-        return Ok(vec![folder.to_owned()]);
+/// are not followed, and what cannot be deleted does not keep the rest.
+pub fn delete_data_folder(folder: &Path) -> DeletedData {
+    let mut told = DeletedData::default();
+    if let Ok(meta) = fs::symlink_metadata(folder)
+        && !meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        told.kept.push(folder.to_owned());
+        return told;
     }
-    let mut kept = Vec::new();
-    remove_non_install_tree_collecting_kept(folder, &mut kept)?;
-    Ok(kept)
+    // Wait for all files in use together, not for each in turn.
+    let mut tries = 0;
+    loop {
+        told.left = delete_data_once(folder, &mut told.kept);
+        let waiting = |(_, e): &(PathBuf, io::Error)| {
+            closing::busy(e) || e.kind() == io::ErrorKind::DirectoryNotEmpty
+        };
+        if tries == PATIENCE || !told.left.iter().any(waiting) {
+            return told;
+        }
+        tries += 1;
+        fs_ops::sleep_retry(SETTLE_DELAY);
+    }
+}
+
+/// Deletes all it can and returns the rest. A folder that stays only because
+/// of something in it is not listed.
+fn delete_data_once(folder: &Path, kept: &mut Vec<PathBuf>) -> Vec<(PathBuf, io::Error)> {
+    let mut left = Vec::new();
+    let mut holding = std::collections::HashSet::new();
+    let mut stack = vec![(folder.to_owned(), false)];
+    while let Some((path, emptied)) = stack.pop() {
+        let stays = holding.contains(&path);
+        let result = if stays {
+            Ok(())
+        } else if emptied {
+            delete_data_entry(&path)
+        } else {
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+                Ok(meta) if meta.is_dir() => fs::read_dir(&path)
+                    .and_then(|entries| {
+                        entries
+                            .map(|entry| Ok((entry?.path(), false)))
+                            .collect::<io::Result<Vec<_>>>()
+                    })
+                    .map(|entries| {
+                        stack.push((path.clone(), true));
+                        stack.extend(entries);
+                    }),
+                Ok(meta) => {
+                    // Any other reparse point, such as a file that is only in
+                    // the cloud, leads nowhere else.
+                    let target = (meta.file_type().is_symlink())
+                        .then(|| kept_link_target(&path).ok())
+                        .flatten();
+                    delete_data_entry(&path).map(|()| kept.extend(target))
+                }
+            }
+        };
+        if (stays || result.is_err())
+            && let Some(parent) = path.parent()
+        {
+            holding.insert(parent.to_owned());
+        }
+        if let Err(e) = result {
+            left.push((path, e));
+        }
+    }
+    left
+}
+
+/// Deletes one file, link or empty folder, even if it is read-only.
+fn delete_data_entry(path: &Path) -> io::Result<()> {
+    let delete = || {
+        let meta = fs::symlink_metadata(path)?;
+        let remove = || {
+            if folder_link(&meta) || meta.is_dir() {
+                fs_ops::remove_dir(path)
+            } else {
+                fs_ops::remove_file(path)
+            }
+        };
+        #[cfg(windows)]
+        if meta.permissions().readonly() {
+            let _pins = fs_ops::pin_parents(path)?;
+            let mut writable = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // Only Windows.
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable)?;
+            return remove().inspect_err(|_| {
+                let _ = fs::set_permissions(path, meta.permissions());
+            });
+        }
+        remove()
+    };
+    match delete() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 fn remove_non_install_tree(path: &Path) -> io::Result<()> {
@@ -4161,6 +4259,153 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn deleting_data_follows_no_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, outside) = (tmp.path().join("Demo"), tmp.path().join("outside"));
+        fs::create_dir_all(data.join("recovery/empty")).unwrap();
+        fs::write(data.join("recovery/1.docx"), b"unsaved").unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("mine.txt"), b"mine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, data.join("recovery/link")).unwrap();
+        #[cfg(windows)]
+        junction(&data.join("recovery/link"), &outside);
+
+        let told = delete_data_folder(&data);
+        assert!(told.left.is_empty(), "{told:?}");
+        assert!(!data.exists());
+        assert_eq!(told.kept.len(), 1);
+        assert!(told.kept[0].ends_with("outside"), "{told:?}");
+        assert_eq!(fs::read(outside.join("mine.txt")).unwrap(), b"mine");
+
+        // Nothing there: nothing to do, and nothing to tell.
+        let told = delete_data_folder(&data);
+        assert!(told.kept.is_empty() && told.left.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_data_goes_on_past_a_file_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, outside) = (tmp.path().join("Demo"), tmp.path().join("outside"));
+        for folder in ["a", "b", "c"] {
+            fs::create_dir_all(data.join(folder)).unwrap();
+            fs::write(data.join(folder).join("1.txt"), b"1").unwrap();
+            fs::write(data.join(folder).join("2.txt"), b"2").unwrap();
+        }
+        fs::create_dir(&outside).unwrap();
+        junction(&data.join("a/link"), &outside);
+        junction(&data.join("c/link"), &outside);
+        let held = hold(&data.join("b/1.txt"));
+
+        let told = delete_data_folder(&data);
+        // Only the file is listed, not the folders it is in, and what the
+        // links led to is still told.
+        let left: Vec<_> = told.left.iter().map(|(path, _)| path).collect();
+        assert_eq!(left, [&data.join("b/1.txt")]);
+        assert_eq!(told.kept.len(), 2, "{told:?}");
+        assert!(!data.join("a").exists() && !data.join("c").exists());
+        assert!(!data.join("b/2.txt").exists() && outside.exists());
+        drop(held);
+        assert_eq!(fs::read(data.join("b/1.txt")).unwrap(), b"1");
+        assert!(delete_data_folder(&data).left.is_empty());
+        assert!(!data.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_data_takes_read_only_files_and_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("Demo");
+        fs::create_dir_all(data.join("folder")).unwrap();
+        fs::write(data.join("folder/1.txt"), b"1").unwrap();
+        fs::write(data.join("held.txt"), b"2").unwrap();
+        let read_only = |path: &Path| {
+            let mut now = fs::metadata(path).unwrap().permissions();
+            now.set_readonly(true);
+            fs::set_permissions(path, now).unwrap();
+        };
+        for path in ["folder/1.txt", "folder", "held.txt"] {
+            read_only(&data.join(path));
+        }
+        let held = hold(&data.join("held.txt"));
+        let told = delete_data_folder(&data);
+        assert_eq!(told.left.len(), 1, "{told:?}");
+        assert!(!data.join("folder").exists());
+        drop(held);
+        // What stays is as it was.
+        let now = fs::metadata(data.join("held.txt")).unwrap();
+        assert!(now.permissions().readonly());
+        assert!(delete_data_folder(&data).left.is_empty());
+        assert!(!data.exists());
+    }
+
+    /// Such as a file that is only in the cloud: it is deleted, so it is not
+    /// told as kept.
+    #[cfg(windows)]
+    #[test]
+    fn deleting_data_does_not_take_every_reparse_point_for_a_link() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn DeviceIoControl(
+                file: *mut std::ffi::c_void,
+                code: u32,
+                input: *const std::ffi::c_void,
+                input_len: u32,
+                output: *mut std::ffi::c_void,
+                output_len: u32,
+                returned: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("Demo");
+        fs::create_dir(&data).unwrap();
+        let path = data.join("cloud.txt");
+        fs::write(&path, b"cloud").unwrap();
+        // REPARSE_GUID_DATA_BUFFER: a tag that is not Microsoft's and does
+        // not stand for another name, the length of the data, a GUID, data.
+        let mut buffer = Vec::new();
+        buffer.extend(0x0000_0099_u32.to_le_bytes());
+        buffer.extend(4_u16.to_le_bytes());
+        buffer.extend(0_u16.to_le_bytes());
+        buffer.extend([7_u8; 16]);
+        buffer.extend([1_u8; 4]);
+        let file = fs::File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .unwrap();
+        let mut returned = 0;
+        // SAFETY: the handle and the buffer outlive this synchronous call.
+        let set = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(set, 0, "{}", io::Error::last_os_error());
+        drop(file);
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(crate::update::owned_tree::is_symlink_or_reparse(&meta));
+
+        let told = delete_data_folder(&data);
+        assert!(told.kept.is_empty() && told.left.is_empty(), "{told:?}");
+        assert!(!data.exists());
     }
 
     #[cfg(windows)]

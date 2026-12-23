@@ -3638,6 +3638,11 @@ mod tests {
                 ),
                 ["remove_dir"].into(),
             ),
+            // Only the data folder the user ticked, entry by entry.
+            (
+                ("src/update/uninstall.rs", "delete_data_entry"),
+                ["remove_dir", "remove_file"].into(),
+            ),
             (
                 ("src/update/uninstall.rs", "remove_single_entry"),
                 ["remove_dir", "remove_file"].into(),

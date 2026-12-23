@@ -229,6 +229,13 @@ The installing itself, without the window, is the `maktab-install` library in
   default. That deletes the whole folder `%LOCALAPPDATA%\<App>`, so an app may
   turn it on only if all its data is there and nothing of the user's documents
   is. Links in the folder are not followed. A quiet uninstall never deletes it.
+  The folder comes from Windows, not only from `%LOCALAPPDATA%`. The box is not
+  offered, and the data stays, if the two differ, if the folder is not apart
+  from the programs folder, or if the app is registered at another location.
+  This is checked again after the app is removed, and the data stays if it was
+  not. A custom setup window (`setup-window`) must have the properties
+  `data-folder` (string, in) and `delete-data` (bool, in-out), even if the app
+  does not offer this.
   The uninstaller runs from a copy in `%TEMP%`, which cannot delete
   itself: it stays as `<App>Uninstall-<sha256>.exe` until the app's next setup or
   uninstall removes it (the lightweight `maktab-uninstall` Windows TaskDialog binary shares

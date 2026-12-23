@@ -520,6 +520,8 @@ export component Setup inherits Window {
             clicked => {
                 if root.busy || (root.done && root.uninstall) { root.quit(); }
                 else if root.done { root.open-app(); }
+                // Show the choice again first: it is off after a failure.
+                else if root.failed && root.uninstall && root.data-folder != "" { root.phase = Phase.ready; }
                 else { root.go(); }
             }
         }
@@ -532,24 +534,32 @@ export component Setup inherits Window {
             mark: root.accent-ink;
             checked <=> root.delete-data;
         }
-        if root.offers-data: Para {
+        // The whole path is shown, however long; only then does it scroll.
+        if root.offers-data: Flickable {
             y: 303px;
             width: parent.width;
-            text: root.rtl ? "يحذف «حذف بياناتي» مجلد البيانات كله وكل ما فيه: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
-                : "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and any recovery copies of unsaved work. This cannot be undone.";
-            font-size: 11px;
-            color: root.muted-col;
-            accessible-role: text;
-        }
-        if root.offers-data: Text {
-            y: 360px;
-            width: parent.width;
-            text: root.data-folder;
-            color: root.muted-col;
-            font-size: 10px;
-            overflow: elide;
-            horizontal-alignment: root.rtl ? right : left;
-            accessible-role: text;
+            height: 73px;
+            mouse-drag-pan-enabled: false;
+            content-width: self.width;
+            content-height: folder.y + folder.height;
+            explanation := Para {
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.rtl ? "يحذف «حذف بياناتي» مجلد البيانات كله: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
+                    : "“Delete my data” deletes the whole data folder: settings, recent files and any recovery copies of unsaved work. This cannot be undone.";
+                font-size: 11px;
+                color: root.muted-col;
+                accessible-role: text;
+            }
+            folder := Para {
+                y: explanation.height + 2px;
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.data-folder;
+                font-size: 10px;
+                color: root.muted-col;
+                accessible-role: text;
+            }
         }
         if root.ready && !root.uninstall: Para {
             y: 313px;

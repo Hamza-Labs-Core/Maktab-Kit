@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The shared help window in the gallery, adopted as an app adopts it, and
+//! driven with pointer and key events in Arabic and English.
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit::help::{Kind, Reader};
+use maktab_kit::settings;
+use maktab_kit::shared::{Choices, Language, Theme};
+use maktab_kit_gallery::{
+    GUIDE, Gallery, HelpWindow, KitText, MaktabHelp, Tokens, adopt_help, adopt_settings, wire,
+};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+struct Bed {
+    ui: Gallery,
+    opened: Rc<RefCell<Vec<String>>>,
+}
+
+fn bed(with_settings: bool) -> Bed {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Gallery::new().unwrap();
+    wire(&ui);
+    ui.on_launch(|_| {});
+    if with_settings {
+        settings::start_in(
+            None,
+            Choices {
+                language: Some(Language::English),
+                theme: Some(Theme::Dark),
+                ..Choices::default()
+            },
+        );
+        adopt_settings(&ui);
+    }
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let list = opened.clone();
+    adopt_help(&ui, move |address| list.borrow_mut().push(address.into()));
+    ui.show().unwrap();
+    ui.window().set_size(LogicalSize::new(1440., 900.));
+    ui.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    Bed { ui, opened }
+}
+
+fn wait(ms: u64) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(ms));
+}
+
+fn window() -> HelpWindow {
+    let window = settings::window::<HelpWindow>().expect("help is open");
+    window.window().set_size(LogicalSize::new(940., 420.));
+    window
+        .window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    wait(20);
+    window
+}
+
+fn key<T: ComponentHandle>(ui: &T, text: impl Into<SharedString>) {
+    let text = text.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn with<T: ComponentHandle>(ui: &T, held: Key, text: impl Into<SharedString>) {
+    let held = SharedString::from(held);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: held.clone() });
+    key(ui, text);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: held });
+}
+
+fn button<T: ComponentHandle>(ui: &T, label: &str) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, label)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
+}
+
+fn click<T: ComponentHandle>(ui: &T, element: &ElementHandle) {
+    let (p, s) = (element.absolute_position(), element.size());
+    let position = LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowEvent::PointerMoved { position },
+        WindowEvent::PointerPressed { position, button },
+        WindowEvent::PointerReleased { position, button },
+    ] {
+        ui.window().dispatch_event(event);
+    }
+}
+
+/// The next frame, and what follows it. An app draws the new page, which
+/// makes its parts; then it scrolls to the heading. Tests draw nothing, so
+/// looking for an element makes the parts here.
+fn drawn(window: &HelpWindow) {
+    let _ = ElementHandle::find_by_accessible_label(window, "").count();
+    wait(50);
+}
+
+fn title(window: &HelpWindow) -> String {
+    window.global::<MaktabHelp>().get_page_title().into()
+}
+
+#[test]
+fn an_app_without_help_has_no_button_and_keeps_f1() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Gallery::new().unwrap();
+    wire(&ui);
+    ui.show().unwrap();
+    assert!(button(&ui, &ui.global::<KitText>().get_help()).is_none());
+    key(&ui, Key::F1);
+    assert!(settings::window::<HelpWindow>().is_none());
+}
+
+#[test]
+fn the_button_and_f1_open_help_in_the_apps_language() {
+    let bed = bed(true);
+    for (language, first) in [
+        (Language::Arabic, "ابدأ من هنا"),
+        (Language::English, "Start here"),
+    ] {
+        settings::change(Choices {
+            language: Some(language),
+            ..Choices::default()
+        });
+        let help = button(&bed.ui, &bed.ui.global::<KitText>().get_help()).expect("the button");
+        assert!(help.absolute_position().y < 40., "in the title bar");
+        click(&bed.ui, &help);
+        let open = window();
+        assert!(open.window().is_visible());
+        assert_eq!(title(&open), first);
+        assert_eq!(
+            open.global::<Tokens>().get_rtl(),
+            language == Language::Arabic
+        );
+        key(&open, Key::Escape);
+        assert!(!open.window().is_visible(), "Esc closes help");
+        key(&bed.ui, Key::F1);
+        assert!(open.window().is_visible(), "F1 opens it again");
+        key(&open, Key::Escape);
+    }
+}
+
+#[test]
+fn the_command_field_finds_settings_help_and_recent_files() {
+    let bed = bed(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Budget.docx");
+    std::fs::write(&path, "x").unwrap();
+    let files = Rc::new(RefCell::new(Vec::new()));
+    let sink = files.clone();
+    let recent = maktab_kit::install_recent_files!(
+        &bed.ui,
+        maktab_kit_gallery,
+        Some(dir.path().join("Data")),
+        move |_: &Gallery, path: std::path::PathBuf| sink.borrow_mut().push(path)
+    );
+    recent.opened(&path);
+    let find = |text: &str| {
+        with(&bed.ui, Key::Control, "k");
+        for c in text.chars() {
+            key(&bed.ui, c);
+        }
+        key(&bed.ui, Key::Return);
+        wait(20);
+    };
+    find("help");
+    let help = window();
+    assert!(help.window().is_visible());
+    key(&help, Key::Escape);
+    find("budget");
+    for _ in 0..100 {
+        if !files.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        wait(60);
+    }
+    assert_eq!(*files.borrow(), [path]);
+    find("settings");
+    let settings = settings::window::<maktab_kit_gallery::GallerySettings>();
+    assert!(settings.expect("settings are open").window().is_visible());
+}
+
+#[test]
+fn an_open_page_follows_language_and_theme() {
+    let bed = bed(true);
+    bed.ui.global::<MaktabHelp>().invoke_open("find".into());
+    let open = window();
+    assert_eq!(title(&open), "Find and replace");
+    settings::change(Choices {
+        language: Some(Language::Arabic),
+        theme: Some(Theme::Light),
+        ..Choices::default()
+    });
+    assert_eq!(title(&open), "البحث والاستبدال", "the same page");
+    assert!(!open.global::<Tokens>().get_dark());
+}
+
+#[test]
+fn without_the_shared_settings_help_takes_the_look_of_the_app() {
+    let bed = bed(false);
+    let tokens = bed.ui.global::<Tokens>();
+    for rtl in [true, false] {
+        tokens.set_rtl(rtl);
+        tokens.set_dark(rtl);
+        bed.ui.global::<MaktabHelp>().invoke_open("".into());
+        let open = window();
+        assert_eq!(open.global::<Tokens>().get_rtl(), rtl);
+        assert_eq!(open.global::<Tokens>().get_dark(), rtl);
+        assert_eq!(title(&open) == "Start here", !rtl);
+    }
+}
+
+#[test]
+fn links_and_contents_move_and_back_and_forward_return() {
+    let bed = bed(true);
+    bed.ui.global::<MaktabHelp>().invoke_open("start".into());
+    let open = window();
+    let help = open.global::<MaktabHelp>();
+    let text = open.global::<KitText>();
+    assert!(!help.get_can_go_back() && !help.get_can_go_forward());
+    // A link in the text, as a screen reader presses it. Its heading is
+    // scrolled to.
+    button(&open, "Find and replace")
+        .and_then(|_| {
+            ElementHandle::find_by_accessible_label(&open, "Find and replace")
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .find(|e| e.accessible_checkable() != Some(true))
+        })
+        .expect("the link")
+        .invoke_accessible_default_action();
+    drawn(&open);
+    assert_eq!(title(&open), "Find and replace");
+    assert!(help.get_scroll() < 0., "down at the heading");
+    let there = help.get_scroll();
+    click(&open, &button(&open, &text.get_back()).unwrap());
+    assert_eq!(
+        (title(&open).as_str(), help.get_scroll()),
+        ("Start here", 0.)
+    );
+    assert!(help.get_can_go_forward());
+    with(&open, Key::Alt, Key::RightArrow);
+    wait(50);
+    assert_eq!(title(&open), "Find and replace");
+    assert_eq!(help.get_scroll(), there, "where it was");
+    // The contents.
+    let first = ElementHandle::find_by_accessible_label(&open, "Start here")
+        .find(|e| e.accessible_checkable() == Some(true))
+        .expect("the page in the contents");
+    click(&open, &first);
+    assert_eq!(title(&open), "Start here");
+}
+
+#[test]
+fn search_finds_arabic_without_marks_and_enter_opens_it() {
+    let bed = bed(true);
+    settings::change(Choices {
+        language: Some(Language::Arabic),
+        ..Choices::default()
+    });
+    bed.ui.global::<MaktabHelp>().invoke_open("start".into());
+    let open = window();
+    let help = open.global::<MaktabHelp>();
+    with(&open, Key::Control, "f");
+    for c in "مستند".chars() {
+        key(&open, SharedString::from(c.to_string()));
+    }
+    assert_eq!(help.get_query(), "مستند");
+    assert_eq!(help.get_hits().row_count(), 1);
+    key(&open, Key::Return);
+    wait(50);
+    assert_eq!(title(&open), "البحث والاستبدال");
+    // Esc first leaves the search, then closes the window.
+    key(&open, Key::Escape);
+    assert_eq!(help.get_query(), "");
+    assert!(open.window().is_visible());
+    key(&open, Key::Escape);
+    assert!(!open.window().is_visible());
+}
+
+#[test]
+fn open_online_only_asks_the_app() {
+    let bed = bed(true);
+    bed.ui.global::<MaktabHelp>().invoke_open("find".into());
+    let open = window();
+    let label = open.global::<KitText>().get_open_online();
+    click(&open, &button(&open, &label).unwrap());
+    assert_eq!(
+        *bed.opened.borrow(),
+        ["https://maktab.hamzalabs.dev/guide/find"]
+    );
+}
+
+#[test]
+fn help_closes_with_the_last_window_of_the_app() {
+    let bed = bed(true);
+    bed.ui.global::<MaktabHelp>().invoke_open("".into());
+    let open = window();
+    bed.ui.hide().unwrap();
+    wait(1100);
+    assert!(!open.window().is_visible());
+}
+
+#[test]
+fn every_part_of_the_sample_is_ready_to_draw() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [true, false] {
+        let mut reader = Reader::new(&GUIDE, rtl, true).with_mac_keys(true);
+        let mut kinds = Vec::new();
+        for page in 0..2 {
+            assert!(reader.go_to_page(page, 0.).is_some());
+            for part in reader.parts() {
+                match part.kind {
+                    Kind::Picture => {
+                        assert_eq!((part.width, part.height), (560., 280.), "half its pixels");
+                    }
+                    Kind::Table => assert!(part.rows.iter().all(|row| row.cells.len() == 3)),
+                    _ => assert!(!part.plain.is_empty()),
+                }
+                assert!(!part.plain.contains("Ctrl"), "Mac keys: {}", part.plain);
+                kinds.push(part.kind as i32);
+            }
+        }
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds, [0, 1, 2, 3, 4, 5], "the sample shows every kind");
+        assert_eq!(reader.go("nowhere", 0.), None);
+    }
+}

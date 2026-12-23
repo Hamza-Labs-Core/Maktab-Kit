@@ -49,6 +49,9 @@ uninstall = [
 shared = ["dep:libc", "dep:serde_json", "dep:windows-sys"]
 # The shared Settings window's Rust half, on top of `shared`.
 settings = ["shared", "slint"]
+# The shared help window's Rust half. The guide's reader and build helper
+# (`maktab_kit::guide`) need no feature.
+help = ["settings"]
 # Test-only fault injection hook for `update::fs_ops` (off by default; zero
 # overhead in production builds).
 fault-injection = []

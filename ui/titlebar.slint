@@ -6,7 +6,7 @@
 // saved state. Center: the command field (click or Ctrl+K). End: the theme
 // button, an optional language button, then minimize, maximize/restore and
 // close. Save, theme, language and the saved state are icons whose tooltip
-// (with the shortcut) is also their accessible name.
+// is also their accessible name.
 // Zones use logical start/end, so they mirror in right-to-left mode.
 //
 // The app supplies everything through properties and callbacks; nothing in
@@ -18,9 +18,11 @@ import { Tooltip, TooltipState } from "tooltip.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { Field, IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
 import { AppIcons } from "icons/app.slint";
+import { Icons } from "image-icons.slint";
 import { PaletteItem, PageSample, MaktabSettings } from "settings-state.slint";
+import { MaktabHelp, GuideBlock, GuideRow, GuideLink, GuideHit } from "help-state.slint";
 
-export { PaletteItem, PageSample, MaktabSettings }
+export { PaletteItem, PageSample, MaktabSettings, MaktabHelp, GuideBlock, GuideRow, GuideLink, GuideHit }
 
 /// One app of the Maktab suite, in switcher order.
 export struct SuiteApp { ar: string, en: string, tag: string, icon: image }
@@ -261,6 +263,16 @@ export component SettingsButton inherits IconButton {
     clicked => { MaktabSettings.open(); }
 }
 
+/// The button that opens help, for a title bar or toolbar. An app with a
+/// title bar of its own shows it beside the gear:
+///     if MaktabHelp.ready: HelpButton { }
+export component HelpButton inherits IconButton {
+    picture: Icons.help;
+    text: KitText.help;
+    shortcut: "F1";
+    clicked => { MaktabHelp.open(""); }
+}
+
 /// A keyboard shortcut chip such as "Ctrl+K".
 component Chip inherits Rectangle {
     in property <string> text;
@@ -335,8 +347,10 @@ export component TitleBar inherits Rectangle {
         : root.filter(root.commands, root.query);
     private property <[PaletteItem]> with-settings: MaktabSettings.ready
         ? MaktabSettings.commands(root.own-results, root.query) : root.own-results;
+    private property <[PaletteItem]> with-help: MaktabHelp.ready
+        ? MaktabHelp.commands(root.with-settings, root.query) : root.with-settings;
     private property <[PaletteItem]> results: RecentFiles.files.length > 0
-        ? RecentFiles.commands(root.with-settings, root.query, RecentFiles.first-command) : root.with-settings;
+        ? RecentFiles.commands(root.with-help, root.query, RecentFiles.first-command) : root.with-help;
     private property <bool> show-field: root.width >= 900px;
     private property <length> center-width: root.show-field ? clamp(root.width * 0.3, 240px, 380px) : 0px;
     private property <length> zone-width: (root.width - 20px - root.center-width - (root.show-field ? 24px : 12px)) / 2;
@@ -539,6 +553,7 @@ export component TitleBar inherits Rectangle {
         gap: 6px;
         pack: end;
         if PageView.available: PaperMenu { compact: root.zone-width < 370px; }
+        if MaktabHelp.ready: HelpButton { }
         // Language and theme are in Settings, in every app that has it
         // (`maktab_kit::install_settings!`). Until then the bar keeps its two
         // buttons, so no app is ever without a way to change them.
@@ -812,6 +827,7 @@ export component TitleBar inherits Rectangle {
     function run(id: int) {
         palette.close();
         if MaktabSettings.ready && id == 9200 { MaktabSettings.open(); }
+        else if MaktabHelp.ready && id == 9201 { MaktabHelp.open(""); }
         else if PageView.available && id >= 9100 && id <= 9104 { PageView.choose(id - 9100); }
         else if !RecentFiles.run(id) { root.command(id); }
     }
@@ -819,7 +835,8 @@ export component TitleBar inherits Rectangle {
 }
 
 /// Wraps the app's window content and opens the command field on Ctrl+K, and
-/// Settings on Ctrl+, in apps that have it (Cmd on a Mac), wherever keyboard focus is inside it. Give it focus at startup
+/// Settings on Ctrl+, and help on F1 in apps that have them (Cmd on a Mac),
+/// wherever keyboard focus is inside it. Give it focus at startup
 /// (`forward-focus` on the window) so the shortcut works from the start.
 export component ChromeKeys inherits FocusScope {
     callback open-palette();
@@ -838,6 +855,10 @@ export component ChromeKeys inherits FocusScope {
         if MaktabSettings.ready && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
             && (e.text == "," || e.text == "،" || e.text == "و") {
             MaktabSettings.open();
+            return accept;
+        }
+        if MaktabHelp.ready && e.text == Key.F1 {
+            MaktabHelp.open("");
             return accept;
         }
         return reject;

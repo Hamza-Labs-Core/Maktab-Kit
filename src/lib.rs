@@ -20,6 +20,9 @@
 //!   language, theme and dark page, one file for all apps of the user.
 //! - `settings` (behind the `settings` feature): the shared Settings window
 //!   and what it changes in the app's windows.
+//! - `guide`: an app's user guide, read from a small part of Markdown, with
+//!   the search over it and the build script's half. No dependencies.
+//! - `help` (behind the `help` feature): the shared help window's behaviour.
 //! - `update` (behind the `update` feature, off by default): signed in-app
 //!   self-update support matching Bareed's `release.json` format, with
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
@@ -37,6 +40,9 @@ pub mod commands;
 pub mod console;
 #[cfg(feature = "files")]
 pub mod files;
+pub mod guide;
+#[cfg(feature = "help")]
+pub mod help;
 pub mod motion;
 #[cfg(feature = "ooxml")]
 pub mod ooxml;

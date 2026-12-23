@@ -195,7 +195,10 @@ fn the_whole_menu_by_keyboard() {
         bed.ui.invoke_open_menu();
         bed.press(Key::End);
         bed.press(Key::Return);
-        assert!(bed.kept().is_empty());
+        // What is pinned stays, and then there is nothing more to clear.
+        assert_eq!(bed.kept(), ["*a.docx"]);
+        let clear = bed.button(&bed.ui.global::<KitText>().get_clear_list());
+        assert_eq!(clear.accessible_enabled(), Some(false));
         // The commands stay, and still answer.
         bed.press(Key::DownArrow);
         bed.press(Key::Return);
@@ -230,23 +233,63 @@ fn the_menu_by_pointer_and_what_a_screen_reader_is_told() {
         // A command that cannot be used now does nothing and says so.
         bed.ui.set_read_only(true);
         bed.click(&text.get_file_menu());
-        let save = if rtl {
-            "حفظ (Ctrl+S)"
-        } else {
-            "Save (Ctrl+S)"
-        };
+        let save = if rtl { "حفظ" } else { "Save" };
         assert_eq!(bed.button(save).accessible_enabled(), Some(false));
         bed.choose(save);
         let new = if rtl {
-            "مستند جديد (Ctrl+N)"
+            "مستند جديد"
         } else {
-            "New document (Ctrl+N)"
+            "New document"
         };
+        // The shortcut is no part of the name.
+        let keys = bed.button(new).accessible_description();
+        assert_eq!(keys.unwrap(), "Ctrl+N");
         bed.choose(new);
         assert_eq!(bed.took(), ["command 1"]);
         bed.click(&text.get_file_menu());
         bed.choose(&text.get_clear_list());
-        assert!(bed.kept().is_empty());
+        assert_eq!(bed.kept(), ["*b.docx"]);
+    }
+}
+
+#[test]
+fn a_screen_reader_follows_the_arrows() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [true, false] {
+        let bed = bed(rtl);
+        bed.ui.invoke_open_menu();
+        // Everything the arrows reach, with the one place each has.
+        let text = bed.ui.global::<KitText>();
+        let mut all: Vec<_> = if rtl {
+            ["مستند جديد", "فتح…", "حفظ"]
+        } else {
+            ["New document", "Open…", "Save"]
+        }
+        .map(str::to_owned)
+        .to_vec();
+        all.extend(["c.docx", "b.docx", "a.docx"].map(|name| bed.row(name)));
+        all.push(text.get_clear_list().into());
+        let rows = all.len();
+        all.extend(["c.docx", "b.docx", "a.docx"].map(|n| format!("{}: {n}", text.get_pin())));
+        let chosen = || {
+            let mut chosen = vec![];
+            for (place, label) in all.iter().enumerate() {
+                let button = bed.button(label);
+                assert_eq!(button.accessible_item_index(), Some(place), "{label}");
+                if button.accessible_item_selected() == Some(true) {
+                    chosen.push(place);
+                }
+            }
+            chosen
+        };
+        for place in 0..rows {
+            assert_eq!(chosen(), [place]);
+            bed.press(Key::DownArrow);
+        }
+        assert_eq!(chosen(), [0]);
+        bed.times(4, Key::DownArrow);
+        bed.press(if rtl { Key::LeftArrow } else { Key::RightArrow });
+        assert_eq!(chosen(), [rows + 1]);
     }
 }
 
@@ -256,10 +299,7 @@ fn a_menu_taller_than_its_window_scrolls_to_the_chosen_row() {
     let bed = bed(true);
     bed.ui.set_menu_height(150.);
     bed.ui.invoke_open_menu();
-    let (first, last) = (
-        "مستند جديد (Ctrl+N)",
-        bed.ui.global::<KitText>().get_clear_list(),
-    );
+    let (first, last) = ("مستند جديد", bed.ui.global::<KitText>().get_clear_list());
     assert!(bed.find(first).is_some() && bed.find(&last).is_none());
     bed.press(Key::End);
     let row = bed.button(&last);

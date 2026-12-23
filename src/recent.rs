@@ -12,7 +12,7 @@
 //!
 //! [`install_recent_files!`](crate::install_recent_files) joins it to the
 //! `RecentFiles` global of `ui/titlebar.slint`.
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
@@ -28,6 +28,8 @@ const FILE: &str = "recent.json";
 const LOCK: &str = "recent.lock";
 /// Far more than the file ever needs; anything longer is not ours.
 const LONGEST: u64 = 1024 * 1024;
+/// How many entries of the file are read. The app never writes as many.
+const MOST: usize = 300;
 /// How long a change waits for another window that is writing.
 const PATIENCE: Duration = Duration::from_millis(1000);
 
@@ -36,6 +38,18 @@ const PATIENCE: Duration = Duration::from_millis(1000);
 pub struct Entry {
     pub path: PathBuf,
     pub pinned: bool,
+    /// What a newer version keeps with the file: see [`List::other`].
+    other: Map<String, Value>,
+}
+
+impl Entry {
+    fn new(path: PathBuf, pinned: bool) -> Self {
+        Self {
+            path,
+            pinned,
+            other: Map::new(),
+        }
+    }
 }
 
 /// The list as it is shown: the pinned files, then the others, each newest
@@ -45,14 +59,21 @@ pub struct List {
     pub files: Vec<Entry>,
     /// Where a file was opened last.
     pub folder: Option<PathBuf>,
+    /// Fields of the file this version does not know. They are written back
+    /// as they were.
+    other: Map<String, Value>,
 }
 
 impl List {
     fn opened(&mut self, path: PathBuf) {
         self.folder = path.parent().map(Path::to_owned);
         let old = self.files.iter().position(|e| same(&e.path, &path));
-        let pinned = old.is_some_and(|at| self.files.remove(at).pinned);
-        self.files.insert(0, Entry { path, pinned });
+        let mut entry = match old {
+            Some(at) => self.files.remove(at),
+            None => Entry::new(PathBuf::new(), false),
+        };
+        entry.path = path;
+        self.files.insert(0, entry);
         self.settle();
     }
 
@@ -62,16 +83,16 @@ impl List {
     fn pin(&mut self, path: &Path, pinned: bool) {
         match self.files.iter_mut().find(|e| same(&e.path, path)) {
             Some(entry) => entry.pinned = pinned,
-            None if pinned => self.files.insert(
-                0,
-                Entry {
-                    path: path.to_owned(),
-                    pinned,
-                },
-            ),
+            None if pinned => self.files.insert(0, Entry::new(path.to_owned(), true)),
             None => {}
         }
         self.settle();
+    }
+
+    /// Forgets the last folder and every file that is not pinned.
+    fn clear(&mut self) {
+        self.files.retain(|e| e.pinned);
+        self.folder = None;
     }
 
     /// Pinned files first, and no more than are shown.
@@ -84,20 +105,35 @@ impl List {
     /// Reads what [`List::text`] wrote. `None`: it is damaged.
     fn parse(text: &[u8]) -> Option<Self> {
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
-        let value: Value = serde_json::from_slice(text).ok()?;
+        let mut value: Map<String, Value> = serde_json::from_slice(text).ok()?;
         let absolute = |v: &Value| from_json(v).filter(|p| p.is_absolute());
+        let Value::Array(files) = value.remove("files")? else {
+            return None;
+        };
+        let folder = value.remove("folder").as_ref().and_then(absolute);
+        if value.get("version") == Some(&json!(1)) {
+            value.remove("version");
+        }
         let mut list = Self {
             files: vec![],
-            folder: value.get("folder").and_then(absolute),
+            folder,
+            other: value,
         };
-        for entry in value.get("files")?.as_array()? {
+        for entry in files.into_iter().take(MOST) {
             // An entry that is not one is left out; the others stay.
-            let Some(path) = entry.get("path").and_then(absolute) else {
+            let Value::Object(mut other) = entry else {
                 continue;
             };
+            let Some(path) = other.remove("path").as_ref().and_then(absolute) else {
+                continue;
+            };
+            let pinned = other.remove("pinned") == Some(Value::Bool(true));
             if !list.files.iter().any(|e| same(&e.path, &path)) {
-                let pinned = entry.get("pinned").and_then(Value::as_bool) == Some(true);
-                list.files.push(Entry { path, pinned });
+                list.files.push(Entry {
+                    path,
+                    pinned,
+                    other,
+                });
             }
         }
         list.settle();
@@ -105,12 +141,18 @@ impl List {
     }
 
     fn text(&self) -> Vec<u8> {
-        let file = |e: &Entry| json!({"path": to_json(&e.path), "pinned": e.pinned});
-        let files: Vec<Value> = self.files.iter().map(file).collect();
+        let file = |e: &Entry| {
+            let mut fields = e.other.clone();
+            fields.insert("path".into(), to_json(&e.path));
+            fields.insert("pinned".into(), e.pinned.into());
+            Value::Object(fields)
+        };
+        let mut fields = self.other.clone();
+        fields.entry("version").or_insert(json!(1));
         let folder = self.folder.as_deref().map(to_json);
-        json!({"version": 1, "folder": folder, "files": files})
-            .to_string()
-            .into_bytes()
+        fields.insert("folder".into(), folder.into());
+        fields.insert("files".into(), self.files.iter().map(file).collect());
+        Value::Object(fields).to_string().into_bytes()
     }
 }
 
@@ -222,9 +264,9 @@ impl Store {
         self.change(|list| list.files.retain(|e| !same(&e.path, path)))
     }
 
-    /// Forgets every file, pinned or not, and the last folder.
+    /// Forgets the last folder and every file that is not pinned.
     pub fn clear(&self) -> io::Result<List> {
-        self.change(|list| *list = List::default())
+        self.change(List::clear)
     }
 
     fn load(&self) -> io::Result<Option<List>> {
@@ -249,7 +291,7 @@ impl Store {
         let mut list = retry(|| self.load())?.unwrap_or_default();
         let before = list.clone();
         edit(&mut list);
-        if list != before || list == List::default() {
+        if list != before || list.files.is_empty() {
             self.swap_in(&list.text())?;
         }
         Ok(list)
@@ -403,7 +445,7 @@ impl Shown {
     }
 
     pub fn clear(&self) {
-        self.change(Store::clear, |l| *l = List::default());
+        self.change(Store::clear, List::clear);
     }
 
     /// The file is not there. Returns its name, to ask about it.
@@ -685,6 +727,34 @@ mod tests {
         assert!(ours.unwrap().pinned);
     }
 
+    #[test]
+    fn what_a_newer_version_keeps_survives_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let text = json!({"version": 2, "groups": ["work"], "files": [
+            {"path": at("a.docx"), "pinned": false, "color": "red"},
+            {"path": at("b.docx"), "pinned": true},
+        ]});
+        fs::write(dir.path().join(FILE), text.to_string()).unwrap();
+        store.opened(&at("a.docx")).unwrap();
+        store.pin(&at("a.docx"), true).unwrap();
+        store.clear().unwrap();
+        let text = fs::read(dir.path().join(FILE)).unwrap();
+        let text: Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(text["version"], 2);
+        assert_eq!(text["groups"], json!(["work"]));
+        assert_eq!(text["files"][0]["color"], "red");
+        assert_eq!(names(&store.read()), ["*a.docx", "*b.docx"]);
+    }
+
+    #[test]
+    fn a_file_with_endless_entries_is_read_only_so_far() {
+        let entry = |i| json!({"path": at(&format!("{i}.docx")), "pinned": true});
+        let files: Vec<_> = (0..MOST + 50).map(entry).collect();
+        let list = List::parse(json!({"files": files}).to_string().as_bytes()).unwrap();
+        assert_eq!(list.files.len(), MOST);
+    }
+
     /// Set for the copies of this test program that act as other windows.
     const OTHER: &str = "MAKTAB_RECENT_TEST";
 
@@ -773,8 +843,12 @@ mod tests {
         let rows = shown.rows();
         assert_eq!((rows[0].name.as_str(), rows[0].pinned), ("a.docx", true));
         assert_eq!(shown.folder(), Some(root()));
+        // Clearing keeps what is pinned.
         shown.clear();
-        assert_eq!((shown.rows(), shown.folder()), (vec![], None));
+        assert_eq!((shown.rows().len(), shown.folder()), (1, None));
+        shown.pin(0);
+        shown.clear();
+        assert!(shown.rows().is_empty());
     }
 
     #[test]

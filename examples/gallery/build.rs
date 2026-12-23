@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 fn main() {
+    // Checks the user guide and puts it into the app.
+    maktab_kit::guide::embed("docs/guide");
     // Some apps build with Slint's newest language edition, which reads a few
     // names more strictly. Compile the same files that way too, so a file that
     // only the older rules accept fails here and not in the app. The result is

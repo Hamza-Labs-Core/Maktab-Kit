@@ -29,6 +29,7 @@ export struct FileCommand { id: int, ar: string, en: string, keys: string, enabl
 component Row inherits Rectangle {
     in property <bool> chosen;
     in property <bool> enabled: true;
+    in property <int> index;
     callback hover();
     callback clicked();
     border-radius: 6px;
@@ -39,6 +40,9 @@ component Row inherits Rectangle {
     border-color: Tokens.border-strong;
     accessible-role: button;
     accessible-enabled: root.enabled;
+    accessible-item-index: root.index;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.chosen;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     TouchArea {
         enabled: root.enabled;
@@ -75,6 +79,8 @@ export component FileMenu inherits Rectangle {
     private property <length> full: root.files > 0 ? root.files-top + root.files * 44px + 9px + 34px : root.count * 34px;
     private property <int> chosen;
     private property <bool> on-pin;
+    /// "Clear list" keeps the pinned files, so there may be nothing to clear.
+    private property <bool> clears: root.files > 0 && !RecentFiles.files[root.files - 1].pinned;
 
     /// Open the menu, with the list as it is now.
     public function show() {
@@ -98,7 +104,7 @@ export component FileMenu inherits Rectangle {
         } else if row < root.count + root.files {
             if root.on-pin { RecentFiles.pin(row - root.count); }
             else { popup.close(); RecentFiles.open(row - root.count); }
-        } else {
+        } else if root.clears {
             RecentFiles.clear();
             root.chosen = 0;
         }
@@ -126,6 +132,9 @@ export component FileMenu inherits Rectangle {
         keys := FocusScope {
             accessible-role: AccessibleRole.list;
             accessible-label: KitText.file-menu;
+            // The keyboard stays here; a screen reader is told of the row or
+            // the pin the arrows chose. The pins are counted after the rows.
+            accessible-delegate-focus: root.on-pin ? root.last + 1 + root.chosen - root.count : root.chosen;
             init => { self.focus(); }
             function go(row: int) {
                 root.chosen = row;
@@ -166,11 +175,13 @@ export component FileMenu inherits Rectangle {
                 interactive: root.full > self.height;
                 for item[i] in root.commands: Row {
                     y: i * 34px; width: rows.width; height: 34px;
+                    index: i;
                     enabled: item.enabled;
                     chosen: root.chosen == i;
                     hover => { root.chosen = i; root.on-pin = false; }
                     clicked => { root.run(i); }
-                    accessible-label: (Tokens.rtl ? item.ar : item.en) + (item.keys == "" ? "" : " (" + item.keys + ")");
+                    accessible-label: Tokens.rtl ? item.ar : item.en;
+                    accessible-description: item.keys;
                     RowText {
                         x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
                         width: parent.width - 20px - (item.keys == "" ? 0px : keys-text.width + 12px);
@@ -198,7 +209,9 @@ export component FileMenu inherits Rectangle {
                     property <int> place: root.count + i;
                     property <bool> pin-chosen: self.chosen && root.on-pin;
                     y: root.files-top + i * 44px; width: rows.width; height: 44px;
+                    index: self.place;
                     chosen: root.chosen == self.place;
+                    accessible-item-selected: self.chosen && !root.on-pin;
                     hover => { root.chosen = self.place; root.on-pin = false; }
                     clicked => { root.on-pin = false; root.run(self.place); }
                     accessible-label: file.name + ", " + file.folder;
@@ -216,30 +229,38 @@ export component FileMenu inherits Rectangle {
                         color: Tokens.ink-body;
                         font-size: 11px;
                     }
-                    Rectangle {
-                        x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
-                        width: 28px; height: 28px;
-                        border-radius: 5px;
-                        background: pin-chosen ? Tokens.accent-soft : transparent;
-                        border-width: pin-chosen ? 1px : 0px;
-                        border-color: Tokens.focus;
-                        accessible-role: button;
-                        accessible-label: (file.pinned ? KitText.unpin : KitText.pin) + ": " + file.name;
-                        accessible-checkable: true;
-                        accessible-checked: file.pinned;
-                        accessible-action-default => { RecentFiles.pin(i); }
-                        Icon {
-                            icon: MailIcons.pin;
-                            color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
-                            opacity: file.pinned || place == root.chosen ? 1 : 0.55;
+                }
+                // Beside the rows and not in them, so that a screen reader can
+                // be told of a pin by itself.
+                for file[i] in RecentFiles.files: Rectangle {
+                    property <int> place: root.count + i;
+                    property <bool> chosen: root.chosen == self.place && root.on-pin;
+                    x: Tokens.rtl ? 6px : rows.width - self.width - 6px;
+                    y: root.files-top + i * 44px + 8px;
+                    width: 28px; height: 28px;
+                    border-radius: 5px;
+                    background: self.chosen ? Tokens.accent-soft : transparent;
+                    border-width: self.chosen ? 1px : 0px;
+                    border-color: Tokens.focus;
+                    accessible-role: button;
+                    accessible-label: (file.pinned ? KitText.unpin : KitText.pin) + ": " + file.name;
+                    accessible-checkable: true;
+                    accessible-checked: file.pinned;
+                    accessible-item-index: root.last + 1 + i;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: self.chosen;
+                    accessible-action-default => { RecentFiles.pin(i); }
+                    Icon {
+                        icon: MailIcons.pin;
+                        color: file.pinned ? Tokens.accent-ink : Tokens.ink-body;
+                        opacity: file.pinned || place == root.chosen ? 1 : 0.55;
+                    }
+                    TouchArea {
+                        changed has-hover => {
+                            if self.has-hover { root.chosen = place; root.on-pin = true; }
+                            else if root.chosen == place { root.on-pin = false; }
                         }
-                        TouchArea {
-                            changed has-hover => {
-                                if self.has-hover { root.chosen = place; root.on-pin = true; }
-                                else if root.chosen == place { root.on-pin = false; }
-                            }
-                            clicked => { RecentFiles.pin(i); }
-                        }
+                        clicked => { RecentFiles.pin(i); }
                     }
                 }
                 if root.files > 0: Rectangle {
@@ -247,6 +268,8 @@ export component FileMenu inherits Rectangle {
                 }
                 if root.files > 0: Row {
                     y: root.full - 34px; width: rows.width; height: 34px;
+                    index: root.last;
+                    enabled: root.clears;
                     chosen: root.chosen == root.last;
                     hover => { root.chosen = root.last; root.on-pin = false; }
                     clicked => { root.run(root.last); }

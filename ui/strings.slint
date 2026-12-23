@@ -9,7 +9,7 @@ export global KitText {
     out property <string> not-installed: Tokens.rtl ? "غير مثبت" : "Not installed";
     out property <string> not-installed-hint: Tokens.rtl ? "غير مثبت، افتح maktab.hamzalabs.dev" : "not installed, open maktab.hamzalabs.dev";
     out property <string> save: Tokens.rtl ? "حفظ" : "Save";
-    out property <string> save-hint: Tokens.rtl ? "حفظ (Ctrl+S)" : "Save (Ctrl+S)";
+    out property <string> save-hint: Tokens.rtl ? "حفظ" : "Save";
     out property <string> document-title: Tokens.rtl ? "عنوان المستند" : "Document title";
     out property <string> saved: Tokens.rtl ? "محفوظ على جهازك" : "Saved on this device";
     out property <string> unsaved: Tokens.rtl ? "تغييرات غير محفوظة" : "Unsaved changes";
@@ -48,6 +48,15 @@ export global KitText {
         : "Changed in this app only. It could not be saved for the other Maktab apps.";
     out property <string> settings-updates: Tokens.rtl ? "التحديثات" : "Updates";
     out property <string> settings-version: Tokens.rtl ? "الإصدار" : "Version";
+
+    // The help window.
+    out property <string> help: Tokens.rtl ? "المساعدة" : "Help";
+    out property <string> contents: Tokens.rtl ? "المحتويات" : "Contents";
+    out property <string> search-help: Tokens.rtl ? "البحث في المساعدة" : "Search help";
+    out property <string> nothing-found: Tokens.rtl ? "لا توجد نتائج" : "Nothing found";
+    out property <string> back: Tokens.rtl ? "رجوع" : "Back";
+    out property <string> forward: Tokens.rtl ? "تقدم" : "Forward";
+    out property <string> open-online: Tokens.rtl ? "فتح على الويب" : "Open online";
 
     // State icons: the default tooltip of each `StateIcon` state.
     out property <string> state-enabled: Tokens.rtl ? "مفعّل" : "Enabled";

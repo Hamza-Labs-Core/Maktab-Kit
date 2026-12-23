@@ -147,9 +147,31 @@ fn dialog(question: &Question, parent: &slint::WindowHandle) -> rfd::AsyncFileDi
     dialog
 }
 
+/// What the disk says, if it says it soon. A network folder that is away can
+/// take a minute, and on macOS the app itself would be waiting.
+fn soon<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (answer, answered) = mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = answer.send(ask());
+    });
+    answered.recv_timeout(Duration::from_millis(300)).ok()
+}
+
+/// Whether a missing ending can only be the one that is added. Windows adds
+/// that of the chosen kind itself and macOS shows no kinds, but on Linux the
+/// chosen one is not passed on.
+fn certain(save: &Save, linux: bool) -> bool {
+    let real = |kind: &&(String, Vec<String>)| kind.1.iter().any(|ending| ending != "*");
+    !linux || save.kinds.iter().filter(real).count() < 2
+}
+
 /// Starts in this folder. One that is gone would keep the window from opening.
 fn starting(dialog: rfd::AsyncFileDialog, folder: Option<&Path>) -> rfd::AsyncFileDialog {
-    match folder.filter(|folder| folder.is_dir()) {
+    let there = |folder: &&Path| {
+        let folder = folder.to_path_buf();
+        soon(move || folder.is_dir()) == Some(true)
+    };
+    match folder.filter(there) {
         Some(folder) => dialog.set_directory(folder),
         None => dialog,
     }
@@ -175,11 +197,17 @@ async fn choose(dialog: rfd::AsyncFileDialog, question: Question) -> Vec<PathBuf
             return vec![];
         };
         let whole = with_ending(typed.clone(), &save);
-        if whole == typed || std::fs::symlink_metadata(&whole).is_err() {
+        if whole == typed {
+            return vec![whole];
+        }
+        let place = whole.clone();
+        let free = move || std::fs::symlink_metadata(place).is_err();
+        if certain(&save, cfg!(target_os = "linux")) && soon(free) == Some(true) {
             return vec![whole];
         }
         // The system asked about the name without its ending, if at all. Ask
-        // again with the whole name, so that nothing is replaced unasked.
+        // again with the whole name, so that nothing is replaced unasked and
+        // the user sees the kind of file it will be.
         save.folder = whole.parent().map(Path::to_owned);
         save.name = whole
             .file_name()
@@ -381,6 +409,25 @@ mod tests {
         assert_eq!(ended("a", &save), "a.txt");
         save.kinds.clear();
         assert_eq!(ended("a", &save), "a");
+    }
+
+    #[test]
+    fn an_ending_is_added_unseen_only_when_it_is_the_only_one() {
+        let mut save = Save::default();
+        for (endings, linux) in [("docx", true), ("*", true), ("txt", false)] {
+            save.kinds.push(("Kind".into(), vec![endings.into()]));
+            assert_eq!(certain(&save, true), linux);
+            assert!(certain(&save, false));
+        }
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_not_waited_for() {
+        assert_eq!(soon(|| 7), Some(7));
+        let (_hold, held) = mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        assert_eq!(soon(move || held.recv().is_ok()), None);
+        assert!(start.elapsed() >= Duration::from_millis(300));
     }
 
     #[cfg(not(target_os = "macos"))]

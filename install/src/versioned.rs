@@ -1333,17 +1333,23 @@ pub mod tests {
                 assert_eq!(maintenance_setup(&current, "0.6.65", register), None);
                 assert_eq!(fs::read(&recover).unwrap(), b"0.6.65");
             }
+            // The launcher is a hard link: writing to it would change the program.
+            let replace_launcher = |text: &str| {
+                fs::remove_file(&recover).unwrap();
+                fs::write(&recover, text).unwrap();
+            };
             match case {
                 // Setup stopped after the swap, before it renewed the launcher.
                 "interrupted" => {
                     maintenance_setup(&current, "0.6.66", |_| None);
-                    fs::write(&recover, "0.6.65").unwrap();
+                    replace_launcher("0.6.65");
+                    assert_eq!(fs::read(paths.executable(&current)).unwrap(), b"0.6.66");
                 }
                 "edited" => {
                     fs::write(paths.executable(&current), "my build").unwrap();
-                    fs::write(&recover, "my build").unwrap();
+                    replace_launcher("my build");
                 }
-                "personal" => fs::write(&recover, "mine").unwrap(),
+                "personal" => replace_launcher("mine"),
                 _ => {}
             }
             let notice = maintenance_setup(&current, "0.6.67", register).unwrap_or_default();

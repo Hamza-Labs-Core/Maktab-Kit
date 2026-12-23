@@ -178,6 +178,34 @@ fn clean_or_park_dir(
     uninstaller_name: &str,
     kept: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
+    let result = clean_or_park(paths, base, target, uninstaller_name, kept, || {});
+    gone_is_done(target, result)
+}
+
+/// A folder that Windows was still removing can go between any two steps. Then
+/// the slot is free, which is all the caller wants.
+fn gone_is_done(target: &Path, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(target) {
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Ok(()),
+            // Still being removed: the caller tries again.
+            Err(other) => Err(other),
+            // Something else is missing.
+            Ok(_) => Err(e),
+        },
+        result => result,
+    }
+}
+
+/// `before_park` runs right before what is left is moved aside, for tests.
+fn clean_or_park(
+    paths: &AppPaths,
+    base: &Path,
+    target: &Path,
+    uninstaller_name: &str,
+    kept: &mut Vec<PathBuf>,
+    before_park: impl FnOnce(),
+) -> io::Result<()> {
     let meta = match fs::symlink_metadata(target) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -203,6 +231,7 @@ fn clean_or_park_dir(
     // symlink). Move it aside to a unique `.{stem}-kept-*` folder so updates
     // are never blocked and no user file is ever destroyed.
     let parked = fs_ops::vacant_name(base, &format!(".{}-kept-", paths.stem))?;
+    before_park();
     fs_ops::rename(target, &parked)?;
     if sub_kept.is_empty() {
         kept.push(parked);
@@ -1708,16 +1737,21 @@ pub mod tests {
     /// go of it a moment later.
     #[cfg(windows)]
     pub fn held_for_a_moment(dir: &Path) -> std::thread::JoinHandle<()> {
-        use std::os::windows::fs::OpenOptionsExt;
-        let held = fs::File::options()
-            .access_mode(0x80) // FILE_READ_ATTRIBUTES
-            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
-            .open(dir)
-            .unwrap();
+        let held = hold(dir);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(900));
             drop(held);
         })
+    }
+
+    #[cfg(windows)]
+    fn hold(dir: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::File::options()
+            .access_mode(0x80) // FILE_READ_ATTRIBUTES
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(dir)
+            .unwrap()
     }
 
     /// Removes an empty folder the old way: its name stays as long as anybody
@@ -1774,6 +1808,38 @@ pub mod tests {
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
+    /// The folder goes right before it would be moved aside.
+    #[test]
+    fn an_old_folder_that_goes_in_between_does_not_stop_the_update() {
+        let paths = AppPaths::bareed();
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        let mut kept = Vec::new();
+        let mut clean = |base: &Path, before_park: &dyn Fn()| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("mine.txt"), "mine").unwrap();
+            clean_or_park(
+                &paths,
+                base,
+                &folder,
+                "BareedUninstall.exe",
+                &mut kept,
+                before_park,
+            )
+        };
+        let result = clean(tmp.path(), &|| fs::remove_dir_all(&folder).unwrap());
+        let e = result.as_ref().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        gone_is_done(&folder, result).unwrap();
+
+        // Something else is missing: the folder is still in the way.
+        let result = clean(&tmp.path().join("missing"), &|| {});
+        let e = gone_is_done(&folder, result).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        assert_eq!(fs::read(folder.join("mine.txt")).unwrap(), b"mine");
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
     #[cfg(windows)]
     #[test]
     fn an_update_waits_until_an_old_folder_is_really_gone() {
@@ -1781,7 +1847,7 @@ pub mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let folder = tmp.path().join("folder");
         fs::create_dir(&folder).unwrap();
-        let release = held_for_a_moment(&folder);
+        let held = hold(&folder);
         remove_but_keep_the_name(&folder);
         let mut kept = Vec::new();
         let mut clean = || {
@@ -1795,6 +1861,10 @@ pub mod tests {
         };
         // Neither taken for gone nor for a folder that must be kept.
         assert!(closing::busy(&clean().unwrap_err()));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
         settle(&folder, false, &mut |_, _, _| false, clean).unwrap();
         release.join().unwrap();
         assert!(kept.is_empty(), "{kept:?}");

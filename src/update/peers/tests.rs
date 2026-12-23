@@ -122,6 +122,12 @@ impl App {
         self.children.push((name.into(), child));
         until(name, || self.root.join(format!("{name}.up")).exists());
     }
+    /// Start a window that agrees and then hangs. The others agree only after
+    /// that: once everyone has, a window that still looks may leave at once.
+    fn open_stalled(&mut self, name: &str) {
+        fs::write(self.root.join("stalls"), name).unwrap();
+        self.open("stalled", name);
+    }
     fn child(&mut self, name: &str) -> &mut Child {
         &mut self.children.iter_mut().find(|(n, _)| n == name).unwrap().1
     }
@@ -299,6 +305,14 @@ fn worker() {
             match request {
                 Request::Prepare(answer) => {
                     append(&log, "prepare");
+                    if role != "stalled"
+                        && !role.starts_with("update")
+                        && let Ok(other) = fs::read_to_string(root.join("stalls"))
+                    {
+                        until("the other to stall", || {
+                            root.join(format!("{other}.stalled")).exists()
+                        });
+                    }
                     match role.as_str() {
                         "refuse" => answer.refuse(),
                         "thinking" => *kept.borrow_mut() = Some(answer),
@@ -383,6 +397,9 @@ fn worker() {
     fs::write(file("up"), "").unwrap();
     while !closed.get() && !file("quit").exists() && Instant::now() < end {
         let stalled = role == "stalled" && file("log").exists() && !file("go").exists();
+        if stalled {
+            fs::write(file("stalled"), "").unwrap();
+        }
         if role != "silent" && !stalled && !file("stall").exists() {
             window.poll();
         }
@@ -671,7 +688,7 @@ fn a_crash_after_the_others_closed_loses_no_document() {
 fn a_stalled_window_keeps_its_document_when_the_update_is_cancelled() {
     let mut app = App::new();
     app.open("window", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     fs::write(app.root.join("cancel"), "").unwrap();
@@ -752,7 +769,7 @@ fn offline(name: &str) -> PathBuf {
 fn a_stalled_window_killed_after_a_cancel_loses_no_document() {
     let mut app = App::new();
     app.open("window", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     until("C to be asked", || app.log("C") == ["prepare"]);
@@ -769,7 +786,7 @@ fn a_stalled_window_killed_after_a_cancel_loses_no_document() {
 fn a_cancel_keeps_the_record_of_an_offline_document() {
     let mut app = App::new();
     app.open("offline", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     fs::write(app.root.join("cancel"), "").unwrap();
@@ -803,7 +820,7 @@ fn offline_documents_of_two_updates_both_stay() {
 fn everyone_killed_while_closing_comes_back() {
     let mut app = App::new();
     app.open("window", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     until("B to exit", || !app.running("B"));
@@ -821,7 +838,7 @@ fn everyone_killed_while_closing_comes_back() {
 fn a_start_while_a_window_is_leaving_keeps_its_record() {
     let mut app = App::new();
     app.open("leaving", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     app.kill(&["A", "C"]);
@@ -842,7 +859,7 @@ fn a_start_while_a_window_is_leaving_keeps_its_record() {
 fn a_released_window_killed_later_is_an_ordinary_crash() {
     let mut app = App::new();
     app.open("window", "B");
-    app.open("stalled", "C");
+    app.open_stalled("C");
     app.open("update", "A");
     until("B to close", || app.log("B") == ["prepare", "close"]);
     until("B to exit", || !app.running("B"));
@@ -896,7 +913,7 @@ fn without_records_the_user_closes_the_windows() {
 fn a_window_closed_by_hand_while_leaving_keeps_its_record() {
     let mut app = App::new();
     app.open("window", "C");
-    app.open("stalled", "B");
+    app.open_stalled("B");
     app.open("update", "A");
     until("C to close", || app.log("C") == ["prepare", "close"]);
     // B still has not looked. It exits normally, without having decided.

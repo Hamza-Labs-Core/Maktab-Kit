@@ -241,6 +241,8 @@ pub fn cleanup_app_stage_dir(app_stage: &Path) {
         return;
     };
     maktab_kit::update::forget_partial(app_stage, name, "windows-x64");
+    #[cfg(unix)]
+    maktab_kit::update::forget_partial(app_stage, name, crate::source::SUITE_TARGET);
     let _ = fs_ops::remove_dir(app_stage);
 }
 

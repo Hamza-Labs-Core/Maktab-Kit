@@ -27,6 +27,8 @@ mod catalog;
 mod engine;
 mod platform;
 mod source;
+#[cfg(unix)]
+mod unix;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +69,12 @@ fn main() -> ExitCode {
     platform::restrict_dll_search();
     let _ = env::set_current_dir(env::temp_dir());
 
-    let cli = match CliArgs::parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+    let uninstall = cfg!(unix) && args.iter().any(|arg| arg == "--uninstall");
+    if uninstall {
+        args.retain(|arg| arg != "--uninstall");
+    }
+    let cli = match CliArgs::parse(args) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("Maktab Setup: {e}");
@@ -107,6 +114,24 @@ fn main() -> ExitCode {
     // Z7: Clean up orphaned `maktab-suite-stage-*` folders from prior crashes
     // (skipping symlinks/junctions and any locked active staging directory).
     let _ = platform::cleanup_stale_staging_dirs(&std::env::temp_dir());
+
+    #[cfg(unix)]
+    if uninstall {
+        let Some([id]) = cli.apps.as_deref().filter(|_| cli.quiet) else {
+            return ExitCode::from(SuiteExitCode::InvalidArgs as u8);
+        };
+        let app = official_catalog()
+            .into_iter()
+            .find(|app| app.id == *id)
+            .unwrap();
+        let result = unix::uninstall(&app);
+        println!("{}", unix::removal_message(&result, lang == Lang::Ar));
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     if cli.quiet {
         return run_quiet(&cli, lang);
@@ -574,13 +599,13 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
             if rtl {
                 (
                     "لا يوجد اتصال بالإنترنت".into(),
-                    "يحتاج إعداد مكتب للاتصال لتنزيل الحزم الموقّعة. أعد الاتصال وحاول مجدداً.".into(),
+                    "يحتاج إعداد مكتب للاتصال للتحقق من التنزيلات. أعد الاتصال وحاول مجدداً.".into(),
                     String::new(),
                 )
             } else {
                 (
                     "No internet connection".into(),
-                    "Maktab Setup needs a connection to fetch signed installers. Reconnect and try again."
+                    "Maktab Setup needs a connection to verify downloads. Reconnect and try again."
                         .into(),
                     String::new(),
                 )
@@ -1477,6 +1502,20 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         run_skip_prompt.respond_prompt(OpenAppDecision::Skip);
     });
 
+    #[cfg(unix)]
+    {
+        let weak = ui.as_weak();
+        let removal = engine.clone();
+        ui.on_remove_app(move |idx| {
+            if let Some(ui) = weak.upgrade()
+                && let Ok(guard) = removal.try_lock()
+                && let Some(entry) = guard.entries.get(idx as usize)
+            {
+                let result = unix::uninstall(&entry.spec);
+                ui.set_removal_result(unix::removal_message(&result, ui.get_rtl()).into());
+            }
+        });
+    }
     let single = engine.clone();
     ui.on_open_one(move |idx| {
         if let Ok(guard) = single.try_lock() {

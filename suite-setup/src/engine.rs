@@ -1835,7 +1835,8 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                         let app_stage = app_staging.path().join(spec_bg.id.slug());
                         // Capture only this transfer's output in the new, locked stage.
                         // A stale stage never gets this proof from a filename alone.
-                        let mut transfer = LiveTransfer::new(&app_stage, &spec_bg.name_en);
+                        let mut transfer =
+                            LiveTransfer::new(&app_stage, &spec_bg.name_en, &target_bg);
                         let res = source.fetch_installer(
                             &spec_bg,
                             &version_bg,
@@ -2197,9 +2198,13 @@ struct LiveTransfer {
 }
 
 impl LiveTransfer {
-    fn new(stage: &Path, name: &str) -> Self {
+    fn new(stage: &Path, name: &str, target: &str) -> Self {
         Self {
-            path: stage.join(format!("{name}Setup-partial.exe")),
+            path: stage.join(if target.starts_with("windows-") {
+                format!("{name}Setup-partial.exe")
+            } else {
+                format!("{name}-partial.tar.gz")
+            }),
             record: stage.join(format!("{name}-partial.json")),
             output: None,
             created_here: matches!(fs::symlink_metadata(stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
@@ -2265,7 +2270,7 @@ impl LiveTransfer {
 fn failed_transfer_preserves_same_content_replacement() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("nosos");
-    let mut transfer = LiveTransfer::new(&stage, "Nosos");
+    let mut transfer = LiveTransfer::new(&stage, "Nosos", "windows-x64");
     fs::create_dir(&stage).unwrap();
     let path = transfer.path.clone();
     fs::write(&path, b"partial").unwrap();

@@ -205,6 +205,9 @@ impl InstallerRunner for SystemInstallerRunner {
     }
 
     fn verify_signature(&self, app: &AppSpec, exe: &Path) -> Result<(), UpdateError> {
+        if cfg!(unix) {
+            return Ok(());
+        }
         verify_authenticode_with_publisher(exe, self.authenticode, Some(&app.expected_publisher))
     }
 
@@ -265,6 +268,14 @@ impl SystemInstallerRunner {
                 ),
             };
             return Err(RunQuietError::Update(UpdateError::LaunchFailed(msg)));
+        }
+        #[cfg(unix)]
+        if staged.target == SUITE_TARGET {
+            before_commit();
+            if !gate.begin_commit() {
+                return Err(UpdateError::Cancelled.into());
+            }
+            return crate::unix::install(app, staged).map_err(Into::into);
         }
         let args = app.quiet_install_args(&target_ver, lang, allow_close);
         let res = staged.with_verified_image(|pinned_exe| {

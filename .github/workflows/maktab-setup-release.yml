@@ -270,3 +270,75 @@ jobs:
           name: screenshots-${{ matrix.platform }}
           path: captures
           if-no-files-found: error
+      - run: cargo build --release --locked -p maktab-suite-setup
+      - name: Package and assess Setup
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          name=MaktabSetup-$PLATFORM
+          exe=target/release/maktab-suite-setup
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            install -m755 "$exe" "release/$name"
+            tar czf "release/$name.tar.gz" -C release "$name"
+            mkdir extracted
+            tar xzf "release/$name.tar.gz" -C extracted
+            echo "TRIAL_SETUP=$PWD/extracted/$name" >> "$GITHUB_ENV"
+          else
+            test "$(uname -m)" = arm64
+            app="Maktab Setup.app"
+            mkdir -p "$app/Contents/MacOS"
+            install -m755 "$exe" "$app/Contents/MacOS/MaktabSetup"
+            version=$(awk -F'"' '/^version =/{print $2; exit}' suite-setup/Cargo.toml)
+            cat > "$app/Contents/Info.plist" <<EOF
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>MaktabSetup</string>
+          <key>CFBundleName</key><string>Maktab Setup</string>
+          <key>CFBundleIdentifier</key><string>dev.hamzalabs.maktabsetup</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>$version</string>
+          <key>CFBundleVersion</key><string>$version</string>
+          </dict></plist>
+          EOF
+            plutil -lint "$app/Contents/Info.plist"
+            ditto -c -k --keepParent "$app" "release/$name.zip"
+            ditto -x -k "release/$name.zip" extracted
+            spctl --assess --type execute -vv "extracted/$app" || echo "Gatekeeper rejected Setup ($?)"
+            echo "TRIAL_SETUP=$PWD/extracted/$app/Contents/MacOS/MaktabSetup" >> "$GITHUB_ENV"
+          fi
+      - name: Trial the packaged installer against live signed releases
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export TRIAL_HOME="$(mktemp -d "$RUNNER_TEMP/trial.XXXXXXXX")"
+          TRIAL_HOME=$(cd "$TRIAL_HOME" && pwd -P)
+          touch "$TRIAL_HOME/.trial"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$TRIAL_HOME" XDG_DATA_HOME="$TRIAL_HOME/.local/share"
+          cargo test --locked -p maktab-suite-setup -- --ignored --exact unix::trial::live --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: maktab-setup-${{ matrix.platform }}
+          path: release/
+          if-no-files-found: error
+
+  publish-unix:
+    needs: [publish, unix]
+    if: github.event_name == 'push' || (inputs.publish && !inputs.unix_only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: maktab-setup-*-*64
+          path: release
+          merge-multiple: true
+      - name: Attach tested Unix downloads to the stable Windows release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" release/MaktabSetup-linux-x64{,.tar.gz} release/MaktabSetup-macos-arm64.zip

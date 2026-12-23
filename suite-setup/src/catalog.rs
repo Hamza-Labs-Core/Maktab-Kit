@@ -484,12 +484,26 @@ impl InstallInspector for SystemInspector {
         let Ok(dir) = app.paths.destination() else {
             return InstalledState::NotInstalled;
         };
-        let reg = crate::platform::read_installed_registry_version(&app.registry_key);
-        inspect_dir(app, &dir, reg.as_deref())
+        #[cfg(unix)]
+        {
+            crate::unix::inspect(app, &dir)
+        }
+        #[cfg(not(unix))]
+        {
+            let reg = crate::platform::read_installed_registry_version(&app.registry_key);
+            inspect_dir(app, &dir, reg.as_deref())
+        }
     }
 
     fn executable_path(&self, app: &AppSpec) -> Option<PathBuf> {
         let dir = app.paths.destination().ok()?;
+        #[cfg(unix)]
+        if !matches!(
+            crate::unix::inspect(app, &dir),
+            InstalledState::Installed(_)
+        ) {
+            return None;
+        }
         let exe = app.paths.executable(&dir);
         exe.is_file().then_some(exe)
     }

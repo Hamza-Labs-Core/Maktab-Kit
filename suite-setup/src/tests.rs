@@ -3806,6 +3806,11 @@ fn screenshots() {
             _ => {}
         }
         render_at(name, rw, rh);
+        if cfg!(unix) && matches!(name, "install-en-dark" | "install-ar-light") {
+            ui.set_removal_index(1);
+            render_at(&name.replace("install", "uninstall"), rw, rh);
+            ui.set_removal_index(-1);
+        }
     }
 }
 

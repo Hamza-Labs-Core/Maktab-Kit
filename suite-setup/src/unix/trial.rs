@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Explicit live release trial. The workflow supplies a private, disposable HOME.
+use super::*;
+use crate::{
+    official_catalog,
+    source::{OnlinePackageSource, PackageSource, SUITE_TARGET},
+};
+use maktab_kit::update::verify::{VerifyOptions, verify_feed_bytes};
+use std::sync::atomic::AtomicBool;
+
+fn release(app: &AppSpec) -> StagedUpdate {
+    let source = OnlinePackageSource::default();
+    let feed = source.fetch_feed(app).unwrap();
+    let verified = verify_feed_bytes(
+        &feed,
+        &app.verifying_key().unwrap(),
+        "0.0.0",
+        SUITE_TARGET,
+        &VerifyOptions {
+            require_published: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    StagedUpdate {
+        version: verified.version.to_string(),
+        target: SUITE_TARGET.into(),
+        asset: verified.asset,
+        path: PathBuf::new(),
+    }
+}
+
+fn download(app: &AppSpec, stage: &Path) -> StagedUpdate {
+    let mut update = release(app);
+    update.path = OnlinePackageSource::default()
+        .fetch_installer(
+            app,
+            &update.version,
+            SUITE_TARGET,
+            &update.asset,
+            stage,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap();
+    update
+}
+
+#[test]
+#[ignore]
+fn live() {
+    let setup = PathBuf::from(std::env::var_os("TRIAL_SETUP").unwrap());
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(
+        home,
+        std::env::var_os("TRIAL_HOME").map(PathBuf::from).unwrap()
+    );
+    assert!(home.join(".trial").is_file());
+    let apps = official_catalog();
+    let nosos = apps.iter().find(|a| a.id == AppId::Nosos).unwrap();
+    let dir = nosos.paths.destination().unwrap();
+    assert!(!dir.exists());
+    let mut older = nosos.clone();
+    older.feed_url = older
+        .feed_url
+        .replace("latest/download", "download/v0.1.13");
+    let old = download(&older, &home.join("old"));
+    assert_eq!(old.version, "0.1.13");
+    install(&older, &old).unwrap();
+    let note = dir.join("my notes.txt");
+    fs::write(&note, b"personal").unwrap();
+    let run = |args: &[&str]| {
+        let status = Command::new(&setup).args(args).status().unwrap();
+        assert!(status.success(), "{args:?} returned {status}");
+    };
+    run(&["--quiet", "--lang=en"]);
+    assert_eq!(fs::read(&note).unwrap(), b"personal");
+    let mut before = Vec::new();
+    for app in &apps {
+        let folder = app.paths.destination().unwrap();
+        let expected = release(app).version;
+        println!("Checking {} {expected}", app.name_en);
+        assert_eq!(
+            inspect(app, &folder),
+            InstalledState::Installed(expected.parse().unwrap())
+        );
+        let exe = app.paths.executable(&folder);
+        before.push((exe.clone(), fs::metadata(&exe).unwrap().modified().unwrap()));
+        let mut command = Command::new(&exe);
+        let args: &[&str] = match app.id {
+            AppId::Bareed => &["--viewer"],
+            AppId::Rosoom => &["--kubernetes-license"],
+            AppId::Shara2e7 => &["new", "trial.pptx"],
+            _ => &["--help"],
+        };
+        let output = command.args(args).current_dir(&home).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success()
+                || (app.id == AppId::Wathaeq && text.contains("Usage:"))
+                || (app.id == AppId::Bareed
+                    && output.status.code() == Some(2)
+                    && !text.contains("panicked")),
+            "{} launch failed: {}",
+            app.name_en,
+            output.status
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            home.join(format!(
+                ".local/share/applications/dev.hamzalabs.{}.desktop",
+                app.id.slug()
+            ))
+            .is_file()
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let bundle = home.join(format!("Applications/{}.app", app.name_en));
+            assert!(bundle.join("Contents/Info.plist").is_file());
+            for path in [&bundle, &exe] {
+                let state = Command::new("/usr/bin/xattr").arg(path).output().unwrap();
+                assert!(state.status.success());
+                println!(
+                    "{} quarantine on {} = {}",
+                    app.name_en,
+                    path.file_name().unwrap().to_string_lossy(),
+                    String::from_utf8_lossy(&state.stdout).contains("com.apple.quarantine")
+                );
+            }
+        }
+    }
+    run(&["--quiet", "--lang=ar"]);
+    for (path, time) in before {
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), time)
+    }
+    // Exercise the actual Kit handoff against Setup's installed tree.
+    let update = download(nosos, &home.join("handoff"));
+    install_tar_gz_atomically(
+        &update,
+        "Nosos",
+        &dir,
+        Some(Path::new("nosos")),
+        DEFAULT_MAX_UNPACKED_BYTES,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read(&note).unwrap(), b"personal");
+    run(&["--quiet", "--uninstall", "--apps=nosos"]);
+    assert!(!dir.join("nosos").exists());
+    assert_eq!(fs::read(&note).unwrap(), b"personal");
+}

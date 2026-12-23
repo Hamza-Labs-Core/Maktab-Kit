@@ -1171,8 +1171,8 @@ export component SuiteSetup inherits Window {
                                     if app.removable && !root.is-busy: SuiteButton {
                                         compact: true;
                                         dark: root.dark;
-                                        label: root.rtl ? "?????" : "Uninstall";
-                                        accessible-label: root.rtl ? "????? " + app.name-ar : "Uninstall " + app.name-en;
+                                        label: root.rtl ? "إزالة" : "Uninstall";
+                                        accessible-label: root.rtl ? "إزالة " + app.name-ar : "Uninstall " + app.name-en;
                                         bg: root.win-bg;
                                         bg-hover: root.win-surface-hover;
                                         border-col: root.win-border;
@@ -1433,14 +1433,14 @@ export component SuiteSetup inherits Window {
                 padding: 20px;
                 spacing: 12px;
                 Text {
-                    text: root.rtl ? "????? " + root.apps[root.removal-index].name-ar : "Uninstall " + root.apps[root.removal-index].name-en;
+                    text: root.rtl ? "إزالة " + root.apps[root.removal-index].name-ar : "Uninstall " + root.apps[root.removal-index].name-en;
                     color: root.win-text;
                     font-weight: 600;
                     font-size: 18px;
                     horizontal-alignment: root.rtl ? right : left;
                 }
                 Text {
-                    text: root.removal-result != "" ? root.removal-result : (root.rtl ? "????? ?????? ???????? ??? ??? ??????." : "Your files and app data will stay on this computer.");
+                    text: root.removal-result != "" ? root.removal-result : (root.rtl ? "ستبقى ملفاتك وبياناتك على هذا الجهاز." : "Your files and app data will stay on this computer.");
                     color: root.win-muted;
                     wrap: word-wrap;
                     horizontal-alignment: root.rtl ? right : left;
@@ -1450,7 +1450,7 @@ export component SuiteSetup inherits Window {
                     spacing: 10px;
                     SuiteButton {
                         dark: root.dark;
-                        label: root.removal-result != "" ? (root.rtl ? "??" : "Done") : (root.rtl ? "?????" : "Cancel");
+                        label: root.removal-result != "" ? (root.rtl ? "تم" : "Done") : (root.rtl ? "إلغاء" : "Cancel");
                         bg: root.win-bg;
                         bg-hover: root.win-surface-hover;
                         border-col: root.win-border;
@@ -1462,7 +1462,7 @@ export component SuiteSetup inherits Window {
                     }
                     if root.removal-result == "": SuiteButton {
                         dark: root.dark;
-                        label: root.rtl ? "?????" : "Uninstall";
+                        label: root.rtl ? "إزالة" : "Uninstall";
                         bg: root.err-bg;
                         bg-hover: root.win-surface-hover;
                         border-col: root.err-border;

@@ -3392,7 +3392,17 @@ mod tests {
                 ("src/store.rs", "exchange"),
                 ["replace", "renameat2"].into(),
             ),
-            (("src/store.rs", "move_new"), ["MoveFileExW"].into()),
+            (
+                ("src/store.rs", "move_new"),
+                ["MoveFileExW", "remove_file", "rename"].into(),
+            ),
+            // Unfinished files of crashed saves, by the document's own prefix
+            // and age, while no other window can be saving it.
+            (("src/store.rs", "sweep"), ["remove_file"].into()),
+            // A leftover with the same bytes as the document beside it.
+            (("src/store.rs", "take_recovery"), ["remove_file"].into()),
+            // The person asked, and the file is still the one offered.
+            (("src/store.rs", "discard"), ["remove_file"].into()),
             (
                 ("suite-setup/src/platform.rs", "cleanup_app_stage_dir"),
                 ["remove_dir"].into(),

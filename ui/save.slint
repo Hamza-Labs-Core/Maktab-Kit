@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// The question a save can end with, and the offer after an interrupted one.
+// The app shows it over its window with the text of `store::Stop` or
+// `store::Recovered`, and answers its callbacks.
+import { Tokens } from "tokens.slint";
+import { ScrollView } from "std-widgets.slint";
+
+/// What the dialog asks.
+export enum SaveQuestion {
+    /// Save a copy, replace the file anyway, or cancel.
+    replace,
+    /// The file cannot be replaced: save a copy or cancel.
+    copy,
+    /// A version was found after an interrupted save: open, delete or keep it.
+    recovered,
+}
+
+component Choice inherits Rectangle {
+    in property <string> text;
+    in property <string> description;
+    in property <bool> primary;
+    out property <bool> has-focus: focus.has-focus;
+    callback clicked();
+    public function take-focus() { focus.focus(); }
+    height: 34px;
+    width: max(96px, label.preferred-width + 28px);
+    border-radius: Tokens.radius;
+    background: root.primary ? (area.has-hover ? Tokens.accent-hover : Tokens.accent)
+        : area.has-hover ? Tokens.control : Tokens.surface;
+    border-width: root.primary ? 0px : 1px;
+    border-color: area.has-hover ? Tokens.border-strong : Tokens.border-control;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.primary-ink : Tokens.ink;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+    if focus.has-focus: Rectangle {
+        x: -3px; y: -3px;
+        width: parent.width + 6px; height: parent.height + 6px;
+        border-radius: Tokens.radius + 3px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+/// Fills the window. Show it with `if`, or bind `visible`, and call
+/// `take-focus()` once it is up. Escape is `dismissed`.
+export component SaveDialog inherits FocusScope {
+    in property <SaveQuestion> question;
+    in property <string> text;
+    /// Save under another name.
+    callback copy();
+    callback replace();
+    callback open-recovered();
+    callback delete-recovered();
+    /// Cancel, or keep the recovered version where it is.
+    callback dismissed();
+
+    public function take-focus() { first.take-focus(); }
+
+    function step(back: bool) {
+        if first.has-focus {
+            if back || root.question == SaveQuestion.copy { last.take-focus(); } else { second.take-focus(); }
+        } else if last.has-focus {
+            if back && root.question != SaveQuestion.copy { second.take-focus(); } else { first.take-focus(); }
+        } else if back { first.take-focus(); } else { last.take-focus(); }
+    }
+
+    width: 100%;
+    height: 100%;
+    // Nothing below may see a key while the question is open.
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape { root.dismissed(); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab {
+            root.step(e.text == Key.Backtab || e.modifiers.shift);
+            return accept;
+        }
+        if e.text == Key.RightArrow || e.text == Key.LeftArrow {
+            root.step((e.text == Key.LeftArrow) != Tokens.rtl);
+            return accept;
+        }
+        if e.text == Key.Return || e.text == " " { return reject; }
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea {}
+    }
+    Rectangle {
+        width: min(520px, root.width - 32px);
+        // A long list of what would be lost scrolls inside the dialog.
+        height: min(message.preferred-height + 98px, root.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: root.text;
+        ScrollView {
+            x: 22px; y: 20px;
+            width: parent.width - 44px;
+            height: parent.height - 94px;
+            viewport-width: self.width;
+            viewport-height: message.preferred-height;
+            message := Text {
+                x: 0px; y: 0px;
+                width: parent.width;
+                height: self.preferred-height;
+                text: root.text;
+                wrap: word-wrap;
+                color: Tokens.ink;
+                font-size: 14px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+        }
+        row := Rectangle {
+            x: 22px;
+            y: parent.height - 54px;
+            width: parent.width - 44px;
+            height: 34px;
+            // From the start side: the safe answer, the other one, the way out.
+            property <length> after-first: first.width + 10px;
+            property <length> after-second: root.question == SaveQuestion.copy ? self.after-first
+                : self.after-first + second.width + 10px;
+            first := Choice {
+                primary: true;
+                x: Tokens.rtl ? row.width - self.width : 0px;
+                text: root.question == SaveQuestion.recovered ? (Tokens.rtl ? "فتحها" : "Open it")
+                    : Tokens.rtl ? "حفظ نسخة" : "Save a copy";
+                description: root.text;
+                clicked => {
+                    if root.question == SaveQuestion.recovered { root.open-recovered(); } else { root.copy(); }
+                }
+            }
+            second := Choice {
+                visible: root.question != SaveQuestion.copy;
+                x: Tokens.rtl ? row.width - row.after-first - self.width : row.after-first;
+                text: root.question == SaveQuestion.recovered ? (Tokens.rtl ? "حذفها" : "Delete it")
+                    : Tokens.rtl ? "الاستبدال على أي حال" : "Replace anyway";
+                clicked => {
+                    if root.question == SaveQuestion.recovered { root.delete-recovered(); }
+                    else if root.question == SaveQuestion.replace { root.replace(); }
+                }
+            }
+            last := Choice {
+                x: Tokens.rtl ? row.width - row.after-second - self.width : row.after-second;
+                text: root.question == SaveQuestion.recovered ? (Tokens.rtl ? "الاحتفاظ بها" : "Keep it")
+                    : Tokens.rtl ? "إلغاء" : "Cancel";
+                clicked => { root.dismissed(); }
+            }
+        }
+    }
+}

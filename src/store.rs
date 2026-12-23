@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
+//! Saving over the file a document was opened from.
+//!
+//! The new file is written beside the old one, flushed and read back, then the
+//! two swap places. The old file stays until the new one is verified. After a
+//! crash, [`Document::take_recovery`] offers what the save left behind.
 use std::{
     fs,
     io::{self, Write},
@@ -27,18 +32,45 @@ pub enum Stop {
 
 impl Version {
     fn read(path: &Path) -> io::Result<Self> {
-        let path = fs::canonicalize(path)?;
+        let path = resolve(path)?;
         let bytes = fs::read(&path)?;
         Ok(Self { path, bytes })
     }
 }
 
+/// The file a path leads to, through any links. Some memory and virtual drives
+/// cannot give a file's full name. There, links are followed by hand.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    resolve_after(path, fs::canonicalize(path))
+}
+
+fn resolve_after(path: &Path, full: io::Result<PathBuf>) -> io::Result<PathBuf> {
+    let error = match full {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => e,
+        known => return known,
+    };
+    let mut at = std::path::absolute(path)?;
+    for _ in 0..40 {
+        if !fs::symlink_metadata(&at)?.file_type().is_symlink() {
+            return Ok(at);
+        }
+        let target = fs::read_link(&at)?;
+        at = match at.parent() {
+            Some(folder) => folder.join(target),
+            None => target,
+        };
+    }
+    Err(error)
+}
+
 /// A stable per-document prefix keeps recovery copies discoverable across
 /// launches without lengthening a near-limit original name.
 fn recovery_prefix(path: &Path) -> String {
-    let id = path
-        .file_name()
-        .unwrap_or_default()
+    let name = path.file_name().unwrap_or_default();
+    // These systems find a file whatever the case of its name.
+    #[cfg(any(windows, target_os = "macos"))]
+    let name = std::ffi::OsString::from(name.to_string_lossy().to_lowercase());
+    let id = name
         .as_encoded_bytes()
         .iter()
         .fold(0xcbf29ce484222325u64, |h, b| {
@@ -95,6 +127,8 @@ fn pending_backup(path: &Path) -> bool {
     true
 }
 
+/// The new file is in place. The version it displaced is not the one that was
+/// checked, so it stays under this name.
 #[derive(Debug)]
 struct Displaced(PathBuf);
 impl std::fmt::Display for Displaced {
@@ -103,6 +137,285 @@ impl std::fmt::Display for Displaced {
     }
 }
 impl std::error::Error for Displaced {}
+
+/// The document was deleted during the save. The new file is under this name.
+#[derive(Debug)]
+struct Orphaned(PathBuf);
+impl std::fmt::Display for Orphaned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "document deleted; new file at {}", self.0.display())
+    }
+}
+impl std::error::Error for Orphaned {}
+
+/// Why a file was not replaced. It is as it was, except after
+/// [`Refused::Kept`], when the new file is in place.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Another program wrote the file since it was read.
+    Changed,
+    /// Another window is saving the same file.
+    Busy,
+    /// The file was moved or deleted before the save.
+    Gone,
+    /// The file or its folder may not be written.
+    ReadOnly,
+    /// Another program holds the file.
+    InUse,
+    /// No room for the new file.
+    Full,
+    /// Other links or properties that a replacement would lose.
+    Linked,
+    /// The save went through, and a version nobody had seen is kept here.
+    Kept(PathBuf),
+    /// The file was deleted during the save. The new version is kept here.
+    Deleted(PathBuf),
+    /// The new file could not be confirmed.
+    Unverified,
+    Failed,
+}
+
+impl Refused {
+    fn of(error: &io::Error, path: &Path) -> Self {
+        let inner = error.get_ref();
+        if let Some(d) = inner.and_then(|e| e.downcast_ref::<Displaced>()) {
+            return Self::Kept(d.0.clone());
+        }
+        if let Some(d) = inner.and_then(|e| e.downcast_ref::<Orphaned>()) {
+            return Self::Deleted(d.0.clone());
+        }
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION and
+        // ERROR_USER_MAPPED_FILE.
+        if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33 | 1224)) {
+            return Self::InUse;
+        }
+        match error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Self::ReadOnly,
+            _ if path.metadata().is_ok_and(|m| m.permissions().readonly()) => Self::ReadOnly,
+            io::ErrorKind::NotFound => Self::Gone,
+            io::ErrorKind::AlreadyExists => Self::Changed,
+            io::ErrorKind::WouldBlock => Self::Busy,
+            io::ErrorKind::Unsupported => Self::Linked,
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::Full,
+            io::ErrorKind::Other | io::ErrorKind::InvalidData => Self::Unverified,
+            _ => Self::Failed,
+        }
+    }
+
+    /// What happened and what to do, for the save dialog.
+    pub fn message(&self, rtl: bool) -> String {
+        let named = |en: &str, ar: &str, path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let name = format!("\u{2068}{name}\u{2069}");
+            if rtl { ar } else { en }.replace("{}", &name)
+        };
+        let (en, ar) = match self {
+            Self::Changed => (
+                "The file changed during saving. Replace the other changes?",
+                "تغيّر الملف أثناء الحفظ. هل تريد استبدال التغييرات الأخرى؟",
+            ),
+            Self::Busy => (
+                "The file is changing in another window. Try again to review the changes.",
+                "جارٍ حفظ الملف في نافذة أخرى. أعد المحاولة لمراجعة التغييرات.",
+            ),
+            Self::Gone => (
+                "The file was moved or deleted. Save a copy to keep your work.",
+                "نُقل الملف أو حُذف. احفظ نسخة للاحتفاظ بعملك.",
+            ),
+            Self::ReadOnly => (
+                "The file or its folder is read-only. Save a copy somewhere else.",
+                "الملف أو مجلده للقراءة فقط. احفظ نسخة في مكان آخر.",
+            ),
+            Self::InUse => (
+                "Close the file in the other program or save a copy.",
+                "أغلق الملف في البرنامج الآخر أو احفظ نسخة.",
+            ),
+            Self::Full => (
+                "There is not enough space to save here. Free some space or save a copy on another drive.",
+                "لا توجد مساحة كافية للحفظ هنا. وفّر مساحة أو احفظ نسخة على قرص آخر.",
+            ),
+            Self::Linked => (
+                "This file has other links or properties that cannot be kept here. Save a copy.",
+                "للملف روابط أخرى أو خصائص لا يمكن الاحتفاظ بها هنا. احفظ نسخة.",
+            ),
+            Self::Kept(path) => {
+                return named(
+                    "Your work was saved. The file changed during saving. The other version is beside it in {}.",
+                    "حُفظ عملك. تغيّر الملف أثناء الحفظ، فاحتفظنا بالتغييرات الأخرى بجواره في {}.",
+                    path,
+                );
+            }
+            Self::Deleted(path) => {
+                return named(
+                    "The file was deleted during saving. Your work is in {} in the same folder.",
+                    "حُذف الملف أثناء الحفظ. تجد عملك في {} في المجلد نفسه.",
+                    path,
+                );
+            }
+            Self::Unverified => (
+                "Could not confirm the save. Save a copy to keep your work.",
+                "تعذّر التحقق من الحفظ. احفظ نسخة للاحتفاظ بعملك.",
+            ),
+            Self::Failed => return failure(rtl).into(),
+        };
+        if rtl { ar } else { en }.into()
+    }
+}
+
+/// Replace the file at `path` with `bytes` when `known` recognizes what it
+/// holds now. For apps that keep a stamp of the opened file and not the file.
+pub fn replace(
+    path: &Path,
+    bytes: &[u8],
+    known: impl FnOnce(&[u8]) -> bool,
+    verify: impl FnOnce(&[u8]) -> bool,
+    rtl: bool,
+) -> Result<(), Refused> {
+    let now = Version::read(path).map_err(|e| Refused::of(&e, path))?;
+    if !known(&now.bytes) {
+        return Err(Refused::Changed);
+    }
+    replace_version(&now, bytes, verify, rtl)
+}
+
+fn replace_version(
+    now: &Version,
+    bytes: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
+    rtl: bool,
+) -> Result<(), Refused> {
+    let refused = |e: io::Error| match Refused::of(&e, &now.path) {
+        Refused::Kept(path) => Refused::Kept(give_plain_name(&now.path, &path, rtl)),
+        Refused::Deleted(path) => Refused::Deleted(give_plain_name(&now.path, &path, rtl)),
+        other => other,
+    };
+    let claim = claim(&now.path).map_err(refused)?;
+    if claim.exclusive() {
+        sweep(&now.path);
+    }
+    publish(now, bytes, verify, |_| Ok(())).map_err(refused)
+}
+
+/// Rename a kept version so that people can find it and open it with a double
+/// click. When the name cannot be given, the old one still holds the version.
+fn give_plain_name(document: &Path, kept: &Path, rtl: bool) -> PathBuf {
+    let stem = document.file_stem().unwrap_or_default().to_string_lossy();
+    let label = if rtl {
+        "نسخة مستردة"
+    } else {
+        "recovered"
+    };
+    for n in 1..100 {
+        let mut name = if n == 1 {
+            format!("{stem} ({label})")
+        } else {
+            format!("{stem} ({label} {n})")
+        };
+        if let Some(ext) = document.extension() {
+            name.push('.');
+            name.push_str(&ext.to_string_lossy());
+        }
+        let to = document.with_file_name(name);
+        if to.symlink_metadata().is_ok() {
+            continue;
+        }
+        if move_new(kept, &to).is_ok() {
+            return to;
+        }
+        if kept.symlink_metadata().is_err() {
+            break;
+        }
+    }
+    kept.to_owned()
+}
+
+/// Remove unfinished files of crashed saves. Only called while no other window
+/// can be saving this document. The age allows for clocks of shared folders.
+fn sweep(path: &Path) {
+    let Some(folder) = path.parent() else { return };
+    let prefix = working_prefix(path);
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let old = entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600))
+        });
+        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn working_prefix(path: &Path) -> String {
+    recovery_prefix(path).replace("recovery", "working")
+}
+
+/// Put a document back under its name when a save stopped between two moves,
+/// which only drives without a real replacement need. Call before opening.
+pub fn restore_missing(path: &Path) -> bool {
+    if !matches!(path.try_exists(), Ok(false)) || path.symlink_metadata().is_ok() {
+        return false;
+    }
+    let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
+        return false;
+    };
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    let path = folder.join(name);
+    let Ok(claim) = claim(&path) else {
+        return false;
+    };
+    let prefix = recovery_prefix(&path);
+    let previous = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".previous")
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    let restored = previous.is_some_and(|e| move_new(&e.path(), &path).is_ok());
+    drop(claim);
+    restored
+}
+
+/// A version of the document that an interrupted save left beside it. It has a
+/// plain name by the time it is offered, so it is offered only once.
+#[derive(Debug)]
+pub struct Recovered {
+    path: PathBuf,
+    id: Option<FileId>,
+}
+
+impl Recovered {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn message(&self, rtl: bool) -> String {
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        if rtl {
+            format!(
+                "توقف آخر حفظ لهذا الملف قبل أن يكتمل. احتفظنا بنسخة أخرى منه بجواره في \u{2068}{name}\u{2069}."
+            )
+        } else {
+            format!(
+                "The last save of this file was interrupted. Another version of it is beside it in \u{2068}{name}\u{2069}."
+            )
+        }
+    }
+
+    /// Delete the version, unless another file has its name by now.
+    pub fn discard(&self) -> bool {
+        let same = fs::File::open(&self.path).and_then(|f| identity(&f)).ok();
+        self.id.is_some() && same == self.id && fs::remove_file(&self.path).is_ok()
+    }
+}
 
 impl Document {
     pub fn recovery_files(&self) -> Vec<PathBuf> {
@@ -143,9 +456,7 @@ impl Document {
     }
     pub fn from_input(path: &Path, bytes: Vec<u8>) -> Self {
         Self {
-            current: fs::canonicalize(path)
-                .ok()
-                .map(|path| Version { path, bytes }),
+            current: resolve(path).ok().map(|path| Version { path, bytes }),
             imported: true,
             confirmed: None,
         }
@@ -158,22 +469,33 @@ impl Document {
             .map(|v| v.bytes.as_slice())
     }
 
-    pub fn recovery_notice(&self, rtl: bool) -> Option<String> {
-        if self.current.is_some()
-            && let Some(copy) = self.recovery_files().first()
-        {
-            let name = copy.file_name().unwrap_or_default().to_string_lossy();
-            return Some(if rtl {
-                format!(
-                    "وجدنا نسخة استرداد بجوار الملف. افتح \u{2068}{name}\u{2069} لمراجعتها أو احفظ نسخة جديدة."
-                )
-            } else {
-                format!(
-                    "A recovery copy is beside this file. Open {name} to review it or save a new copy."
-                )
-            });
+    /// What an interrupted save left beside the file, for the app to offer when
+    /// it opens the document. Copies of the file as it is are removed.
+    pub fn take_recovery(&self, rtl: bool) -> Option<Recovered> {
+        let current = self.current.as_ref()?;
+        if self.recovery_files().is_empty() {
+            return None;
         }
-        None
+        // The files of a save that is still running are not left over.
+        let _claim = claim(&current.path).ok()?;
+        let mut offered = None;
+        for file in self.recovery_files() {
+            if active(&file) {
+                continue;
+            }
+            let Ok(open) = fs::File::open(&file) else {
+                continue;
+            };
+            let id = identity(&open).ok();
+            drop(open);
+            if fs::read(&file).is_ok_and(|bytes| bytes == current.bytes) {
+                let _ = fs::remove_file(file);
+                continue;
+            }
+            let path = give_plain_name(&current.path, &file, rtl);
+            offered.get_or_insert(Recovered { path, id });
+        }
+        offered
     }
 
     pub fn save(
@@ -185,27 +507,8 @@ impl Document {
         replace: bool,
         verify: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), Stop> {
-        let now = Version::read(path).map_err(|_| Stop::Failed)?;
-        // Claim the name before inspecting recovery files. Otherwise a second
-        // window can mistake an active transaction for an interrupted one.
-        #[cfg(windows)]
-        let _claim = claim(&now.path).map_err(|e| {
-            if matches!(e.raw_os_error(), Some(5 | 32 | 80 | 183)) {
-                Stop::Ask(
-                    if rtl {
-                        "جارٍ حفظ الملف في نافذة أخرى. أعد المحاولة لمراجعة التغييرات."
-                    } else {
-                        "The file is changing in another window. Try again to review the changes."
-                    }
-                    .into(),
-                )
-            } else {
-                Stop::Failed
-            }
-        })?;
-        if let Some(notice) = self.recovery_notice(rtl) {
-            return Err(Stop::Copy(notice));
-        }
+        let now =
+            Version::read(path).map_err(|e| Stop::Copy(Refused::of(&e, path).message(rtl)))?;
         let approved = replace && self.confirmed.as_ref() == Some(&now);
         self.confirmed = None;
         if !approved {
@@ -219,82 +522,31 @@ impl Document {
                 return Err(Stop::Ask(warning));
             }
         }
-        if let Err(error) = publish(&now, &bytes, verify, |_| Ok(())) {
-            if let Some(other) = error.get_ref().and_then(|e| e.downcast_ref::<Displaced>()) {
-                let name = other.0.file_name().unwrap_or_default().to_string_lossy();
-                return Err(Stop::Copy(if rtl {
-                    format!(
-                        "حُفظ عملك. تغيّر الملف أثناء الحفظ، فاحتفظنا بالتغييرات الأخرى بجواره في \u{2068}{name}\u{2069}."
-                    )
-                } else {
-                    format!(
-                        "Your work was saved. The file changed during saving. The other version is beside it in {name}."
-                    )
-                }));
-            }
-            if error.kind() == io::ErrorKind::NotFound
-                && let Some(copy) = self.recovery_files().first()
-            {
-                let name = copy.file_name().unwrap_or_default().to_string_lossy();
-                return Err(Stop::Copy(if rtl {
-                    format!(
-                        "حُذف الملف أثناء الحفظ. تجد عملك في نسخة الاسترداد \u{2068}{name}\u{2069} بجواره."
-                    )
-                } else {
-                    format!(
-                        "The file was deleted during saving. Your work is in {name} in the same folder."
-                    )
-                }));
-            }
-            if path.metadata().is_ok_and(|m| m.permissions().readonly()) {
-                return Err(Stop::Copy(
-                    if rtl {
-                        "الملف للقراءة فقط. احفظ نسخة."
-                    } else {
-                        "The file is read-only. Save a copy."
-                    }
-                    .into(),
-                ));
-            }
-            if matches!(
-                error.kind(),
-                io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock
-            ) {
-                self.confirmed = Version::read(path).ok();
-                return Err(Stop::Ask(
-                    if rtl {
-                        "تغيّر الملف أثناء الحفظ. هل تريد استبدال التغييرات الأخرى؟"
-                    } else {
-                        "The file changed during saving. Replace the other changes?"
-                    }
-                    .into(),
-                ));
-            }
-            #[cfg(windows)]
-            if matches!(error.raw_os_error(), Some(32 | 33)) {
-                return Err(Stop::Copy(
-                    if rtl {
-                        "أغلق الملف في البرنامج الآخر أو احفظ نسخة."
-                    } else {
-                        "Close the file in the other program or save a copy."
-                    }
-                    .into(),
-                ));
-            }
-            if error.kind() == io::ErrorKind::Unsupported {
-                return Err(Stop::Copy(if rtl {"للملف روابط أخرى أو خصائص لا يمكن الاحتفاظ بها هنا. احفظ نسخة."}else{"This file has other links or properties that cannot be kept here. Save a copy."}.into()));
-            }
-            if error.kind() == io::ErrorKind::Other {
-                return Err(Stop::Copy(if rtl {"تعذّر التحقق من الحفظ. ابحث عن نسخة الاسترداد بجوار الملف قبل المتابعة."}else{"Could not verify the save. Check for a recovery file beside the document before continuing."}.into()));
-            }
-            return Err(Stop::Failed);
+        if let Err(refused) = replace_version(&now, &bytes, verify, rtl) {
+            let message = refused.message(rtl);
+            return Err(match refused {
+                Refused::Changed | Refused::Busy => {
+                    self.confirmed = Version::read(path).ok();
+                    Stop::Ask(message)
+                }
+                Refused::Failed => Stop::Failed,
+                Refused::Kept(_) => {
+                    // The file on disk is ours, so the next save compares with it.
+                    self.current = Some(Version {
+                        path: now.path,
+                        bytes,
+                    });
+                    Stop::Copy(message)
+                }
+                _ => Stop::Copy(message),
+            });
         }
         self.saved(now.path, bytes);
         Ok(())
     }
 
     pub fn saved(&mut self, path: PathBuf, bytes: Vec<u8>) {
-        let path = fs::canonicalize(&path).unwrap_or(path);
+        let path = resolve(&path).unwrap_or(path);
         self.current = Some(Version { path, bytes });
         self.imported = false;
         self.confirmed = None;
@@ -320,14 +572,11 @@ fn publish(
     if permissions.readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let file = fs::OpenOptions::new().write(true).open(path)?;
-    #[cfg(unix)]
-    file.try_lock().map_err(io::Error::from)?;
-    #[cfg(not(unix))]
-    drop(file);
+    drop(fs::OpenOptions::new().write(true).open(path)?);
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let working = working_prefix(path);
     let mut tmp = tempfile::Builder::new()
-        .prefix("Maktab-working-")
+        .prefix(&working)
         .tempfile_in(folder)?;
     step("write")?;
     tmp.write_all(bytes)?;
@@ -339,6 +588,11 @@ fn publish(
     if disk != bytes || !verify(&disk) {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    // Another window that finds the new file in place must see it is not done.
+    #[cfg(unix)]
+    let _busy = lock(tmp.as_file().try_clone()?)?;
+    #[cfg(unix)]
+    keep_owner(path, tmp.as_file())?;
     tmp.as_file().set_permissions(permissions)?;
     // Advertise only fully verified copies. A concurrent save may still
     // be writing or validating its working file.
@@ -346,7 +600,7 @@ fn publish(
     let staged = folder.join(format!(
         "{}{}",
         recovery_prefix(path),
-        suffix.trim_start_matches("Maktab-working-")
+        suffix.trim_start_matches(&working)
     ));
     let staged_id = identity(tmp.as_file())?;
     drop(tmp.persist_noclobber(&staged).map_err(|e| e.error)?);
@@ -355,6 +609,8 @@ fn publish(
         step("replace")?;
         #[cfg(windows)]
         let file = deny_writers(path)?;
+        #[cfg(unix)]
+        let file = fs::File::open(path)?;
         if Version::read(path)? != *old {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -373,8 +629,8 @@ fn publish(
     })() {
         Ok(pair) => pair,
         Err(e) => {
-            if matches!(path.try_exists(), Ok(false)) {
-                return Err(io::ErrorKind::NotFound.into());
+            if matches!(path.try_exists(), Ok(false)) && staged.exists() {
+                return Err(io::Error::other(Orphaned(staged)));
             }
             if fs::File::open(&staged).and_then(|f| identity(&f)).ok() == Some(staged_id) {
                 let _ = fs::remove_file(staged);
@@ -400,7 +656,7 @@ fn publish(
         // The outside deletion won after the exchange. The backup contains
         // the old document, so it cannot serve as recovery for this edit.
         let mut copy = tempfile::Builder::new()
-            .prefix("Maktab-working-")
+            .prefix(&working)
             .tempfile_in(folder)?;
         copy.write_all(bytes)?;
         copy.flush()?;
@@ -411,13 +667,17 @@ fn publish(
         let name = folder.join(format!(
             "{}{}",
             recovery_prefix(path),
-            copy.path().file_name().unwrap().to_string_lossy()
+            copy.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches(&working)
         ));
-        copy.persist_noclobber(name).map_err(|e| e.error)?;
+        copy.persist_noclobber(&name).map_err(|e| e.error)?;
         if !linked && displaced.as_deref().ok() == Some(old.bytes.as_slice()) {
             let _ = fs::remove_file(backup);
         }
-        return Err(io::ErrorKind::NotFound.into());
+        return Err(io::Error::other(Orphaned(name)));
     }
     if installed.as_deref().ok() != Some(bytes) || linked {
         // Never leave an unverified installation in place. Keep unexpected
@@ -454,17 +714,62 @@ fn publish(
     Ok(())
 }
 
+/// Held while one window saves a document, so that no other window takes the
+/// files of that save for leftovers. The system lets go of it after a crash.
+struct Claim(Option<fs::File>);
+impl Claim {
+    /// Whether other windows really are kept out. Some drives cannot lock.
+    fn exclusive(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 #[cfg(windows)]
-fn claim(path: &Path) -> io::Result<fs::File> {
+fn claim(path: &Path) -> io::Result<Claim> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-    let name = recovery_prefix(path).replace("recovery", "saving");
+    let name = path.with_file_name(recovery_prefix(path).replace("recovery", "saving"));
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .share_mode(0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(path.with_file_name(name))
+        .open(&name)
+        .map(|file| Claim(Some(file)))
+        .map_err(|e| match e.raw_os_error() {
+            Some(32 | 80 | 183) => io::ErrorKind::WouldBlock.into(),
+            // The other window is letting go of it, or the folder is read-only.
+            Some(5) if !matches!(name.try_exists(), Ok(false)) => io::ErrorKind::WouldBlock.into(),
+            _ => e,
+        })
+}
+
+#[cfg(unix)]
+fn claim(path: &Path) -> io::Result<Claim> {
+    match fs::File::open(path) {
+        Ok(file) => lock(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Claim(None)),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+fn lock(file: fs::File) -> io::Result<Claim> {
+    match file.try_lock() {
+        Ok(()) => Ok(Claim(Some(file))),
+        Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+        Err(fs::TryLockError::Error(_)) => Ok(Claim(None)),
+    }
+}
+
+/// Whether a running save holds this leftover. On Windows the claim says so.
+fn active(_file: &Path) -> bool {
+    #[cfg(unix)]
+    return fs::File::open(_file)
+        .and_then(lock)
+        .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+    #[cfg(not(unix))]
+    false
 }
 
 #[cfg(windows)]
@@ -605,30 +910,139 @@ fn exchange_with(
     Ok(backup)
 }
 
+/// Give the new file the group of the old one. Its owner cannot be changed.
 #[cfg(unix)]
-fn prepare(path: &Path, file: &fs::File) -> io::Result<()> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let old = path.metadata()?;
-    let new = file.metadata()?;
-    if old.nlink() != 1
-        || old.uid() != new.uid()
-        || old.gid() != new.gid()
-        || old.mode() != new.mode()
-    {
-        return Err(io::ErrorKind::Unsupported.into());
+fn keep_owner(path: &Path, new: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let gid = path.metadata()?.gid();
+    if new.metadata()?.gid() != gid {
+        // A failure shows in `prepare`, which compares the two files.
+        let _ = std::os::unix::fs::fchown(new, None, Some(gid));
     }
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    // SAFETY: the null output buffer requests only the size of the attribute list.
-    #[cfg(target_os = "linux")]
-    let count = unsafe { libc::listxattr(name.as_ptr(), std::ptr::null_mut(), 0) };
-    #[cfg(target_os = "macos")]
-    let count = unsafe { libc::listxattr(name.as_ptr(), std::ptr::null_mut(), 0, 0) };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let count = -1;
-    if count != 0 {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare(path: &Path, new: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::File::open(path)?;
+    single_link(&file)?;
+    copy_marks(&file, new)?;
+    let old = file.metadata()?;
+    let new = new.metadata()?;
+    if old.uid() != new.uid() || old.gid() != new.gid() || old.mode() != new.mode() {
         return Err(io::ErrorKind::Unsupported.into());
     }
     Ok(())
+}
+
+/// Tags, access lists and where a file was downloaded from.
+#[cfg(target_os = "macos")]
+fn copy_marks(old: &fs::File, new: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both descriptors are live and a null state is allowed.
+    let done = unsafe {
+        libc::fcopyfile(
+            old.as_raw_fd(),
+            new.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
+        )
+    };
+    if done != 0 {
+        let error = io::Error::last_os_error();
+        // A drive without such marks has none to lose.
+        if !matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn copy_marks(old: &fs::File, new: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    /// Ask for the size, then for the value. It can grow in between.
+    fn read(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
+        for _ in 0..4 {
+            let size = call(std::ptr::null_mut(), 0);
+            if size < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut value = vec![0u8; size as usize];
+            if size == 0 {
+                return Ok(value);
+            }
+            let size = call(value.as_mut_ptr().cast(), value.len());
+            if size >= 0 {
+                value.truncate(size as usize);
+                return Ok(value);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ERANGE) {
+                return Err(error);
+            }
+        }
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    let (from, to) = (old.as_raw_fd(), new.as_raw_fd());
+    // SAFETY: the descriptor is live and the size is that of the buffer.
+    let names = match read(|p, n| unsafe { libc::flistxattr(from, p.cast(), n) }) {
+        Ok(names) => names,
+        // A drive without such marks has none to lose.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::ENOSYS)) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for name in names.split_inclusive(|b| *b == 0) {
+        let Ok(name) = std::ffi::CStr::from_bytes_with_nul(name) else {
+            continue;
+        };
+        // SAFETY: as above, and the name ends in a zero.
+        let get = |fd| read(|p, n| unsafe { libc::fgetxattr(fd, name.as_ptr(), p, n) });
+        let value = get(from)?;
+        if get(to).is_ok_and(|v| v == value) {
+            continue;
+        }
+        // SAFETY: the name ends in a zero and the value is live.
+        let set =
+            unsafe { libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+        if set != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn copy_marks(_: &fs::File, _: &fs::File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A move that never writes over a file which appeared at the new name.
+#[cfg(unix)]
+fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        // Memory cards and some shares have no links.
+        Err(_) if matches!(to.try_exists(), Ok(false)) => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+/// For drives that cannot swap two names: the old file moves aside, then the
+/// new one takes its name. The old one goes back if that fails.
+#[cfg(unix)]
+fn exchange_by_moves(path: &Path, staged: &Path) -> io::Result<PathBuf> {
+    let mut name = staged.as_os_str().to_owned();
+    name.push(".previous");
+    let backup = PathBuf::from(name);
+    move_new(path, &backup)?;
+    if let Err(failure) = move_new(staged, path) {
+        let _ = move_new(&backup, path);
+        return Err(failure);
+    }
+    Ok(backup)
 }
 
 #[cfg(unix)]
@@ -659,9 +1073,20 @@ fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
         )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let status = -1;
+    let status = {
+        let _ = (a, b);
+        return exchange_by_moves(path, staged);
+    };
     if status != 0 {
-        return Err(io::ErrorKind::Unsupported.into());
+        let error = io::Error::last_os_error();
+        // Network shares, memory cards and some disks have no exchange.
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+        ) {
+            return exchange_by_moves(path, staged);
+        }
+        return Err(error);
     }
     Ok(staged.to_owned())
 }
@@ -766,7 +1191,7 @@ mod tests {
         .unwrap();
         doc.saved(path.clone(), b"new".to_vec());
         doc.keep_source();
-        assert!(doc.recovery_notice(false).is_none());
+        assert!(doc.take_recovery(false).is_none());
         drop(hold);
         doc.save(&path, b"later".to_vec(), "", false, false, |_| true)
             .unwrap();
@@ -844,24 +1269,298 @@ mod tests {
     }
 
     #[test]
-    fn recovery_prefers_unfinished_transfer_over_previous_version() {
+    fn leftovers_are_offered_once_under_a_plain_name() {
+        for (rtl, label) in [(false, "recovered"), (true, "نسخة مستردة")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("تقرير.xlsx");
+            fs::write(&path, b"now").unwrap();
+            let left = |name: &str, bytes: &[u8]| {
+                let name = format!("{}{name}", recovery_prefix(&path));
+                fs::write(dir.path().join(name), bytes).unwrap();
+            };
+            left("a", b"work");
+            left("b", b"now");
+            // Someone already has a file by the name it would get.
+            let taken = dir.path().join(format!("تقرير ({label}).xlsx"));
+            fs::write(&taken, b"mine").unwrap();
+            let mut doc = Document::from_input(&path, b"now".to_vec());
+            let offer = doc.take_recovery(rtl).unwrap();
+            let name = format!("تقرير ({label} 2).xlsx");
+            assert_eq!(
+                offer.path(),
+                path.canonicalize().unwrap().with_file_name(&name)
+            );
+            assert!(offer.message(rtl).contains(&name));
+            assert_eq!(fs::read(offer.path()).unwrap(), b"work");
+            assert_eq!(fs::read(&taken).unwrap(), b"mine");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+            assert!(doc.take_recovery(rtl).is_none());
+            doc.save(&path, b"next".to_vec(), "", rtl, false, |_| true)
+                .unwrap();
+            assert_eq!(fs::read(offer.path()).unwrap(), b"work");
+            assert!(offer.discard());
+            assert!(!offer.path().exists());
+            // Another file under that name is not ours to delete.
+            fs::write(offer.path(), b"another file").unwrap();
+            assert!(!offer.discard());
+            assert!(offer.path().exists());
+        }
+    }
+
+    #[test]
+    fn unfinished_files_of_crashed_saves_are_swept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
         fs::write(&path, b"old").unwrap();
-        let doc = Document::from_input(&path, b"old".to_vec());
-        for ext in ["previous", "transfer"] {
-            fs::write(
-                dir.path()
-                    .join(format!("{}test.{ext}", recovery_prefix(&path))),
-                ext,
-            )
-            .unwrap();
+        let full = path.canonicalize().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let ours = dir.path().join(format!("{}x", working_prefix(&full)));
+        let recent = dir.path().join(format!("{}y", working_prefix(&full)));
+        let other = dir
+            .path()
+            .join(format!("{}z", working_prefix(Path::new("other"))));
+        for file in [&ours, &recent, &other] {
+            fs::write(file, b"half").unwrap();
         }
-        assert!(
-            doc.recovery_notice(false)
+        for file in [&ours, &other] {
+            fs::File::options()
+                .write(true)
+                .open(file)
                 .unwrap()
-                .contains("test.transfer")
+                .set_modified(old)
+                .unwrap();
+        }
+        Document::from_input(&path, b"old".to_vec())
+            .save(&path, b"new".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        assert!(!ours.exists() && recent.exists() && other.exists());
+    }
+
+    #[test]
+    fn a_document_left_between_two_moves_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Report.docx");
+        assert!(!restore_missing(&path));
+        let prefix = recovery_prefix(&path);
+        fs::write(dir.path().join(format!("{prefix}a")), b"new").unwrap();
+        fs::write(dir.path().join(format!("{prefix}a.previous")), b"old").unwrap();
+        assert!(restore_missing(&path));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(!restore_missing(&path));
+        let doc = Document::from_input(&path, b"old".to_vec());
+        let offer = doc.take_recovery(false).unwrap();
+        assert_eq!(fs::read(offer.path()).unwrap(), b"new");
+    }
+
+    #[test]
+    fn replace_for_apps_that_keep_a_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let save =
+            |known: &'static [u8]| replace(&path, b"new", |now| now == known, |_| true, false);
+        assert_eq!(save(b"before"), Err(Refused::Changed));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(save(b"old"), Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::hard_link(&path, dir.path().join("alias")).unwrap();
+        assert_eq!(save(b"new"), Err(Refused::Linked));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(save(b"new"), Err(Refused::Gone));
+    }
+
+    #[test]
+    fn every_refusal_says_what_to_do() {
+        let kept = || PathBuf::from("تقرير (recovered).docx");
+        for refused in [
+            Refused::Changed,
+            Refused::Busy,
+            Refused::Gone,
+            Refused::ReadOnly,
+            Refused::InUse,
+            Refused::Full,
+            Refused::Linked,
+            Refused::Kept(kept()),
+            Refused::Deleted(kept()),
+            Refused::Unverified,
+            Refused::Failed,
+        ] {
+            let (en, ar) = (refused.message(false), refused.message(true));
+            assert!(en.is_ascii() || en.contains("(recovered)"), "{en}");
+            assert!(ar.starts_with(|c: char| !c.is_ascii()), "{ar}");
+            assert!(!en.contains("{}") && !ar.contains("{}"));
+        }
+    }
+
+    #[test]
+    fn a_drive_without_full_names_still_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let unsupported = || Err(io::Error::from(io::ErrorKind::Unsupported));
+        assert_eq!(resolve_after(&path, unsupported()).unwrap(), path);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("file", &link).unwrap();
+            assert_eq!(resolve_after(&link, unsupported()).unwrap(), path);
+            let ring = dir.path().join("ring");
+            std::os::unix::fs::symlink("ring", &ring).unwrap();
+            assert!(resolve_after(&ring, unsupported()).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_refuses_new_files_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("file");
+        fs::write(&path, b"old").unwrap();
+        let icacls = |args: &[&str]| {
+            std::process::Command::new("icacls")
+                .arg(&folder)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        // Everyone, by its number, because its name is translated.
+        assert!(icacls(&["/deny", "*S-1-1-0:(WD)"]));
+        let result = Document::from_input(&path, b"old".to_vec()).save(
+            &path,
+            b"new".to_vec(),
+            "",
+            false,
+            false,
+            |_| true,
         );
+        assert!(icacls(&["/remove:d", "*S-1-1-0"]));
+        assert!(
+            matches!(&result, Err(Stop::Copy(text)) if text.contains("read-only")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_refuses_new_files_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        // The administrator may write anywhere.
+        let limited = fs::write(dir.path().join("probe"), b"").is_err();
+        let result = Document::from_input(&path, b"old".to_vec()).save(
+            &path,
+            b"new".to_vec(),
+            "",
+            false,
+            false,
+            |_| true,
+        );
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        if limited {
+            assert!(
+                matches!(&result, Err(Stop::Copy(text)) if text.contains("read-only")),
+                "{result:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_without_exchange_uses_two_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let staged = dir.path().join("stage");
+        fs::write(&path, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let backup = exchange_by_moves(&path, &staged).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&backup).unwrap(), b"old");
+        assert!(!staged.exists());
+        // Without a new file, the old one goes back to its name.
+        fs::remove_file(&backup).unwrap();
+        assert!(exchange_by_moves(&path, &staged).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(!backup.exists());
+        // A file that appears at the name first is never written over.
+        fs::write(&staged, b"late").unwrap();
+        assert!(move_new(&staged, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// Every file downloaded on a Mac has such marks, and every file on some
+    /// Linux systems.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn marks_of_the_file_are_kept() {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let name = c"user.maktab.test";
+        let value = b"kept";
+        let file = fs::File::open(&path).unwrap();
+        // SAFETY: the descriptor, the name and the value are live.
+        let set = unsafe {
+            #[cfg(target_os = "linux")]
+            let set = libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            );
+            #[cfg(target_os = "macos")]
+            let set = libc::fsetxattr(
+                file.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            );
+            set
+        };
+        if set != 0 {
+            eprintln!("skipped: the temporary folder keeps no marks");
+            return;
+        }
+        drop(file);
+        Document::from_input(&path, b"old".to_vec())
+            .save(&path, b"new".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let full = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut got = [0u8; 16];
+        // SAFETY: the path and the name are terminated, the buffer is live.
+        let size = unsafe {
+            #[cfg(target_os = "linux")]
+            let size = libc::getxattr(
+                full.as_ptr(),
+                name.as_ptr(),
+                got.as_mut_ptr().cast(),
+                got.len(),
+            );
+            #[cfg(target_os = "macos")]
+            let size = libc::getxattr(
+                full.as_ptr(),
+                name.as_ptr(),
+                got.as_mut_ptr().cast(),
+                got.len(),
+                0,
+                0,
+            );
+            size
+        };
+        assert_eq!(&got[..usize::try_from(size).unwrap()], value);
     }
 
     #[cfg(windows)]
@@ -880,7 +1579,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"two");
     }
 
-    #[cfg(windows)]
     #[test]
     fn competing_window_cannot_enter_an_active_save() {
         let dir = tempfile::tempdir().unwrap();
@@ -905,6 +1603,17 @@ mod tests {
                             Err(Stop::Ask(_))
                         ));
                         assert_eq!(fs::read(&path).unwrap(), b"base");
+                    }
+                    if step == "exchanged" {
+                        // A window that opens the new file now is told to wait,
+                        // and is offered nothing that belongs to this save.
+                        let mut third = Document::from_input(&path, b"first".to_vec());
+                        assert!(!third.recovery_files().is_empty());
+                        assert!(third.take_recovery(false).is_none());
+                        assert!(matches!(
+                            third.save(&path, b"third".to_vec(), "", false, false, |_| true),
+                            Err(Stop::Ask(_))
+                        ));
                     }
                     Ok(())
                 },
@@ -945,15 +1654,12 @@ mod tests {
                 let Err(Stop::Copy(message)) = result else {
                     panic!("{result:?}")
                 };
-                assert!(
-                    message.contains(
-                        doc.recovery_files()[0]
-                            .file_name()
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                    )
+                assert!(message.contains("file (recovered)"), "{message}");
+                assert_eq!(
+                    fs::read(dir.path().join("file (recovered)")).unwrap(),
+                    b"new"
                 );
+                assert!(doc.recovery_files().is_empty());
             } else {
                 publish(
                     &Version::read(&path).unwrap(),
@@ -967,8 +1673,8 @@ mod tests {
                     },
                 )
                 .unwrap_err();
+                assert_eq!(fs::read(&doc.recovery_files()[0]).unwrap(), b"new");
             }
-            assert_eq!(fs::read(&doc.recovery_files()[0]).unwrap(), b"new");
         }
     }
 
@@ -1063,10 +1769,13 @@ mod tests {
             let copies = next.recovery_files();
             assert_eq!(copies.len(), 1);
             assert_eq!(fs::read(&copies[0]).unwrap(), other);
-            assert!(matches!(
-                next.save(&path, vec![0], "", false, false, |_| true),
-                Err(Stop::Copy(_))
-            ));
+            // It is offered once and does not stand in the way of a save.
+            let offer = next.take_recovery(false).unwrap();
+            assert_eq!(fs::read(offer.path()).unwrap(), other);
+            assert!(next.take_recovery(false).is_none());
+            next.save(&path, vec![0], "", false, false, |_| true)
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), [0]);
         }
     }
 

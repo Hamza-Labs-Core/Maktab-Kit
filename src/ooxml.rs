@@ -127,6 +127,10 @@ impl Loss {
                     continue;
                 }
             }
+            // Office makes a new calculation order and preview by itself.
+            if name == "xl/calcChain.xml" || name.starts_with("docProps/thumbnail.") {
+                continue;
+            }
             // Even a known feature can coexist with unknown data in one part.
             self.classify_part(&name);
             if (name.ends_with(".xml") || name.ends_with(".rels"))
@@ -158,7 +162,6 @@ impl Loss {
             .unwrap_or(file)
             .trim_end_matches(|c: char| c.is_ascii_digit());
         let key = match (dir, stem) {
-            ("docProps", "thumbnail.jpeg" | "thumbnail.png" | "thumbnail.jpg") => "thumbnail",
             ("ppt", "authors" | "commentAuthors") | ("xl/persons", "person") => "comments",
             ("ppt/comments", _) if file.starts_with("modernComment_") && file.ends_with(".xml") => {
                 "comments"
@@ -170,7 +173,6 @@ impl Loss {
                 "printSettings"
             }
             ("xl", "connections") => "connections",
-            ("xl", "calcChain") => "calcChain",
             ("ppt/layouts", "layout") => "sld",
             ("xl/pivotTables", "pivotTable")
             | ("xl/pivotCache", "pivotCacheDefinition" | "pivotCacheRecords") => "pivotTable",
@@ -286,11 +288,9 @@ impl Loss {
             }
             "image" | "pic" => ("pictures", "الصور"),
             "vbaProject" => ("macros", "وحدات الماكرو"),
-            "thumbnail" => ("file preview", "معاينة الملف"),
             "embedded" => ("embedded files", "الملفات المضمنة"),
             "printSettings" => ("print settings", "إعدادات الطباعة"),
             "connections" => ("data connections", "اتصالات البيانات"),
-            "calcChain" => ("formula calculation order", "ترتيب حساب الصيغ"),
             "properties" => ("document properties", "خصائص الملف"),
             "sheetData" => ("workbook data or formatting", "بيانات المصنف أو تنسيقه"),
             "sld" => ("slide layout or formatting", "تخطيط الشرائح أو تنسيقها"),
@@ -330,7 +330,10 @@ impl Loss {
                 names.push(if rtl { ar } else { en });
             }
         }
-        for (en, ar) in &self.features {
+        // Relationships and types always follow a change that is named already.
+        let package = "file relationships or part types";
+        let alone = names.is_empty() && self.unknown.is_empty() && self.features.len() == 1;
+        for (en, ar) in self.features.iter().filter(|f| alone || f.0 != package) {
             names.push(if rtl { *ar } else { *en });
         }
         let details: Vec<_> = self
@@ -403,6 +406,29 @@ mod tests {
         ] {
             let loss = Loss::inspect(&archive(xml), Some(&clean));
             assert!(!loss.warning(true).is_empty() && !loss.warning(false).is_empty());
+        }
+    }
+    #[test]
+    fn parts_office_makes_again_are_no_loss() {
+        let file = |name: &str| {
+            let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"<calcChain/>").unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        let empty = zip::ZipWriter::new(Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        for (name, lost) in [
+            ("xl/calcChain.xml", false),
+            ("docProps/thumbnail.jpeg", false),
+            ("[Content_Types].xml", true),
+            ("xl/connections.xml", true),
+        ] {
+            let warning = Loss::inspect(&file(name), Some(&empty)).warning(false);
+            assert_eq!(!warning.is_empty(), lost, "{name}: {warning}");
         }
     }
     #[test]

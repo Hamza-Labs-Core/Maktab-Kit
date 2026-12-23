@@ -60,6 +60,7 @@ use std::{
     },
 };
 
+mod leftovers;
 mod parallel;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -2933,7 +2934,7 @@ fn z7_startup_cleans_stale_staging_dirs_skips_active_and_symlinks_and_reports_io
         assert!(out.status.success());
     }
 
-    let cleaned = platform::cleanup_stale_staging_dirs(temp.path());
+    let cleaned = platform::cleanup_stale_staging_dirs(temp.path(), &AtomicBool::new(false));
     assert_eq!(cleaned, 1, "only stale_clean should be completely removed");
     assert!(!stale_clean.exists(), "M1: valid stale dir must be cleaned");
     assert!(
@@ -3768,6 +3769,288 @@ fn screenshots() {
             render_at(&name.replace("install", "delete-data"), rw, rh);
             ui.set_delete_data(false);
             ui.set_removal_index(-1);
+        }
+    }
+
+    ui.set_dark(true);
+    for lang in [Lang::En, Lang::Ar] {
+        ui.set_rtl(lang.is_rtl());
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            let first = snap.expanded.iter().position(|open| *open).unwrap_or(0);
+            ui.invoke_scroll_to_row(first as i32);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("{name}-{suffix}-dark"), w, h);
+        }
+        for (name, snap) in footer_states() {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            ui.invoke_scroll_to_row(0);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("small-{name}-{suffix}-dark"), 620, 460);
+        }
+    }
+}
+
+/// The moments of a run whose wording depends on what is going on, drawn by the
+/// same code as the window.
+fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
+    let set = |snap: &mut UiSnapshot, from: usize, state: AppRunState| {
+        for entry in &mut snap.entries[from..] {
+            entry.run_state = state.clone();
+        }
+    };
+    let everything = 245 * 1024 * 1024;
+    let all_in = |snap: &mut UiSnapshot| {
+        set(snap, 2, AppRunState::Ready);
+        snap.overall_progress = 1.0;
+        snap.activity = OverallActivity::Running(BatchProgress {
+            received: everything,
+            total: everything,
+        });
+    };
+
+    let mut downloaded = running_snapshot();
+    all_in(&mut downloaded);
+
+    let mut failed = running_snapshot();
+    all_in(&mut failed);
+    set(
+        &mut failed,
+        0,
+        AppRunState::Done {
+            version: Version::new(0, 2, 0),
+            was_update: false,
+        },
+    );
+    failed.entries[5].run_state = AppRunState::Failed(SuiteReason::Update(
+        maktab_kit::update::status::UpdateError::ChecksumMismatch,
+    ));
+    failed.mode = SessionMode::AfterBatch { cancelled: false };
+    failed.activity = OverallActivity::PartialFail;
+    failed.banner = ActiveBanner::PartialFail {
+        succeeded: 5,
+        failed: 1,
+        skipped: 0,
+        unconfirmed: 0,
+    };
+
+    let mut full_disk = failed.clone();
+    full_disk.entries[5].run_state = AppRunState::Failed(SuiteReason::NoSpace {
+        needed: 152 * 1024 * 1024,
+        disk: "C".into(),
+    });
+
+    let mut cancelled = running_snapshot();
+    all_in(&mut cancelled);
+    cancelled.entries[1].run_state = cancelled.entries[0].run_state.clone();
+    set(&mut cancelled, 2, AppRunState::Cancelled);
+    cancelled.mode = SessionMode::AfterBatch { cancelled: true };
+    cancelled.activity = OverallActivity::None;
+    cancelled.banner = ActiveBanner::Cancelled {
+        succeeded: 2,
+        remaining: 4,
+    };
+
+    let mut question = running_snapshot();
+    question.entries[1].run_state = AppRunState::WaitingClose;
+    question.mode = SessionMode::PromptOpenApp;
+    question.banner = ActiveBanner::OpenApp {
+        app_en: question.entries[1].spec.name_en.clone(),
+        app_ar: question.entries[1].spec.name_ar.clone(),
+        supports_close: true,
+    };
+
+    let mut stop_install = running_snapshot();
+    stop_install.cancelling = true;
+    stop_install.finishing = true;
+    // Cancelled while its file was still being checked: it never starts.
+    let mut stop_check = running_snapshot();
+    stop_check.cancelling = true;
+    let mut stop_download = running_snapshot();
+    stop_download.entries[1].run_state = AppRunState::Ready;
+    stop_download.cancelling = true;
+
+    let mut states = vec![
+        ("downloaded", downloaded),
+        ("failed", failed),
+        ("full-disk", full_disk),
+        ("cancelled", cancelled),
+        ("question", question),
+        ("cancelling-install", stop_install),
+        ("cancelling-check", stop_check),
+        ("cancelling-download", stop_download),
+    ];
+    for (_, snap) in &mut states {
+        for i in 0..snap.entries.len() {
+            snap.sync_row_auto_expand(i);
+        }
+        assert!(!snap.presentation(lang).primary_button_label.is_empty());
+    }
+    states
+}
+
+#[test]
+fn the_window_never_says_more_than_what_is_true() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    for lang in [Lang::En, Lang::Ar] {
+        let rtl = lang.is_rtl();
+        ui.set_rtl(rtl);
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            let bar = ui.get_overall_progress();
+            let beside = ui.get_overall_pct_text().to_string();
+            let button = ui.get_primary_button_label().to_string();
+            let spoken = ui.get_live_announcement().to_string();
+            let word = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            match name {
+                "downloaded" => {
+                    let want = word(
+                        "100% downloaded · 245 / 245 MB",
+                        "تم تنزيل 100% · 245 / 245 م.ب",
+                    );
+                    assert_eq!(beside, want);
+                }
+                "failed" | "full-disk" => {
+                    assert!((bar - 5.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("5 of 6 done", "اكتمل 5 من 6"));
+                }
+                "cancelled" => {
+                    assert!((bar - 2.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("2 of 6 done", "اكتمل 2 من 6"));
+                }
+                "question" => {
+                    assert_eq!(button, word("Waiting for your answer", "بانتظار ردّك"));
+                }
+                "cancelling-install" => assert!(
+                    spoken.contains(word("Nosos will finish installing", "سيكتمل تثبيت نصوص")),
+                    "{spoken}"
+                ),
+                "cancelling-check" | "cancelling-download" => assert!(
+                    spoken.contains(word("Nothing more will be installed", "لن يُثبَّت شيء آخر")),
+                    "{spoken}"
+                ),
+                other => panic!("unchecked state {other}"),
+            }
+            if name == "full-disk" {
+                let errors = ui.get_all_errors_text().to_string();
+                assert!(
+                    errors.contains(word("on drive C.", "على القرص \u{200e}C.")),
+                    "{errors}"
+                );
+            }
+        }
+    }
+
+    // One byte short of everything is not 100%.
+    let mut snap = running_snapshot();
+    snap.overall_progress = 0.999;
+    render_snapshot(&ui, &snap, Lang::En);
+    assert!(ui.get_overall_pct_text().starts_with("99% downloaded"));
+    // The question is the news once nothing else is going on.
+    let mut entries = running_snapshot().entries;
+    for entry in &mut entries[1..] {
+        entry.run_state = AppRunState::Ready;
+    }
+    entries[1].run_state = AppRunState::WaitingClose;
+    assert_eq!(
+        crate::running_status(&entries, false),
+        "Waiting for your answer"
+    );
+}
+
+/// Every set of footer buttons the window can show.
+fn footer_states() -> Vec<(&'static str, UiSnapshot)> {
+    let idle = |updates: usize, current: usize| {
+        let mut snap = running_snapshot();
+        for (i, entry) in snap.entries.iter_mut().enumerate() {
+            entry.run_state = AppRunState::Idle;
+            if i < updates {
+                entry.availability = AppAvailability::UpdateAvailable {
+                    installed: Version::new(0, 1, 0),
+                    latest: Version::new(0, 2, 0),
+                };
+            } else if i < updates + current {
+                entry.availability = AppAvailability::UpToDate {
+                    installed: Version::new(0, 2, 0),
+                };
+            }
+        }
+        snap.activity = OverallActivity::None;
+        snap.mode = SessionMode::AfterCheck { cancelled: false };
+        snap
+    };
+    let offline = |entry: &mut AppEntry| {
+        entry.availability = AppAvailability::FeedFailed {
+            installed: InstalledState::NotInstalled,
+            reason: SuiteReason::Update(UpdateError::Network("offline".into())),
+            offline: true,
+        };
+    };
+    let mut unchecked = idle(2, 0);
+    offline(&mut unchecked.entries[5]);
+    let mut no_network = idle(0, 0);
+    no_network.entries.iter_mut().for_each(offline);
+    no_network.banner = ActiveBanner::Offline;
+    let mut none_chosen = idle(0, 0);
+    for entry in &mut none_chosen.entries {
+        entry.selected = false;
+    }
+    let mut checking = idle(0, 0);
+    checking.mode = SessionMode::Checking;
+    let mut stopped_check = idle(0, 0);
+    stopped_check.mode = SessionMode::AfterCheck { cancelled: true };
+    let mut done = running_snapshot();
+    let finished = done.entries[0].run_state.clone();
+    for entry in &mut done.entries {
+        entry.run_state = finished.clone();
+    }
+    done.mode = SessionMode::AfterBatch { cancelled: false };
+    done.activity = OverallActivity::Done;
+    done.overall_progress = 1.0;
+
+    let mut states = vec![
+        ("ready", idle(0, 0)),
+        ("ready-mixed", idle(2, 0)),
+        ("ready-current", idle(0, 6)),
+        ("ready-none", none_chosen),
+        ("ready-unchecked", unchecked),
+        ("offline", no_network),
+        ("checking", checking),
+        ("check-cancelled", stopped_check),
+        ("done", done),
+    ];
+    states.extend(changed_states(Lang::En));
+    states
+}
+
+#[test]
+fn the_footer_shows_whole_words_at_the_smallest_size() {
+    for (w, h) in [(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32), (620, 460)] {
+        let (ui, window) = new_test_suite_ui(w, h);
+        for lang in [Lang::En, Lang::Ar] {
+            ui.set_rtl(lang.is_rtl());
+            for (name, snap) in footer_states() {
+                render_snapshot(&ui, &snap, lang);
+                ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+                // Elsewhere this line is a folder, which may be shortened.
+                ui.set_second_destination("".into());
+                let _ = render_suite_frame(&window, w, h);
+                let at = format!("{name} {lang:?} {w}x{h}");
+                assert!(ui.get_layout_footer_note_cut() < 0.5, "note: {at}");
+                assert!(ui.get_layout_footer_buttons_cut() < 0.5, "buttons: {at}");
+                let (x, width) = (
+                    ui.get_layout_footer_buttons_x(),
+                    ui.get_layout_footer_buttons_width(),
+                );
+                assert!(
+                    x >= 0.0 && x + width <= w as f32 - 49.0,
+                    "buttons leave the window: {at} ({x} + {width})"
+                );
+            }
         }
     }
 }

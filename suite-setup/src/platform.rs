@@ -6,6 +6,12 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 /// Z6: Single-instance per-user guard.
@@ -180,11 +186,6 @@ pub const STAGE_MARKER_CONTENT: &str = "maktab-suite-setup-staging-v1\n";
 /// M1: Exact staging directory prefix (`maktab-suite-stage-<16 lowercase hex>`).
 pub const STAGE_DIR_PREFIX: &str = "maktab-suite-stage-";
 
-/// Known per-app staging subdirectory slugs.
-const KNOWN_STAGE_SLUGS: &[&str] = &[
-    "bareed", "nosos", "jadawel", "wathaeq", "rosoom", "shara2e7",
-];
-
 /// M1: Returns `true` iff `name` matches our exact generated staging folder
 /// format: `maktab-suite-stage-` followed by exactly 16 lowercase hex digits.
 pub fn is_generated_stage_dir_name(name: &str) -> bool {
@@ -237,7 +238,8 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
 
 /// A filename alone never identifies a download. The updater checks the
 /// record, digest and publisher before deleting completed Windows transfers.
-/// Partial downloads and unrecognized files survive stale stage cleanup.
+/// Partial downloads and unrecognized files survive this step; the proof for
+/// those is in [`crate::stage`].
 pub fn cleanup_app_stage_dir(app_stage: &Path) {
     use maktab_kit::update::{fs_ops, install_paths::plain};
     let Ok(_pins) = fs_ops::pin_parents(app_stage) else {
@@ -262,8 +264,17 @@ pub fn cleanup_app_stage_dir(app_stage: &Path) {
     let _ = fs_ops::remove_dir(app_stage);
 }
 
-pub(crate) fn remove_stage_controls(path: &Path, lock: fs::File) -> bool {
+/// Removes our own control files, each by its exact content, then the empty
+/// folder. `note` is the download note, if any, with the digest it was read with.
+pub(crate) fn remove_stage_controls(
+    path: &Path,
+    note: Option<(PathBuf, [u8; 32])>,
+    lock: fs::File,
+) -> bool {
     use maktab_kit::update::{fs_ops, owned_tree::sha256_bytes};
+    if note.is_some_and(|(note, digest)| fs_ops::remove_verified(&note, digest).is_err()) {
+        return false;
+    }
     if fs_ops::remove_verified(
         &path.join(STAGE_MARKER_FILE),
         sha256_bytes(STAGE_MARKER_CONTENT.as_bytes()),
@@ -300,9 +311,9 @@ fn has_valid_stage_marker(dir: &Path) -> bool {
 /// - Requires opening [`STAGE_LOCK_FILE`] and holding its exclusive OS lock
 ///   THROUGH cleanup (skips whenever the lock file is missing, unreadable,
 ///   symlinked, or locked by another process).
-/// - Deletes ONLY known staged download file names inside the known app slug
-///   subdirectories, then removes empty directories — NO recursive delete.
-pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
+/// - Deletes ONLY downloads that [`crate::stage`] can prove are ours, then
+///   removes empty directories — NO recursive delete.
+pub fn cleanup_stale_staging_dirs(temp_root: &Path, stop: &AtomicBool) -> usize {
     #[cfg(unix)]
     let temp_root = &maktab_kit::update::fs_ops::resolve_user_path(temp_root);
     #[cfg(unix)]
@@ -312,14 +323,17 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
     let Ok(entries) = fs::read_dir(temp_root) else {
         return 0;
     };
+    // Listed first, so folders of downloads that start meanwhile are left out.
+    let left: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| is_generated_stage_dir_name(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .collect();
     let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !is_generated_stage_dir_name(&name_str) {
-            continue;
+    for path in left {
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -349,30 +363,39 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path) -> usize {
             continue;
         }
 
-        // Hold `lock_file` exclusively THROUGH cleaning every known app stage dir!
-        for slug in KNOWN_STAGE_SLUGS {
-            cleanup_app_stage_dir(&path.join(slug));
-        }
-
-        // Check whether only our marker + lock remain before removing them.
-        let only_control_files_left = fs::read_dir(&path).is_ok_and(|rd| {
-            rd.filter_map(Result::ok).all(|e| {
-                let n = e.file_name();
-                let s = n.to_string_lossy();
-                s == STAGE_MARKER_FILE || s == STAGE_LOCK_FILE
-            })
-        });
-
-        if only_control_files_left {
-            if remove_stage_controls(&path, lock_file) {
-                removed += 1;
-            }
-        } else {
-            let _ = lock_file.unlock();
-            drop(lock_file);
+        // The lock is held through the whole cleanup.
+        if crate::stage::clean(&path, lock_file) {
+            removed += 1;
         }
     }
     removed
+}
+
+/// Cleans folders of earlier runs without holding up this one.
+pub struct BackgroundCleanup {
+    stop: Arc<AtomicBool>,
+    done: mpsc::Receiver<()>,
+}
+
+impl BackgroundCleanup {
+    pub fn start(temp_root: PathBuf) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            cleanup_stale_staging_dirs(&temp_root, &stopped);
+            let _ = tx.send(());
+        });
+        Self { stop, done }
+    }
+}
+
+impl Drop for BackgroundCleanup {
+    /// Finishes the folder at hand if that is quick. The next start does the rest.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.done.recv_timeout(Duration::from_millis(200));
+    }
 }
 
 /// Z8: Opens the official HTTPS Maktab Setup download URL in the user's browser.
@@ -728,6 +751,33 @@ pub fn same_volume(a: &Path, b: &Path) -> bool {
             .map(|m| m.dev())
     };
     device(a).is_some_and(|d| Some(d) == device(b))
+}
+
+/// The drive letter of the disk that holds `path`.
+#[cfg(windows)]
+pub fn disk_name(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && let Prefix::Disk(d) | Prefix::VerbatimDisk(d) = prefix.kind()
+    {
+        return char::from(d.to_ascii_uppercase()).to_string();
+    }
+    path.display().to_string()
+}
+
+/// The folder where the disk that holds `path` is mounted.
+#[cfg(unix)]
+pub fn disk_name(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let device = |p: &Path| fs::metadata(p).ok().map(|m| m.dev());
+    let own = device(&path);
+    path.ancestors()
+        .take_while(|p| device(p) == own)
+        .last()
+        .unwrap_or(&path)
+        .display()
+        .to_string()
 }
 
 /// Picks a safe working directory outside `avoid_dir` before spawning an app.

@@ -8,9 +8,10 @@
 //! - at most one install thread, which asks the questions and runs a setup;
 //! - the caller's thread, which owns every row and decides what starts next.
 
+use super::space::{Need, SpacePlan};
 use super::*;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     time::Instant,
 };
@@ -148,7 +149,15 @@ impl<S: PackageSource, R: InstallerRunner> Download<S, R> {
         let app_stage = stage.path().join(self.spec.id.slug());
         // Capture only this transfer's output in the new, locked stage.
         // A stale stage never gets this proof from a filename alone.
-        let mut transfer = LiveTransfer::new(&app_stage, &self.spec.name_en, &self.target);
+        let note = Note::start(
+            stage.path(),
+            &self.spec.name_en,
+            &self.target,
+            &self.version,
+            &self.asset.sha256,
+            self.asset.size,
+        );
+        let mut transfer = LiveTransfer::new(&app_stage, &self.spec.name_en, &self.target, note);
         let mut last_report: Option<Instant> = None;
         let fetched = self.source.fetch_installer(
             &self.spec,
@@ -212,19 +221,14 @@ pub(super) struct Batch<'a, S, R, I> {
     pub log_file: Option<&'a Path>,
 }
 
-/// What an app will write: its download and, when it goes to the same disk, the
-/// unpacked copy. The feed has no unpacked size; it is at least the download.
-fn space_needed(entry: &AppEntry) -> u64 {
-    let download = entry.download_bytes();
-    let same_disk = entry
-        .spec
-        .paths
-        .destination()
-        .is_ok_and(|dir| crate::platform::same_volume(&std::env::temp_dir(), &dir));
-    if same_disk {
-        download.saturating_mul(2)
-    } else {
-        download
+fn space_needed(entry: &AppEntry) -> Need {
+    Need {
+        download: entry.download_bytes(),
+        same_disk: entry
+            .spec
+            .paths
+            .destination()
+            .is_ok_and(|dir| crate::platform::same_volume(&std::env::temp_dir(), &dir)),
     }
 }
 
@@ -276,15 +280,9 @@ where
     pub(super) fn run(&self, entries: &mut [AppEntry], queue: &[usize]) {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<(usize, Event)>();
-        let mut waiting = queue.to_vec();
-        let needs: BTreeMap<usize, u64> = queue
-            .iter()
-            .map(|&idx| (idx, space_needed(&entries[idx])))
-            .collect();
+        let mut space = SpacePlan::new(queue.iter().map(|&idx| (idx, space_needed(&entries[idx]))));
         let mut again: VecDeque<(usize, Instant)> = VecDeque::new();
         let mut ready: VecDeque<(usize, Package)> = VecDeque::new();
-        // Bytes each unfinished app has yet to write.
-        let mut promised: BTreeMap<usize, u64> = BTreeMap::new();
         let mut downloading = 0usize;
         let mut installing: Option<usize> = None;
         let mut stopped = false;
@@ -295,10 +293,12 @@ where
                     stopped = true;
                     stop.store(true, Ordering::Release);
                     self.cancel.request_cancel();
+                    // A setup that has not started by now never will.
+                    let running = installing.filter(|_| self.cancel.installer_running());
                     ready.clear();
                     for &idx in queue {
                         let entry = &mut entries[idx];
-                        if installing != Some(idx) && entry.run_state.is_in_progress() {
+                        if running != Some(idx) && entry.run_state.is_in_progress() {
                             entry.run_state = AppRunState::Cancelled;
                             self.meter.report(idx, entry);
                         }
@@ -326,26 +326,26 @@ where
                             let _ = tx.send((idx, Event::Installed(entry)));
                         });
                     }
-                    waiting.retain(|&idx| {
-                        let entry = &mut entries[idx];
-                        let needed = needs[&idx];
+                    while space.has_waiting() {
                         let free = (self.free_space)().unwrap_or(u64::MAX);
-                        let taken = promised.values().fold(0u64, |a, &b| a.saturating_add(b));
-                        if needed.saturating_add(taken) <= free {
-                            promised.insert(idx, needed);
+                        let Some((idx, fits)) = space.admit(free) else {
+                            break;
+                        };
+                        let entry = &mut entries[idx];
+                        if fits {
                             downloading += 1;
                             self.start_download(idx, entry, &tx, &stop, true);
-                            return false;
+                            continue;
                         }
-                        // Others will give space back when they finish.
-                        if !promised.is_empty() {
-                            return true;
-                        }
-                        self.log_failure(entry, "suite_disk_full", &format!("{needed} > {free}"));
-                        entry.run_state = AppRunState::Failed(SuiteReason::NoSpace { needed });
+                        let need = space_needed(entry);
+                        let detail = format!("{} > {free}", need.download);
+                        self.log_failure(entry, "suite_disk_full", &detail);
+                        entry.run_state = AppRunState::Failed(SuiteReason::NoSpace {
+                            needed: need.estimate(),
+                            disk: crate::platform::disk_name(&std::env::temp_dir()),
+                        });
                         self.meter.report(idx, entry);
-                        false
-                    });
+                    }
                     if downloading == 0
                         && again.front().is_some_and(|(_, due)| Instant::now() >= *due)
                         && let Some((idx, _)) = again.pop_front()
@@ -353,7 +353,7 @@ where
                         downloading += 1;
                         self.start_download(idx, &mut entries[idx], &tx, &stop, false);
                     }
-                    if promised.is_empty() && waiting.is_empty() {
+                    if space.is_done() {
                         break;
                     }
                 }
@@ -365,14 +365,13 @@ where
                 match event {
                     Event::Installed(result) => {
                         installing = None;
-                        promised.remove(&idx);
+                        space.finished(idx);
                         *entry = *result;
                     }
                     _ if stopped => continue,
                     Event::Ready(package) => {
                         downloading -= 1;
-                        let left = needs[&idx].saturating_sub(entry.download_bytes());
-                        promised.insert(idx, left);
+                        space.wrote(idx, entry.download_bytes());
                         ready.push_back((idx, package));
                         entry.run_state = AppRunState::Ready;
                     }
@@ -384,11 +383,11 @@ where
                     Event::State(state) => {
                         match &state {
                             AppRunState::Downloading { received, .. } => {
-                                promised.insert(idx, needs[&idx].saturating_sub(*received));
+                                space.wrote(idx, *received);
                             }
                             AppRunState::Failed(reason) => {
                                 downloading -= 1;
-                                promised.remove(&idx);
+                                space.finished(idx);
                                 let event = if entry.run_state == AppRunState::Verifying {
                                     "suite_signature_failed"
                                 } else {

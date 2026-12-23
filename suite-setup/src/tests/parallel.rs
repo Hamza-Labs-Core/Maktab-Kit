@@ -3,7 +3,13 @@
 //! for an app that is slow, failing, or asking a question.
 
 use super::*;
-use crate::{engine::BatchProgress, running_status};
+use crate::{
+    engine::{
+        BatchProgress,
+        space::{Need, SpacePlan},
+    },
+    running_status,
+};
 use std::{
     collections::VecDeque,
     sync::atomic::AtomicUsize,
@@ -588,4 +594,272 @@ fn the_window_says_what_is_happening_in_both_languages() {
         running_status(&entries, false),
         format!("Installing 2 of 6 — {name}")
     );
+}
+
+#[test]
+fn a_disk_with_room_for_one_app_installs_them_all_in_turn() {
+    // Each fits by itself only when the unpacked size is not held against it.
+    let mut engine = engine(&six());
+    engine.free_space = Box::new(|| Some(1_000));
+    let mut quiet = QuietObserver { allow_close: false };
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
+    assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
+    assert_eq!(engine.source.downloads.most(), 1);
+
+    let mut engine = self::engine(&six());
+    engine.free_space = Box::new(|| Some(999));
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
+    assert_eq!(summary.failed.len(), 6);
+    assert!(engine.source.started().is_empty());
+}
+
+#[test]
+fn the_no_space_message_names_the_disk() {
+    let disk = platform::disk_name(&std::env::temp_dir());
+    #[cfg(windows)]
+    assert!(disk.len() == 1 && disk.chars().all(|c| c.is_ascii_uppercase()));
+    #[cfg(unix)]
+    assert!(Path::new(&disk).is_dir());
+    let reason = |disk: &str| SuiteReason::NoSpace {
+        needed: 1024 * 1024,
+        disk: disk.into(),
+    };
+    assert!(reason("D").localize(Lang::En).contains("on drive D."));
+    assert!(reason("/").localize(Lang::En).contains("on the disk at /."));
+    assert!(reason("D").localize(Lang::Ar).contains("القرص \u{200e}D."));
+}
+
+#[test]
+fn closing_waits_for_private_folders_to_be_cleared() {
+    let temp = tempfile::tempdir().unwrap();
+    let stage = crate::engine::PrivateStagingDir::create_in(temp.path()).unwrap();
+    assert!(!crate::engine::wait_for_stages(Duration::from_millis(20)));
+    let path = stage.path().to_owned();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(stage);
+    });
+    // Other tests have folders of their own, so only this one is certain.
+    assert!(eventually(|| {
+        let all_clear = crate::engine::wait_for_stages(Duration::from_millis(20));
+        assert!(!(all_clear && path.exists()));
+        !path.exists()
+    }));
+}
+
+/// One rule for who may start, in a made-up disk.
+trait Rule {
+    fn admit(&mut self, free: u64) -> Option<(usize, bool)>;
+    fn wrote(&mut self, idx: usize, bytes: u64);
+    fn finished(&mut self, idx: usize);
+    fn is_done(&self) -> bool;
+}
+
+impl Rule for SpacePlan {
+    fn admit(&mut self, free: u64) -> Option<(usize, bool)> {
+        self.admit(free)
+    }
+    fn wrote(&mut self, idx: usize, bytes: u64) {
+        self.wrote(idx, bytes);
+    }
+    fn finished(&mut self, idx: usize) {
+        self.finished(idx);
+    }
+    fn is_done(&self) -> bool {
+        self.is_done()
+    }
+}
+
+/// The rule of 0.9.12: twice the download, and anyone who fits may start.
+struct Before {
+    downloads: Vec<u64>,
+    waiting: Vec<usize>,
+    written: HashMap<usize, u64>,
+}
+
+impl Rule for Before {
+    fn admit(&mut self, free: u64) -> Option<(usize, bool)> {
+        let promised: u64 = self
+            .written
+            .iter()
+            .map(|(i, written)| 2 * self.downloads[*i] - written)
+            .sum();
+        let fits = |idx: &usize| 2 * self.downloads[*idx] + promised <= free;
+        let at = self
+            .waiting
+            .iter()
+            .position(|idx| fits(idx) || self.written.is_empty())?;
+        let start = fits(&self.waiting[at]);
+        let idx = self.waiting.remove(at);
+        if start {
+            self.written.insert(idx, 0);
+        }
+        Some((idx, start))
+    }
+    fn wrote(&mut self, idx: usize, bytes: u64) {
+        self.written.insert(idx, bytes);
+    }
+    fn finished(&mut self, idx: usize) {
+        self.written.remove(&idx);
+    }
+    fn is_done(&self) -> bool {
+        self.waiting.is_empty() && self.written.is_empty()
+    }
+}
+
+/// Runs a batch step by step and counts the apps that end up installed.
+/// Downloads run side by side, setups one at a time, and each app unpacks to
+/// `unpacked` tenths of its download.
+fn installed_on_disk(
+    mut rule: impl Rule,
+    downloads: &[u64],
+    unpacked: u64,
+    mut free: u64,
+    (download_step, install_step): (u64, u64),
+) -> usize {
+    let mut got = vec![0u64; downloads.len()];
+    let mut active: Vec<usize> = Vec::new();
+    let mut ready: VecDeque<usize> = VecDeque::new();
+    let mut setup: Option<(usize, u64)> = None;
+    let mut installed = 0;
+    while !rule.is_done() {
+        if setup.is_none() {
+            setup = ready.pop_front().map(|idx| (idx, 0));
+        }
+        while let Some((idx, start)) = rule.admit(free) {
+            if start {
+                active.push(idx);
+            }
+        }
+        active.retain(|&idx| {
+            let step = download_step.min(downloads[idx] - got[idx]);
+            if step > free {
+                free += got[idx];
+                rule.finished(idx);
+                return false;
+            }
+            free -= step;
+            got[idx] += step;
+            rule.wrote(idx, got[idx]);
+            if got[idx] == downloads[idx] {
+                ready.push_back(idx);
+            }
+            got[idx] < downloads[idx]
+        });
+        if let Some((idx, out)) = setup {
+            let total = downloads[idx] * unpacked / 10;
+            let step = install_step.min(total - out);
+            if step > free {
+                free += out + downloads[idx];
+                rule.finished(idx);
+                setup = None;
+            } else if out + step < total {
+                free -= step;
+                setup = Some((idx, out + step));
+            } else {
+                free = free - step + downloads[idx];
+                rule.finished(idx);
+                installed += 1;
+                setup = None;
+            }
+        }
+    }
+    installed
+}
+
+fn plan(downloads: &[u64]) -> SpacePlan {
+    SpacePlan::new(downloads.iter().enumerate().map(|(idx, &download)| {
+        let need = Need {
+            download,
+            same_disk: true,
+        };
+        (idx, need)
+    }))
+}
+
+fn before(downloads: &[u64]) -> Before {
+    Before {
+        downloads: downloads.to_vec(),
+        waiting: (0..downloads.len()).collect(),
+        written: HashMap::new(),
+    }
+}
+
+#[test]
+fn a_large_app_is_not_robbed_of_its_room_by_smaller_ones() {
+    let downloads = [1_000, 10_000, 5_000];
+    for free in (26_000..=30_000).step_by(250) {
+        for steps in [(100, 100), (500, 100), (100, 500)] {
+            assert_eq!(
+                installed_on_disk(before(&downloads), &downloads, 13, free, steps),
+                3
+            );
+            assert_eq!(
+                installed_on_disk(plan(&downloads), &downloads, 13, free, steps),
+                3,
+                "{free} free, {steps:?}"
+            );
+        }
+    }
+    // The large app comes second and is let in before the one after it.
+    let mut plan = plan(&downloads);
+    assert_eq!(plan.admit(28_000), Some((0, true)));
+    assert_eq!(plan.admit(28_000), None);
+    plan.finished(0);
+    assert_eq!(plan.admit(26_700), Some((1, true)));
+    assert_eq!(plan.admit(26_700), None);
+}
+
+#[test]
+fn every_batch_that_0_9_12_could_install_still_installs() {
+    let sets: [&[u64]; 4] = [
+        &[10, 100, 50],
+        &[10, 50, 50, 100],
+        &[20, 30, 120, 40],
+        &[57, 35, 39, 38, 37, 38],
+    ];
+    let (mut compared, mut turned) = (0, 0);
+    for set in sets {
+        // Every app first, in both directions.
+        let mut orders: Vec<Vec<u64>> = Vec::new();
+        for turn in 0..set.len() {
+            let mut order = set.to_vec();
+            order.rotate_left(turn);
+            orders.push(order.clone());
+            order.reverse();
+            orders.push(order);
+        }
+        for order in orders {
+            for unpacked in [13, 21, 30] {
+                for free in (0..set.iter().sum::<u64>() * 5).step_by(7) {
+                    for steps in [(5, 10), (20, 5)] {
+                        let old = installed_on_disk(before(&order), &order, unpacked, free, steps);
+                        let new = installed_on_disk(plan(&order), &order, unpacked, free, steps);
+                        if old == order.len() {
+                            compared += 1;
+                            assert_eq!(new, old, "{order:?} x{unpacked} {free} {steps:?}");
+                        } else if new == order.len() {
+                            turned += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 1_000 && turned > 0, "{compared} {turned}");
+}
+
+#[test]
+fn a_setup_that_has_not_started_is_cancelled_at_once() {
+    let cancel = SuiteCancel::new();
+    let gate = cancel.begin_app_gate();
+    assert!(!cancel.installer_running());
+    cancel.request_cancel();
+    assert!(!cancel.installer_running() && !gate.begin_commit());
+
+    let cancel = SuiteCancel::new();
+    let gate = cancel.begin_app_gate();
+    assert!(gate.begin_commit());
+    cancel.request_cancel();
+    assert!(cancel.installer_running());
 }

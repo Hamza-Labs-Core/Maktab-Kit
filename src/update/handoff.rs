@@ -114,10 +114,13 @@ pub struct StagedUpdate {
 }
 
 fn env_abs_dir(var: &str) -> Result<PathBuf, UpdateError> {
-    env::var_os(var)
+    let path = env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))
+        .ok_or_else(|| UpdateError::Io(format!("{var} is not set")))?;
+    #[cfg(unix)]
+    let path = super::fs_ops::resolve_user_path(&path);
+    Ok(path)
 }
 
 /// Marker written inside managed Unix/archive installation directories so an
@@ -771,15 +774,11 @@ fn scan_install_dir_snapshot(
                 } else if manifest.is_none()
                     && let Some(rel_exe) = pre_manifest_exe
                     && path == norm_dir.join(rel_exe)
-                    && super::install_paths::verify_signed_by_publisher(
-                        &path,
-                        super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
-                    )
+                    && let Some(app) = rel_exe.file_stem().and_then(|s| s.to_str())
+                    && let Some(digest) = super::owned_tree::signed_legacy_executable(&path, app)
                 {
                     files.push(VerifiedFile {
-                        manifest_sha256: Some(
-                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
-                        ),
+                        manifest_sha256: Some(digest),
                         path,
                     });
                 } else {
@@ -1214,7 +1213,7 @@ fn resolve_path_following_symlinks(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+pub(super) fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
     #[derive(PartialEq, Eq)]
     enum NormComp {
         Disk(u8),
@@ -1263,7 +1262,7 @@ fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
+pub(super) fn normalized_starts_with(candidate: &Path, base: &Path) -> bool {
     candidate.starts_with(base)
 }
 
@@ -1427,11 +1426,11 @@ pub fn recover_interrupted_install(
     let mut backups: Vec<PathBuf> = fs::read_dir(parent)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-                && p.join(INSTALL_MARKER).is_file()
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+                && is_plain_object(p, true).unwrap_or(false)
+                && is_plain_object(&p.join(INSTALL_MARKER), false).unwrap_or(false)
         })
         .collect();
     if backups.len() > 1 {
@@ -1579,8 +1578,8 @@ pub fn verify_authenticode_with_publisher(
         }
         if status == 0 {
             if let Some(expected) = expected_publisher {
-                let subject = read_authenticode_signer_subject(&wide_path)?;
-                if !publisher_subject_matches(&subject, expected) {
+                let subject = read_authenticode_signer_name(&wide_path)?;
+                if subject != expected.trim() {
                     return Err(UpdateError::AuthenticodeFailed(format!(
                         "unexpected signer subject '{subject}' (expected '{expected}')"
                     )));
@@ -1609,14 +1608,14 @@ pub fn verify_authenticode_with_publisher(
 }
 
 #[cfg(windows)]
-fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateError> {
+fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateError> {
     use std::ptr;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
-        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
-        CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
-        CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+        CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+        CertFreeCertificateContext, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
 
     let mut encoding = 0u32;
@@ -1707,40 +1706,12 @@ fn read_authenticode_signer_subject(wide_path: &[u16]) -> Result<String, UpdateE
                 "signer certificate not found in Authenticode store".into(),
             ));
         }
-        let needed = unsafe {
-            CertGetNameStringW(
-                cert_ctx,
-                CERT_NAME_RDN_TYPE,
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-            )
-        };
-        let subject = if needed > 1 {
-            let mut name_buf = vec![0u16; needed as usize];
-            let written = unsafe {
-                CertGetNameStringW(
-                    cert_ctx,
-                    CERT_NAME_RDN_TYPE,
-                    0,
-                    ptr::null_mut(),
-                    name_buf.as_mut_ptr(),
-                    needed,
-                )
-            };
-            if written > 1 {
-                String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
+        // SAFETY: `cert_ctx` is a valid certificate context until it is freed.
+        let subject = unsafe { super::install_paths::certificate_common_name(cert_ctx) };
         unsafe { CertFreeCertificateContext(cert_ctx) };
         if subject.is_empty() {
             return Err(UpdateError::AuthenticodeFailed(
-                "empty Authenticode signer subject".into(),
+                "empty Authenticode signer name".into(),
             ));
         }
         Ok(subject)
@@ -2370,6 +2341,11 @@ fn install_tar_gz_atomically_inner(
         }
     }
 
+    let stage_path = stage_temp.path().to_path_buf();
+    #[cfg(unix)]
+    if existing_install_dir {
+        super::fs_ops::sync_staged_tree(&stage_path)?;
+    }
     let backup_path = if existing_install_dir {
         let aside = unique_sibling_path(parent, &format!(".{app_name}-old-"));
         settle_fs(|| super::fs_ops::rename(&norm_install_dir, &aside))?;
@@ -2378,13 +2354,6 @@ fn install_tar_gz_atomically_inner(
         None
     };
 
-    // The scan selects the cleanup strategy. An unverified old tree is never
-    // discarded and personal files must not block installation.
-    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
-        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
-    });
-
-    let stage_path = stage_temp.path().to_path_buf();
     let swap_res = if fail_rollback {
         Err(std::io::Error::other("injected swap failure"))
     } else if payload_root == stage_path {
@@ -2418,6 +2387,12 @@ fn install_tar_gz_atomically_inner(
         return Err(UpdateError::Io(detail));
     }
     let _ = stage_temp.into_path();
+
+    // The scan selects the cleanup strategy. An unverified old tree is never
+    // discarded and personal files must not block installation.
+    let aside_verified_clean = backup_path.as_ref().is_some_and(|aside| {
+        scan_install_dir_snapshot(aside, limits, expected_relative_exe).is_ok()
+    });
 
     if !aside_verified_clean && let Some(aside) = &backup_path {
         use super::owned_tree::{

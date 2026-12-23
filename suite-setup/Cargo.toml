@@ -6,7 +6,7 @@
 # Authenticode publisher, and runs each app's own setup quietly.
 [package]
 name = "maktab-suite-setup"
-version = "0.9.7"
+version = "0.9.13"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -34,6 +34,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_UI_HiDpi",
@@ -42,6 +43,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+maktab-kit = { path = "..", default-features = false, features = ["update", "fault-injection"] }
 i-slint-backend-testing = "=1.19.1"
 png = "0.17"
 

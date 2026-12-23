@@ -4,13 +4,17 @@
 //! install layout detection, and quiet-install flags for all six apps.
 
 use ed25519_dalek::VerifyingKey;
+#[cfg(any(windows, test))]
+use maktab_kit::update::install_paths::{InstalledVersion, OsLayout};
 use maktab_kit::update::{
-    install_paths::{AppPaths, InstallLayout, InstalledVersion, OsLayout, VersionSource},
+    install_paths::{AppPaths, InstallLayout},
     status::{Lang, UpdateError},
     verify::{ReleaseAsset, verifying_key_from_hex},
 };
 use semver::Version;
-use std::path::{Path, PathBuf};
+#[cfg(any(windows, test))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// M3: Single clearly marked post-new-kit version floor table shared with
 /// `.github/scripts/publish_maktab_setup.sh` (`suite-setup/floors.json`).
@@ -18,10 +22,20 @@ pub const SUITE_FLOORS_JSON: &str = include_str!("../floors.json");
 
 /// Parses `min_new_setup_version` for `slug` from [`SUITE_FLOORS_JSON`].
 pub fn catalog_floor_for(slug: &str) -> Option<Version> {
+    floors_version(slug, "\"min_new_setup_version\"")
+}
+
+/// First version of `slug` whose setup accepts `--close`.
+pub fn close_flag_since_for(slug: &str) -> Option<Version> {
+    floors_version(slug, "\"close_flag_since\"")
+}
+
+fn floors_version(slug: &str, field: &str) -> Option<Version> {
     let key = format!("\"{slug}\"");
     let idx = SUITE_FLOORS_JSON.find(&key)?;
     let rest = &SUITE_FLOORS_JSON[idx + key.len()..];
-    let field = "\"min_new_setup_version\"";
+    // Stay inside this app's own object.
+    let rest = &rest[..rest.find('}')?];
     let f_idx = rest.find(field)?;
     let after = rest[f_idx + field.len()..].trim_start();
     let after = after.strip_prefix(':')?.trim_start();
@@ -168,18 +182,28 @@ pub struct AppSpec {
     /// Per-user install paths & lock layout.
     pub paths: AppPaths,
     /// HKCU `Uninstall\<registry_key>` subkey name.
+    #[cfg(any(windows, test))]
     pub registry_key: String,
     /// Command-line style for quiet execution.
     pub cli_style: InstallerCliStyle,
-    /// M3/Z9: First released version of this app built with the new Maktab-Kit
-    /// setup (enforcing downgrade checks under its own install lock and
-    /// supporting `--close`). Loaded from `suite-setup/floors.json`.
+    /// M3/Z9: Oldest released version of this app Maktab Setup installs.
+    /// Loaded from `suite-setup/floors.json`.
     /// When `None` (unset) or when a feed version is `< min_version`, Maktab
     /// Setup refuses to run that setup.
     pub min_version: Option<Version>,
+    /// First version whose setup accepts `--close`. Older setups reject the
+    /// unknown option, so it is never passed to them.
+    pub close_flag_since: Option<Version>,
 }
 
 impl AppSpec {
+    /// Whether the setup of `target_version` accepts `--close`.
+    pub fn supports_close(&self, target_version: &Version) -> bool {
+        self.close_flag_since
+            .as_ref()
+            .is_some_and(|since| target_version >= since)
+    }
+
     /// Parses the pinned Ed25519 public key.
     pub fn verifying_key(&self) -> Result<VerifyingKey, UpdateError> {
         verifying_key_from_hex(&self.public_key_hex)
@@ -243,15 +267,14 @@ impl AppSpec {
     }
 
     /// Builds the quiet command-line arguments to invoke this app's own setup.
-    /// M3: Because Maktab Setup only runs post-new-kit releases (`>= min_version`),
-    /// every runnable setup supports `--close` and enforces downgrade checks
-    /// under its own install lock.
+    /// `--close` is passed only to setups that accept it.
     pub fn quiet_install_args(
         &self,
-        _target_version: &Version,
+        target_version: &Version,
         lang: Lang,
         allow_close: bool,
     ) -> Vec<String> {
+        let allow_close = allow_close && self.supports_close(target_version);
         let mut args = vec!["--quiet".to_owned()];
         match self.cli_style {
             InstallerCliStyle::Bareed => {
@@ -298,9 +321,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: bareed_hosts,
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::bareed(),
+            #[cfg(any(windows, test))]
             registry_key: "Bareed".into(),
             cli_style: InstallerCliStyle::Bareed,
             min_version: catalog_floor_for("bareed"),
+            close_flag_since: close_flag_since_for("bareed"),
         },
         AppSpec {
             id: AppId::Nosos,
@@ -318,9 +343,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Nosos", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Nosos".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("nosos"),
+            close_flag_since: close_flag_since_for("nosos"),
         },
         AppSpec {
             id: AppId::Jadawel,
@@ -339,9 +366,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Jadawel", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Jadawel".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("jadawel"),
+            close_flag_since: close_flag_since_for("jadawel"),
         },
         AppSpec {
             id: AppId::Shara2e7,
@@ -360,9 +389,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Shara2e7", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Shara2e7".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("shara2e7"),
+            close_flag_since: close_flag_since_for("shara2e7"),
         },
         AppSpec {
             id: AppId::Rosoom,
@@ -380,9 +411,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Rosoom", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Rosoom".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("rosoom"),
+            close_flag_since: close_flag_since_for("rosoom"),
         },
         AppSpec {
             id: AppId::Wathaeq,
@@ -401,9 +434,11 @@ pub fn official_catalog() -> Vec<AppSpec> {
             allowed_hosts: gh(),
             expected_publisher: OFFICIAL_PUBLISHER.into(),
             paths: AppPaths::new("Wathaeq", InstallLayout::Flat),
+            #[cfg(any(windows, test))]
             registry_key: "HamzaLabs.Wathaeq".into(),
             cli_style: InstallerCliStyle::Kit,
             min_version: catalog_floor_for("wathaeq"),
+            close_flag_since: close_flag_since_for("wathaeq"),
         },
     ]
 }
@@ -412,12 +447,10 @@ pub fn official_catalog() -> Vec<AppSpec> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstalledState {
     NotInstalled,
-    /// Confirmed on-disk version (marker file or PE executable version — strong).
+    /// The executable exists, with its version from the marker file, the
+    /// executable, or else the app's Installed apps entry. Released setups
+    /// write only that entry, last, after the new files are in place.
     Installed(Version),
-    /// Executable exists, no on-disk version found, only HKCU registry reported
-    /// a version (M2: weak evidence only — never confirms post-install and never
-    /// falsely skips an install as up to date).
-    InstalledWeakRegistry(Version),
     /// Executable exists, but version could not be read from marker, exe, or registry.
     InstalledUnknownVersion,
 }
@@ -430,6 +463,7 @@ pub trait InstallInspector: Send + Sync {
 
 /// M2: Single shared on-disk + weak-registry version inspection helper delegating
 /// directly to `maktab_kit::update::install_paths::AppPaths::read_installed_version_for`.
+#[cfg(any(windows, test))]
 pub fn inspect_dir_for(
     app: &AppSpec,
     dir: &Path,
@@ -441,14 +475,7 @@ pub fn inspect_dir_for(
         .read_installed_version_for(dir, registry_version, os)
     {
         InstalledVersion::NotInstalled => InstalledState::NotInstalled,
-        InstalledVersion::Known {
-            version,
-            source: VersionSource::Marker | VersionSource::Executable,
-        } => InstalledState::Installed(version),
-        InstalledVersion::Known {
-            version,
-            source: VersionSource::Registry,
-        } => InstalledState::InstalledWeakRegistry(version),
+        InstalledVersion::Known { version, .. } => InstalledState::Installed(version),
         InstalledVersion::Unknown => InstalledState::InstalledUnknownVersion,
     }
 }
@@ -456,6 +483,7 @@ pub fn inspect_dir_for(
 /// Inspects a Windows suite app installation directory via [`inspect_dir_for`]
 /// (`MaktabSetup-windows-x64.exe` targets Windows `<App>.exe` / `current\<App>.exe`
 /// on every host OS, including Linux/macOS CI tests).
+#[cfg(any(windows, test))]
 pub fn inspect_dir(app: &AppSpec, dir: &Path, registry_version: Option<&str>) -> InstalledState {
     inspect_dir_for(app, dir, registry_version, OsLayout::Windows)
 }
@@ -469,12 +497,26 @@ impl InstallInspector for SystemInspector {
         let Ok(dir) = app.paths.destination() else {
             return InstalledState::NotInstalled;
         };
-        let reg = crate::platform::read_installed_registry_version(&app.registry_key);
-        inspect_dir(app, &dir, reg.as_deref())
+        #[cfg(unix)]
+        {
+            crate::unix::inspect_and_recover(app, &dir)
+        }
+        #[cfg(not(unix))]
+        {
+            let reg = crate::platform::read_installed_registry_version(&app.registry_key);
+            inspect_dir(app, &dir, reg.as_deref())
+        }
     }
 
     fn executable_path(&self, app: &AppSpec) -> Option<PathBuf> {
         let dir = app.paths.destination().ok()?;
+        #[cfg(unix)]
+        if !matches!(
+            crate::unix::inspect(app, &dir),
+            InstalledState::Installed(_)
+        ) {
+            return None;
+        }
         let exe = app.paths.executable(&dir);
         exe.is_file().then_some(exe)
     }

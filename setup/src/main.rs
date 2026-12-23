@@ -33,7 +33,7 @@ mod versioned;
 
 use install::{Error, Layout};
 use maktab_kit::update::{
-    closing::{CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
+    closing::{self, CANCELLED, CancelGate, EXIT_CLOSE_MANUALLY},
     install_paths::{AppPaths, InstallLayout, LAUNCH_WAIT, UPDATE_FAILED},
 };
 use slint::ComponentHandle;
@@ -43,7 +43,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -316,6 +319,8 @@ fn register_installed(dir: &Path) -> Option<String> {
 /// Start-menu registration cleanly into flat install, update, and recovery
 /// uninstall.
 struct LiveRegistration {
+    #[cfg(windows)]
+    quiet_parent: Option<u32>,
     dir: PathBuf,
     #[cfg(windows)]
     prepared: std::cell::RefCell<Option<platform::PreparedUnregister>>,
@@ -327,6 +332,8 @@ impl LiveRegistration {
             dir,
             #[cfg(windows)]
             prepared: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            quiet_parent: None,
         }
     }
 }
@@ -372,7 +379,11 @@ impl install::RegistrationStore for LiveRegistration {
     fn switch_uninstaller(&self, uninstaller: &Path) -> Result<(), String> {
         #[cfg(windows)]
         {
-            platform::switch_uninstaller(REGISTRY_KEY, uninstaller)
+            platform::switch_uninstaller(
+                REGISTRY_KEY,
+                uninstaller,
+                self.prepared.borrow_mut().as_mut(),
+            )
         }
         #[cfg(not(windows))]
         {
@@ -389,17 +400,21 @@ impl install::RegistrationStore for LiveRegistration {
         }
     }
 
-    fn unregister_app(&self) -> Result<(), String> {
+    fn unregister_app(&self) -> Result<Option<String>, String> {
         let _ = maktab_kit::update::fs_ops::record_hook("unregister_app", Path::new(REGISTRY_KEY));
         #[cfg(windows)]
         {
             let prepared = self.prepared.borrow_mut().take();
-            platform::unregister_prepared(APP, REGISTRY_KEY, &self.dir, prepared)
+            let notice = platform::unregister_prepared(APP, REGISTRY_KEY, &self.dir, prepared)?;
+            if let Some(parent) = self.quiet_parent {
+                maktab_kit::update::uninstall::release_launcher(parent);
+            }
+            Ok(notice)
         }
         #[cfg(not(windows))]
         {
             let _ = &self.dir;
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -469,6 +484,14 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     if !rtl || raw.is_empty() {
         return raw.to_owned();
     }
+    // A notice can carry several notes, one per line.
+    if raw.contains('\n') {
+        let lines: Vec<_> = raw
+            .lines()
+            .map(|line| localize_runtime_message(line, app, app_ar, rtl))
+            .collect();
+        return lines.join("\n");
+    }
     if raw == "Preparing application files..." || raw == "Preparing application files…" {
         return "جارٍ تجهيز ملفات التطبيق…".into();
     }
@@ -496,6 +519,21 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     }
     if raw == "A newer version is already installed." {
         return "يوجد إصدار أحدث مثبّت بالفعل.".into();
+    }
+    if let Some(rest) = raw.strip_prefix("Kept: ") {
+        return format!("تم الاحتفاظ بما يلي: {rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("Kept existing desktop entry ") {
+        return format!("تم الاحتفاظ بأيقونة التشغيل التي عدّلتها كما هي: {rest}");
+    }
+    if let Some(folder) = raw
+        .strip_prefix("Unable to add the menu entry: ")
+        .and_then(|rest| rest.strip_suffix(" is a link"))
+    {
+        return format!("تعذّرت إضافة التطبيق إلى القائمة لأن هذا المجلد رابط: {folder}");
+    }
+    if let Some(key) = raw.strip_prefix("Kept Installed apps entry: ") {
+        return format!("تم الاحتفاظ بإدخال التطبيقات المثبتة: {key}");
     }
     if let Some(rest) = raw.strip_prefix("Kept unverified backup folder untouched: ") {
         return format!("أُبقِيَ على مجلد النسخ الاحتياطي غير المتحقَّق منه دون تعديل: {rest}");
@@ -666,7 +704,7 @@ struct Relaunch {
 impl Relaunch {
     fn launch(&mut self, failure: Option<&str>) -> Result<RelaunchOutcome, String> {
         self.armed = false;
-        let _guard = self
+        let guard = self
             .paths
             .launch_guard(&self.dir, LAUNCH_WAIT)
             .map_err(|e| e.to_string())?;
@@ -676,6 +714,13 @@ impl Relaunch {
         if let Some(reason) = failure
             && accepts_failure_flag(&installed)
         {
+            let combined;
+            let reason = if let Some(kept) = guard.kept_backup() {
+                combined = format!("Kept files in {}. {reason}", kept.display());
+                &combined
+            } else {
+                reason
+            };
             let _ = self.paths.write_failure(&self.dir, reason);
             command.arg(UPDATE_FAILED);
         }
@@ -1237,6 +1282,9 @@ fn run_supervised_update(args: &Args, dir: PathBuf) -> ExitCode {
         return fail(&e.to_string());
     }
     let _ = slint::run_event_loop();
+    // Otherwise the progress window stays open beside the one that reports the
+    // result, and setup keeps running after the user closes that one.
+    let _ = ui.hide();
     let Ok((result, launch)) = rx.recv() else {
         return fail("Setup stopped unexpectedly.");
     };
@@ -1343,16 +1391,62 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
     }
 }
 
+/// An in-app update has nobody left to press "try again": the app that started
+/// it is closed. While another window of the app is open, say so and go on once
+/// it is gone. `stop` returns the plain error, which offers a manual retry.
+fn install_when_closed<T>(
+    exe: &Path,
+    pause: Duration,
+    stop: &dyn Fn() -> bool,
+    waiting: &mut dyn FnMut(bool),
+    mut install: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    loop {
+        // Look first, so waiting does not unpack the files again and again.
+        let result = if closing::is_exe_in_use(exe) {
+            Err(Error::AppOpen)
+        } else {
+            waiting(false);
+            install()
+        };
+        match result {
+            Err(Error::AppOpen | Error::MustCloseManually) if !stop() => {
+                waiting(true);
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
+fn close_others_message(rtl: bool) -> String {
+    if rtl {
+        format!("أغلق نوافذ «{APP_AR}» الأخرى، وسيُستأنف التحديث تلقائيًا.")
+    } else {
+        format!("Close the other {APP} windows. The update will then continue.")
+    }
+}
+
 fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     let layout = match flat_layout() {
         Ok(layout) => layout,
         Err(e) => return fail(&e),
     };
     let allow_close = args.close;
-    let do_install = move || -> (Result<Option<String>, Error>, Option<String>) {
-        let gate = CancelGate::new();
+    let do_install = move |stop: &dyn Fn() -> bool,
+                           waiting: &mut dyn FnMut(bool)|
+          -> (Result<Option<String>, Error>, Option<String>) {
         // X6: Uses the exact same unified close + install routine as `--quiet`.
-        let res = install_flat(&layout, allow_close, &gate, &mut |_, _| {}, || {});
+        let res = install_when_closed(
+            &layout.exe(),
+            Duration::from_millis(500),
+            stop,
+            waiting,
+            || {
+                let gate = CancelGate::new();
+                install_flat(&layout, allow_close, &gate, &mut |_, _| {}, || {})
+            },
+        );
         if let Ok(ref notice) = res {
             if let Some(notice) = notice {
                 eprintln!("{APP} installed. {notice}");
@@ -1399,7 +1493,7 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     // Try showing the compact "Updating <App>…" window; if headless (e.g. CI
     // without a display), run directly without delaying or failing.
     let Ok(ui) = Setup::new() else {
-        let (res, relaunch_notice) = do_install();
+        let (res, relaunch_notice) = do_install(&|| true, &mut |_| {});
         return finish_relaunch(res, relaunch_notice);
     };
     ui.set_dark(args.dark.unwrap_or_else(platform::dark));
@@ -1412,23 +1506,43 @@ fn run_quiet_relaunch_with_compact(args: &Args, dir: PathBuf) -> ExitCode {
     ui.set_updating(true);
     ui.set_phase(Phase::Busy);
     ui.set_can_cancel(false);
-    ui.window()
-        .on_close_requested(|| slint::CloseRequestResponse::KeepWindowShown);
+    // Closing the window gives up only while it waits for the app to close.
+    let stop = Arc::new(AtomicBool::new(false));
+    let is_waiting = Arc::new(AtomicBool::new(false));
+    ui.window().on_close_requested({
+        let (stop, is_waiting) = (stop.clone(), is_waiting.clone());
+        move || {
+            stop.store(is_waiting.load(Ordering::Acquire), Ordering::Release);
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    });
     platform::center_window(ui.window(), 340.0, 112.0);
     if ui.show().is_err() {
-        let (res, relaunch_notice) = do_install();
+        let (res, relaunch_notice) = do_install(&|| true, &mut |_| {});
         return finish_relaunch(res, relaunch_notice);
     }
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let outcome = do_install();
+        let outcome = do_install(&|| stop.load(Ordering::Acquire), &mut |now| {
+            if is_waiting.swap(now, Ordering::AcqRel) != now {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_progress_text(if now {
+                        close_others_message(ui.get_rtl()).into()
+                    } else {
+                        Default::default()
+                    });
+                });
+            }
+        });
         let _ = tx.send(outcome);
         let _ = slint::invoke_from_event_loop(|| {
             let _ = slint::quit_event_loop();
         });
     });
     let _ = slint::run_event_loop();
+    let _ = ui.hide();
     let Ok((res, relaunch_notice)) = rx.recv() else {
         return fail("Setup stopped unexpectedly.");
     };
@@ -1478,8 +1592,16 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
             Err(e) => return fail(&format!("Unable to start the uninstaller: {e}")),
         };
         if args.quiet {
-            return match command.status() {
-                Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            #[cfg(windows)]
+            let result = maktab_kit::update::uninstall::wait_for_uninstall(&mut command);
+            #[cfg(not(windows))]
+            let result = command.status().map(|status| status.code().unwrap_or(1));
+            return match result {
+                // Windows crash statuses are full DWORDs, not eight-bit codes.
+                #[cfg(windows)]
+                Ok(code) => std::process::exit(code),
+                #[cfg(not(windows))]
+                Ok(code) => ExitCode::from(code as u8),
                 Err(e) => fail(&format!("Unable to start the uninstaller: {e}")),
             };
         }
@@ -1492,6 +1614,11 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
             let reg = LiveRegistration::new(layout.dir());
+            #[cfg(windows)]
+            let reg = LiveRegistration {
+                quiet_parent: Some(parent),
+                ..reg
+            };
             let (notice, deferred) = install::remove_with_recovery_uninstaller(
                 layout,
                 &lock,
@@ -2074,6 +2201,52 @@ mod tests {
                 Some(&semver::Version::new(0, 6, 10))
             ));
         }
+    }
+
+    #[test]
+    fn an_update_waits_until_the_app_is_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("App.exe");
+        let shown = std::cell::RefCell::new(Vec::new());
+        let mut tries = 0;
+        let result = install_when_closed(
+            &exe,
+            Duration::ZERO,
+            &|| false,
+            &mut |now| shown.borrow_mut().push(now),
+            || {
+                tries += 1;
+                match tries {
+                    1 => Err(Error::AppOpen),
+                    2 => Err(Error::MustCloseManually),
+                    _ => Ok("installed"),
+                }
+            },
+        );
+        assert_eq!(result.unwrap(), "installed");
+        assert_eq!(*shown.borrow(), [false, true, false, true, false]);
+
+        // Giving up, or having no window to say so, returns the plain error.
+        let result = install_when_closed(&exe, Duration::ZERO, &|| true, &mut |_| {}, || {
+            Err::<(), _>(Error::AppOpen)
+        });
+        assert!(matches!(result, Err(Error::AppOpen)));
+        // Other errors are not waited for.
+        let result = install_when_closed(&exe, Duration::ZERO, &|| false, &mut |_| {}, || {
+            Err::<(), _>(Error::Other("disk".into()))
+        });
+        assert!(matches!(result, Err(Error::Other(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_program_is_noticed_before_unpacking() {
+        // This test program is running, like a second window of the app.
+        let exe = env::current_exe().unwrap();
+        let result = install_when_closed(&exe, Duration::ZERO, &|| true, &mut |_| {}, || {
+            unreachable!("must not unpack while the app is open") as Result<(), Error>
+        });
+        assert!(matches!(result, Err(Error::AppOpen)));
     }
 
     #[test]
@@ -3153,10 +3326,23 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml"),
         )
         .unwrap();
+        let script = include_str!("../../.github/scripts/test-setup.ps1");
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let fixtures = include_str!("../../.github/scripts/build-setup-fixtures.ps1");
         assert!(
-            workflow.contains(".$env:APP-setup.lock")
-                && workflow.contains("$_.Name -notin $allowedLocks"),
-            "W7: release.yml leftover check must explicitly allow the permanent lock file name"
+            workflow.contains("./.maktab-kit/.github/scripts/test-setup.ps1 -Setup")
+                && !workflow.contains("-UnsignedFixture")
+                && script.contains("simplysign.ps1")
+                && script.contains(".$env:APP-setup.lock")
+                && script.contains("$_.Name -notin $allowedLocks"),
+            "Release verification must retain signatures and the permanent lock exception"
+        );
+        assert!(
+            ci.contains("./.github/scripts/build-setup-fixtures.ps1")
+                && fixtures.contains("'flat', 'versioned'")
+                && fixtures.contains("$recovery in $false, $true")
+                && fixtures.contains("test-setup.ps1"),
+            "Windows CI must exercise both uninstallers from both entry points"
         );
         assert!(
             workflow.contains("MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed'")

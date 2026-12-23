@@ -27,6 +27,9 @@ mod catalog;
 mod engine;
 mod platform;
 mod source;
+mod stage;
+#[cfg(unix)]
+mod unix;
 
 #[cfg(test)]
 mod tests;
@@ -36,23 +39,27 @@ use catalog::{
     SystemInspector, official_catalog,
 };
 use engine::{
-    AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase, ProgressObserver,
-    QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine, SuiteExitCode,
-    SuitePresentation, default_log_path, entry_progress, evaluate_suite_state, format_entry_badge,
-    format_size, parse_newer_suite_version,
+    AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision, PresentationPhase,
+    ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
+    SuiteExitCode, SuitePresentation, default_log_path, entry_progress, evaluate_suite_state,
+    format_entry_badge, format_size, parse_newer_suite_version,
 };
 use maktab_kit::update::status::Lang;
 use semver::Version;
 use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
 use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
 use std::{
+    cell::RefCell,
     env,
+    path::PathBuf,
     process::ExitCode,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 slint::include_modules!();
@@ -65,9 +72,17 @@ const DEFAULT_WIN_H: f32 = 650.0;
 
 fn main() -> ExitCode {
     platform::restrict_dll_search();
-    let _ = env::set_current_dir(env::temp_dir());
+    let temp = env::temp_dir();
+    #[cfg(unix)]
+    let temp = maktab_kit::update::fs_ops::resolve_user_path(&temp);
+    let _ = env::set_current_dir(&temp);
 
-    let cli = match CliArgs::parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).collect::<Vec<_>>();
+    let uninstall = cfg!(unix) && args.iter().any(|arg| arg == "--uninstall");
+    if uninstall {
+        args.retain(|arg| arg != "--uninstall");
+    }
+    let cli = match CliArgs::parse(args) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("Maktab Setup: {e}");
@@ -104,15 +119,30 @@ fn main() -> ExitCode {
         }
     };
 
-    // Z7: Clean up orphaned `maktab-suite-stage-*` folders from prior crashes
-    // (skipping symlinks/junctions and any locked active staging directory).
-    let _ = platform::cleanup_stale_staging_dirs(&std::env::temp_dir());
+    #[cfg(unix)]
+    if uninstall {
+        let Some([id]) = cli.apps.as_deref().filter(|_| cli.quiet) else {
+            return ExitCode::from(SuiteExitCode::InvalidArgs as u8);
+        };
+        let app = official_catalog()
+            .into_iter()
+            .find(|app| app.id == *id)
+            .unwrap();
+        let result = unix::uninstall(&app, false);
+        println!("{}", unix::removal_message(&result, lang == Lang::Ar));
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     if cli.quiet {
+        let _cleanup = platform::BackgroundCleanup::start(temp);
         return run_quiet(&cli, lang);
     }
 
-    run_window(&cli, lang)
+    run_window(&cli, lang, temp)
 }
 
 fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
@@ -153,12 +183,20 @@ fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
         allow_close: cli.close,
     };
     let summary = engine.run_batch_with_cancel(lang, false, &cancel, &mut observer);
+    engine::wait_for_stages(Duration::from_secs(1));
     let final_pres = engine::quiet_result(
         &engine.entries,
         cli.apps.as_deref(),
         summary.cancelled,
         lang,
     );
+    for entry in &engine.entries {
+        if !entry.kept.is_empty()
+            && let Some(message) = entry.recovery_message(lang)
+        {
+            eprintln!("{} — {message}", entry.spec.name_en);
+        }
+    }
     for (id, reason) in &final_pres.batch_summary.failed {
         eprintln!("Maktab Setup: {} failed: {reason}", id.slug());
     }
@@ -295,11 +333,7 @@ pub(crate) fn apply_cancel_or_close(snap: &mut UiSnapshot, lang: Lang) -> bool {
 #[derive(Clone, Debug)]
 enum OverallActivity {
     None,
-    RunningApp {
-        app_en: String,
-        app_ar: String,
-        state: AppRunState,
-    },
+    Running(BatchProgress),
     PartialFail,
     Done,
 }
@@ -313,6 +347,8 @@ struct UiSnapshot {
     activity: OverallActivity,
     banner: ActiveBanner,
     cancelling: bool,
+    /// Cancel came after a setup had started, so that one still finishes.
+    finishing: bool,
 }
 
 impl UiSnapshot {
@@ -326,6 +362,7 @@ impl UiSnapshot {
             activity: OverallActivity::None,
             banner: ActiveBanner::None,
             cancelling: false,
+            finishing: false,
         }
     }
 
@@ -350,6 +387,12 @@ fn build_row_models(
     lang: Lang,
 ) -> ModelRc<AppRowData> {
     let rtl = lang.is_rtl();
+    #[cfg(unix)]
+    {
+        ui.set_destination(unix::bareed_label(rtl).into());
+        ui.set_second_destination(unix::destination_label(rtl).into());
+    }
+    #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
         ui.set_destination(
             std::path::PathBuf::from(local)
@@ -373,10 +416,31 @@ fn build_row_models(
                     | AppRunState::Unconfirmed { .. }
                     | AppRunState::Skipped(_)
             );
-            let error_detail = entry.detail_reason(lang).unwrap_or_default();
+            let kept =
+                !entry.kept.is_empty() && matches!(entry.run_state, AppRunState::Done { .. });
+            let error_detail = if kept {
+                entry
+                    .kept
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                entry.detail_reason(lang).unwrap_or_default()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let command = "";
+            #[cfg(target_os = "linux")]
+            let command = match &entry.run_state {
+                AppRunState::Failed(engine::SuiteReason::MissingLibrary(lib)) => {
+                    lib.command.as_str()
+                }
+                _ => "",
+            };
             let download_url = entry.download_page_url().unwrap_or_default().to_owned();
             let is_expanded = expanded.get(idx).copied().unwrap_or(false);
             AppRowData {
+                removable: cfg!(unix) && entry.is_installed_now(),
                 id: entry.spec.id.slug().into(),
                 name_en: entry.spec.name_en.clone().into(),
                 name_ar: entry.spec.name_ar.clone().into(),
@@ -427,11 +491,116 @@ fn build_row_models(
                     .into(),
                 error_detail: error_detail.into(),
                 download_url: download_url.into(),
-                expanded: is_expanded,
+                copy_command: command.into(),
+                expanded: is_expanded || !command.is_empty() || kept,
             }
         })
         .collect();
     ModelRc::new(VecModel::from(rows))
+}
+
+fn downloaded_percent(part: f32, rtl: bool) -> String {
+    // Only the last byte makes it 100%.
+    let percent = (part * 100.0).floor();
+    if rtl {
+        format!("تم تنزيل {percent}%")
+    } else {
+        format!("{percent}% downloaded")
+    }
+}
+
+/// What happens after Cancel: a setup that has started is left to finish.
+fn cancel_note(snap: &UiSnapshot, rtl: bool) -> String {
+    let running = snap
+        .entries
+        .iter()
+        .filter(|_| snap.finishing)
+        .find(|e| e.run_state == AppRunState::Installing);
+    match (running, rtl) {
+        (Some(app), false) => format!(
+            "{} will finish installing. Nothing else will start.",
+            app.spec.name_en
+        ),
+        (Some(app), true) => format!("سيكتمل تثبيت {}، ولن يبدأ غيره.", app.spec.name_ar),
+        (None, false) => "Stopping now. Nothing more will be installed.".into(),
+        (None, true) => "يجري الإيقاف الآن، ولن يُثبَّت شيء آخر.".into(),
+    }
+}
+
+/// One line for what is happening now: the running setup first, then downloads.
+fn running_status(entries: &[AppEntry], rtl: bool) -> String {
+    let chosen: Vec<_> = entries.iter().filter(|e| e.selected).collect();
+    let name = |e: &AppEntry| {
+        if rtl {
+            e.spec.name_ar.clone()
+        } else {
+            e.spec.name_en.clone()
+        }
+    };
+    if let Some(app) = chosen
+        .iter()
+        .find(|e| e.run_state == AppRunState::Installing)
+    {
+        let finished = chosen
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.run_state,
+                    AppRunState::Done { .. }
+                        | AppRunState::AlreadyCurrent { .. }
+                        | AppRunState::Unconfirmed { .. }
+                        | AppRunState::Skipped(_)
+                        | AppRunState::Failed(_)
+                )
+            })
+            .count();
+        let (index, total, name) = (finished + 1, chosen.len(), name(app));
+        return if rtl {
+            format!("جارٍ التثبيت {index} من {total} — {name}")
+        } else {
+            format!("Installing {index} of {total} — {name}")
+        };
+    }
+    let downloading: Vec<_> = chosen
+        .iter()
+        .filter(|e| matches!(e.run_state, AppRunState::Downloading { .. }))
+        .collect();
+    match (downloading.as_slice(), rtl) {
+        ([], _) => {}
+        ([app], true) => return format!("جارٍ تنزيل {}", name(app)),
+        ([app], false) => return format!("Downloading {}", name(app)),
+        ([_, _], true) => return "جارٍ تنزيل تطبيقين".into(),
+        (apps, true) => return format!("جارٍ تنزيل {} تطبيقات", apps.len()),
+        (apps, false) => return format!("Downloading {} apps", apps.len()),
+    }
+    if let Some(app) = chosen
+        .iter()
+        .find(|e| e.run_state == AppRunState::Verifying)
+    {
+        return if rtl {
+            format!("جارٍ فحص التنزيل — {}", name(app))
+        } else {
+            format!("Checking the download — {}", name(app))
+        };
+    }
+    let asking = |e: &&AppEntry| {
+        matches!(
+            e.run_state,
+            AppRunState::WaitingClose | AppRunState::WaitingUnknownConfirm
+        )
+    };
+    if chosen.iter().any(asking) {
+        return if rtl {
+            "بانتظار ردّك".into()
+        } else {
+            "Waiting for your answer".into()
+        };
+    }
+    if rtl {
+        "جارٍ تثبيت التطبيقات المحددة…".into()
+    } else {
+        "Installing selected apps…".into()
+    }
 }
 
 fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
@@ -448,17 +617,40 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_total_size_text(format_size(pres.total_download_bytes, rtl).into());
     ui.set_selection_summary(pres.selection_summary.into());
     ui.set_primary_button_label(pres.primary_button_label.into());
-    ui.set_primary_enabled(pres.primary_enabled);
+    ui.set_close_only(
+        cfg!(unix) && pres.phase == PresentationPhase::Ready && pres.all_confirmed_current,
+    );
+    ui.set_primary_enabled(pres.primary_enabled || ui.get_close_only());
     ui.set_secondary_button_label(pres.secondary_button_label.into());
     ui.set_retry_button_label(pres.retry_button_label.into());
     ui.set_has_retryable(pres.retry_action != RetryAction::None);
     ui.set_has_installed_to_open(pres.has_installed_to_open);
     ui.set_selection_locked(pres.selection_locked);
     ui.set_is_cancelling(snap.cancelling);
+    ui.set_cancel_note(cancel_note(snap, rtl).into());
 
     let pct_clamped = snap.overall_progress.clamp(0.0, 1.0);
     ui.set_overall_progress(pct_clamped);
     ui.set_overall_pct_text(format!("{:.0}%", pct_clamped * 100.0).into());
+
+    // A run that stopped early is measured in finished apps: its downloads may
+    // all have arrived, and a full bar would read as finished.
+    if matches!(
+        pres.phase,
+        PresentationPhase::PartialFail | PresentationPhase::Cancelled
+    ) {
+        let done = pres.batch_summary.succeeded.len();
+        let total = snap.entries.iter().filter(|e| e.selected).count();
+        ui.set_overall_progress(done as f32 / total.max(1) as f32);
+        ui.set_overall_pct_text(
+            if rtl {
+                format!("اكتمل {done} من {total}")
+            } else {
+                format!("{done} of {total} done")
+            }
+            .into(),
+        );
+    }
 
     if pres.phase == PresentationPhase::Done
         && snap.entries.iter().all(AppEntry::is_confirmed_current)
@@ -474,77 +666,35 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         );
     }
     let overall_status = match &snap.activity {
-        OverallActivity::RunningApp {
-            app_en,
-            app_ar,
-            state,
-        } if matches!(
-            pres.phase,
-            PresentationPhase::Running
-                | PresentationPhase::OpenApp
-                | PresentationPhase::UnknownVersion
-        ) =>
+        OverallActivity::Running(progress)
+            if matches!(
+                pres.phase,
+                PresentationPhase::Running
+                    | PresentationPhase::OpenApp
+                    | PresentationPhase::UnknownVersion
+            ) =>
         {
-            let name = if rtl { app_ar } else { app_en };
-            let chosen: Vec<_> = snap.entries.iter().filter(|e| e.selected).collect();
-            let total = chosen.len();
-            let index = chosen
-                .iter()
-                .position(|e| e.spec.name_en == *app_en)
-                .unwrap_or_default()
-                + 1;
-            let bytes: u64 = chosen.iter().map(|e| e.download_bytes()).sum();
-            let received: u64 = chosen
-                .iter()
-                .map(|e| match e.run_state {
-                    AppRunState::Downloading { received, .. } => received,
-                    AppRunState::Installing | AppRunState::Verifying | AppRunState::Done { .. } => {
-                        e.download_bytes()
-                    }
-                    _ => 0,
-                })
-                .sum();
-            if bytes > 0 {
+            if progress.total > 0 {
                 let unit = if rtl { "م.ب" } else { "MB" };
                 ui.set_overall_pct_text(
                     format!(
-                        "{:.0}% · {} / {} {unit}",
-                        pct_clamped * 100.,
-                        received / 1048576,
-                        bytes / 1048576
+                        "{} · {} / {} {unit}",
+                        downloaded_percent(pct_clamped, rtl),
+                        progress.received / 1048576,
+                        progress.total / 1048576
                     )
                     .into(),
                 );
             }
-            match state {
-                AppRunState::Downloading { .. } => {
-                    if rtl {
-                        format!("جارٍ التثبيت {index} من {total} — {name}")
-                    } else {
-                        format!("Installing {index} of {total} — {name}")
-                    }
+            if snap.cancelling && !snap.finishing {
+                if rtl {
+                    "جارٍ الإلغاء…"
+                } else {
+                    "Cancelling…"
                 }
-                AppRunState::Verifying => {
-                    if rtl {
-                        format!("جارٍ فحص التنزيل — {name}")
-                    } else {
-                        format!("Checking the download — {name}")
-                    }
-                }
-                AppRunState::Installing => {
-                    if rtl {
-                        format!("جارٍ التثبيت {index} من {total} — {name}")
-                    } else {
-                        format!("Installing {index} of {total} — {name}")
-                    }
-                }
-                _ => {
-                    if rtl {
-                        "جارٍ تثبيت التطبيقات المحددة…".into()
-                    } else {
-                        "Installing selected apps…".into()
-                    }
-                }
+                .into()
+            } else {
+                running_status(&snap.entries, rtl)
             }
         }
         _ => pres.overall_status,
@@ -573,13 +723,13 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
             if rtl {
                 (
                     "لا يوجد اتصال بالإنترنت".into(),
-                    "يحتاج إعداد مكتب للاتصال لتنزيل الحزم الموقّعة. أعد الاتصال وحاول مجدداً.".into(),
+                    "يحتاج إعداد مكتب للاتصال للتحقق من التنزيلات. أعد الاتصال وحاول مجدداً.".into(),
                     String::new(),
                 )
             } else {
                 (
                     "No internet connection".into(),
-                    "Maktab Setup needs a connection to fetch signed installers. Reconnect and try again."
+                    "Maktab Setup needs a connection to verify downloads. Reconnect and try again."
                         .into(),
                     String::new(),
                 )
@@ -848,10 +998,12 @@ impl ActiveRun {
         self.id.load(Ordering::Acquire) == id
     }
 
-    fn cancel_current(&self) {
+    /// Returns whether a setup has started that will still finish.
+    fn cancel_current(&self) -> bool {
         let slot = self.current.lock().unwrap();
         slot.0.request_cancel();
         slot.1.cancel_and_wake();
+        slot.0.installer_running()
     }
 
     fn respond_prompt(&self, decision: OpenAppDecision) {
@@ -925,7 +1077,7 @@ impl UiObserver {
 }
 
 impl ProgressObserver for UiObserver {
-    fn on_app_update(&mut self, index: usize, entry: &AppEntry, overall_pct: f32) {
+    fn on_app_update(&self, index: usize, entry: &AppEntry, progress: BatchProgress) {
         if !self.active_run.is_current(self.run_id) {
             return;
         }
@@ -935,12 +1087,10 @@ impl ProgressObserver for UiObserver {
                 snap.entries[index] = entry.clone();
                 snap.sync_row_auto_expand(index);
             }
-            snap.overall_progress = overall_pct.clamp(0.0, 1.0);
-            snap.activity = OverallActivity::RunningApp {
-                app_en: entry.spec.name_en.clone(),
-                app_ar: entry.spec.name_ar.clone(),
-                state: entry.run_state.clone(),
-            };
+            if progress.total > 0 {
+                snap.overall_progress = progress.received as f32 / progress.total as f32;
+            }
+            snap.activity = OverallActivity::Running(progress);
         }
         let snap_ref = self.snapshot.clone();
         let active_ref = self.active_run.clone();
@@ -955,7 +1105,7 @@ impl ProgressObserver for UiObserver {
         });
     }
 
-    fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision {
+    fn on_open_app(&self, app: &AppSpec, supports_close: bool) -> OpenAppDecision {
         self.prompt(
             SessionMode::PromptOpenApp,
             ActiveBanner::OpenApp {
@@ -966,7 +1116,7 @@ impl ProgressObserver for UiObserver {
         )
     }
 
-    fn on_unknown_version(&mut self, app: &AppSpec, target: &Version) -> OpenAppDecision {
+    fn on_unknown_version(&self, app: &AppSpec, target: &Version) -> OpenAppDecision {
         self.prompt(
             SessionMode::PromptUnknownVersion,
             ActiveBanner::UnknownVersion {
@@ -1185,12 +1335,6 @@ fn spawn_install(
                         .filter(|e| e.needs_batch_continue())
                         .count();
                     let done_count = bs.succeeded.len();
-                    let total = done_count + remaining;
-                    snap.overall_progress = if total > 0 {
-                        (done_count as f32 / total as f32).min(0.95)
-                    } else {
-                        0.0
-                    };
                     snap.banner = ActiveBanner::Cancelled {
                         succeeded: done_count,
                         remaining,
@@ -1203,14 +1347,6 @@ fn spawn_install(
                     snap.activity = OverallActivity::None;
                 }
                 PresentationPhase::PartialFail => {
-                    let done_count = bs.succeeded.len();
-                    let total =
-                        done_count + bs.failed.len() + bs.skipped.len() + bs.unconfirmed.len();
-                    snap.overall_progress = if total > 0 {
-                        (done_count as f32 / total as f32).min(0.95)
-                    } else {
-                        0.0
-                    };
                     snap.activity = OverallActivity::PartialFail;
                     snap.banner = ActiveBanner::PartialFail {
                         succeeded: bs.succeeded.len(),
@@ -1244,7 +1380,7 @@ fn spawn_install(
     });
 }
 
-fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
+fn run_window(cli: &CliArgs, initial_lang: Lang, temp: PathBuf) -> ExitCode {
     let ui = match SuiteSetup::new() {
         Ok(ui) => ui,
         Err(e) => {
@@ -1476,6 +1612,28 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         run_skip_prompt.respond_prompt(OpenAppDecision::Skip);
     });
 
+    #[cfg(unix)]
+    {
+        let weak = ui.as_weak();
+        let removal = engine.clone();
+        ui.on_remove_app(move |idx| {
+            if let Some(ui) = weak.upgrade()
+                && let Ok(guard) = removal.try_lock()
+                && let Some(entry) = guard.entries.get(idx as usize)
+            {
+                let result = unix::uninstall(&entry.spec, ui.get_delete_data());
+                ui.set_removal_details(
+                    result
+                        .as_ref()
+                        .err()
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                        .into(),
+                );
+                ui.set_removal_result(unix::removal_message(&result, ui.get_rtl()).into());
+            }
+        });
+    }
     let single = engine.clone();
     ui.on_open_one(move |idx| {
         if let Ok(guard) = single.try_lock() {
@@ -1504,7 +1662,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 drop(snap);
                 let _ = slint::quit_event_loop();
             } else {
-                run_cancel.cancel_current();
+                snap.finishing = run_cancel.cancel_current();
                 ui.set_can_cancel(false);
                 render_snapshot(&ui, &snap, lang);
             }
@@ -1524,7 +1682,7 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
                 run_close.cancel_current();
                 return slint::CloseRequestResponse::HideWindow;
             }
-            run_close.cancel_current();
+            snap.finishing = run_close.cancel_current();
             ui.set_can_cancel(false);
             render_snapshot(&ui, &snap, lang);
             return slint::CloseRequestResponse::KeepWindowShown;
@@ -1541,10 +1699,18 @@ fn run_window(cli: &CliArgs, initial_lang: Lang) -> ExitCode {
         false,
     );
     let _ = platform::fit_and_center_window(ui.window(), DEFAULT_WIN_W, DEFAULT_WIN_H);
+    // Leftovers of earlier runs are cleaned once the window is up.
+    let cleanup = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&cleanup);
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        *slot.borrow_mut() = Some(platform::BackgroundCleanup::start(temp));
+    });
     if let Err(e) = ui.run() {
         eprintln!("Maktab Setup window error: {e}");
         return ExitCode::FAILURE;
     }
+    engine::wait_for_stages(Duration::from_secs(1));
+    drop(cleanup.take());
     // O5: Interactive window returns the authoritative exit code of its final
     // presentation state (including Cancelled=3 when closed while Checking).
     let final_lang = Lang::from_rtl(ui.get_rtl());

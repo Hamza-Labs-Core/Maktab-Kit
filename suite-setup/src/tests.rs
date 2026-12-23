@@ -24,9 +24,9 @@ use crate::{
         inspect_dir, inspect_dir_for, official_catalog,
     },
     engine::{
-        AppAvailability, AppEntry, AppRunState, CliArgs, OpenAppDecision, PresentationPhase,
-        ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
-        SuiteExitCode, SuiteReason, entry_progress, evaluate_suite_presentation,
+        AppAvailability, AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision,
+        PresentationPhase, ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel,
+        SuiteEngine, SuiteExitCode, SuiteReason, entry_progress, evaluate_suite_presentation,
         evaluate_suite_state, format_entry_badge, format_size, format_transfer_progress,
         parse_newer_suite_version,
     },
@@ -56,9 +56,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+mod leftovers;
+mod parallel;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
@@ -102,6 +105,7 @@ fn test_catalog_with_keys(keys: &HashMap<AppId, SigningKey>) -> Vec<AppSpec> {
             // Tests using synthetic keys configure a test floor so batch/download
             // scenarios can run. Gate tests override it explicitly.
             spec.min_version = Some(Version::new(0, 1, 0));
+            spec.close_flag_since = Some(Version::new(0, 1, 0));
             spec
         })
         .collect()
@@ -113,6 +117,8 @@ struct FakeSource {
     downloads_started: Mutex<Vec<AppId>>,
     feed_fetches: Mutex<Vec<AppId>>,
     cancel_on_app: Mutex<Option<AppId>>,
+    /// Apps whose download only ends when the batch is cancelled.
+    held: Mutex<Vec<AppId>>,
 }
 
 impl FakeSource {
@@ -123,6 +129,7 @@ impl FakeSource {
             downloads_started: Mutex::new(Vec::new()),
             feed_fetches: Mutex::new(Vec::new()),
             cancel_on_app: Mutex::new(None),
+            held: Mutex::default(),
         }
     }
 }
@@ -157,6 +164,9 @@ impl PackageSource for FakeSource {
         {
             cancel.store(true, Ordering::Release);
             return Err(UpdateError::Cancelled);
+        }
+        while self.held.lock().unwrap().contains(&app.id) && !cancel.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if cancel.load(Ordering::Acquire) {
             return Err(UpdateError::Cancelled);
@@ -240,7 +250,7 @@ impl InstallerRunner for FakeRunner {
         lang: Lang,
         allow_close: bool,
         gate: &CancelGate,
-    ) -> Result<(), RunQuietError> {
+    ) -> Result<Vec<PathBuf>, RunQuietError> {
         // Z3: Run hook simulating cancel arriving AFTER "Installing" / hash+signature
         // verification and RIGHT BEFORE `gate.begin_commit()` / `Command::status`.
         if let Some(hook) = self.on_before_commit.lock().unwrap().as_ref() {
@@ -275,7 +285,7 @@ impl InstallerRunner for FakeRunner {
                 .unwrap()
                 .insert(app.id, InstalledState::Installed(target_ver));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn open_app(&self, app: &AppSpec, _exe: &Path) -> Result<(), String> {
@@ -431,14 +441,75 @@ fn official_catalog_has_six_valid_keys_https_feeds_and_bareed_compatibility() {
         vec!["--quiet"]
     );
     assert_eq!(
-        bareed.quiet_install_args(&Version::new(0, 6, 59), Lang::Ar, true),
+        bareed.quiet_install_args(&Version::new(0, 6, 61), Lang::Ar, true),
         vec!["--quiet", "--close"]
     );
 
     for spec in catalog.iter().filter(|s| s.id != AppId::Bareed) {
         let args = spec.quiet_install_args(&Version::new(0, 2, 0), Lang::En, true);
         assert_eq!(args, vec!["--quiet", "--lang=en", "--close"]);
+        // The oldest version we install rejects `--close`: never pass it.
+        let floor = spec.min_version.clone().unwrap();
+        assert!(!spec.supports_close(&floor));
+        let args = spec.quiet_install_args(&floor, Lang::En, true);
+        assert_eq!(args, vec!["--quiet", "--lang=en"]);
     }
+}
+
+#[test]
+fn every_app_has_an_install_floor_and_a_close_flag_version() {
+    for spec in official_catalog() {
+        let floor = spec.min_version.clone().expect("install floor");
+        let close = spec.close_flag_since.clone().expect("close flag version");
+        assert!(close >= floor, "{}", spec.name_en);
+        assert_eq!(spec.check_version_floor(&floor), Ok(()));
+    }
+}
+
+#[test]
+fn an_open_app_whose_setup_cannot_close_it_waits_until_it_is_closed() {
+    struct ClosesOnThirdAsk(Arc<Mutex<Vec<AppId>>>, AtomicUsize);
+    impl ProgressObserver for ClosesOnThirdAsk {
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, _: &AppSpec, supports_close: bool) -> OpenAppDecision {
+            assert!(!supports_close);
+            if self.1.fetch_add(1, Ordering::SeqCst) == 2 {
+                self.0.lock().unwrap().clear();
+            }
+            OpenAppDecision::CloseAndContinue
+        }
+    }
+    let keys = signing_keys_for_all();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = FakeSource::new();
+    populate_good_feeds(&source, &keys, &[(AppId::Nosos, "0.2.0")]);
+    let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
+    runner.running.lock().unwrap().push(AppId::Nosos);
+    let mut observer = ClosesOnThirdAsk(Arc::clone(&runner.running), AtomicUsize::new(0));
+    let mut specs = test_catalog_with_keys(&keys);
+    for spec in &mut specs {
+        spec.close_flag_since = Some(Version::new(0, 3, 0));
+    }
+    let mut engine = SuiteEngine::new(
+        specs,
+        Some(&[AppId::Nosos]),
+        "windows-x64",
+        source,
+        runner,
+        inspector,
+        None,
+    );
+    engine.refresh_all(Lang::En);
+    let summary = engine.run_batch(Lang::En, false, &AtomicBool::new(false), &mut observer);
+    assert_eq!(observer.1.into_inner(), 3);
+    assert_eq!(summary.succeeded, vec![AppId::Nosos]);
+    assert_eq!(
+        *engine.runner.executed.lock().unwrap(),
+        vec![(
+            AppId::Nosos,
+            vec!["--quiet".to_owned(), "--lang=en".to_owned()]
+        )]
+    );
 }
 
 #[test]
@@ -883,7 +954,7 @@ fn wrong_hash_and_wrong_publisher_stop_execution_without_stopping_other_apps() {
     );
     assert_eq!(retry.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry.succeeded.len(), 6);
-    let retried_ids: Vec<AppId> = engine
+    let mut retried_ids: Vec<AppId> = engine
         .runner
         .executed
         .lock()
@@ -891,7 +962,10 @@ fn wrong_hash_and_wrong_publisher_stop_execution_without_stopping_other_apps() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(retried_ids, vec![AppId::Rosoom, AppId::Wathaeq]);
+    retried_ids.sort_by_key(|id| id.index());
+    let mut expected = vec![AppId::Rosoom, AppId::Wathaeq];
+    expected.sort_by_key(|id| id.index());
+    assert_eq!(retried_ids, expected);
 }
 
 #[test]
@@ -1182,6 +1256,7 @@ fn s6_cancel_checked_before_and_after_child_stops_remaining_apps() {
         &keys,
         &[(AppId::Bareed, "0.6.57"), (AppId::Nosos, "0.1.7")],
     );
+    source.held.lock().unwrap().push(AppId::Nosos);
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_hook = cancel.clone();
@@ -1313,31 +1388,31 @@ fn s7_single_instance_lock_self_update_guard_and_unknown_version_handling() {
     assert_eq!(quiet_res.skipped, vec![AppId::Nosos]);
     assert!(engine.runner.executed.lock().unwrap().is_empty());
 
-    struct ConfirmReplace(usize);
+    struct ConfirmReplace(AtomicUsize);
     impl ProgressObserver for ConfirmReplace {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, _: &AppSpec, _: bool) -> OpenAppDecision {
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, _: &AppSpec, _: bool) -> OpenAppDecision {
             OpenAppDecision::Skip
         }
-        fn on_unknown_version(&mut self, _: &AppSpec, _: &Version) -> OpenAppDecision {
-            self.0 += 1;
+        fn on_unknown_version(&self, _: &AppSpec, _: &Version) -> OpenAppDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
             OpenAppDecision::CloseAndContinue
         }
     }
-    let mut confirm = ConfirmReplace(0);
+    let mut confirm = ConfirmReplace(AtomicUsize::new(0));
     let retry_res = engine.run_batch(Lang::En, true, &cancel, &mut confirm);
-    assert_eq!(confirm.0, 1);
+    assert_eq!(confirm.0.into_inner(), 1);
     assert_eq!(retry_res.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry_res.succeeded, vec![AppId::Nosos]);
 }
 
 #[test]
 fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
-    struct Decider(OpenAppDecision, Vec<AppId>);
+    struct Decider(OpenAppDecision, Mutex<Vec<AppId>>);
     impl ProgressObserver for Decider {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, app: &AppSpec, _: bool) -> OpenAppDecision {
-            self.1.push(app.id);
+        fn on_app_update(&self, _: usize, _: &AppEntry, _: BatchProgress) {}
+        fn on_open_app(&self, app: &AppSpec, _: bool) -> OpenAppDecision {
+            self.1.lock().unwrap().push(app.id);
             self.0
         }
     }
@@ -1365,9 +1440,9 @@ fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
     );
     engine.refresh_all(Lang::En);
     let cancel = AtomicBool::new(false);
-    let mut decider = Decider(OpenAppDecision::Skip, Vec::new());
+    let mut decider = Decider(OpenAppDecision::Skip, Mutex::default());
     let summary = engine.run_batch(Lang::En, false, &cancel, &mut decider);
-    assert_eq!(decider.1, vec![AppId::Bareed]);
+    assert_eq!(*decider.1.lock().unwrap(), vec![AppId::Bareed]);
     assert_eq!(summary.skipped, vec![AppId::Bareed]);
     assert_eq!(summary.succeeded, vec![AppId::Nosos]);
     assert_eq!(
@@ -1378,7 +1453,7 @@ fn open_app_asks_before_closing_and_skipped_app_is_incomplete_and_retryable() {
     assert!(engine.entries[AppId::Bareed.index()].is_retryable());
 
     // Case B: user saves work and chooses Close & continue -> Bareed receives `--quiet --close`!
-    let mut close_decider = Decider(OpenAppDecision::CloseAndContinue, Vec::new());
+    let mut close_decider = Decider(OpenAppDecision::CloseAndContinue, Mutex::default());
     let retry = engine.run_batch(Lang::En, true, &cancel, &mut close_decider);
     assert_eq!(retry.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(retry.succeeded, vec![AppId::Bareed, AppId::Nosos]);
@@ -2859,7 +2934,7 @@ fn z7_startup_cleans_stale_staging_dirs_skips_active_and_symlinks_and_reports_io
         assert!(out.status.success());
     }
 
-    let cleaned = platform::cleanup_stale_staging_dirs(temp.path());
+    let cleaned = platform::cleanup_stale_staging_dirs(temp.path(), &AtomicBool::new(false));
     assert_eq!(cleaned, 1, "only stale_clean should be completely removed");
     assert!(!stale_clean.exists(), "M1: valid stale dir must be cleaned");
     assert!(
@@ -3080,57 +3155,6 @@ fn screenshots() {
                 let is_nosos = spec.id == AppId::Nosos;
                 let (badge_en, badge_ar, tone, show_prog, prog, meta, failed, blocked, err_detail) =
                     match mode {
-                        "progress" => match spec.id {
-                            AppId::Bareed => (
-                                "Updated (0.6.59)",
-                                "تم التحديث (0.6.59)",
-                                3,
-                                true,
-                                1.0,
-                                "100%",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Nosos => (
-                                "Up to date · 0.1.9",
-                                "محدّث · 0.1.9",
-                                2,
-                                false,
-                                0.0,
-                                "",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Jadawel => (
-                                "Installed (0.1.8)",
-                                "تم التثبيت (0.1.8)",
-                                3,
-                                true,
-                                1.0,
-                                "100%",
-                                false,
-                                false,
-                                "",
-                            ),
-                            AppId::Shara2e7 => (
-                                "Downloading 64%",
-                                "جارٍ التنزيل 64%",
-                                0,
-                                true,
-                                0.64,
-                                if rtl {
-                                    "24.3 / 38 م.ب (64%)"
-                                } else {
-                                    "24.3 / 38 MB (64%)"
-                                },
-                                false,
-                                false,
-                                "",
-                            ),
-                            _ => ("Queued", "في الانتظار", 0, true, 0.0, "", false, false, ""),
-                        },
                         "open-app" => match spec.id {
                             AppId::Bareed => (
                                 "App running",
@@ -3165,7 +3189,7 @@ fn screenshots() {
                                 false,
                                 "",
                             ),
-                            _ => ("Queued", "في الانتظار", 0, false, 0.0, "", false, false, ""),
+                            _ => ("Waiting", "في الانتظار", 0, false, 0.0, "", false, false, ""),
                         },
                         "partial-fail" => match spec.id {
                             AppId::Wathaeq => (
@@ -3280,6 +3304,7 @@ fn screenshots() {
                         },
                     };
                 AppRowData {
+                    removable: cfg!(unix) && matches!(tone, 1..=3),
                     id: spec.id.slug().into(),
                     name_en: spec.name_en.clone().into(),
                     name_ar: spec.name_ar.clone().into(),
@@ -3308,6 +3333,7 @@ fn screenshots() {
                     is_failed: failed,
                     is_blocked: blocked,
                     error_summary: "".into(),
+                    copy_command: Default::default(),
                     error_detail: err_detail.into(),
                     download_url: "".into(),
                     expanded: false,
@@ -3583,6 +3609,12 @@ fn screenshots() {
         ui.set_selectable_count(5);
         ui.set_actionable_count(5);
         ui.set_total_size_text(if rtl { "207 م.ب" } else { "207 MB" }.into());
+        #[cfg(unix)]
+        {
+            ui.set_destination(crate::unix::bareed_label(rtl).into());
+            ui.set_second_destination(crate::unix::destination_label(rtl).into());
+        }
+        #[cfg(windows)]
         ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
         ui.set_selection_summary(
             if rtl {
@@ -3614,23 +3646,11 @@ fn screenshots() {
         ui.invoke_scroll_to_row(0);
         match mode {
             "progress" => {
-                ui.set_overall_progress(0.58);
-                ui.set_overall_pct_text(
-                    if rtl {
-                        "58% · 121 / 207 م.ب"
-                    } else {
-                        "58% · 121 / 207 MB"
-                    }
-                    .into(),
-                );
-                ui.set_overall_status(
-                    if rtl {
-                        "جارٍ التثبيت 3 من 5 — شرائح"
-                    } else {
-                        "Installing 3 of 5 — Shara2e7"
-                    }
-                    .into(),
-                );
+                let lang = Lang::from_rtl(rtl);
+                let snap = running_snapshot();
+                render_snapshot(&ui, &snap, lang);
+                #[cfg(windows)]
+                ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
             }
             "open-app" => {
                 ui.set_overall_progress(0.34);
@@ -3742,7 +3762,348 @@ fn screenshots() {
             _ => {}
         }
         render_at(name, rw, rh);
+        if cfg!(unix) && matches!(name, "install-en-dark" | "install-ar-light") {
+            ui.set_removal_index(1);
+            render_at(&name.replace("install", "uninstall"), rw, rh);
+            ui.set_delete_data(true);
+            render_at(&name.replace("install", "delete-data"), rw, rh);
+            ui.set_delete_data(false);
+            ui.set_removal_index(-1);
+        }
     }
+
+    ui.set_dark(true);
+    for lang in [Lang::En, Lang::Ar] {
+        ui.set_rtl(lang.is_rtl());
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            let first = snap.expanded.iter().position(|open| *open).unwrap_or(0);
+            ui.invoke_scroll_to_row(first as i32);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("{name}-{suffix}-dark"), w, h);
+        }
+        for (name, snap) in footer_states() {
+            render_snapshot(&ui, &snap, lang);
+            #[cfg(windows)]
+            ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+            ui.invoke_scroll_to_row(0);
+            let suffix = if lang.is_rtl() { "ar" } else { "en" };
+            render_at(&format!("small-{name}-{suffix}-dark"), 620, 460);
+        }
+    }
+}
+
+/// The moments of a run whose wording depends on what is going on, drawn by the
+/// same code as the window.
+fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
+    let set = |snap: &mut UiSnapshot, from: usize, state: AppRunState| {
+        for entry in &mut snap.entries[from..] {
+            entry.run_state = state.clone();
+        }
+    };
+    let everything = 245 * 1024 * 1024;
+    let all_in = |snap: &mut UiSnapshot| {
+        set(snap, 2, AppRunState::Ready);
+        snap.overall_progress = 1.0;
+        snap.activity = OverallActivity::Running(BatchProgress {
+            received: everything,
+            total: everything,
+        });
+    };
+
+    let mut downloaded = running_snapshot();
+    all_in(&mut downloaded);
+
+    let mut failed = running_snapshot();
+    all_in(&mut failed);
+    set(
+        &mut failed,
+        0,
+        AppRunState::Done {
+            version: Version::new(0, 2, 0),
+            was_update: false,
+        },
+    );
+    failed.entries[5].run_state = AppRunState::Failed(SuiteReason::Update(
+        maktab_kit::update::status::UpdateError::ChecksumMismatch,
+    ));
+    failed.mode = SessionMode::AfterBatch { cancelled: false };
+    failed.activity = OverallActivity::PartialFail;
+    failed.banner = ActiveBanner::PartialFail {
+        succeeded: 5,
+        failed: 1,
+        skipped: 0,
+        unconfirmed: 0,
+    };
+
+    let mut full_disk = failed.clone();
+    full_disk.entries[5].run_state = AppRunState::Failed(SuiteReason::NoSpace {
+        needed: 152 * 1024 * 1024,
+        disk: "C".into(),
+    });
+
+    let mut cancelled = running_snapshot();
+    all_in(&mut cancelled);
+    cancelled.entries[1].run_state = cancelled.entries[0].run_state.clone();
+    set(&mut cancelled, 2, AppRunState::Cancelled);
+    cancelled.mode = SessionMode::AfterBatch { cancelled: true };
+    cancelled.activity = OverallActivity::None;
+    cancelled.banner = ActiveBanner::Cancelled {
+        succeeded: 2,
+        remaining: 4,
+    };
+
+    let mut question = running_snapshot();
+    question.entries[1].run_state = AppRunState::WaitingClose;
+    question.mode = SessionMode::PromptOpenApp;
+    question.banner = ActiveBanner::OpenApp {
+        app_en: question.entries[1].spec.name_en.clone(),
+        app_ar: question.entries[1].spec.name_ar.clone(),
+        supports_close: true,
+    };
+
+    let mut stop_install = running_snapshot();
+    stop_install.cancelling = true;
+    stop_install.finishing = true;
+    // Cancelled while its file was still being checked: it never starts.
+    let mut stop_check = running_snapshot();
+    stop_check.cancelling = true;
+    let mut stop_download = running_snapshot();
+    stop_download.entries[1].run_state = AppRunState::Ready;
+    stop_download.cancelling = true;
+
+    let mut states = vec![
+        ("downloaded", downloaded),
+        ("failed", failed),
+        ("full-disk", full_disk),
+        ("cancelled", cancelled),
+        ("question", question),
+        ("cancelling-install", stop_install),
+        ("cancelling-check", stop_check),
+        ("cancelling-download", stop_download),
+    ];
+    for (_, snap) in &mut states {
+        for i in 0..snap.entries.len() {
+            snap.sync_row_auto_expand(i);
+        }
+        assert!(!snap.presentation(lang).primary_button_label.is_empty());
+    }
+    states
+}
+
+#[test]
+fn the_window_never_says_more_than_what_is_true() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    for lang in [Lang::En, Lang::Ar] {
+        let rtl = lang.is_rtl();
+        ui.set_rtl(rtl);
+        for (name, snap) in changed_states(lang) {
+            render_snapshot(&ui, &snap, lang);
+            let bar = ui.get_overall_progress();
+            let beside = ui.get_overall_pct_text().to_string();
+            let button = ui.get_primary_button_label().to_string();
+            let spoken = ui.get_live_announcement().to_string();
+            let word = |en: &'static str, ar: &'static str| if rtl { ar } else { en };
+            match name {
+                "downloaded" => {
+                    let want = word(
+                        "100% downloaded · 245 / 245 MB",
+                        "تم تنزيل 100% · 245 / 245 م.ب",
+                    );
+                    assert_eq!(beside, want);
+                }
+                "failed" | "full-disk" => {
+                    assert!((bar - 5.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("5 of 6 done", "اكتمل 5 من 6"));
+                }
+                "cancelled" => {
+                    assert!((bar - 2.0 / 6.0).abs() < 0.001, "{name}: {bar}");
+                    assert_eq!(beside, word("2 of 6 done", "اكتمل 2 من 6"));
+                }
+                "question" => {
+                    assert_eq!(button, word("Waiting for your answer", "بانتظار ردّك"));
+                }
+                "cancelling-install" => assert!(
+                    spoken.contains(word("Nosos will finish installing", "سيكتمل تثبيت نصوص")),
+                    "{spoken}"
+                ),
+                "cancelling-check" | "cancelling-download" => assert!(
+                    spoken.contains(word("Nothing more will be installed", "لن يُثبَّت شيء آخر")),
+                    "{spoken}"
+                ),
+                other => panic!("unchecked state {other}"),
+            }
+            if name == "full-disk" {
+                let errors = ui.get_all_errors_text().to_string();
+                assert!(
+                    errors.contains(word("on drive C.", "على القرص \u{200e}C.")),
+                    "{errors}"
+                );
+            }
+        }
+    }
+
+    // One byte short of everything is not 100%.
+    let mut snap = running_snapshot();
+    snap.overall_progress = 0.999;
+    render_snapshot(&ui, &snap, Lang::En);
+    assert!(ui.get_overall_pct_text().starts_with("99% downloaded"));
+    // The question is the news once nothing else is going on.
+    let mut entries = running_snapshot().entries;
+    for entry in &mut entries[1..] {
+        entry.run_state = AppRunState::Ready;
+    }
+    entries[1].run_state = AppRunState::WaitingClose;
+    assert_eq!(
+        crate::running_status(&entries, false),
+        "Waiting for your answer"
+    );
+}
+
+/// Every set of footer buttons the window can show.
+fn footer_states() -> Vec<(&'static str, UiSnapshot)> {
+    let idle = |updates: usize, current: usize| {
+        let mut snap = running_snapshot();
+        for (i, entry) in snap.entries.iter_mut().enumerate() {
+            entry.run_state = AppRunState::Idle;
+            if i < updates {
+                entry.availability = AppAvailability::UpdateAvailable {
+                    installed: Version::new(0, 1, 0),
+                    latest: Version::new(0, 2, 0),
+                };
+            } else if i < updates + current {
+                entry.availability = AppAvailability::UpToDate {
+                    installed: Version::new(0, 2, 0),
+                };
+            }
+        }
+        snap.activity = OverallActivity::None;
+        snap.mode = SessionMode::AfterCheck { cancelled: false };
+        snap
+    };
+    let offline = |entry: &mut AppEntry| {
+        entry.availability = AppAvailability::FeedFailed {
+            installed: InstalledState::NotInstalled,
+            reason: SuiteReason::Update(UpdateError::Network("offline".into())),
+            offline: true,
+        };
+    };
+    let mut unchecked = idle(2, 0);
+    offline(&mut unchecked.entries[5]);
+    let mut no_network = idle(0, 0);
+    no_network.entries.iter_mut().for_each(offline);
+    no_network.banner = ActiveBanner::Offline;
+    let mut none_chosen = idle(0, 0);
+    for entry in &mut none_chosen.entries {
+        entry.selected = false;
+    }
+    let mut checking = idle(0, 0);
+    checking.mode = SessionMode::Checking;
+    let mut stopped_check = idle(0, 0);
+    stopped_check.mode = SessionMode::AfterCheck { cancelled: true };
+    let mut done = running_snapshot();
+    let finished = done.entries[0].run_state.clone();
+    for entry in &mut done.entries {
+        entry.run_state = finished.clone();
+    }
+    done.mode = SessionMode::AfterBatch { cancelled: false };
+    done.activity = OverallActivity::Done;
+    done.overall_progress = 1.0;
+
+    let mut states = vec![
+        ("ready", idle(0, 0)),
+        ("ready-mixed", idle(2, 0)),
+        ("ready-current", idle(0, 6)),
+        ("ready-none", none_chosen),
+        ("ready-unchecked", unchecked),
+        ("offline", no_network),
+        ("checking", checking),
+        ("check-cancelled", stopped_check),
+        ("done", done),
+    ];
+    states.extend(changed_states(Lang::En));
+    states
+}
+
+#[test]
+fn the_footer_shows_whole_words_at_the_smallest_size() {
+    for (w, h) in [(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32), (620, 460)] {
+        let (ui, window) = new_test_suite_ui(w, h);
+        for lang in [Lang::En, Lang::Ar] {
+            ui.set_rtl(lang.is_rtl());
+            for (name, snap) in footer_states() {
+                render_snapshot(&ui, &snap, lang);
+                ui.set_destination(r"C:\Users\Name\AppData\Local\Programs".into());
+                // Elsewhere this line is a folder, which may be shortened.
+                ui.set_second_destination("".into());
+                let _ = render_suite_frame(&window, w, h);
+                let at = format!("{name} {lang:?} {w}x{h}");
+                assert!(ui.get_layout_footer_note_cut() < 0.5, "note: {at}");
+                assert!(ui.get_layout_footer_buttons_cut() < 0.5, "buttons: {at}");
+                let (x, width) = (
+                    ui.get_layout_footer_buttons_x(),
+                    ui.get_layout_footer_buttons_width(),
+                );
+                assert!(
+                    x >= 0.0 && x + width <= w as f32 - 49.0,
+                    "buttons leave the window: {at} ({x} + {width})"
+                );
+            }
+        }
+    }
+}
+
+/// A batch midway: one app done, one installing, one ready, two downloading and
+/// one waiting for its turn.
+fn running_snapshot() -> UiSnapshot {
+    const MB: u64 = 1024 * 1024;
+    let sizes = [55, 38, 39, 38, 37, 38];
+    let mut entries: Vec<AppEntry> = official_catalog()
+        .into_iter()
+        .map(|spec| AppEntry::new(spec, true))
+        .collect();
+    for (i, entry) in entries.iter_mut().enumerate() {
+        let version = Version::new(0, 2, i as u64);
+        let total = sizes[i] * MB;
+        entry.availability = AppAvailability::NotInstalled {
+            latest: version.clone(),
+        };
+        entry.verified_asset = Some((
+            version.clone(),
+            ReleaseAsset {
+                size: total,
+                sha256: String::new(),
+                url: None,
+                filename: None,
+            },
+        ));
+        entry.run_state = match i {
+            0 => AppRunState::Done {
+                version,
+                was_update: true,
+            },
+            1 => AppRunState::Installing,
+            2 => AppRunState::Ready,
+            3 => AppRunState::Downloading {
+                received: total * 64 / 100,
+                total,
+            },
+            4 => AppRunState::Downloading {
+                received: total * 21 / 100,
+                total,
+            },
+            _ => AppRunState::Queued,
+        };
+    }
+    let received = (55 + 38 + 39) * MB + 38 * MB * 64 / 100 + 37 * MB * 21 / 100;
+    let total = sizes.iter().sum::<u64>() * MB;
+    let mut snap = UiSnapshot::new(entries);
+    snap.mode = SessionMode::Running;
+    snap.overall_progress = received as f32 / total as f32;
+    snap.activity = OverallActivity::Running(BatchProgress { received, total });
+    snap
 }
 
 fn synthetic_pe_with_version(major: u16, minor: u16, patch: u16) -> Vec<u8> {
@@ -3766,7 +4127,7 @@ fn synthetic_pe_with_version(major: u16, minor: u16, patch: u16) -> Vec<u8> {
 }
 
 #[test]
-fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
+fn m2_shared_version_reader_matches_real_installers_and_registry() {
     let temp = tempfile::tempdir().unwrap();
     let catalog = official_catalog();
 
@@ -3804,12 +4165,13 @@ fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
             InstalledState::Installed(Version::new(0, 3, 0))
         );
 
-        // Non-PE exe + corrupt marker -> registry is WEAK evidence only (InstalledWeakRegistry)!
+        // No version in the exe or marker, as in the released apps -> the
+        // Installed apps entry gives it.
         fs::write(&exe, b"non-pe").unwrap();
         fs::write(dir.join(FLAT_VERSION_FILE), "corrupt!").unwrap();
         assert_eq!(
             inspect_dir(spec, &dir, Some("0.3.0")),
-            InstalledState::InstalledWeakRegistry(Version::new(0, 3, 0))
+            InstalledState::Installed(Version::new(0, 3, 0))
         );
         assert_eq!(
             inspect_dir(spec, &dir, None),
@@ -3836,61 +4198,6 @@ fn m2_shared_version_reader_matches_real_installers_and_weak_registry() {
             InstalledState::Installed(Version::parse(ver).unwrap())
         );
     }
-
-    // 3. Stale registry (`InstalledWeakRegistry >= latest`) must NEVER mark an app
-    //    UpToDate or confirm S5 post-install!
-    let keys = signing_keys_for_all();
-    let source = FakeSource::new();
-    populate_good_feeds(&source, &keys, &[(AppId::Nosos, "0.2.0")]);
-    let installed = Arc::new(Mutex::new(HashMap::from([(
-        AppId::Nosos,
-        InstalledState::InstalledWeakRegistry(Version::new(0, 2, 0)),
-    )])));
-    let inspector = FakeInspector {
-        installed: installed.clone(),
-        exe_root: PathBuf::new(),
-    };
-    let runner = FakeRunner::with_installed(installed);
-    runner
-        .skip_version_update
-        .lock()
-        .unwrap()
-        .push(AppId::Nosos);
-    let mut engine = SuiteEngine::new(
-        test_catalog_with_keys(&keys),
-        Some(&[AppId::Nosos]),
-        "windows-x64",
-        source,
-        runner,
-        inspector,
-        None,
-    );
-    engine.refresh_all(Lang::En);
-    let nosos = &engine.entries[AppId::Nosos.index()];
-    assert!(
-        matches!(
-            nosos.availability,
-            AppAvailability::InstalledUnknownVersion { .. }
-        ),
-        "M2: weak registry >= latest must classify as InstalledUnknownVersion, not UpToDate: {:?}",
-        nosos.availability
-    );
-    // Even if user approves replacing, if post-install reinspection still only sees
-    // weak registry evidence, S5 must mark it Unconfirmed (NOT Done)!
-    struct ApproveUnknown;
-    impl ProgressObserver for ApproveUnknown {
-        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
-        fn on_open_app(&mut self, _: &AppSpec, _: bool) -> OpenAppDecision {
-            OpenAppDecision::CloseAndContinue
-        }
-        fn on_unknown_version(&mut self, _: &AppSpec, _: &Version) -> OpenAppDecision {
-            OpenAppDecision::CloseAndContinue
-        }
-    }
-    let summary =
-        engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut ApproveUnknown);
-    assert_eq!(summary.unconfirmed, vec![AppId::Nosos]);
-    assert_eq!(summary.exit_code, SuiteExitCode::Incomplete as u8);
 }
 
 #[test]
@@ -3906,6 +4213,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
             (AppId::Jadawel, "0.2.0"),
         ],
     );
+    *source.held.lock().unwrap() = vec![AppId::Nosos, AppId::Jadawel];
     let tmp = tempfile::tempdir().unwrap();
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(SuiteCancel::new());
@@ -3955,6 +4263,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
     // Clear cancel hook and continue the batch (retry_failed_only = true):
     // Bareed MUST NOT be re-run, while Nosos and Jadawel finish cleanly!
     *engine.runner.on_run.lock().unwrap() = None;
+    engine.source.held.lock().unwrap().clear();
     engine.runner.executed.lock().unwrap().clear();
     cancel.reset();
     let resumed = engine.run_batch_with_cancel(Lang::En, true, &cancel, &mut obs);
@@ -3964,7 +4273,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
         resumed.succeeded,
         vec![AppId::Bareed, AppId::Nosos, AppId::Jadawel]
     );
-    let rerun_ids: Vec<AppId> = engine
+    let mut rerun_ids: Vec<AppId> = engine
         .runner
         .executed
         .lock()
@@ -3972,6 +4281,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
         .iter()
         .map(|(id, _)| *id)
         .collect();
+    rerun_ids.sort_by_key(|id| id.index());
     assert_eq!(
         rerun_ids,
         vec![AppId::Nosos, AppId::Jadawel],
@@ -4113,6 +4423,7 @@ fn m6_single_presentation_function_table_covers_all_state_combinations() {
                       has_asset: bool| {
         let spec = base_catalog.iter().find(|s| s.id == id).unwrap().clone();
         AppEntry {
+            kept: Vec::new(),
             spec,
             selected,
             availability,
@@ -4523,6 +4834,7 @@ fn m1_suite_setup_production_code_has_no_remove_dir_all() {
     for file in [
         "main.rs",
         "engine.rs",
+        "engine/pipeline.rs",
         "catalog.rs",
         "platform.rs",
         "source.rs",
@@ -5414,5 +5726,80 @@ fn minor_small_screens_rendered_all_controls_reachable_in_en_and_ar() {
                 }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn capture_live_install() {
+    let folder = PathBuf::from(std::env::var_os("MAKTAB_SUITE_SCREENSHOTS").unwrap());
+    let (w, h) = (DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    let (ui, window) = new_test_suite_ui(w, h);
+    let mut engine = SuiteEngine::new(
+        official_catalog(),
+        None,
+        crate::SUITE_TARGET,
+        OnlinePackageSource::default(),
+        SystemInstallerRunner::default(),
+        crate::SystemInspector,
+        None,
+    );
+    engine.refresh_all(Lang::En);
+    assert!(engine.entries.iter().all(AppEntry::is_installed_now));
+    let render_at = |name: &str, rw: u32, rh: u32| {
+        let (rw, rh) = (rw * 2, rh * 2);
+        window
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        let pixels = render_suite_frame(&window, rw, rh);
+        assert!(
+            ui.get_layout_footer_y() + ui.get_layout_footer_height() <= rh as f32 / 2.0 + 1.0,
+            "{name} footer outside visible window"
+        );
+        let file = fs::File::create(folder.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), rw, rh);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+    };
+
+    ui.set_phase(SuitePhase::Ready);
+    ui.set_dark(true);
+    ui.set_rtl(false);
+    sync_ui_from_entries(&ui, &engine.entries, Lang::En);
+    render_at("installed-en-dark", w, h);
+    ui.set_dark(false);
+    ui.set_rtl(true);
+    sync_ui_from_entries(&ui, &engine.entries, Lang::Ar);
+    render_at("installed-ar-light", w, h);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_missing_library() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    let mut entry = AppEntry::new(
+        official_catalog()
+            .into_iter()
+            .find(|app| app.id == AppId::Bareed)
+            .unwrap(),
+        true,
+    );
+    entry.run_state = AppRunState::Failed(SuiteReason::MissingLibrary(
+        crate::unix::libraries::Missing {
+            package: "libwebkit2gtk-4.1-0".into(),
+            command: "sudo apt install libwebkit2gtk-4.1-0".into(),
+        },
+    ));
+    for lang in [Lang::En, Lang::Ar] {
+        let rows = crate::build_row_models(&ui, std::slice::from_ref(&entry), &[false], lang);
+        let row = rows.row_data(0).unwrap();
+        assert!(row.expanded && row.error_summary.contains("libwebkit2gtk-4.1-0"));
+        assert_eq!(
+            row.copy_command.as_str(),
+            "sudo apt install libwebkit2gtk-4.1-0"
+        );
     }
 }

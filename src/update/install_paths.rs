@@ -189,12 +189,17 @@ pub enum InstallLayout {
 /// child before `exec` (or via `try_clone`) can never keep the lock alive after
 /// the guard is dropped.
 #[derive(Debug)]
-pub struct FileLock(fs::File);
+pub struct FileLock(fs::File, Option<PathBuf>);
 
 impl FileLock {
     /// Wraps an already-locked [`fs::File`] so it unlocks explicitly on drop.
     pub fn new(file: fs::File) -> Self {
-        Self(file)
+        Self(file, None)
+    }
+
+    /// A previous folder skipped when recovering a runnable rollback copy.
+    pub fn kept_backup(&self) -> Option<&Path> {
+        self.1.as_deref()
     }
 }
 
@@ -250,6 +255,14 @@ impl AppPaths {
 
     /// Per-user installation directory for this app on the current OS.
     pub fn destination(&self) -> io::Result<PathBuf> {
+        let dir = self.logical_destination()?;
+        #[cfg(unix)]
+        let dir = super::fs_ops::resolve_user_path(&dir);
+        Ok(dir)
+    }
+
+    /// Original spelling used by older desktop registrations.
+    pub fn logical_destination(&self) -> io::Result<PathBuf> {
         match self.layout {
             InstallLayout::Flat => {
                 #[cfg(windows)]
@@ -476,10 +489,25 @@ impl AppPaths {
     /// Opens (creating if needed) the install coordination lock file for `dir`.
     pub fn lock(&self, dir: &Path) -> io::Result<fs::File> {
         let parent = Self::state_parent(dir)?;
-        if !parent.is_dir() {
-            fs_ops::create_dir_all(parent)?;
+        let open = || {
+            if !parent.is_dir() {
+                fs_ops::create_dir_all(parent)?;
+            }
+            fs_ops::open_lock(&self.lock_path(dir))
+        };
+        // A Windows uninstall may be retiring the last empty lock and parent.
+        // If we opened first our handle prevents retirement. Otherwise repeat
+        // both creation steps after the exclusive delete handle closes.
+        #[cfg(windows)]
+        for _ in 0..10 {
+            match open() {
+                Err(e) if matches!(e.raw_os_error(), Some(2 | 3 | 5 | 32 | 303)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
         }
-        fs_ops::open_lock(&self.lock_path(dir))
+        open()
     }
 
     /// Acquires a shared lock when the current executable is running from its
@@ -722,13 +750,46 @@ impl AppPaths {
             .map_err(|e| e.to_string())
     }
 
+    /// Setup and launch must agree on the rollback names written by Bareed
+    /// 0.6.61 (simple UUID) and Kit (six alphanumeric characters).
+    pub fn pending_backups(&self, dir: &Path) -> Vec<PathBuf> {
+        let mut backups = vec![self.previous(dir)];
+        if self.layout == InstallLayout::Versioned
+            && !cfg!(target_os = "macos")
+            && let Some(base) = dir.parent()
+        {
+            let prefix = format!(".{}-rollback", self.stem);
+            backups.push(base.join(&prefix));
+            if let Ok(entries) = fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .and_then(|n| n.strip_prefix(&prefix))
+                        .and_then(|s| s.strip_prefix('-'))
+                        .is_some_and(|id| {
+                            (id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                                || (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                        })
+                    {
+                        backups.push(entry.path());
+                    }
+                }
+            }
+            backups[2..].sort();
+        }
+        backups.retain(|p| plain(p, true));
+        backups
+    }
+
     /// Acquires a shared install lock that must outlive validation and process
     /// launch. If `dir` is missing because a previous swap was interrupted,
-    /// promotes to an exclusive lock and restores `.{stem}-previous` before
+    /// promotes to an exclusive lock and restores a managed backup before
     /// re-acquiring the shared lock. Never restores a backup while another
     /// installer owns the swap.
     pub fn launch_guard(&self, dir: &Path, limit: Duration) -> io::Result<FileLock> {
         let guard = self.lock(dir)?;
+        let mut kept = None;
         let start = Instant::now();
         let wait = || {
             let remaining = limit.saturating_sub(start.elapsed());
@@ -750,16 +811,24 @@ impl AppPaths {
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
             if dir.try_exists()? {
-                return Ok(FileLock::new(guard));
+                return Ok(FileLock(guard, kept));
             }
             guard.unlock()?;
             match guard.try_lock() {
                 Ok(()) => {
                     if !dir.try_exists()? {
-                        let previous = self.previous(dir);
-                        self.is_managed_folder(&previous)
-                            .map_err(io::Error::other)?;
-                        match fs_ops::rename(&previous, dir) {
+                        let backup = self
+                            .pending_backups(dir)
+                            .into_iter()
+                            .find(|p| self.managed_version(p).is_ok())
+                            .ok_or_else(|| io::Error::other("Unexpected installation directory"))?;
+                        match fs_ops::rename(&backup, dir) {
+                            Ok(())
+                                if backup != self.previous(dir)
+                                    && plain(&self.previous(dir), true) =>
+                            {
+                                kept = Some(self.previous(dir));
+                            }
                             Err(e)
                                 if cfg!(windows)
                                     && matches!(e.raw_os_error(), Some(5 | 32 | 33)) =>
@@ -939,13 +1008,54 @@ pub fn is_legacy_random_download_name(app_name: &str, file_name: &str) -> bool {
     stem.len() == 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-#[cfg(any(windows, feature = "update"))]
+#[cfg(feature = "update")]
 pub(crate) fn publisher_common_name_matches(subject: &str, expected: &str) -> bool {
     let expected = expected.trim();
     !expected.is_empty()
         && subject
             .split(',')
             .any(|field| field.trim().strip_prefix("CN=") == Some(expected))
+}
+
+/// The subject common name of a certificate, or an empty string.
+///
+/// Asks for the CN attribute itself: the default subject string has no `CN=`
+/// labels, and a labelled one can hold commas inside another field.
+///
+/// # Safety
+/// `cert_ctx` must be a valid certificate context.
+#[cfg(windows)]
+pub(super) unsafe fn certificate_common_name(
+    cert_ctx: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+) -> String {
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_COMMON_NAME,
+    };
+    let oid = szOID_COMMON_NAME.cast();
+    // SAFETY: a null buffer of length 0 asks for the needed length.
+    let needed = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut name = vec![0u16; needed as usize];
+    // SAFETY: `name` holds `needed` characters.
+    let written = unsafe {
+        CertGetNameStringW(
+            cert_ctx,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            oid,
+            name.as_mut_ptr(),
+            needed,
+        )
+    };
+    String::from_utf16_lossy(&name[..(written as usize).saturating_sub(1)])
 }
 
 /// Returns `true` iff `path` is a plain regular file on Windows carrying a
@@ -964,12 +1074,11 @@ pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool
         use std::os::windows::ffi::OsStrExt;
         use std::ptr;
         use windows_sys::Win32::Security::Cryptography::{
-            CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_RDN_TYPE,
-            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-            CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
-            CertFindCertificateInStore, CertFreeCertificateContext, CertGetNameStringW,
-            CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING,
-            X509_ASN_ENCODING,
+            CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+            CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+            CertFreeCertificateContext, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+            PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
         };
         use windows_sys::Win32::Security::WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
@@ -1088,38 +1197,10 @@ pub fn verify_signed_by_publisher(path: &Path, expected_publisher: &str) -> bool
             if cert_ctx.is_null() {
                 return false;
             }
-            let needed = unsafe {
-                CertGetNameStringW(
-                    cert_ctx,
-                    CERT_NAME_RDN_TYPE,
-                    0,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    0,
-                )
-            };
-            let subject = if needed > 1 {
-                let mut name_buf = vec![0u16; needed as usize];
-                let written = unsafe {
-                    CertGetNameStringW(
-                        cert_ctx,
-                        CERT_NAME_RDN_TYPE,
-                        0,
-                        ptr::null_mut(),
-                        name_buf.as_mut_ptr(),
-                        needed,
-                    )
-                };
-                if written > 1 {
-                    String::from_utf16_lossy(&name_buf[..(written as usize - 1)])
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
+            // SAFETY: `cert_ctx` is a valid certificate context until it is freed.
+            let name = unsafe { certificate_common_name(cert_ctx) };
             unsafe { CertFreeCertificateContext(cert_ctx) };
-            publisher_common_name_matches(&subject, expected)
+            name == expected
         })();
         unsafe {
             CertCloseStore(store, 0);

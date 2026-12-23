@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.7
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.13
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.7                 # the same ref as in `uses:`
+      kit-ref: v0.9.13                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -161,7 +161,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.7
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.13
   with:
     files: |
       dist/app/App.exe
@@ -269,7 +269,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.7", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.13", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -298,24 +298,71 @@ compatible with Bareed's `release.json`.
    if let Some(staged) = updater.check_and_stage(&asked)? {
        // Show UpdateBanner (UpdatePhase::Available) with
        // updater.config().format_status(&StatusState::Available(staged.version.clone()), lang)
-       // When the user clicks "Update now" and unsaved documents are saved:
-       #[cfg(windows)]
-       {
-           // Launches <App>Setup-<ver>-windows-x64.exe --quiet --lang=ar|en --wait-pid <pid> --relaunch from %TEMP%;
-           // then exit the app so setup waits for exit, swaps %LOCALAPPDATA%\Programs\<App>, relaunches on success,
-           // or opens the setup error window on failure.
-           updater.handoff_windows_in_app(&staged, Lang::from_rtl(is_rtl))?;
-       }
-       #[cfg(not(windows))]
-       {
-           updater.handoff_unix_archive(&staged, Some(std::path::Path::new("nosos")))?;
-       }
+       // When the user clicks "Update now", see "Updating every window" below.
    }
    ```
    In `.slint`, import `UpdateBanner`, `UpdatePhase`, and `KitText` from
    `@maktab-kit/kit.slint`, place `UpdateBanner` below `TitleBar`, and add a
    `PaletteItem` / menu action using `KitText.check-for-updates` ("Check for
    updates" / "التحقق من وجود تحديثات") wired to `check-updates`.
+
+### Updating every window
+
+Each window of an app is its own process, and Windows cannot replace a program
+that any of them runs. `maktab_kit::update::peers` asks them all first:
+
+```rust
+use maktab_kit::update::{peers::{self, Request}, reopen, Lang};
+
+// main: only a plain start brings documents back.
+let args: Vec<_> = std::env::args_os().skip(1).collect();
+let (window, failed) = reopen::plain_start(&args, default_update_config);
+
+// Every window, once, when it is created. Keep `watch` as long as the window.
+let watch = peers::watch(&config, move |request| match request {
+    // Save, or show the save question and keep `answer` until it is settled.
+    // After `ready`, block editing. Dropping `answer` refuses.
+    Request::Prepare(answer) => answer.ready(Some((path, view))),
+    // Nothing closes: dismiss the question and allow editing again.
+    Request::Release => {}
+    // Everyone agreed: exit without asking.
+    Request::Close => { let _ = slint::quit_event_loop(); }
+});
+
+// "Update now", on a worker thread:
+let initiator = watch.initiator();
+match initiator.install(&staged, lang, Path::new("nosos"), &cancel,
+    &mut |step| show(step.message(&config, lang)), || Ok(()))
+{
+    // Windows: setup is waiting for this process. Exit now.
+    Ok(handoff) => { handoff.accepted(); quit(); }
+    // The window is open and usable. Unix gets here only on failure.
+    Err(stopped) => show(stopped.message(&config, lang)),
+}
+```
+
+- The updating window is asked through the same handler, so it needs no save
+  check of its own. It leaves last.
+- A copy that never registered, such as an older version or a running command,
+  cannot be asked. The updating window stays open and says to close it, then
+  goes on by itself.
+- On Unix the archive is swapped in when the others are gone and the new
+  version takes over the same process. Do not start it separately.
+- If installing fails after the others closed, they are opened again. If
+  nobody is left to do that, because setup failed or the updating window died,
+  the next plain start of either version brings the documents back.
+- A document that cannot be reached, or a record that is busy, waits for a
+  later plain start, for up to 24 hours.
+- Starting the app with one file drops a waiting record of that document, so it
+  does not open twice. Call `reopen::opened(&config, path)` to do the same for
+  a document opened from inside the app.
+- If records cannot be saved, nobody is told to close. The user closes the
+  other windows by hand and the update goes on.
+- `cargo test --features update --lib whatever_happens` runs random kills,
+  hangs and busy files. `MAKTAB_PEER_ROUNDS` sets the number of rounds and
+  `MAKTAB_PEER_SEED` repeats the kind of round a failure names; timing differs.
+- Setup started with `--relaunch` also waits while the app is open instead of
+  failing. This covers updates started by versions without this code.
 
 ### Not yet
 
@@ -339,9 +386,11 @@ state and app floors first:
 - **M3 new-setup floors (`suite-setup/floors.json`)**: `verify_suite_floors.py`
   fails publishing while ANY of the six apps has an unset
   `min_new_setup_version` floor or its live Ed25519-signed `release.json` is
-  below its floor. Maktab Setup is published only after all six apps ship
-  setups built from the new kit (enforcing downgrade checks under their own
-  install locks).
+  below its floor. `close_flag_since` is the first version of each app whose
+  setup accepts `--close`; for older ones Maktab Setup asks the person to
+  close an open app and never passes the option.
+- **Real install check**: before publishing, the signed installer updates an
+  older Nosos and installs the other five from their live feeds on the runner.
 - **Checksum integrity**: verifies `MaktabSetup-SHA256SUMS.txt` matches the
   actual SHA-256 of `MaktabSetup-windows-x64.exe` before uploading.
 - Missing release → creates a draft, uploads both assets, verifies both assets
@@ -358,6 +407,34 @@ state and app floors first:
   `release: [created, edited, published]` event (including drafts before
   promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
   `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
+
+### Maktab Setup on Linux and macOS
+
+The same workflow builds `MaktabSetup-linux-x64`, its executable-preserving
+`.tar.gz` and `MaktabSetup-macos-arm64.zip` containing Maktab Setup.app.
+Dispatch with `unix_only: true` and `publish: false` to exercise the Unix
+jobs without Windows signing. The Windows publish job runs independently.
+The Unix upload requires both operating systems, the missing-library trial
+and a successful stable Windows release.
+
+The separate `MaktabSetup-unix-SHA256SUMS.txt` covers all three Unix downloads.
+The release job downloads and verifies those files again after upload.
+On a volume without atomic directory exchange, Setup records both directory
+identities before moving the old folder aside. If interrupted between moves,
+open Setup again to restore the app before launching it.
+
+The Kit apps keep the updater’s flat layout under `HamzaLabs/<App>/app`
+in XDG data or the user’s Library/Application Support folder. Bareed keeps
+its own layout under `~/.local/opt/Bareed/current` or `~/Applications/Bareed.app`.
+Setup verifies the signed feed and the exact size and SHA-256 of each payload.
+There is no Unix publisher certificate or Apple notarization. The Mac bundle
+has only a local ad hoc seal. Setup does not remove quarantine.
+
+For a quiet install use `--quiet --lang=en` or `--quiet --lang=ar`.
+Use `--quiet --uninstall --apps=nosos` to remove one app while keeping
+its data. Only the interactive confirmation offers profile deletion.
+On Linux the installer checks shared libraries before committing each app.
+It shows package suggestions and never executes a package manager.
 
 ### Feed key rotation & format changes (Maktab Setup)
 

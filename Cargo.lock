@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.7"
+version = "0.9.13"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.9.7"
+version = "0.9.13"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -2714,7 +2714,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.9.7"
+version = "0.9.13"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-suite-setup"
-version = "0.9.7"
+version = "0.9.13"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-uninstall"
-version = "0.9.7"
+version = "0.9.13"
 dependencies = [
  "embed-resource",
  "maktab-kit",

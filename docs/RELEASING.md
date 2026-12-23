@@ -27,6 +27,9 @@ An app adds **two files** and changes **one**:
 | `packaging/notes/v<version>.md` | new: the release notes for that version |
 | `Cargo.toml` (and `Cargo.lock`) | the version bump |
 
+The workflow puts the `.ico` into `<App>.exe` if the app's own build did not,
+and fails if `<App>.exe`, `uninstall.exe` or the setup lacks one of its sizes.
+
 The app needs an `.ico` and a logo (`.png` or `.svg`) in the repository; every
 suite app already has `assets/<app>.ico` and `assets/logo.png`. The app's own
 code does not change.
@@ -412,6 +415,10 @@ state and app floors first:
   `release: [created, edited, published]` event (including drafts before
   promotion) and fails if any stable `vX.Y.Z` Maktab-Kit release lacks
   `MaktabSetup-windows-x64.exe` or `MaktabSetup-SHA256SUMS.txt`.
+
+`suite-setup/icons/maktab.ico` and `maktab.icns` are made from
+`ui/icons/suite/maktab.svg` by `suite-setup/icons/make.mjs`. The build embeds the
+`.ico`, and the workflow fails if the built program or Mac app lacks its icon.
 
 ### Maktab Setup on Linux and macOS
 

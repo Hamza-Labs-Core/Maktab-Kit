@@ -73,12 +73,13 @@ fn main() {
     let manifest_xml = manifest.join("../setup/setup.manifest");
     println!("cargo::rerun-if-changed={}", manifest_xml.display());
     let mut rc = String::new();
-    if let Some(icon_str) = var("MAKTAB_SUITE_ICON") {
-        let icon = fs::canonicalize(&icon_str)
-            .unwrap_or_else(|e| panic!("MAKTAB_SUITE_ICON={icon_str}: {e}"));
-        println!("cargo::rerun-if-changed={}", icon.display());
-        rc += &format!("1 ICON \"{}\"\n", quote(&icon));
-    }
+    // Always there: without it Windows shows its default program icon.
+    let icon =
+        var("MAKTAB_SUITE_ICON").map_or_else(|| manifest.join("icons/maktab.ico"), PathBuf::from);
+    let icon = fs::canonicalize(&icon)
+        .unwrap_or_else(|e| panic!("The icon {} is missing: {e}", icon.display()));
+    println!("cargo::rerun-if-changed={}", icon.display());
+    rc += &format!("1 ICON \"{}\"\n", quote(&icon));
     let (a, b, c) = (numbers[0], numbers[1], numbers[2]);
     rc += &format!("1 24 \"{}\"\n", quote(&manifest_xml));
     rc += &format!(

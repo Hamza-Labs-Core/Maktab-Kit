@@ -25,6 +25,8 @@
 
 mod catalog;
 mod engine;
+#[cfg(windows)]
+mod home;
 mod platform;
 mod source;
 mod stage;
@@ -64,6 +66,12 @@ use std::{
 
 slint::include_modules!();
 
+#[cfg(windows)]
+use home::Installed;
+/// Only the installed copy on Windows has one so far.
+#[cfg(not(windows))]
+type Installed = std::convert::Infallible;
+
 /// Y1: Default logical window size tall enough to display all 6 rows cleanly on
 /// standard screens; `fit_and_center_window` clamps it to fit small screens
 /// (e.g. 1366x768 @ 125% => ~1092x574 logical px) with scrollbar & edge fade.
@@ -98,6 +106,14 @@ fn main() -> ExitCode {
         }
     });
 
+    #[cfg(windows)]
+    let installed = match home::start(&cli, lang) {
+        home::Next::Window(installed) => installed,
+        home::Next::Exit(code) => return code,
+    };
+    #[cfg(not(windows))]
+    let installed = None;
+
     // Z6: Allow only one Maktab Setup instance per user session at a time
     // (named `Local\MaktabSetup-SingleInstance` mutex on Windows; never falls
     // back to a second location).
@@ -106,6 +122,10 @@ fn main() -> ExitCode {
         Ok(None) => {
             if !cli.quiet && !platform::focus_existing_window() {
                 platform::notify_already_running(lang.is_rtl());
+            }
+            // Opened again from the Start menu, or by a download.
+            if !cli.quiet && installed.is_some() {
+                return ExitCode::SUCCESS;
             }
             eprintln!("Maktab Setup is already running.");
             return ExitCode::from(SuiteExitCode::Incomplete as u8);
@@ -142,7 +162,7 @@ fn main() -> ExitCode {
         return run_quiet(&cli, lang);
     }
 
-    run_window(&cli, lang, temp)
+    run_window(&cli, lang, temp, installed)
 }
 
 fn run_quiet(cli: &CliArgs, lang: Lang) -> ExitCode {
@@ -1380,7 +1400,12 @@ fn spawn_install(
     });
 }
 
-fn run_window(cli: &CliArgs, initial_lang: Lang, temp: PathBuf) -> ExitCode {
+fn run_window(
+    cli: &CliArgs,
+    initial_lang: Lang,
+    temp: PathBuf,
+    installed: Option<Installed>,
+) -> ExitCode {
     let ui = match SuiteSetup::new() {
         Ok(ui) => ui,
         Err(e) => {
@@ -1699,6 +1724,15 @@ fn run_window(cli: &CliArgs, initial_lang: Lang, temp: PathBuf) -> ExitCode {
         false,
     );
     let _ = platform::fit_and_center_window(ui.window(), DEFAULT_WIN_W, DEFAULT_WIN_H);
+    #[cfg(windows)]
+    let _close_when_asked = installed.map(|installed| {
+        let run = active_run.clone();
+        installed.close_when_asked(&ui, snapshot.clone(), move || {
+            run.cancel_current();
+        })
+    });
+    #[cfg(not(windows))]
+    let _ = installed;
     // Leftovers of earlier runs are cleaned once the window is up.
     let cleanup = Rc::new(RefCell::new(None));
     let slot = Rc::clone(&cleanup);

@@ -49,8 +49,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.14(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.14'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.15(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.15'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -87,6 +87,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./.github/scripts/build-setup-fixtures.ps1
+      - name: Maktab Setup installs, updates and removes itself
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-install.ps1
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: runner.os == 'Windows'
         shell: pwsh

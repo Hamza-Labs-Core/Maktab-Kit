@@ -1529,3 +1529,77 @@ export component SuiteSetup inherits Window {
         }
     }
 }
+
+/// Shown only when Maktab Setup needs more than a moment to put itself on the
+/// computer, or waits for its open window to finish an install.
+export component SetupNotice inherits Window {
+    in-out property <bool> dark <=> Tokens.dark;
+    in-out property <bool> rtl <=> Tokens.rtl;
+    in property <bool> waiting: false;
+    in property <bool> can-cancel: true;
+    callback cancel();
+    callback drag();
+
+    out property <string> message: root.waiting
+        ? (root.rtl
+            ? "مكتب يثبّت تطبيقًا الآن. سيُفتح الإصدار الجديد عند الانتهاء."
+            : "Maktab is installing an app. The new version opens when it’s done.")
+        : (root.rtl ? "جارٍ تجهيز مكتب…" : "Preparing Maktab…");
+    // Zero when all of the message fits.
+    out property <length> layout-message-cut: Math.max(0px, note.preferred-height - note.height);
+
+    property <color> text-color: root.dark ? #f3f5f9 : #111622;
+
+    icon: @image-url("@maktab-kit/icons/suite/maktab.svg");
+    title: root.rtl ? "إعداد مكتب" : "Maktab Setup";
+    no-frame: true;
+    preferred-width: 400px;
+    preferred-height: 150px;
+    background: root.dark ? #111318 : #ffffff;
+    default-font-family: "Alexandria";
+
+    Rectangle {
+        border-width: 1px;
+        border-color: root.dark ? #323948 : #c9d1dc;
+        TouchArea {
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.drag(); }
+            }
+        }
+        Image {
+            x: root.rtl ? parent.width - self.width - 22px : 22px;
+            y: 24px;
+            width: 40px;
+            height: 40px;
+            source: @image-url("@maktab-kit/icons/suite/maktab.svg");
+            accessible-role: none;
+        }
+        note := Text {
+            x: root.rtl ? 22px : 78px;
+            y: 18px;
+            width: parent.width - 100px;
+            height: 62px;
+            text: root.message;
+            color: root.text-color;
+            font-size: 14px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-alignment: root.rtl ? right : left;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        SuiteButton {
+            x: root.rtl ? 22px : parent.width - self.width - 22px;
+            y: parent.height - self.height - 18px;
+            width: self.natural-width;
+            dark: root.dark;
+            disabled: !root.can-cancel;
+            label: root.rtl ? "إلغاء" : "Cancel";
+            bg: root.dark ? #111318 : #ffffff;
+            bg-hover: root.dark ? #222733 : #eff3fc;
+            border-col: root.dark ? #323948 : #c9d1dc;
+            fg: root.text-color;
+            clicked => { root.cancel(); }
+        }
+    }
+}

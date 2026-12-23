@@ -3793,6 +3793,74 @@ fn screenshots() {
             render_at(&format!("small-{name}-{suffix}-dark"), 620, 460);
         }
     }
+    for (name, pixels) in notice_frames() {
+        let file = fs::File::create(folder.join(format!("{name}.png"))).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 800, 300);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let bytes: Vec<u8> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+    }
+}
+
+/// The small window of a slow first run, at twice the size.
+fn notice_frames() -> Vec<(String, Vec<slint::Rgb8Pixel>)> {
+    let _ = slint::platform::set_platform(Box::new(SuiteHeadlessPlatform));
+    let ui = crate::SetupNotice::new().unwrap();
+    let window = SUITE_TEST_WINDOW
+        .with(|slot| slot.borrow().clone())
+        .unwrap();
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+    ui.show().unwrap();
+    let mut frames = Vec::new();
+    for (language, rtl) in [("en", false), ("ar", true)] {
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            for (state, waiting) in [("preparing", false), ("waiting", true)] {
+                ui.set_rtl(rtl);
+                ui.set_dark(dark);
+                ui.set_waiting(waiting);
+                let name = format!("notice-{state}-{language}-{theme}");
+                frames.push((name.clone(), render_suite_frame(&window, 800, 300)));
+                assert_eq!(ui.get_layout_message_cut(), 0.0, "{name} is cut off");
+            }
+        }
+    }
+    frames
+}
+
+#[test]
+fn the_small_window_shows_every_message_in_full() {
+    let frames = notice_frames();
+    assert_eq!(frames.len(), 8);
+    for (i, (name, pixels)) in frames.iter().enumerate() {
+        assert!(
+            frames[..i].iter().all(|(_, other)| other != pixels),
+            "{name} looks like another state"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_window_closes_by_itself_only_between_installs() {
+    assert!(!crate::home::is_idle(&running_snapshot()));
+    let mut snap = running_snapshot();
+    for (mode, idle) in [
+        (SessionMode::Checking, true),
+        (SessionMode::AfterCheck { cancelled: false }, true),
+        (SessionMode::Running, false),
+        (SessionMode::PromptOpenApp, false),
+        (SessionMode::PromptUnknownVersion, false),
+        (SessionMode::AfterBatch { cancelled: false }, true),
+        (SessionMode::AfterBatch { cancelled: true }, true),
+    ] {
+        snap.mode = mode;
+        assert_eq!(crate::home::is_idle(&snap), idle, "{mode:?}");
+    }
 }
 
 /// The moments of a run whose wording depends on what is going on, drawn by the

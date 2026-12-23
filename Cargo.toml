@@ -31,6 +31,8 @@ console = []
 # Lightweight install-path, cooperative close, and Windows uninstall helpers
 # (zero HTTP/TLS/Slint dependencies so standalone uninstallers stay small).
 uninstall = [
+    "dep:serde",
+    "dep:serde_json",
     "dep:getrandom",
     "dep:libc",
     "dep:semver",
@@ -49,8 +51,6 @@ update = [
     "uninstall",
     "dep:ed25519-dalek",
     "dep:flate2",
-    "dep:serde",
-    "dep:serde_json",
     "dep:sha2",
     "dep:tar",
     "dep:tracing",

@@ -771,15 +771,11 @@ fn scan_install_dir_snapshot(
                 } else if manifest.is_none()
                     && let Some(rel_exe) = pre_manifest_exe
                     && path == norm_dir.join(rel_exe)
-                    && super::install_paths::verify_signed_by_publisher(
-                        &path,
-                        super::install_paths::OFFICIAL_SIGNING_PUBLISHER,
-                    )
+                    && let Some(app) = rel_exe.file_stem().and_then(|s| s.to_str())
+                    && let Some(digest) = super::owned_tree::signed_legacy_executable(&path, app)
                 {
                     files.push(VerifiedFile {
-                        manifest_sha256: Some(
-                            sha256_regular_file(&path).map_err(InstallDirSafety::Incomplete)?,
-                        ),
+                        manifest_sha256: Some(digest),
                         path,
                     });
                 } else {

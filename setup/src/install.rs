@@ -1523,20 +1523,16 @@ pub trait RegistrationStore {
     fn unregister_app(&self) -> Result<Option<String>, String>;
 }
 
-fn proven_uninstaller(layout: &Layout, reg: Option<&dyn RegistrationStore>) -> Option<[u8; 32]> {
+fn proven_uninstaller(layout: &Layout, worker: Option<[u8; 32]>) -> Option<[u8; 32]> {
     let path = layout.uninstaller();
     let _pins = fs_ops::pin_parents(&path).ok()?;
     let digest = sha256_regular_file(&path).ok()?;
-    let known = owned_tree::manifest_expected_digest(&layout.dir(), path.file_name()?.to_str()?)
-        == Some(digest);
-    use maktab_kit::update::install_paths::{
-        OFFICIAL_SIGNING_PUBLISHER, verify_signed_by_publisher,
-    };
-    (known
-        || reg.and_then(|r| r.worker_digest()) == Some(digest)
-        || (verify_signed_by_publisher(&path, OFFICIAL_SIGNING_PUBLISHER)
-            && sha256_regular_file(&path).ok() == Some(digest)))
-    .then_some(digest)
+    match owned_tree::read_manifest(&layout.dir(), owned_tree::DEFAULT_MAX_MANIFEST_BYTES) {
+        Ok(Some(files)) => (files.get("uninstall.exe") == Some(&digest)).then_some(digest),
+        Err(_) => None,
+        Ok(None) if worker == Some(digest) => Some(digest),
+        Ok(None) => owned_tree::signed_legacy_executable(&path, &layout.app),
+    }
 }
 
 fn stage_recovery_copy(from: &Path, to: &Path, digest: [u8; 32]) -> io::Result<()> {
@@ -2262,9 +2258,10 @@ fn install_locked_inner(
     let uninstaller_path = layout.uninstaller();
     let recovery_path = vacant_recovery_path(layout.recovery_uninstaller());
     let mut switched_to_recovery = false;
+    let mut verified_worker = None;
     if let Some(store) = reg
         && dir_entry_exists(&dir)?
-        && let Some(digest) = proven_uninstaller(layout, reg)
+        && let Some(digest) = proven_uninstaller(layout, reg.and_then(|r| r.worker_digest()))
     {
         stage_recovery_copy(&uninstaller_path, &recovery_path, digest).map_err(|e| {
             Error::Other(format!(
@@ -2282,6 +2279,7 @@ fn install_locked_inner(
         store
             .switch_uninstaller(&recovery_path)
             .map_err(Error::Other)?;
+        verified_worker = Some(digest);
         switched_to_recovery = true;
     }
 
@@ -2337,6 +2335,11 @@ fn install_locked_inner(
         let has_manifest = aside.join(INSTALL_MANIFEST).exists();
         let mut policy = layout.owned_tree_policy(limits, has_manifest);
         policy.remove_root_if_empty = false;
+        if !has_manifest && let Some(digest) = verified_worker {
+            policy
+                .legacy_known_hashes
+                .push(("uninstall.exe".into(), digest));
+        }
         match ops.remove_owned_tree(&aside, &policy) {
             Ok(out) if out.kept.is_empty() => {
                 if let Err(err) = settle(ops, || ops.remove_dir(&aside)) {
@@ -2355,6 +2358,9 @@ fn install_locked_inner(
                 } else {
                     let carry = owned_tree::carry_over_unowned_entries(&aside, &dir);
                     sweep_errors.extend(carry.errors);
+                    for path in carry.renamed_collisions {
+                        sweep_errors.push(format!("Kept: {}", path.display()));
+                    }
                     if !carry.left_in_old.is_empty() || aside.exists() {
                         kept_backups.push(aside);
                     }
@@ -2709,7 +2715,7 @@ fn remove_locked_inner(
     let recovery_path = vacant_recovery_path(layout.recovery_uninstaller());
     let mut switched_to_recovery = false;
     if reg.is_some()
-        && let Some(digest) = proven_uninstaller(layout, reg)
+        && let Some(digest) = proven_uninstaller(layout, reg.and_then(|r| r.worker_digest()))
     {
         stage_recovery_copy(&uninstaller_path, &recovery_path, digest).map_err(|e| {
             Error::Other(format!(
@@ -5229,6 +5235,31 @@ mod tests {
     }
 
     #[test]
+    fn mismatching_manifest_overrides_even_the_running_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = layout(tmp.path());
+        fs::create_dir_all(layout.dir()).unwrap();
+        let file = layout.uninstaller();
+        fs::write(&file, b"original").unwrap();
+        owned_tree::write_manifest(&layout.dir(), 1 << 20).unwrap();
+        assert_eq!(
+            proven_uninstaller(&layout, None),
+            Some(owned_tree::sha256_bytes(b"original"))
+        );
+        fs::write(&file, b"replacement").unwrap();
+        assert!(
+            proven_uninstaller(&layout, Some(owned_tree::sha256_bytes(b"replacement"))).is_none()
+        );
+        let outcome = remove_owned_tree(
+            &layout.dir(),
+            &layout.owned_tree_policy(ScanLimits::DEFAULT, false),
+        )
+        .unwrap();
+        assert!(outcome.kept.contains(&file));
+        assert_eq!(fs::read(file).unwrap(), b"replacement");
+    }
+
+    #[test]
     fn q3_recovery_uninstaller_registered_before_park_and_reconciled() {
         use std::cell::RefCell;
 
@@ -5771,8 +5802,10 @@ mod tests {
         )
         .unwrap();
         assert!(
-            notice1.is_none(),
-            "clean carry-over leaves no backup: {notice1:?}"
+            notice1
+                .as_deref()
+                .is_some_and(|n| n.contains("README (kept).md")),
+            "the edited file must be reported at its new location: {notice1:?}"
         );
         assert_eq!(fs::read(layout.exe()).unwrap(), b"v2");
         assert_eq!(

@@ -305,6 +305,15 @@ pub fn bareed_receipt(
     exe: &str,
     policy: &mut OwnedTreePolicy,
 ) -> Option<(PathBuf, [u8; 32])> {
+    apply_bareed_receipt(old, Some(new), exe, policy)
+}
+
+pub(crate) fn apply_bareed_receipt(
+    old: &Path,
+    new: Option<&Path>,
+    exe: &str,
+    policy: &mut OwnedTreePolicy,
+) -> Option<(PathBuf, [u8; 32])> {
     if !matches!(exe, "Bareed" | "Bareed.exe")
         || fs::symlink_metadata(old.join(INSTALL_MANIFEST)).is_ok()
     {
@@ -312,7 +321,15 @@ pub fn bareed_receipt(
     }
     let hash = sha256_regular_file(&old.join(exe)).ok()?;
     let path = old.with_file_name(format!(".bareed-files-{}", encode_sha256_hex(&hash)));
-    let meta = fs::symlink_metadata(&path).ok()?;
+    let metadata = fs::symlink_metadata(&path);
+    if matches!(&metadata, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    // Once a receipt exists, never fall back to signature or historical hashes.
+    policy.legacy_known_files.clear();
+    policy.legacy_known_paths.clear();
+    policy.legacy_known_hashes.clear();
+    let meta = metadata.ok()?;
     if !meta.is_file() || is_symlink_or_reparse(&meta) || meta.len() > 65536 {
         return None;
     }
@@ -349,16 +366,29 @@ pub fn bareed_receipt(
     if files.get(&normalize_manifest_rel(exe)?) != Some(&hash) {
         return None;
     }
-    let payload = read_manifest(new, DEFAULT_MAX_MANIFEST_BYTES).ok()??;
-    policy.legacy_known_hashes.extend(
-        files
-            .into_iter()
-            .filter(|(name, _)| payload.contains_key(name)),
-    );
+    if let Some(new) = new {
+        let payload = read_manifest(new, DEFAULT_MAX_MANIFEST_BYTES).ok()??;
+        files.retain(|name, _| payload.contains_key(name));
+    } else {
+        // Uninstall has no new payload. Only use the released Windows file list.
+        files.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "bareed.exe"
+                    | "bareeduninstall.exe"
+                    | "readme.md"
+                    | "ofl-notosansarabic.txt"
+                    | "ofl-alexandria.txt"
+                    | "license.txt"
+                    | "third-party-notices.txt"
+            )
+        });
+    }
+    policy.legacy_known_hashes.extend(files);
     Some((path, sha256_bytes(text.as_bytes())))
 }
 
-fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 {
         return None;
     }
@@ -1977,12 +2007,120 @@ fn ensure_plain_dest_parent(new_root: &Path, rel_parent: &Path) -> io::Result<Pa
 
 // Legacy names identify candidates only. Bind the signature check to the
 // digest that will be rechecked after parking the file.
+/// Call only for an exact expected executable in a pre-manifest installation.
+/// A trusted suite publisher alone cannot identify a file's purpose or app.
+pub fn signed_legacy_executable(path: &Path, app: &str) -> Option<[u8; 32]> {
+    #[cfg(not(windows))]
+    {
+        let _ = (path, app);
+        None
+    }
+    #[cfg(windows)]
+    {
+        use super::install_paths::{OFFICIAL_SIGNING_PUBLISHER, verify_signed_by_publisher};
+        legacy_executable_with(path, app, |p| {
+            verify_signed_by_publisher(p, OFFICIAL_SIGNING_PUBLISHER)
+        })
+    }
+}
+
+#[cfg(windows)]
+fn legacy_executable_with(
+    path: &Path,
+    app: &str,
+    verified: impl FnOnce(&Path) -> bool,
+) -> Option<[u8; 32]> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let name = path.file_name()?.to_str()?;
+    if !name.eq_ignore_ascii_case(&format!("{app}.exe"))
+        && !name.eq_ignore_ascii_case("uninstall.exe")
+    {
+        return None;
+    }
+    let _pins = fs_ops::pin_parents(path).ok()?;
+    let file = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || is_symlink_or_reparse(&meta)
+        || !verified(path)
+        || !matching_pe(path, app, name)
+    {
+        return None;
+    }
+    sha256_regular_file(path).ok()
+}
+
+#[cfg(windows)]
+fn matching_pe(path: &Path, app: &str, name: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetBinaryTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut kind = 0;
+    // SCS_32BIT_BINARY and SCS_64BIT_BINARY exclude DOS and other formats.
+    if unsafe { GetBinaryTypeW(wide.as_ptr(), &mut kind) } == 0 || !matches!(kind, 0 | 6) {
+        return false;
+    }
+    let len = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), std::ptr::null_mut()) };
+    if len == 0 {
+        // Bareed shipped without a VERSIONINFO resource.
+        return matches!(io::Error::last_os_error().raw_os_error(), Some(1812..=1815));
+    }
+    if len > 1024 * 1024 {
+        return false;
+    }
+    let mut block = vec![0u32; (len as usize).div_ceil(4)];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, len, block.as_mut_ptr().cast()) } == 0 {
+        return false;
+    }
+    let query = |key: &str, bytes: bool| -> Option<&[u16]> {
+        let key: Vec<_> = key.encode_utf16().chain([0]).collect();
+        let mut ptr = std::ptr::null_mut();
+        let mut count = 0;
+        if unsafe { VerQueryValueW(block.as_ptr().cast(), key.as_ptr(), &mut ptr, &mut count) } == 0
+        {
+            return None;
+        }
+        let n = if bytes {
+            count as usize / 2
+        } else {
+            count as usize
+        };
+        let offset = (ptr as usize).checked_sub(block.as_ptr() as usize)?;
+        if !offset.is_multiple_of(2) || offset.checked_add(n.checked_mul(2)?)? > len as usize {
+            return None;
+        }
+        // VerQueryValueW points into the version block kept alive by this closure.
+        Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), n) })
+    };
+    let translations = query(r"\VarFileInfo\Translation", true).unwrap_or(&[0x409, 1200]);
+    if translations.is_empty() || !translations.len().is_multiple_of(2) {
+        return false;
+    }
+    for pair in translations.as_chunks::<2>().0 {
+        for (field, expected) in [("ProductName", app), ("OriginalFilename", name)] {
+            let key = format!(r"\StringFileInfo\{:04x}{:04x}\{field}", pair[0], pair[1]);
+            if let Some(value) = query(&key, false) {
+                let value = String::from_utf16_lossy(value);
+                let value = value.trim_end_matches('\0');
+                if !value.is_empty() && !value.eq_ignore_ascii_case(expected) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn signed_legacy_digest(path: &Path) -> Option<[u8; 32]> {
-    use super::install_paths::{OFFICIAL_SIGNING_PUBLISHER, verify_signed_by_publisher};
-    let digest = sha256_regular_file(path).ok()?;
-    (verify_signed_by_publisher(path, OFFICIAL_SIGNING_PUBLISHER)
-        && sha256_regular_file(path).ok() == Some(digest))
-    .then_some(digest)
+    signed_legacy_executable(path, path.file_stem()?.to_str()?)
 }
 
 fn is_provably_owned_file(
@@ -2092,8 +2230,7 @@ fn carry_over_unowned_entries_inner(
         &old_norm,
         filter_policy.map_or(DEFAULT_MAX_MANIFEST_BYTES, |p| p.max_manifest_bytes),
     )
-    .ok()
-    .flatten();
+    .unwrap_or_else(|_| Some(BTreeMap::new()));
     let manifest_path = old_norm.join(INSTALL_MANIFEST);
     let manifest_digest = manifest
         .as_ref()
@@ -2723,6 +2860,29 @@ mod tests {
         assert!(out2.kept.contains(&dir.join("personal.txt")));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn legacy_signature_needs_matching_executable_and_pe_product() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("Bareed.exe");
+        fs::write(&app, b"not a PE").unwrap();
+        assert!(legacy_executable_with(&app, "Bareed", |_| true).is_none());
+        fs::copy(std::env::current_exe().unwrap(), &app).unwrap();
+        assert!(legacy_executable_with(&app, "Bareed", |_| false).is_none());
+        assert!(legacy_executable_with(&app, "Bareed", |_| true).is_some());
+        let icon = temp.path().join("Bareed.ico");
+        fs::copy(&app, &icon).unwrap();
+        assert!(
+            legacy_executable_with(&icon, "Bareed", |_| panic!("icon must not be verified"))
+                .is_none()
+        );
+        // Real version metadata from a Windows PE, with the signer stubbed.
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
+        fs::copy(system, &app).unwrap();
+        assert!(legacy_executable_with(&app, "Bareed", |_| true).is_none());
+    }
+
     #[test]
     fn unproven_program_stays_but_valid_marker_goes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3293,10 +3453,6 @@ mod tests {
                 ["remove_file"].into(),
             ),
             // Download temp cleanup (never touches install locations)
-            (
-                ("src/update/net.rs", "cleanup_stale_downloads"),
-                ["remove_file"].into(),
-            ),
             (
                 ("src/update/net.rs", "download_verified_asset_with_progress"),
                 ["remove_file", "rename"].into(),

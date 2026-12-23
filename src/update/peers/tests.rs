@@ -113,7 +113,12 @@ impl App {
     }
     /// Start a window and wait until it is up.
     fn open(&mut self, role: &str, name: &str) {
-        let child = start(&self.root.join("install").join(EXE), &self.root, role, name);
+        let root = self.root.clone();
+        self.open_at(&root.join("install"), &root, role, name);
+    }
+    /// The same through another path to the install folder or the root.
+    fn open_at(&mut self, install: &Path, root: &Path, role: &str, name: &str) {
+        let child = start(&install.join(EXE), root, role, name);
         self.children.push((name.into(), child));
         until(name, || self.root.join(format!("{name}.up")).exists());
     }
@@ -334,8 +339,8 @@ fn worker() {
                 &cancel,
                 &mut |p| append(&root.join(format!("{name}.progress")), &format!("{p:?}")),
                 || {
-                    let left = running(&root.join("install")).unwrap();
-                    assert_eq!(left, [std::process::id()]);
+                    let left = running(&root.join("install"), &mut Places::new()).unwrap();
+                    assert_eq!(left.here, [std::process::id()]);
                     #[cfg(windows)]
                     let _held = (role == "update-cannot-replace-held").then(|| {
                         let held = hold_record_of(&root, "B");
@@ -408,6 +413,124 @@ fn all_windows_agree_and_come_back_once() {
     }
     assert_eq!(app.saved(), [app.document("A"), app.document("B")]);
     assert!(app.saved().is_empty());
+}
+
+/// Make `link` another path to the folder `target`.
+fn link(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    crate::update::tests::create_windows_junction(target, link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// The root spelled another way: with short names on Windows, else by a link.
+fn other_spelling(root: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let long: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = vec![0u16; 1024];
+        // SAFETY: `long` ends with 0 and `short` is writable for its length.
+        let len = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), 1024) } as usize;
+        assert!(
+            len > 0 && len < short.len(),
+            "{}",
+            io::Error::last_os_error()
+        );
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&short[..len]));
+        // Windows can be set up without short names. Not where CI runs.
+        assert!(
+            short != root || std::env::var_os("CI").is_none(),
+            "no short names"
+        );
+        short
+    }
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias");
+        if !alias.is_symlink() {
+            link(root, &alias);
+        }
+        alias
+    }
+}
+
+#[test]
+fn windows_started_through_other_paths_are_updated_too() {
+    for updates_from_there in [false, true] {
+        let mut app = App::new();
+        let root = app.root.clone();
+        let other = other_spelling(&root);
+        link(&root.join("install"), &root.join("link"));
+        // Another program, in a folder whose name begins the same.
+        let stranger = root.join("install-other");
+        fs::create_dir(&stranger).unwrap();
+        fs::copy(root.join("install").join(EXE), stranger.join(EXE)).unwrap();
+        app.open_at(&stranger, &root, "old", "X");
+
+        app.open_at(&other.join("install"), &root, "window", "B");
+        app.open_at(&root.join("link"), &root, "window", "C");
+        #[cfg(windows)]
+        let install = PathBuf::from(root.join("install").to_str().unwrap().to_uppercase());
+        #[cfg(not(windows))]
+        let install = root.join("install");
+        app.open_at(&install, &root, "window", "D");
+        let from = if updates_from_there { &other } else { &root };
+        app.open_at(&from.join("install"), from, "update", "A");
+
+        assert_eq!(app.result(), "done");
+        for name in ["B", "C", "D"] {
+            assert!(!app.running(name), "{name}");
+            assert_eq!(app.log(name), ["prepare", "close"], "{name}");
+        }
+        assert_eq!(lines(&root.join("A.progress")), ["Asking", "Installing"]);
+        assert!(app.running("X"), "the other program was left alone");
+        let mut documents = ["B", "C", "D"].map(|n| app.document(n)).to_vec();
+        documents.push((from.join("A"), "view A".into()));
+        documents.sort();
+        assert_eq!(app.saved(), documents);
+    }
+}
+
+#[test]
+fn an_older_version_started_through_another_path_is_waited_for() {
+    let mut app = App::new();
+    let root = app.root.clone();
+    link(&root.join("install"), &root.join("link"));
+    app.open_at(&other_spelling(&root).join("install"), &root, "old", "B");
+    app.open_at(&root.join("link"), &root, "old", "C");
+    app.open("update", "A");
+    let progress = root.join("A.progress");
+    until("the notice", || lines(&progress) == ["CloseOthers"]);
+    fs::write(root.join("B.quit"), "").unwrap();
+    until("B to exit", || !app.running("B"));
+    thread::sleep(Duration::from_millis(500));
+    assert!(!app.replaced(), "C is still open");
+    fs::write(root.join("C.quit"), "").unwrap();
+    assert_eq!(app.result(), "done");
+}
+
+#[test]
+fn a_program_is_placed_by_its_real_folder() {
+    let app = App::new();
+    let install = app.root.join("install");
+    let linked = app.root.join("link");
+    link(&install, &linked);
+    let other = other_spelling(&app.root).join("install");
+    for dir in [&install, &linked, &other] {
+        for name in [EXE, "replaced"] {
+            assert_eq!(place(&dir.join(name), &install), Place::Here, "{dir:?}");
+            assert_eq!(place(&install.join(name), dir), Place::Here, "{dir:?}");
+        }
+    }
+    // Beside it, once with a name that begins the same.
+    for path in ["install-other/app", "A", "gone/app"] {
+        let path = app.root.join(path);
+        assert_eq!(place(&path, &install), Place::Elsewhere, "{path:?}");
+    }
+    let nowhere = Path::new("no-such-folder-here").join(EXE);
+    assert_eq!(place(&nowhere, &install), Place::Unknown);
 }
 
 #[test]

@@ -316,6 +316,8 @@ fn register_installed(dir: &Path) -> Option<String> {
 /// Start-menu registration cleanly into flat install, update, and recovery
 /// uninstall.
 struct LiveRegistration {
+    #[cfg(windows)]
+    quiet_parent: Option<u32>,
     dir: PathBuf,
     #[cfg(windows)]
     prepared: std::cell::RefCell<Option<platform::PreparedUnregister>>,
@@ -327,6 +329,8 @@ impl LiveRegistration {
             dir,
             #[cfg(windows)]
             prepared: std::cell::RefCell::new(None),
+            #[cfg(windows)]
+            quiet_parent: None,
         }
     }
 }
@@ -398,7 +402,11 @@ impl install::RegistrationStore for LiveRegistration {
         #[cfg(windows)]
         {
             let prepared = self.prepared.borrow_mut().take();
-            platform::unregister_prepared(APP, REGISTRY_KEY, &self.dir, prepared)
+            let notice = platform::unregister_prepared(APP, REGISTRY_KEY, &self.dir, prepared)?;
+            if let Some(parent) = self.quiet_parent {
+                maktab_kit::update::uninstall::release_launcher(parent);
+            }
+            Ok(notice)
         }
         #[cfg(not(windows))]
         {
@@ -1495,8 +1503,16 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
             Err(e) => return fail(&format!("Unable to start the uninstaller: {e}")),
         };
         if args.quiet {
-            return match command.status() {
-                Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+            #[cfg(windows)]
+            let result = maktab_kit::update::uninstall::wait_for_uninstall(&mut command);
+            #[cfg(not(windows))]
+            let result = command.status().map(|status| status.code().unwrap_or(1));
+            return match result {
+                // Windows crash statuses are full DWORDs, not eight-bit codes.
+                #[cfg(windows)]
+                Ok(code) => std::process::exit(code),
+                #[cfg(not(windows))]
+                Ok(code) => ExitCode::from(code as u8),
                 Err(e) => fail(&format!("Unable to start the uninstaller: {e}")),
             };
         }
@@ -1509,6 +1525,11 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         let result = layout.acquire_setup_lock().and_then(|lock| {
             let gate = CancelGate::new();
             let reg = LiveRegistration::new(layout.dir());
+            #[cfg(windows)]
+            let reg = LiveRegistration {
+                quiet_parent: Some(parent),
+                ..reg
+            };
             let (notice, deferred) = install::remove_with_recovery_uninstaller(
                 layout,
                 &lock,
@@ -3170,10 +3191,23 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/release.yml"),
         )
         .unwrap();
+        let script = include_str!("../../.github/scripts/test-setup.ps1");
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let fixtures = include_str!("../../.github/scripts/build-setup-fixtures.ps1");
         assert!(
-            workflow.contains(".$env:APP-setup.lock")
-                && workflow.contains("$_.Name -notin $allowedLocks"),
-            "W7: release.yml leftover check must explicitly allow the permanent lock file name"
+            workflow.contains("./.maktab-kit/.github/scripts/test-setup.ps1 -Setup")
+                && !workflow.contains("-UnsignedFixture")
+                && script.contains("simplysign.ps1")
+                && script.contains(".$env:APP-setup.lock")
+                && script.contains("$_.Name -notin $allowedLocks"),
+            "Release verification must retain signatures and the permanent lock exception"
+        );
+        assert!(
+            ci.contains("./.github/scripts/build-setup-fixtures.ps1")
+                && fixtures.contains("'flat', 'versioned'")
+                && fixtures.contains("$recovery in $false, $true")
+                && fixtures.contains("test-setup.ps1"),
+            "Windows CI must exercise both uninstallers from both entry points"
         );
         assert!(
             workflow.contains("MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed'")

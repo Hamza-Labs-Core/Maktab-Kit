@@ -114,6 +114,40 @@ jobs:
           if ($proc.ExitCode -ne 4) {
             throw "Expected exit code 4 for invalid CLI option, got $($proc.ExitCode)"
           }
+      - name: Update an older app and install the rest from the live feeds
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Run-Setup($exe, $arguments, $expected) {
+            $p = Start-Process $exe -ArgumentList $arguments -NoNewWindow -Wait -PassThru
+            if ($p.ExitCode -ne $expected) { throw "$exe $arguments exited with $($p.ExitCode), expected $expected" }
+          }
+          function Installed-Version($key) {
+            (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$key" -ErrorAction SilentlyContinue).DisplayVersion
+          }
+          gh release download v0.1.13 -R Hamza-Labs-Core/Nosos -p '*windows-x64.exe' -D dist/older
+          Run-Setup (Get-ChildItem dist/older/*.exe | Select-Object -First 1).FullName @('--quiet', '--lang=en') 0
+          if ((Installed-Version 'HamzaLabs.Nosos') -ne '0.1.13') { throw 'The older Nosos was not installed' }
+          try {
+            Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
+          } finally {
+            Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+              Where-Object FullName -match 'maktab' | ForEach-Object { Write-Output "== $($_.Name)"; Get-Content $_.FullName -Tail 40 }
+          }
+          $floors = (Get-Content suite-setup/floors.json -Raw | ConvertFrom-Json).apps
+          foreach ($app in $floors.PSObject.Properties) {
+            $found = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
+              Where-Object PSChildName -match $app.Name | Get-ItemProperty | Select-Object -First 1
+            if (-not $found) { throw "$($app.Name) is not in Installed apps" }
+            if ([version]$found.DisplayVersion -lt [version]$app.Value.min_new_setup_version) {
+              throw "$($app.Name) is still $($found.DisplayVersion)"
+            }
+            Write-Output "$($app.Name): $($found.DisplayVersion)"
+          }
+          # A second run finds everything current.
+          Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
       - name: Write MaktabSetup-SHA256SUMS.txt
         shell: pwsh
         run: |

@@ -56,11 +56,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.7
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.8
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.7                 # the same ref as in `uses:`
+      kit-ref: v0.9.8                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -161,7 +161,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.7
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.8
   with:
     files: |
       dist/app/App.exe
@@ -269,7 +269,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.7", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.8", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -339,9 +339,11 @@ state and app floors first:
 - **M3 new-setup floors (`suite-setup/floors.json`)**: `verify_suite_floors.py`
   fails publishing while ANY of the six apps has an unset
   `min_new_setup_version` floor or its live Ed25519-signed `release.json` is
-  below its floor. Maktab Setup is published only after all six apps ship
-  setups built from the new kit (enforcing downgrade checks under their own
-  install locks).
+  below its floor. `close_flag_since` is the first version of each app whose
+  setup accepts `--close`; for older ones Maktab Setup asks the person to
+  close an open app and never passes the option.
+- **Real install check**: before publishing, the signed installer updates an
+  older Nosos and installs the other five from their live feeds on the runner.
 - **Checksum integrity**: verifies `MaktabSetup-SHA256SUMS.txt` matches the
   actual SHA-256 of `MaktabSetup-windows-x64.exe` before uploading.
 - Missing release → creates a draft, uploads both assets, verifies both assets

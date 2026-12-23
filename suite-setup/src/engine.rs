@@ -1207,7 +1207,7 @@ pub trait ProgressObserver {
 
     /// Called when `app` is currently running.
     /// `supports_close` is `true` only when the target setup binary supports
-    /// `--close` (e.g. Bareed); when `false` (v0.9.2 kit apps), the user must
+    /// `--close`; when `false`, the user must
     /// close the app manually and the engine rechecks `is_running` before
     /// proceeding.
     fn on_open_app(&mut self, app: &AppSpec, supports_close: bool) -> OpenAppDecision;
@@ -1774,18 +1774,20 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                     }
                 };
 
-                // M3: Every runnable setup meets its post-new-kit floor and
-                // accepts `--close` (if an already-running older app cannot
-                // close cooperatively, exit code 7 reports MustCloseManually).
-                let supports_close = true;
+                // Setups before `close_flag_since` reject `--close`: the person
+                // closes the app, and it is checked again before going on.
+                let supports_close = spec.supports_close(&target_version);
                 let mut allow_close = false;
                 let mut skip_app = false;
-                if self.runner.is_running(&spec) {
+                while self.runner.is_running(&spec) {
                     self.entries[idx].run_state = AppRunState::WaitingClose;
                     observer.on_app_update(idx, &self.entries[idx], base_pct);
                     match observer.on_open_app(&spec, supports_close) {
                         OpenAppDecision::CloseAndContinue => {
-                            allow_close = true;
+                            if supports_close {
+                                allow_close = true;
+                                break;
+                            }
                         }
                         OpenAppDecision::Skip => {
                             self.entries[idx].run_state =
@@ -1804,6 +1806,9 @@ impl<S: PackageSource + 'static, R: InstallerRunner, I: InstallInspector> SuiteE
                                 observer.on_app_update(rest, &self.entries[rest], base_pct);
                             }
                         }
+                    }
+                    if skip_app || cancelled {
+                        break;
                     }
                 }
                 if cancelled {

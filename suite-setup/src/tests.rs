@@ -102,6 +102,7 @@ fn test_catalog_with_keys(keys: &HashMap<AppId, SigningKey>) -> Vec<AppSpec> {
             // Tests using synthetic keys configure a test floor so batch/download
             // scenarios can run. Gate tests override it explicitly.
             spec.min_version = Some(Version::new(0, 1, 0));
+            spec.close_flag_since = Some(Version::new(0, 1, 0));
             spec
         })
         .collect()
@@ -431,14 +432,76 @@ fn official_catalog_has_six_valid_keys_https_feeds_and_bareed_compatibility() {
         vec!["--quiet"]
     );
     assert_eq!(
-        bareed.quiet_install_args(&Version::new(0, 6, 59), Lang::Ar, true),
+        bareed.quiet_install_args(&Version::new(0, 6, 61), Lang::Ar, true),
         vec!["--quiet", "--close"]
     );
 
     for spec in catalog.iter().filter(|s| s.id != AppId::Bareed) {
         let args = spec.quiet_install_args(&Version::new(0, 2, 0), Lang::En, true);
         assert_eq!(args, vec!["--quiet", "--lang=en", "--close"]);
+        // The oldest version we install rejects `--close`: never pass it.
+        let floor = spec.min_version.clone().unwrap();
+        assert!(!spec.supports_close(&floor));
+        let args = spec.quiet_install_args(&floor, Lang::En, true);
+        assert_eq!(args, vec!["--quiet", "--lang=en"]);
     }
+}
+
+#[test]
+fn every_app_has_an_install_floor_and_a_close_flag_version() {
+    for spec in official_catalog() {
+        let floor = spec.min_version.clone().expect("install floor");
+        let close = spec.close_flag_since.clone().expect("close flag version");
+        assert!(close >= floor, "{}", spec.name_en);
+        assert_eq!(spec.check_version_floor(&floor), Ok(()));
+    }
+}
+
+#[test]
+fn an_open_app_whose_setup_cannot_close_it_waits_until_it_is_closed() {
+    struct ClosesOnThirdAsk(Arc<Mutex<Vec<AppId>>>, usize);
+    impl ProgressObserver for ClosesOnThirdAsk {
+        fn on_app_update(&mut self, _: usize, _: &AppEntry, _: f32) {}
+        fn on_open_app(&mut self, _: &AppSpec, supports_close: bool) -> OpenAppDecision {
+            assert!(!supports_close);
+            self.1 += 1;
+            if self.1 == 3 {
+                self.0.lock().unwrap().clear();
+            }
+            OpenAppDecision::CloseAndContinue
+        }
+    }
+    let keys = signing_keys_for_all();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = FakeSource::new();
+    populate_good_feeds(&source, &keys, &[(AppId::Nosos, "0.2.0")]);
+    let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
+    runner.running.lock().unwrap().push(AppId::Nosos);
+    let mut observer = ClosesOnThirdAsk(Arc::clone(&runner.running), 0);
+    let mut specs = test_catalog_with_keys(&keys);
+    for spec in &mut specs {
+        spec.close_flag_since = Some(Version::new(0, 3, 0));
+    }
+    let mut engine = SuiteEngine::new(
+        specs,
+        Some(&[AppId::Nosos]),
+        "windows-x64",
+        source,
+        runner,
+        inspector,
+        None,
+    );
+    engine.refresh_all(Lang::En);
+    let summary = engine.run_batch(Lang::En, false, &AtomicBool::new(false), &mut observer);
+    assert_eq!(observer.1, 3);
+    assert_eq!(summary.succeeded, vec![AppId::Nosos]);
+    assert_eq!(
+        *engine.runner.executed.lock().unwrap(),
+        vec![(
+            AppId::Nosos,
+            vec!["--quiet".to_owned(), "--lang=en".to_owned()]
+        )]
+    );
 }
 
 #[test]

@@ -144,7 +144,7 @@ fn digest_hex(digest: &[u8]) -> String {
     maktab_kit::update::verify::encode_hex(digest)
 }
 
-/// Removes what the note describes. The caller holds the folder's lock.
+/// Removes the files the note describes. The caller holds the folder's lock.
 fn remove_noted_download(stage: &Path, note: &[u8]) -> Option<()> {
     // A line cut short by a crash does not parse and proves nothing.
     let mut lines = note
@@ -183,7 +183,6 @@ fn remove_noted_download(stage: &Path, note: &[u8]) -> Option<()> {
             let _ = fs_ops::remove_verified(&record, sha256_bytes(&bytes));
         }
     }
-    let _ = fs_ops::remove_dir(&app_stage);
     Some(())
 }
 
@@ -207,10 +206,9 @@ pub fn clean(stage: &Path, lock: fs::File) -> bool {
                 || (name == NOTE_FILE && note.is_some())
         })
     });
-    if only_control
-        && note.is_none_or(|n| fs_ops::remove_verified(&note_path, sha256_bytes(&n)).is_ok())
-    {
-        return crate::platform::remove_stage_controls(stage, lock);
+    if only_control {
+        let note = note.map(|bytes| (note_path, sha256_bytes(&bytes)));
+        return crate::platform::remove_stage_controls(stage, note, lock);
     }
     let _ = lock.unlock();
     false

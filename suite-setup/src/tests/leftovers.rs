@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! What a closed window or a crash leaves in the temp folder is removed at the
 //! next start when it is provably ours, on every system, and only then.
+//!
+//! Items are marked `cfg(test)` so the Kit's file-change guard sees test code.
 
 use super::*;
 use crate::stage::{NOTE_FILE, Note, download_paths, open_plain};
@@ -53,6 +55,7 @@ fn left_behind(target: &str, bytes: &[u8]) -> Left {
     }
 }
 
+#[cfg(test)]
 impl Left {
     fn next_start(&self) -> usize {
         platform::cleanup_stale_staging_dirs(self.temp.path())
@@ -66,6 +69,7 @@ impl Left {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn finished_and_unfinished_downloads_are_removed_on_every_system() {
     for target in ["windows-x64", "linux-x64", "macos-arm64"] {
@@ -77,6 +81,7 @@ fn finished_and_unfinished_downloads_are_removed_on_every_system() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn a_file_that_took_the_place_of_the_download_stays() {
     // Even the same bytes: only the digest of the whole download is proof.
@@ -89,6 +94,7 @@ fn a_file_that_took_the_place_of_the_download_stays() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn without_a_complete_note_an_unfinished_download_stays() {
     let left = left_behind("windows-x64", HALF);
@@ -105,6 +111,7 @@ fn without_a_complete_note_an_unfinished_download_stays() {
     assert!(left.file.exists());
 }
 
+#[cfg(test)]
 #[test]
 fn an_unknown_file_and_a_foreign_record_stay() {
     let left = left_behind("linux-x64", WHOLE);
@@ -116,6 +123,7 @@ fn an_unknown_file_and_a_foreign_record_stay() {
     assert!(mine.exists() && left.record.exists());
 }
 
+#[cfg(test)]
 #[test]
 fn a_folder_another_copy_uses_is_not_touched() {
     let left = left_behind("windows-x64", WHOLE);
@@ -131,6 +139,7 @@ fn a_folder_another_copy_uses_is_not_touched() {
     assert_eq!(left.next_start(), 1);
 }
 
+#[cfg(test)]
 #[test]
 fn links_are_never_followed() {
     // The app folder itself is swapped for a link to somebody's folder that

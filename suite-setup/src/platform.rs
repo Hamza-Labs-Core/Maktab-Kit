@@ -258,8 +258,17 @@ pub fn cleanup_app_stage_dir(app_stage: &Path) {
     let _ = fs_ops::remove_dir(app_stage);
 }
 
-pub(crate) fn remove_stage_controls(path: &Path, lock: fs::File) -> bool {
+/// Removes our own control files, each by its exact content, then the empty
+/// folder. `note` is the download note, if any, with the digest it was read with.
+pub(crate) fn remove_stage_controls(
+    path: &Path,
+    note: Option<(PathBuf, [u8; 32])>,
+    lock: fs::File,
+) -> bool {
     use maktab_kit::update::{fs_ops, owned_tree::sha256_bytes};
+    if note.is_some_and(|(note, digest)| fs_ops::remove_verified(&note, digest).is_err()) {
+        return false;
+    }
     if fs_ops::remove_verified(
         &path.join(STAGE_MARKER_FILE),
         sha256_bytes(STAGE_MARKER_CONTENT.as_bytes()),

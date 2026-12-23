@@ -643,6 +643,9 @@ fn paper_is_opt_in_and_light_always_uses_the_source() {
     assert!(!page.get_available());
     maktab_kit::install_page_view!(ui, Nosos, maktab_kit_gallery);
     page.on_remember(|_| {});
+    // An Arabic keyboard in Arabic, an English one in English, whatever this
+    // computer has.
+    page.on_is_nine(|text, rtl| text == if rtl { ")" } else { "(" });
     page.set_choice(-1);
     let tokens = ui.global::<Tokens>();
     for rtl in [false, true] {
@@ -654,7 +657,10 @@ fn paper_is_opt_in_and_light_always_uses_the_source() {
             for key in [Key::Control, Key::Shift] {
                 bed.send(WindowEvent::KeyPressed { text: key.into() });
             }
-            bed.key(if rtl { "٩" } else { "(" });
+            // The 0 of the same keyboard is another shortcut.
+            bed.key(if rtl { "(" } else { ")" });
+            assert_eq!(page.get_active(), id);
+            bed.key(if rtl { ")" } else { "(" });
             for key in [Key::Shift, Key::Control] {
                 bed.send(WindowEvent::KeyReleased { text: key.into() });
             }

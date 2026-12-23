@@ -317,8 +317,11 @@ export component HelpWindow inherits Window {
                 MaktabHelp.step(e.text == Key.LeftArrow);
                 return accept;
             }
-            if e.modifiers.control && (e.text == "[" || e.text == "]") {
-                MaktabHelp.step(e.text == "[");
+            // The brackets, and the letters on the same keys in the Arabic
+            // layout. With Shift, "[" is the F key there.
+            if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+                && (e.text == "[" || e.text == "]" || e.text == "ج" || e.text == "د") {
+                MaktabHelp.step(e.text == "[" || e.text == "ج");
                 return accept;
             }
             return reject;

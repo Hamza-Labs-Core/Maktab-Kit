@@ -1313,6 +1313,86 @@ pub struct Done {
     pub kept: Vec<PathBuf>,
     /// Running uninstaller image parked outside the app folder for [`leave`].
     pub parked: Option<PathBuf>,
+    /// The uninstaller that started this one, from [`run_with_gate`]. Finish
+    /// it when the last window is closed; dropping it does the same.
+    #[cfg(windows)]
+    pub launcher: Option<Launcher>,
+}
+
+/// The process the user or Windows started, which waits for this one. Its
+/// file can only be deleted once it has ended.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct Launcher {
+    pid: u32,
+    parked: Option<LauncherFile>,
+    recovery: Option<LauncherFile>,
+    worker: PathBuf,
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct LauncherFile {
+    path: PathBuf,
+    /// The object seen and the digest it must have. Without both it stays.
+    ours: Option<(fs::File, [u8; 32])>,
+}
+
+#[cfg(windows)]
+impl Launcher {
+    fn observe(plan: &Plan, done: &mut Done, expected: Option<[u8; 32]>) -> Option<Self> {
+        worker_dir(&plan.config.worker_prefix)?;
+        let pid = env::var("MAKTAB_UNINSTALL_PARENT").ok()?.parse().ok()?;
+        let digest = env::current_exe()
+            .ok()
+            .and_then(|me| super::owned_tree::sha256_regular_file(&me).ok());
+        let recovery = plan.config.paths.recovery_uninstaller(&plan.dir);
+        let launcher = Self {
+            pid,
+            parked: done.parked.take().map(|path| {
+                let ours = observe_image(&path).zip(expected.filter(|_| digest == expected));
+                LauncherFile { path, ours }
+            }),
+            recovery: fs::symlink_metadata(&recovery).is_ok().then(|| {
+                let ours = observe_image(&recovery).zip(digest);
+                LauncherFile {
+                    path: recovery,
+                    ours,
+                }
+            }),
+            worker: plan.worker.clone(),
+        };
+        (launcher.parked.is_some() || launcher.recovery.is_some()).then_some(launcher)
+    }
+
+    /// Let it end, then delete its file. Returns the parked file and the
+    /// recovery copy if they are still there.
+    pub fn finish(&mut self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let (parked, recovery) = (self.parked.take(), self.recovery.take());
+        let mut files = parked.iter().chain(&recovery);
+        if files.any(|file| file.ours.is_some()) {
+            release_launcher(self.pid);
+        }
+        let left = |file: LauncherFile| {
+            let gone = file.ours.is_some_and(|(original, digest)| {
+                fs_ops::remove_observed(&file.path, digest, &original).is_ok()
+            });
+            (!gone).then_some(file.path)
+        };
+        let folder = parked.as_ref().map(|file| file.path.clone());
+        let parked = parked.and_then(left);
+        if let (None, Some(path)) = (&parked, folder) {
+            unpark(&path, &self.worker);
+        }
+        (parked, recovery.and_then(left))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 impl Plan {
@@ -2433,20 +2513,22 @@ pub fn run(
     if cancel.load(Ordering::Acquire) {
         let _ = gate.request_cancel();
     }
-    run_with_gate_inner(plan, &gate, Some(cancel), limit, || {}, notify)
+    run_with_gate_inner(plan, &gate, Some(cancel), limit, false, || {}, notify)
         .map_err(|e| e.message().to_owned())
 }
 
 /// G2/W5: Same as [`run`], coordinated through one atomic [`CancelGate`]
 /// (`Preparing -> Cancelled | Committing`) checked immediately before the very
-/// first deletion or move.
+/// first deletion or move. For an uninstaller with windows: the process that
+/// started it goes on until [`Done::launcher`] is finished.
 pub fn run_with_gate(
     plan: &Plan,
     gate: &CancelGate,
     limit: Option<Duration>,
     notify: impl FnMut(&str, bool),
 ) -> Result<Done, String> {
-    run_with_gate_typed(plan, gate, limit, notify).map_err(|e| e.message().to_owned())
+    run_with_gate_inner(plan, gate, None, limit, true, || {}, notify)
+        .map_err(|e| e.message().to_owned())
 }
 
 /// Typed variant of [`run_with_gate`] preserving [`UninstallError::MustCloseManually`]
@@ -2457,7 +2539,7 @@ pub fn run_with_gate_typed(
     limit: Option<Duration>,
     notify: impl FnMut(&str, bool),
 ) -> Result<Done, UninstallError> {
-    run_with_gate_inner(plan, gate, None, limit, || {}, notify)
+    run_with_gate_inner(plan, gate, None, limit, false, || {}, notify)
 }
 
 fn run_with_gate_inner(
@@ -2465,6 +2547,7 @@ fn run_with_gate_inner(
     gate: &CancelGate,
     legacy_cancel: Option<&AtomicBool>,
     limit: Option<Duration>,
+    keep_launcher: bool,
     before_commit_hook: impl FnOnce(),
     mut notify: impl FnMut(&str, bool),
 ) -> Result<Done, UninstallError> {
@@ -2782,39 +2865,21 @@ fn run_with_gate_inner(
     }
     done.parked = finished.parked;
     #[cfg(windows)]
-    if worker_dir(&plan.config.worker_prefix).is_some()
-        && let Ok(parent) = env::var("MAKTAB_UNINSTALL_PARENT")
-        && let Ok(pid) = parent.parse()
-    {
-        let recovery = plan.config.paths.recovery_uninstaller(dir);
-        let digest = env::current_exe()
-            .ok()
-            .and_then(|me| super::owned_tree::sha256_regular_file(&me).ok());
-        let parked = done.parked.as_deref().and_then(observe_image);
-        let backup = observe_image(&recovery);
-        let recovery_present = fs::symlink_metadata(&recovery).is_ok();
-        if parked.is_some() || backup.is_some() {
-            release_launcher(pid);
-        }
-        if let (Some(path), Some(original), Some(expected)) =
-            (&done.parked, parked, expected_uninstaller_sha)
-            && digest == Some(expected)
-            && fs_ops::remove_observed(path, expected, &original).is_ok()
-        {
-            drop(original);
-            unpark(path, &plan.worker);
-            done.parked = None;
-        }
-        if recovery_present
-            && !backup.zip(digest).is_some_and(|(original, sha)| {
-                fs_ops::remove_observed(&recovery, sha, &original).is_ok()
-            })
-        {
-            done.problems
-                .push(format!("Kept unknown file: {}", shown(&recovery)));
-            done.kept.push(recovery);
+    if let Some(mut launcher) = Launcher::observe(plan, &mut done, expected_uninstaller_sha) {
+        if keep_launcher {
+            done.launcher = Some(launcher);
+        } else {
+            let (parked, recovery) = launcher.finish();
+            done.parked = parked;
+            if let Some(path) = recovery {
+                done.problems
+                    .push(format!("Kept unknown file: {}", shown(&path)));
+                done.kept.push(path);
+            }
         }
     }
+    #[cfg(not(windows))]
+    let _ = keep_launcher;
     if let Some(path) = &done.parked {
         done.problems
             .push(format!("Kept in-use uninstaller: {}", shown(path)));
@@ -3031,6 +3096,7 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
     if !inside {
         return Ok(None);
     }
+    sweep_workers(&cfg.worker_prefix);
     let folder = env::temp_dir().join(format!("{}{}", cfg.worker_prefix, random_token()));
     fs::create_dir(&folder)?;
     let copy = folder.join(&cfg.uninstaller_name);
@@ -3045,9 +3111,11 @@ pub fn relocate(cfg: &AppUninstallConfig, dir: &Path) -> io::Result<Option<i32>>
         .args(env::args_os().skip(1))
         .current_dir(env::temp_dir());
     let status = wait_for_uninstall(&mut command)?;
+    // After success the worker still runs and stays for a later sweep.
     if fs_ops::remove_verified(&copy, expected).is_ok() {
         let _ = fs_ops::remove_dir(&folder);
     }
+    sweep_workers(&cfg.worker_prefix);
     Ok(Some(status))
 }
 
@@ -3074,10 +3142,67 @@ fn system_folder() -> Option<PathBuf> {
     (n > 0 && n < buffer.len()).then(|| std::ffi::OsString::from_wide(&buffer[..n]).into())
 }
 
-/// Parked images are reconciled under the install lock before returning.
+/// The last thing a worker does. A running program cannot delete its own file,
+/// and Windows drops a deletion that is due when the program ends. So the file
+/// gets a name that proves whose it is, for [`sweep_workers`], and the worker's
+/// own folder goes now.
 /// Never enqueue path-based deletions for a future logon or reboot.
 #[cfg(windows)]
-pub fn leave(_worker_prefix: &str, _parked: Option<&Path>, _run_once: Option<&str>) {}
+pub fn leave(worker_prefix: &str, _parked: Option<&Path>, _run_once: Option<&str>) {
+    let Ok(me) = env::current_exe() else { return };
+    let Some(parent) = me.parent() else { return };
+    let folder = worker_dir(worker_prefix);
+    let temp = match &folder {
+        Some(folder) => folder.parent().unwrap_or(folder),
+        None => parent,
+    };
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if !same(temp, &env::temp_dir()) {
+        return;
+    }
+    let Ok(digest) = super::owned_tree::sha256_regular_file(&me) else {
+        return;
+    };
+    let name = temp.join(ended_worker_name(worker_prefix, &digest));
+    // An earlier uninstall of the same version.
+    let _ = fs_ops::remove_verified(&name, digest);
+    if fs_ops::rename(&me, &name).is_ok()
+        && let Some(folder) = folder
+    {
+        let _ = patient(|| fs_ops::remove_dir(&folder));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn ended_worker_name(worker_prefix: &str, digest: &[u8; 32]) -> String {
+    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{worker_prefix}{digest}.exe")
+}
+
+/// Delete what earlier uninstallers of this app had to leave in the temp
+/// folder. Only a file whose name is the digest of its content is ours; one
+/// that still runs stays for the next time.
+#[cfg(windows)]
+pub fn sweep_workers(worker_prefix: &str) {
+    sweep_workers_in(&env::temp_dir(), worker_prefix);
+}
+
+#[cfg(any(windows, test))]
+fn sweep_workers_in(temp: &Path, worker_prefix: &str) {
+    for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        // The prefix, 64 digits and ".exe".
+        if name.len() == worker_prefix.len() + 68
+            && name
+                .to_str()
+                .is_some_and(|name| name.starts_with(worker_prefix))
+            && let Ok(digest) = super::owned_tree::sha256_regular_file(&entry.path())
+            && name == *ended_worker_name(worker_prefix, &digest)
+        {
+            let _ = fs_ops::remove_verified(&entry.path(), digest);
+        }
+    }
+}
 
 /// Returns all Windows AppContainer names matching `base_container` (exact +
 /// `<base_container>.*` per-process leftovers found under `packages`).
@@ -3417,6 +3542,191 @@ mod tests {
                 .arg("launcher_returns_worker_failures_without_a_commit_signal")
                 .env(CODE, code.to_string());
             assert_eq!(wait_for_uninstall(&mut command).unwrap(), code);
+        }
+    }
+
+    /// The whole uninstall with real processes and a copy of this program: the
+    /// launcher runs from the app folder, its worker from the temp folder.
+    #[cfg(windows)]
+    #[test]
+    fn the_launcher_waits_for_the_last_window() {
+        const ROOT: &str = "MAKTAB_TEST_UNINSTALL_ROOT";
+        const NAME: &str = "the_launcher_waits_for_the_last_window";
+        let config = || {
+            let mut cfg = AppUninstallConfig::bareed("0.6.57");
+            cfg.worker_prefix = "BareedUninstall-".into();
+            cfg
+        };
+        if let Some(root) = env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let cfg = config();
+            let dir = root.join("Programs/Bareed/current");
+            if let Some(code) = relocate(&cfg, &dir).unwrap() {
+                std::process::exit(code);
+            }
+            let plan = Plan {
+                config: cfg.clone(),
+                dir,
+                profile: root.join("Profile"),
+                packages: None,
+                start_menu: None,
+                worker: env::temp_dir(),
+                delete_data: false,
+                scope: Scope {
+                    registry: None,
+                    container: false,
+                    desktop: None,
+                    own: Vec::new(),
+                },
+                say: english,
+            };
+            let gate = CancelGate::new();
+            let mut done = run_with_gate(&plan, &gate, None, |_, _| {}).unwrap();
+            let problems = format!("{:?}", done.problems);
+            fs::write(root.join("window.part"), problems).unwrap();
+            fs::rename(root.join("window.part"), root.join("window")).unwrap();
+            // The last window is open.
+            while !root.join("close").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let left = done.launcher.take().unwrap().finish();
+            fs::write(root.join("left"), format!("{left:?}")).unwrap();
+            leave(&cfg.worker_prefix, None, None);
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let root = PathBuf::from(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let cfg = config();
+        let dir = root.join("Programs/Bareed/current");
+        fixture(&cfg, &dir);
+        let uninstaller = dir.join(&cfg.uninstaller_name);
+        fs::copy(env::current_exe().unwrap(), &uninstaller).unwrap();
+        crate::update::owned_tree::write_manifest(
+            &dir,
+            crate::update::owned_tree::DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        .unwrap();
+        let temporary = root.join("Temp");
+        fs::create_dir(&temporary).unwrap();
+        let mut launcher = crate::update::command_without_console(&uninstaller)
+            .args(["--exact", &format!("update::uninstall::tests::{NAME}")])
+            .env(ROOT, &root)
+            .env("TEMP", &temporary)
+            .env("TMP", &temporary)
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(60);
+            while !done() {
+                assert!(std::time::Instant::now() < end, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("the last window", &mut || root.join("window").exists());
+        assert_eq!(fs::read_to_string(root.join("window")).unwrap(), "[]");
+        assert!(!root.join("Programs/Bareed").exists());
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(launcher.try_wait().unwrap().is_none(), "ended too early");
+        fs::write(root.join("close"), "").unwrap();
+        assert_eq!(launcher.wait().unwrap().code(), Some(0));
+        // Only the worker's own file is left, and the next one removes it.
+        let digest =
+            crate::update::owned_tree::sha256_regular_file(&env::current_exe().unwrap()).unwrap();
+        let ended = ended_worker_name(&cfg.worker_prefix, &digest);
+        let list = || -> Vec<_> {
+            let entries = fs::read_dir(&temporary).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        until("only the ended worker", &mut || list() == [&*ended]);
+        until("an empty temp folder", &mut || {
+            sweep_workers_in(&temporary, &cfg.worker_prefix);
+            list().is_empty()
+        });
+        let left = fs::read_to_string(root.join("left")).unwrap();
+        assert_eq!(left, "(None, None)");
+    }
+
+    /// The flat uninstaller runs from the temp folder itself, twice here.
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_without_a_folder_leaves_one_provable_file() {
+        const WORKER: &str = "MAKTAB_TEST_FLAT_WORKER";
+        const NAME: &str = "a_worker_without_a_folder_leaves_one_provable_file";
+        if env::var_os(WORKER).is_some() {
+            leave("DemoUninstall-", None, None);
+            std::process::exit(0);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let me = env::current_exe().unwrap();
+        let digest = crate::update::owned_tree::sha256_regular_file(&me).unwrap();
+        for pid in 1..=2 {
+            let copy = temp.path().join(format!("Demo-uninstall-{pid}.exe"));
+            fs::copy(&me, &copy).unwrap();
+            let status = crate::update::command_without_console(&copy)
+                .args(["--exact", &format!("update::uninstall::tests::{NAME}")])
+                .env(WORKER, "1")
+                .env("TEMP", temp.path())
+                .env("TMP", temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let entries = fs::read_dir(temp.path()).unwrap();
+            let names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(names, [&*ended_worker_name("DemoUninstall-", &digest)]);
+        }
+        let _ = patient(|| {
+            sweep_workers_in(temp.path(), "DemoUninstall-");
+            match fs::read_dir(temp.path())?.next() {
+                Some(_) => Err(io::Error::from_raw_os_error(32)),
+                None => Ok(()),
+            }
+        });
+        assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn only_a_file_named_after_its_content_is_swept() {
+        use sha2::{Digest, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        let name = |prefix: &str, content: &[u8]| {
+            let digest: [u8; 32] = Sha256::digest(content).into();
+            temp.path().join(ended_worker_name(prefix, &digest))
+        };
+        let ours = name("DemoUninstall-", b"worker");
+        fs::write(&ours, b"worker").unwrap();
+        let kept = [
+            name("DemoUninstall-", b"other content"),
+            name("OtherUninstall-", b"worker"),
+            temp.path().join("DemoUninstall-notes.exe"),
+        ];
+        for path in &kept {
+            fs::write(path, b"worker").unwrap();
+        }
+        let folder = name("DemoUninstall-", b"folder");
+        fs::create_dir(&folder).unwrap();
+        sweep_workers_in(temp.path(), "DemoUninstall-");
+        assert!(!ours.exists());
+        assert!(folder.is_dir());
+        for path in &kept {
+            assert_eq!(fs::read(path).unwrap(), b"worker");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // As if it still ran: it stays, and goes the next time.
+            fs::write(&ours, b"worker").unwrap();
+            let running = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&ours)
+                .unwrap();
+            sweep_workers_in(temp.path(), "DemoUninstall-");
+            assert!(ours.exists());
+            drop(running);
+            sweep_workers_in(temp.path(), "DemoUninstall-");
+            assert!(!ours.exists());
         }
     }
 
@@ -4663,6 +4973,7 @@ mod tests {
             &gate,
             None,
             None,
+            false,
             || {
                 assert!(gate.request_cancel());
             },

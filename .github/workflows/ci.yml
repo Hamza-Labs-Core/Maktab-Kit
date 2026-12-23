@@ -38,8 +38,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.13(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.13'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.14(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.14'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -61,6 +61,14 @@ jobs:
       - run: cargo test -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test -p maktab-kit --no-default-features --features console --locked
       - run: cargo test -p maktab-kit --no-default-features --features uninstall --locked
+      - name: Maktab Setup has its icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build -p maktab-suite-setup --locked
+          if ($LASTEXITCODE) { throw 'Building Maktab Setup failed' }
+          python .github/scripts/check_icons.py target/debug/maktab-suite-setup.exe
+          if ($LASTEXITCODE) { throw 'Maktab Setup has no proper icon' }
       - name: Exercise installed and recovery uninstallers on Windows
         if: runner.os == 'Windows'
         shell: pwsh

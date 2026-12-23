@@ -160,7 +160,7 @@ on:
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
-        default: v0.9.13
+        default: v0.9.14
     secrets:
       CERTUM_USERNAME:
         required: false
@@ -381,6 +381,8 @@ jobs:
           New-Item -ItemType Directory -Force dist/out | Out-Null
           Copy-Item "target/release/$env:BINARY.exe" (Join-Path $app "$env:APP.exe")
           Copy-Item $env:MAKTAB_SETUP_ICON (Join-Path $app "$env:APP.ico")
+          python .maktab-kit/.github/scripts/embed_icon.py (Join-Path $app "$env:APP.exe") $env:MAKTAB_SETUP_ICON
+          if ($LASTEXITCODE) { throw 'Adding the icon failed' }
           $env:EXTRA -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Copy-Item $_.Trim() $app }
           # Built without a payload, the setup program is the uninstaller.
           $kitTarget = "target/${{ job.workflow_sha }}"
@@ -389,6 +391,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'Building the uninstaller failed' }
           Pop-Location
           Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" (Join-Path $app 'uninstall.exe')
+          foreach ($exe in "$env:APP.exe", 'uninstall.exe') {
+            python .maktab-kit/.github/scripts/check_icons.py (Join-Path $app $exe) $env:MAKTAB_SETUP_ICON
+            if ($LASTEXITCODE) { throw "$exe has no proper icon" }
+          }
 
       - name: Sign the app and the uninstaller
         if: runner.os == 'Windows'
@@ -453,7 +459,10 @@ jobs:
           cargo build --release --locked --target-dir $kitTarget -p maktab-setup
           if ($LASTEXITCODE) { throw 'Building the setup program failed' }
           Pop-Location
-          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+          $setup = "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" $setup
+          python .maktab-kit/.github/scripts/check_icons.py $setup $env:MAKTAB_SETUP_ICON
+          if ($LASTEXITCODE) { throw 'The setup program has no proper icon' }
 
       - name: Sign the setup program
         if: runner.os == 'Windows'

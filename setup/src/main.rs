@@ -54,6 +54,9 @@ slint::include_modules!();
 
 const APP: &str = env!("MAKTAB_SETUP_APP");
 const APP_AR: &str = env!("MAKTAB_SETUP_APP_AR");
+/// What the app's uninstaller calls its own file in the temp folder.
+#[cfg(windows)]
+const WORKER_PREFIX: &str = concat!(env!("MAKTAB_SETUP_APP"), "Uninstall-");
 const VERSION: &str = env!("MAKTAB_SETUP_VERSION");
 #[allow(dead_code)]
 const URL: &str = env!("MAKTAB_SETUP_URL");
@@ -429,7 +432,7 @@ fn install_flat(
     notify: &mut dyn FnMut(&str, bool),
     on_committing: impl FnOnce(),
 ) -> Result<Option<String>, Error> {
-    let lock = layout.acquire_setup_lock()?;
+    let lock = layout.wait_for_setup_lock(closing::SETUP_WAIT, gate, notify)?;
     notify("Preparing application files...", true);
     let reg = LiveRegistration::new(layout.dir());
     install::install_with_registration(
@@ -498,6 +501,14 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
     if raw == "Finishing installation..." || raw == "Finishing installation…" {
         return "جارٍ إنهاء التثبيت…".into();
     }
+    if raw == format!("Waiting for another {app} setup to finish...") {
+        return format!("بانتظار انتهاء عملية إعداد أخرى لـ«{app_ar}»…");
+    }
+    if raw == closing::already_running(app) {
+        return format!(
+            "توجد عملية إعداد أخرى لـ«{app_ar}» قيد التشغيل. أكملها أو أغلقها ثم حاول مرة أخرى."
+        );
+    }
     if raw == format!("Removing {app}...") || raw == format!("Removing {app}…") {
         return format!("تجري إزالة «{app_ar}»…");
     }
@@ -516,6 +527,13 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
         && let Some(path) = rest.strip_suffix(". Close any window or program using it.")
     {
         return format!("بانتظار تحرير Windows للملف {path}. أغلق أي نافذة أو برنامج يستخدمه.");
+    }
+    if let Some(rest) = raw.strip_prefix("Another program still uses ")
+        && let Some(path) = rest.strip_suffix(". Close it or restart the computer, then try again.")
+    {
+        return format!(
+            "ما زال برنامج آخر يستخدم {path}. أغلقه أو أعد تشغيل الحاسوب، ثم حاول مرة أخرى."
+        );
     }
     if raw == "A newer version is already installed." {
         return "يوجد إصدار أحدث مثبّت بالفعل.".into();
@@ -1160,6 +1178,9 @@ fn main() -> ExitCode {
         Err(e) => return fail(&e),
     };
 
+    #[cfg(windows)]
+    maktab_kit::update::uninstall::sweep_workers(WORKER_PREFIX);
+
     if let Some(ref extra) = args.uninstall_forward {
         return forward_uninstall(&dir, extra);
     }
@@ -1611,8 +1632,9 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         };
     };
     let code = if args.quiet {
-        let result = layout.acquire_setup_lock().and_then(|lock| {
-            let gate = CancelGate::new();
+        let gate = CancelGate::new();
+        let lock = layout.wait_for_setup_lock(closing::SETUP_WAIT, &gate, &mut |_, _| {});
+        let result = lock.and_then(|lock| {
             let reg = LiveRegistration::new(layout.dir());
             #[cfg(windows)]
             let reg = LiveRegistration {
@@ -1648,6 +1670,9 @@ fn uninstaller(args: &Args, layout: &Layout) -> ExitCode {
         platform::wait_for(parent, 15);
         window(args, layout.dir(), true, InitialWindow::Ready)
     };
+    #[cfg(windows)]
+    maktab_kit::update::uninstall::leave(WORKER_PREFIX, None, None);
+    #[cfg(not(windows))]
     if let Ok(me) = env::current_exe() {
         platform::delete_self_later(&me);
     }
@@ -1837,7 +1862,11 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
             };
             let result: Result<Option<String>, Error> = if uninstall {
                 match flat_layout() {
-                    Ok(layout) => match layout.acquire_setup_lock() {
+                    Ok(layout) => match layout.wait_for_setup_lock(
+                        closing::SETUP_WAIT,
+                        &gate_worker,
+                        &mut push_progress,
+                    ) {
                         Ok(lock) => remove_flat_locked(
                             &layout,
                             &lock,
@@ -2258,6 +2287,9 @@ mod tests {
             "Closing Demo. If an editor is open in Demo, save or cancel it.",
             "Timed out waiting for Demo to close.",
             "Close Demo before installing.",
+            "Waiting for another Demo setup to finish...",
+            &closing::already_running("Demo"),
+            r"Another program still uses C:\Programs\Demo. Close it or restart the computer, then try again.",
             r"Waiting for Windows to release C:\Users\Amir\AppData\Local\Programs\Demo\Demo.exe. Close any window or program using it.",
             "A newer version is already installed.",
             r"Kept unverified backup folder untouched: C:\tmp\.Demo-old-1.",

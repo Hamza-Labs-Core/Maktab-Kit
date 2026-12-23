@@ -2,12 +2,12 @@
 //! Waiting for the shared settings to change without looking at them over and
 //! over: the thread sleeps in `WaitForMultipleObjects` (Windows), `poll` on
 //! inotify (Linux) or `kevent` (macOS) until the folder changes.
-use super::{Choices, NotRead, Store, system};
+use super::{Choices, NotRead, Store, Theme, system};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where the system cannot tell about changes (some network homes), the tiny
 /// file is read this often instead.
@@ -15,6 +15,11 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// A file that could not be read is tried again after this, then twice that,
 /// up to [`LOOK_AGAIN`].
 const SOON: Duration = Duration::from_millis(250);
+/// How often the system's theme is asked for where the system does not tell
+/// about a new one: a small program each time, off the UI thread.
+const THEME_AGAIN: Duration = Duration::from_secs(10);
+
+type Changed = Box<dyn Fn(Option<Choices>, Option<bool>) -> bool + Send>;
 
 pub(super) enum Woken {
     Stop,
@@ -32,7 +37,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub(super) fn start(store: Store, changed: Box<dyn Fn(Choices) -> bool + Send>) -> Self {
+    pub(super) fn start(store: Store, changed: Changed) -> Self {
         let woken = Arc::new(AtomicU32::new(0));
         let mut watch = Self {
             stop: None,
@@ -51,15 +56,15 @@ impl Watch {
         // would tell: a file that cannot be read now is tried again.
         let mut again = matches!(first, Err(NotRead::Unreadable(_))).then_some(SOON);
         let mut last = first.ok();
-        let mut dark = theme();
         let run = move || {
             let mut pending = false;
+            let mut dark = follows_system(last).then(system::dark);
+            let mut asked = Instant::now();
             loop {
                 let idle = (!waiter.told()).then_some(LOOK_AGAIN);
-                let timeout = match (again, idle) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let ask = (!cfg!(windows) && follows_system(last))
+                    .then(|| THEME_AGAIN.saturating_sub(asked.elapsed()));
+                let timeout = [again, idle, ask].into_iter().flatten().min();
                 match waiter.wait(timeout) {
                     Woken::Stop => return,
                     Woken::Changed => again = None,
@@ -74,13 +79,16 @@ impl Watch {
                     last = Some(now);
                     pending = true;
                 }
-                let now_dark = theme();
-                if dark != now_dark {
-                    dark = now_dark;
-                    pending = true;
+                if !follows_system(last) {
+                    dark = None;
+                } else if cfg!(windows) || dark.is_none() || asked.elapsed() >= THEME_AGAIN {
+                    let now = Some(system::dark());
+                    asked = Instant::now();
+                    pending |= dark != now;
+                    dark = now;
                 }
                 if pending {
-                    pending = !changed(last.unwrap_or_default());
+                    pending = !changed(last, dark);
                 }
                 again = (retry || pending)
                     .then(|| again.map_or(SOON, |last| (last * 2).min(LOOK_AGAIN)));
@@ -116,9 +124,8 @@ impl Drop for Watch {
     }
 }
 
-/// The system's theme, where the waiter is told about it.
-fn theme() -> bool {
-    cfg!(windows) && system::dark()
+fn follows_system(choices: Option<Choices>) -> bool {
+    choices.unwrap_or_default().values().theme == Theme::System
 }
 
 fn millis(timeout: Option<Duration>) -> Option<u32> {

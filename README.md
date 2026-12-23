@@ -248,11 +248,21 @@ if !MaktabSettings.ready: IconButton { /* the old theme button */ }
 - **Nothing chosen**: the app follows the system's language and theme.
 - **The app's own commands** ("Switch appearance") call `settings::toggle_theme()` and
   `settings::toggle_language()`; setting `Tokens.dark` alone would not be kept.
-- **`--lang` and the like**: `settings::for_this_run(choices)`, after the macro.
+- **`--lang` and the like**: `settings::for_this_run(choices)`, after the macro. Only for what the
+  user typed: such a window does not follow the language again until the user picks one in
+  Settings. An app that opens its new windows with `--lang=` drops that argument when it adopts
+  Settings; every window reads the shared choice by itself.
+- **The system's theme**, while that is the choice, is followed while the app runs: at once on
+  Windows, within ten seconds on macOS and Linux, where the kit has to ask for it. An app that
+  hears about it sooner calls `settings::refresh()`.
+- **A choice that could not be kept** (the file is held or cannot be written) applies in this app,
+  Settings says so, and it is kept with the next change that works.
 - **Dark page**: `install_page_view!` reads and writes the shared choice once Settings is in
   use, so the button that flips the page to white and "Dark pages" are the same setting.
-- **An app that kept a choice of its own** calls `settings::start(own)` before the macro. Nosos
-  and Wathaeq's `page-view` files are handed over by the macro.
+- **An app that kept a choice of its own** calls `settings::start(own)` before the macro. The
+  `page-view` files of Nosos, Wathaeq and Shara2e7 are handed over by the macro, also after such
+  a call. Remove the app's own reading and writing of that file, and above all any code that sets
+  the page when the file is missing: it would overrule a white page chosen in another app.
 - **Tests and captures**: call `settings::start_in(None, choices)` before the macro, or set
   `MAKTAB_SETTINGS_DIR` to an empty folder, so they never read or change the user's settings.
 

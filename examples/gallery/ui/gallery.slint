@@ -562,11 +562,13 @@ export component UpdateBannerPreview inherits Window {
 /// Settings with a section of the app's own, as an app adds it.
 export component GallerySettings inherits SettingsWindow {
     in-out property <bool> autosave: true;
-    show-updates: true;
+    /// Without them it is the window of an app that has nothing to add.
+    in property <bool> own-sections: true;
+    show-updates: root.own-sections;
     version: "0.9.0";
     update-phase: UpdatePhase.latest;
     update-message: KitText.update-latest;
-    SettingsSection {
+    if root.own-sections: SettingsSection {
         title: Tokens.rtl ? "معرض العدة" : "Kit gallery";
         SettingsRow {
             label: Tokens.rtl ? "الحفظ التلقائي" : "Autosave";

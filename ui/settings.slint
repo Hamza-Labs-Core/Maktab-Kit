@@ -391,7 +391,14 @@ export component SettingsWindow inherits Window {
     min-width: 520px;
     preferred-width: 580px;
     min-height: 240px;
-    preferred-height: 41px + min(620px, page.preferred-height);
+    private property <length> needed-height: max(240px, 41px + page.preferred-height);
+    // As tall as its sections. `maktab_kit::settings` keeps it on the screen.
+    preferred-height: root.needed-height;
+    changed needed-height => {
+        MaktabSettings.needed = root.needed-height;
+        MaktabSettings.fit(root.needed-height);
+    }
+    init => { MaktabSettings.needed = root.needed-height; }
     background: Tokens.base;
     default-font-family: Tokens.font;
     forward-focus: keys;

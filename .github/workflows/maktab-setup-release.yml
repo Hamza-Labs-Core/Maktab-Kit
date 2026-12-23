@@ -77,8 +77,36 @@ jobs:
       - name: Run unit tests
         shell: bash
         run: cargo test --locked --target-dir "target/${{ github.sha }}" -p maktab-suite-setup
+      # Maktab Setup puts it beside its installed copy.
+      - name: Build the uninstaller of Maktab Setup
+        shell: pwsh
+        env:
+          MAKTAB_UNINSTALL_APP: Maktab
+          MAKTAB_UNINSTALL_APP_AR: مكتب
+          MAKTAB_UNINSTALL_LAYOUT: versioned
+          MAKTAB_UNINSTALL_ICON: ${{ github.workspace }}/suite-setup/icons/maktab.ico
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MAKTAB_UNINSTALL_VERSION = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object { $_.name -eq 'maktab-suite-setup' } |
+            Select-Object -First 1 -ExpandProperty version
+          $targetDir = "target/${{ github.sha }}"
+          cargo build --release --locked --target-dir $targetDir -p maktab-uninstall
+          if ($LASTEXITCODE) { throw 'Building the uninstaller failed' }
+          New-Item -ItemType Directory -Force dist/uninstaller | Out-Null
+          Copy-Item "$targetDir/release/maktab-uninstall.exe" dist/uninstaller/uninstall.exe
+      - name: Sign the uninstaller
+        uses: ./.github/actions/certum-sign
+        with:
+          files: dist/uninstaller/uninstall.exe
+          username: ${{ secrets.CERTUM_USERNAME }}
+          totp-secret: ${{ secrets.CERTUM_TOTP_SECRET }}
+          description: Maktab
+          url: https://maktab.hamzalabs.dev
       - name: Build release MaktabSetup-windows-x64.exe
         shell: pwsh
+        env:
+          MAKTAB_SUITE_UNINSTALLER: ${{ github.workspace }}/dist/uninstaller/uninstall.exe
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:MAKTAB_SETUP_TEST_UI) {
@@ -152,6 +180,8 @@ jobs:
             }
             Write-Output "$($app.Name): $($found.DisplayVersion)"
           }
+          # A quiet run installs apps, never Maktab Setup itself.
+          if (Test-Path "$env:LOCALAPPDATA\Programs\Maktab") { throw 'A quiet run installed Maktab Setup' }
           # A second run finds everything current.
           Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
       - name: Write MaktabSetup-SHA256SUMS.txt

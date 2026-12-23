@@ -455,6 +455,40 @@ pub fn focus_existing_window() -> bool {
     }
 }
 
+/// Lets a program we started bring its window, or the one already open, to the
+/// front. Windows allows that only to the program the person just used.
+#[cfg(windows)]
+pub fn let_come_forward(pid: u32) {
+    // SAFETY: no pointers are passed.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
+}
+
+/// Whether the process shows a window.
+#[cfg(windows)]
+pub fn has_window(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
+    };
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn look(hwnd: HWND, search: LPARAM) -> i32 {
+        // SAFETY: `search` is the live `Search` below, used by this thread only.
+        let search = unsafe { &mut *(search as *mut Search) };
+        let mut pid = 0;
+        // SAFETY: `pid` is writable; a window that is gone only fails.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        search.found = pid == search.pid && unsafe { IsWindowVisible(hwnd) } != 0;
+        i32::from(!search.found)
+    }
+    let mut search = Search { pid, found: false };
+    // SAFETY: `search` outlives the call, which returns when all are seen.
+    unsafe { EnumWindows(Some(look), &raw mut search as LPARAM) };
+    search.found
+}
+
 /// Shows a native message box explaining that Maktab Setup is already running.
 pub fn notify_already_running(rtl: bool) {
     #[cfg(windows)]

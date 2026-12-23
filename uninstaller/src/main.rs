@@ -109,12 +109,26 @@ mod windows {
         }
     }
 
+    /// Maktab itself: it has no data of its own to offer for deletion, and
+    /// people ask what happens to the apps it installed.
+    const IS_SUITE: bool = matches!(APP.as_bytes(), b"Maktab");
+    const APPS_STAY: &str = "The apps it installed stay on this computer with all your files, and keep updating themselves.";
+
     fn say(ar: bool, template: &str, arg: &str) -> String {
         let translated = if ar {
             match template {
                 "Uninstall {app}" => format!("إزالة {APP_AR}"),
                 "Removes {app} from this computer for your account." => {
                     format!("يزيل {APP_AR} من هذا الجهاز لحسابك فقط.")
+                }
+                APPS_STAY => {
+                    "تبقى التطبيقات التي ثبّتها على هذا الجهاز مع كل ملفاتك، وتستمر في تحديث نفسها.".into()
+                }
+                "{app} was removed. Some files are not ours and were kept: {0}" => {
+                    format!("تمت إزالة {APP_AR}. بقيت ملفات لا تخصه: {{0}}")
+                }
+                "{app} was removed. Your apps are still here." => {
+                    format!("تمت إزالة {APP_AR}. تطبيقاتك ما زالت موجودة.")
                 }
                 "Also delete my mail data" => "حذف مجلد بيانات البريد بالكامل أيضًا".into(),
                 "Also delete my app data" => "حذف مجلد بيانات التطبيق بالكامل أيضًا".into(),
@@ -287,7 +301,11 @@ mod windows {
         let mut content = format!(
             "{}\n\n{}",
             say(ar, "Removes {app} from this computer for your account.", ""),
-            say(ar, data_warning_key, &profile),
+            if IS_SUITE {
+                say(ar, APPS_STAY, "")
+            } else {
+                say(ar, data_warning_key, &profile)
+            },
         );
         if open {
             content = format!(
@@ -324,7 +342,9 @@ mod windows {
         config.cButtons = buttons.len() as u32;
         config.pButtons = buttons.as_ptr();
         config.nDefaultButton = UNINSTALL_BTN;
-        config.pszVerificationText = verify.as_ptr();
+        if !IS_SUITE {
+            config.pszVerificationText = verify.as_ptr();
+        }
         let (mut button, mut checked) = (0, 0);
         let hr =
             unsafe { TaskDialogIndirect(&config, &mut button, std::ptr::null_mut(), &mut checked) };
@@ -338,7 +358,7 @@ mod windows {
         if button != UNINSTALL_BTN {
             return Ok(None);
         }
-        plan.delete_data = checked != 0;
+        plan.delete_data = checked != 0 && !IS_SUITE;
         let empty_plan = Plan {
             config: plan.config.clone(),
             dir: dir.to_owned(),
@@ -393,7 +413,16 @@ mod windows {
                 None,
             ),
             Ok(done) => {
-                let mut text = if !done.kept.is_empty() {
+                let mut text = if IS_SUITE && done.kept.is_empty() {
+                    say(ar, "{app} was removed. Your apps are still here.", "")
+                } else if IS_SUITE {
+                    let kept: Vec<_> = done.kept.iter().map(|p| shown(p)).collect();
+                    say(
+                        ar,
+                        "{app} was removed. Some files are not ours and were kept: {0}",
+                        &kept.join("; "),
+                    )
+                } else if !done.kept.is_empty() {
                     let kept: Vec<_> = done.kept.iter().map(|p| shown(p)).collect();
                     format!(
                         "{}\n\n{}",
@@ -534,6 +563,9 @@ mod windows {
                 "Also delete my app data",
                 "Everything in {0} (your messages, accounts, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
                 "Everything in {0} (your app data, settings, and any other files in that folder) stays unless you tick this. If ticked, the entire folder and everything in it will be permanently deleted.",
+                APPS_STAY,
+                "{app} was removed. Your apps are still here.",
+                "{app} was removed. Some files are not ours and were kept: {0}",
                 "Uninstall",
                 "Close {app} and uninstall",
                 "Removing {app}...",

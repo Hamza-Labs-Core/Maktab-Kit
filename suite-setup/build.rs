@@ -60,6 +60,18 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    // `maktab-uninstall` built for Maktab. Without it the program works from
+    // where it is and never installs itself.
+    let uninstaller = var("MAKTAB_SUITE_UNINSTALLER").map(PathBuf::from);
+    assert!(
+        uninstaller.is_some() || var("MAKTAB_SUITE_VERSION").is_none(),
+        "A release needs MAKTAB_SUITE_UNINSTALLER"
+    );
+    let bytes = uninstaller.map_or_else(Vec::new, |path| {
+        println!("cargo::rerun-if-changed={}", path.display());
+        fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    });
+    fs::write(out.join("uninstall.exe"), bytes).unwrap();
     if env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "msvc") {
         println!("cargo::rustc-link-arg-bin=maktab-suite-setup=/DEPENDENTLOADFLAG:0x800");
     }

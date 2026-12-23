@@ -840,6 +840,11 @@ pub fn run_bounded_typed(
         }
     }
     fs_ops::create_dir_all(base).map_err(|e| VersionedError::Other(e.to_string()))?;
+    // Nothing below a linked folder can be moved or removed, so a staged copy
+    // would stay there for good.
+    fs_ops::pin_parents(dir).map_err(|e| {
+        VersionedError::Other(format!("Installation folder {}: {e}", dir.display()))
+    })?;
     // G3/G4/N8: Acquire exclusive install lock and close running copy through
     // shared close_app, preserving typed `MustCloseManually` / `Cancelled`.
     let _lock = closing::close_app(paths, dir, gate, wait, limit, &mut notify)

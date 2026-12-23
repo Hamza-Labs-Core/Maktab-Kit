@@ -121,6 +121,109 @@ impl Drop for Pending {
     }
 }
 
+// Create the file with its final protected DACL. Changing inherited
+// permissions after writing would leave a window for other local users.
+#[cfg(windows)]
+fn private_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    use std::{
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        },
+    };
+    // OWNER RIGHTS and Local System only. D:P disables inheritance.
+    let acl = windows_sys::w!("D:P(A;;FA;;;OW)(A;;FA;;;SY)");
+    let mut sd = null_mut();
+    // SAFETY: the SDDL is NUL terminated, and the descriptor is retained
+    // throughout all CreateFileW attempts, then released exactly once.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl,
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let result = tempfile::Builder::new().make_in(dir, |path| {
+            let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+            let h = CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_DELETE | FILE_SHARE_READ,
+                &sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            );
+            if h == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(fs::File::from_raw_handle(h))
+        });
+        LocalFree(sd);
+        let file = result?;
+        if !private_acl(file.as_file()) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+fn private_acl(file: &fs::File) -> bool {
+    use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, SE_DACL_PROTECTED,
+        },
+    };
+    let mut sd = null_mut();
+    let mut dacl = null_mut();
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the file handle is borrowed. The ACL belongs to sd and
+    // remains valid until LocalFree. Unsupported filesystems fail closed.
+    unsafe {
+        if GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        ) != 0
+        {
+            return false;
+        }
+        let ok = !dacl.is_null()
+            && (*dacl).AceCount == 2
+            && GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0
+            && control & SE_DACL_PROTECTED != 0;
+        LocalFree(sd);
+        ok
+    }
+}
+
 /// Atomically publish an absolute document path and up to 8 KiB of app data.
 pub fn prepare(
     dir: &Path,
@@ -129,7 +232,8 @@ pub fn prepare(
     path: &Path,
     view: &str,
 ) -> io::Result<Pending> {
-    if !path.is_absolute() || view.len() > VIEW || path.as_os_str().len() > LIMIT as usize {
+    let view = if view.len() > VIEW { "" } else { view };
+    if !path.is_absolute() || path.as_os_str().len() > LIMIT as usize {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let data = serde_json::to_vec(&Record {
@@ -149,6 +253,9 @@ pub fn prepare(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     directory(dir, true)?;
+    #[cfg(windows)]
+    let mut file = private_file(dir)?;
+    #[cfg(not(windows))]
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&data)?;
     file.as_file().sync_all()?;
@@ -434,6 +541,36 @@ pub fn watch(
     Some(timer)
 }
 
+fn live_name(name: &str) -> bool {
+    name.starts_with("live-")
+        && name.len() == 29
+        && name[5..].bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+// A crashed responder can leave a completed reply. The name alone is
+// insufficient evidence: require a private record for this app and protocol.
+fn expire_replies(config: &super::UpdateConfig) {
+    let dir = config.staging_dir.join("windows");
+    if directory(&dir, false).is_err() {
+        return;
+    }
+    let Ok(entries) = dir.read_dir() else { return };
+    for e in entries.take(MAX_SCAN * 2).flatten() {
+        let path = e.path();
+        if e.file_name()
+            .to_str()
+            .and_then(|s| s.strip_suffix(".ask"))
+            .is_some_and(live_name)
+            && let Some(r) = read(&path)
+            && r.app == config.app_name
+            && r.version == "peer"
+            && now().saturating_sub(r.created) > 900
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn peers(config: &super::UpdateConfig) -> Vec<Window> {
     let dir = config.staging_dir.join("windows");
     if directory(&dir, false).is_err() {
@@ -445,13 +582,10 @@ fn peers(config: &super::UpdateConfig) -> Vec<Window> {
     let mut waiting = Vec::new();
     for e in entries.take(MAX_SCAN * 2).flatten() {
         let path = e.path();
-        if !e.file_name().to_str().is_some_and(|s| {
-            s.starts_with("live-")
-                && s.len() == 29
-                && s[5..].bytes().all(|c| c.is_ascii_alphanumeric())
-        }) || !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
+        if !e.file_name().to_str().is_some_and(live_name)
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !linked(&m) && m.len() == 0)
         {
             continue;
         }
@@ -498,6 +632,7 @@ pub fn handoff(
     window: Option<(PathBuf, String)>,
     install: impl FnOnce() -> Result<(), super::UpdateError>,
 ) -> Result<Pending, super::UpdateError> {
+    expire_replies(config);
     let dir = record_dir(config);
     // An earlier setup may have been cancelled after the process exited.
     // Start a fresh set for this release, leaving other releases untouched.
@@ -545,6 +680,7 @@ pub fn startup(config: &super::UpdateConfig, explicit: bool) -> Option<Window> {
 }
 
 fn restore(config: &super::UpdateConfig) -> (Option<Window>, bool) {
+    expire_replies(config);
     let dir = record_dir(config);
     if let Ok(id) = std::env::var(CHILD)
         && valid_id(&id)
@@ -817,11 +953,12 @@ mod tests {
             d.path().join("bin"),
             d.path().to_owned(),
         );
+        fs::write(record_dir(&cfg), b"occupied").unwrap();
         let mut called = false;
         handoff(
             &cfg,
             "2",
-            Some((d.path().join("file"), "x".repeat(VIEW + 1))),
+            Some((d.path().join("file"), "view".into())),
             || {
                 called = true;
                 Ok(())
@@ -930,6 +1067,67 @@ mod tests {
         assert_eq!(restore(&cfg), (None, true));
         drop(held);
         assert!(startup(&cfg, false).is_none());
+    }
+
+    #[test]
+    fn optional_view_does_not_cost_a_document() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let path = d.path().join("doc");
+        handoff(
+            &cfg,
+            "2",
+            Some((path.clone(), "x".repeat(VIEW + 1))),
+            || Ok(()),
+        )
+        .unwrap()
+        .accepted();
+        assert_eq!(startup(&cfg, false), Some((path, String::new())));
+    }
+    #[test]
+    #[cfg(windows)]
+    fn private_before_and_after_publish() {
+        let d = tempfile::tempdir().unwrap();
+        let file = private_file(d.path()).unwrap();
+        assert!(private_acl(file.as_file()));
+        let saved = prepare(d.path(), "app", "2", &d.path().join("doc"), "").unwrap();
+        assert!(private_acl(
+            &fs::File::open(saved.0.as_ref().unwrap()).unwrap()
+        ));
+    }
+    #[test]
+    fn only_proven_expired_replies() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let dir = d.path().join("windows");
+        let reply = |id, app, age| {
+            let p = prepare(&dir, app, "peer", &d.path().join("doc"), "").unwrap();
+            let path = dir.join(format!("live-{id:024}.ask"));
+            let mut r = read(p.0.as_ref().unwrap()).unwrap();
+            r.created -= age;
+            fs::write(p.0.as_ref().unwrap(), serde_json::to_vec(&r).unwrap()).unwrap();
+            fs::rename(p.0.as_ref().unwrap(), &path).unwrap();
+            path
+        };
+        let old = reply(1, "app", 901);
+        let other = reply(2, "other", 901);
+        let current = reply(3, "app", 1);
+        let unknown = dir.join(format!("live-{:024}.ask", 4));
+        fs::write(&unknown, b"unrelated").unwrap();
+        assert!(startup(&cfg, false).is_none());
+        assert!(!old.exists() && other.exists() && current.exists() && unknown.exists());
+        let old = reply(5, "app", 901);
+        handoff(&cfg, "2", None, || Ok(())).unwrap().accepted();
+        assert!(!old.exists());
+    }
+    #[test]
+    fn one_deadline_for_all_peers() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = review_config(d.path());
+        let _peers: Vec<_> = (0..8).map(|_| Peer::new(&cfg).unwrap()).collect();
+        let start = std::time::Instant::now();
+        handoff(&cfg, "2", None, || Ok(())).unwrap().accepted();
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
     }
     fn review_config(dir: &Path) -> super::super::UpdateConfig {
         super::super::UpdateConfig::with_dirs(
@@ -1165,6 +1363,5 @@ mod tests {
             p.accepted();
             assert!(start().is_empty());
         }
-        assert!(prepare(dir, "app", "2", &path, &"x".repeat(VIEW + 1)).is_err());
     }
 }

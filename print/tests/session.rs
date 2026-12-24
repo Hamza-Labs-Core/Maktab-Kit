@@ -5,9 +5,9 @@ mod sample;
 use maktab_print::session::{Config, Extra, Outcome, Printers, Row, Session, View, save};
 use maktab_print::setup::Scale;
 use maktab_print::system::{JobOptions, Printer, Sides};
-use maktab_print::{Cancel, Error, Printout, Result, Setup, Source};
+use maktab_print::{Cancel, Error, Printout, Result, Setup, Source, Tell};
 use sample::Report;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -703,15 +703,17 @@ impl Source for Closer {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
         Report.build(setup, cancel)
     }
-    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
         self.asked.lock().unwrap().push(sheet);
         while !self.may.load(Ordering::Relaxed) {
             cancel.check()?;
             std::thread::yield_now();
         }
         let found = ("Page 2 has a broken picture.", "في الصفحة 2 صورة تالفة.");
-        let found = (setup.pages != "1").then(|| (found.0.into(), found.1.into()));
-        Ok(found.into_iter().collect())
+        if setup.pages != "1" {
+            tell(vec![(found.0.into(), found.1.into())]);
+        }
+        Ok(())
     }
 }
 
@@ -750,10 +752,14 @@ fn a_closer_look_comes_after_the_preview() {
     bed.session.go_to(2);
     bed.session.write("copies", "2");
     bed.session.choose("paper", 3);
-    bed.until("told again", |_| asked.lock().unwrap().last() == Some(&2));
+    bed.until("told again", |v| {
+        asked.lock().unwrap().last() == Some(&2) && !v.notes.is_empty()
+    });
+    // The note goes with its pages, also before the new ones are looked at.
+    may.store(false, Ordering::Relaxed);
     bed.session.write("pages", "1");
-    let view = bed.until("fine", |v| !v.busy && v.notes.is_empty());
-    assert!(!view.failed);
+    let view = bed.until("one page", |v| !v.busy && v.pages == 1);
+    assert_eq!((view.notes.as_str(), view.failed), ("", false));
 }
 
 /// What was asked for before that is done only after the user could read it.
@@ -767,13 +773,26 @@ fn a_closer_look_is_told_before_printing_and_saving() {
         bed.session.print();
         let view = bed.until("checking", |v| v.printing && !v.message.contains("Sending"));
         assert_eq!(arabic(&view.message), in_arabic);
-        assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        assert!(view.checking && bed.printers.jobs.lock().unwrap().is_empty());
+        let start = Instant::now();
         may.store(true, Ordering::Relaxed);
         let view = bed.until("held", |v| !v.printing);
         assert!(view.failed && view.can_print && view.outcome == Outcome::None);
         assert!(!view.notes.is_empty() && arabic(&view.message) == in_arabic);
-        assert!(in_arabic || view.message.ends_with("Print again if that is fine."));
+        assert!(
+            in_arabic
+                || view
+                    .message
+                    .ends_with("To print anyway, click Print again.")
+        );
+        assert!(!view.checking);
+        // The second click of a double-click is no answer.
+        if start.elapsed() < Duration::from_millis(500) {
+            bed.session.print();
+            assert!(!bed.session.printing());
+        }
         assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(800));
         bed.session.print();
         bed.until("printed", |v| v.outcome == Outcome::Printed);
         assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
@@ -791,7 +810,12 @@ fn a_closer_look_is_told_before_printing_and_saving() {
             may.store(true, Ordering::Relaxed);
             let view = bed.until("held", |v| !v.saving);
             assert!(view.failed && view.can_save && !view.notes.is_empty());
-            assert!(in_arabic || view.message.ends_with("Save it again if that is fine."));
+            assert!(
+                in_arabic
+                    || view
+                        .message
+                        .ends_with("To save it anyway, click Save as PDF again.")
+            );
             assert!(!to.exists());
             bed.session.choosing();
             bed.session.save(to.clone());
@@ -844,7 +868,7 @@ impl Source for Unsure {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
         Report.build(setup, cancel)
     }
-    fn look(&self, _: &Setup, _: usize, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, _: &Tell<'_>) -> Result<()> {
         assert!(!self.0, "a damaged page");
         loop {
             cancel.check()?;
@@ -874,8 +898,10 @@ fn a_closer_look_that_does_not_end_blocks_nothing() {
             assert!(view.can_print && view.failed && arabic(&view.notes) == in_arabic);
             assert!(
                 in_arabic
-                    || view.message == "Nothing was printed yet. Print again if that is fine."
+                    || view.message
+                        == "Nothing was printed yet. To print anyway, click Print again."
             );
+            std::thread::sleep(Duration::from_millis(800));
             let start = Instant::now();
             bed.session.print();
             bed.until("printed", |v| v.outcome == Outcome::Printed);
@@ -892,4 +918,144 @@ fn a_closer_look_that_does_not_end_blocks_nothing() {
             });
         }
     }
+}
+
+/// Builds and looks step by step, as the test lets it.
+#[derive(Default)]
+struct Steps {
+    build: AtomicBool,
+    /// How many looks may tell their part, and end.
+    parts: AtomicUsize,
+    end: AtomicBool,
+    /// Does not find anything.
+    clean: bool,
+    looks: AtomicUsize,
+    /// The most looks at the same time.
+    most: AtomicUsize,
+    /// Ends only when it may, whatever `cancel` says.
+    deaf: bool,
+}
+struct Stepped(Arc<Steps>);
+impl Source for Stepped {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        while !self.0.build.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::yield_now();
+        }
+        Report.build(setup, cancel)
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        let steps = &self.0;
+        let now = steps.looks.fetch_add(1, Ordering::SeqCst) + 1;
+        steps.most.fetch_max(now, Ordering::SeqCst);
+        let mut told = 0;
+        while !steps.end.load(Ordering::Relaxed) && (steps.deaf || !cancel.is_cancelled()) {
+            let parts = steps.parts.load(Ordering::Relaxed);
+            if parts > told && !steps.clean {
+                told = parts;
+                let pages: Vec<_> = (1..=told).map(|page| page.to_string()).collect();
+                let pages = pages.join(", ");
+                tell(vec![(
+                    format!("Pages: {pages}."),
+                    format!("صفحات: {pages}."),
+                )]);
+            }
+            std::thread::yield_now();
+        }
+        steps.looks.fetch_sub(1, Ordering::SeqCst);
+        cancel.check()
+    }
+}
+
+fn stepped(steps: Steps) -> (Bed, Arc<Steps>) {
+    let steps = Arc::new(steps);
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let source = Stepped(steps.clone());
+    (bed(Config::new(false, "Report"), source, printers), steps)
+}
+
+/// Save as PDF can be asked for while the pages are still built, at first and
+/// after every choice. What is found before the place is known is told.
+#[test]
+fn saving_before_the_pages_are_built_is_told_too() {
+    let to = std::env::temp_dir().join(format!("maktab-early-{}.pdf", std::process::id()));
+    for again in [false, true] {
+        let (bed, steps) = stepped(Steps::default());
+        if again {
+            // These have nothing to tell.
+            steps.build.store(true, Ordering::Relaxed);
+            steps.end.store(true, Ordering::Relaxed);
+            bed.ready();
+            bed.session.print();
+            bed.until("checked", |v| v.outcome == Outcome::Printed);
+            steps.end.store(false, Ordering::Relaxed);
+            steps.build.store(false, Ordering::Relaxed);
+            bed.session.choose("paper", 3);
+        }
+        bed.session.choosing();
+        steps.parts.store(1, Ordering::Relaxed);
+        steps.build.store(true, Ordering::Relaxed);
+        bed.until("told", |v| v.notes == "Pages: 1.");
+        steps.end.store(true, Ordering::Relaxed);
+        bed.session.save(to.clone());
+        let view = bed.until("held", |v| !v.saving);
+        assert!(view.message.contains("The PDF was not saved yet."));
+        assert!(!to.exists());
+        bed.session.choosing();
+        bed.session.save(to.clone());
+        bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+        std::fs::remove_file(&to).unwrap();
+    }
+}
+
+/// Each finding is shown while the look goes on. Asking again prints, whatever
+/// it finds after that.
+#[test]
+fn findings_are_told_one_by_one() {
+    let (bed, steps) = stepped(Steps {
+        build: true.into(),
+        ..Steps::default()
+    });
+    bed.ready();
+    steps.parts.store(1, Ordering::Relaxed);
+    bed.until("first", |v| v.notes == "Pages: 1.");
+    bed.session.print();
+    bed.until("waiting", |v| v.checking);
+    steps.parts.store(2, Ordering::Relaxed);
+    let view = bed.until("held", |v| !v.printing);
+    assert_eq!(view.notes, "Pages: 1, 2.");
+    std::thread::sleep(Duration::from_millis(800));
+    bed.session.print();
+    steps.parts.store(3, Ordering::Relaxed);
+    bed.until("printed", |v| v.outcome == Outcome::Printed);
+    assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
+}
+
+/// Quick choices never have more than one look at work, also when it does not
+/// stop at once. A look that ends late and well takes its warning back.
+#[test]
+fn one_look_at_a_time() {
+    let (bed, steps) = stepped(Steps {
+        build: true.into(),
+        deaf: true,
+        clean: true,
+        ..Steps::default()
+    });
+    for paper in [1, 2, 3, 4] {
+        bed.session.choose("paper", paper);
+        bed.ready();
+    }
+    assert_eq!(steps.most.load(Ordering::SeqCst), 1);
+    bed.session.print();
+    let view = bed.until("given up", |v| !v.printing);
+    assert!(view.notes.starts_with("Not all pages could be checked."));
+    assert!(view.message.starts_with("Nothing was printed yet."));
+    steps.end.store(true, Ordering::Relaxed);
+    let view = bed.until("checked", |v| v.notes.is_empty());
+    assert_eq!((view.message.as_str(), view.failed), ("", false));
+    assert_eq!(steps.most.load(Ordering::SeqCst), 1);
+    assert!(bed.printers.jobs.lock().unwrap().is_empty());
 }

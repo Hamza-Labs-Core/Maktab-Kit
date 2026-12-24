@@ -9,7 +9,7 @@ use maktab_kit::files::{self, Answer, Save};
 use maktab_kit::print::session::{Config, Extra, Outcome, Printers};
 use maktab_kit::print::setup::Paper;
 use maktab_kit::print::system::{JobOptions, Printer, Sides};
-use maktab_kit::print::{Cancel, Printout, Result, Setup, Source};
+use maktab_kit::print::{Cancel, Printout, Result, Setup, Source, Tell};
 use maktab_kit_gallery::{
     MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
 };
@@ -837,5 +837,85 @@ fn long_notes_scroll_in_a_low_window() {
             .next()
             .unwrap();
         assert_eq!(other.absolute_position().y, first);
+    }
+}
+
+/// Finds something, once it may.
+struct Closer(Arc<AtomicBool>);
+impl Source for Closer {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        sample::Report.build(setup, cancel)
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        while !self.0.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tell(vec![(
+            "Page 2 has a broken picture.".into(),
+            "في الصفحة 2 صورة تالفة.".into(),
+        )]);
+        Ok(())
+    }
+}
+
+/// A key that is held down starts a job once. It does not also confirm what the
+/// window says about the pages then.
+#[test]
+fn a_key_held_down_confirms_nothing() {
+    for (on_button, text) in [
+        (false, SharedString::from(Key::Return)),
+        (true, Key::Return.into()),
+        (true, " ".into()),
+    ] {
+        let mut bed = bed(false, None);
+        bed.state().invoke_close();
+        bed.notes = Arc::new(Notes::default());
+        let may = Arc::new(AtomicBool::new(false));
+        print_window::open(
+            &bed.ui,
+            Config::new(false, "Report"),
+            Arc::new(Closer(may.clone())),
+            print_window::Hooks {
+                printers: bed.notes.clone(),
+                ..Default::default()
+            },
+        );
+        bed.settle();
+        if on_button {
+            // Backwards from the panel is its last button.
+            bed.key(Key::Backtab);
+        }
+        let send = |event| bed.ui.window().dispatch_event(event);
+        send(WindowEvent::KeyPressed { text: text.clone() });
+        assert!(bed.state().get_printing(), "the key prints");
+        bed.wait(|s| s.get_checking());
+        if !on_button {
+            bed.state().invoke_close();
+            bed.wait(|s| s.get_asking());
+            let words = "Nothing was printed yet. Stop?";
+            assert!(
+                ElementHandle::find_by_accessible_label(&bed.ui, words)
+                    .next()
+                    .is_some()
+            );
+            // Nor does it answer that question.
+            send(WindowEvent::KeyPressRepeated { text: text.clone() });
+            assert!(bed.state().get_asking());
+        }
+        may.store(true, Ordering::Relaxed);
+        bed.wait(|s| !s.get_printing());
+        assert!(!bed.state().get_asking());
+        std::thread::sleep(Duration::from_millis(800));
+        for _ in 0..5 {
+            send(WindowEvent::KeyPressRepeated { text: text.clone() });
+        }
+        assert!(bed.state().get_open() && !bed.state().get_printing());
+        assert!(bed.notes.jobs.lock().unwrap().is_empty());
+        send(WindowEvent::KeyReleased { text });
+        assert!(bed.state().get_notes().contains("Page 2"));
+        bed.click(&bed.element("Print"));
+        bed.wait(|s| !s.get_open());
+        assert_eq!(bed.notes.jobs.lock().unwrap().len(), 1);
     }
 }

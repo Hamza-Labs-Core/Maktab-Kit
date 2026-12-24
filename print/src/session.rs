@@ -23,6 +23,10 @@ pub type Words = (&'static str, &'static str);
 /// How long printing and saving wait for [`Source::look`].
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// A job that was held back is not started again by a double-click or a key
+/// that was on its way before the reason was on screen.
+const QUIET: Duration = Duration::from_millis(700);
+
 /// Told when it did not end in that time, or failed.
 const UNCHECKED: Words = (
     "Not all pages could be checked. A picture or some text may be missing.",
@@ -179,6 +183,8 @@ pub struct View {
     pub printing: bool,
     /// The PDF is not in its file yet: closing now would lose it.
     pub saving: bool,
+    /// One of the two waits for the pages, and has not begun.
+    pub checking: bool,
     pub message: String,
     /// The message is bad news.
     pub failed: bool,
@@ -233,9 +239,14 @@ struct State {
     action_error: Option<Error>,
     /// A PDF was asked for that could not be saved then.
     missed: bool,
-    /// What [`Source::look`] found last, and what of it was ever told.
+    /// What [`Source::look`] found so far, and what of it was ever told.
     late: Vec<(String, String)>,
     told: Vec<(String, String)>,
+    /// It did not end in time, or failed, and whether that was ever told.
+    unchecked: bool,
+    told_unchecked: bool,
+    /// Its thread. There is only one at a time.
+    look_running: bool,
     /// The `built` that it was last started for, and that it is done with.
     looking: u64,
     looked: u64,
@@ -243,11 +254,13 @@ struct State {
     skipped: u64,
     /// Since when the action waits for it.
     since: Option<Instant>,
-    /// The user looks for a place for the PDF, and has not been told what
-    /// `look` found since.
+    /// The user looks for a place for the PDF of pages that are not checked,
+    /// and `look` found something since.
     choosing: bool,
-    /// An action was held back, for the user to read that first.
+    unread: bool,
+    /// An action was held back, for the user to read that first, and when.
     held: bool,
+    held_at: Option<Instant>,
     /// See [`Printers::one_paper`].
     one_paper: bool,
     look: Cancel,
@@ -325,12 +338,17 @@ impl Session {
                 missed: false,
                 late: Vec::new(),
                 told: Vec::new(),
+                unchecked: false,
+                told_unchecked: false,
+                look_running: false,
                 looking: 0,
                 looked: 0,
                 skipped: 0,
                 since: None,
                 choosing: false,
+                unread: false,
                 held: false,
+                held_at: None,
                 one_paper: printers.one_paper(),
                 look: Cancel::default(),
                 build: Cancel::default(),
@@ -501,10 +519,12 @@ impl Session {
         }
     }
 
-    /// Prints, unless [`View::can_print`] says it cannot.
+    /// Prints, unless [`View::can_print`] says it cannot, or the last job was
+    /// held back only just now.
     pub fn print(&self) {
         let mut state = self.0.lock();
-        if !state.can_print() {
+        let just_held = state.held_at.is_some_and(|at| at.elapsed() < QUIET);
+        if !state.can_print() || state.held && just_held {
             return;
         }
         let Some(options) = state.job_options() else {
@@ -524,7 +544,8 @@ impl Session {
     /// meanwhile is told before [`Session::save`] saves them.
     pub fn choosing(&self) {
         let mut state = self.0.lock();
-        state.choosing = state.is_unseen();
+        state.choosing = state.built != state.wanted || state.waits_for_look();
+        state.unread = false;
     }
 
     /// Writes the PDF to a file, in the colours of the document. The choices
@@ -532,7 +553,7 @@ impl Session {
     /// [`View::can_save`] says it cannot be saved now, the message tells so.
     pub fn save(&self, path: PathBuf) {
         let mut state = self.0.lock();
-        let unread = std::mem::take(&mut state.choosing) && !state.is_unseen();
+        let unread = std::mem::take(&mut state.choosing) && state.unread;
         if state.can_save() {
             state.start(Action::Save(path));
             if unread {
@@ -554,6 +575,11 @@ impl Session {
     /// A PDF is on its way to its file.
     pub fn saving(&self) -> bool {
         self.0.lock().is_saving()
+    }
+
+    /// One of the two waits for the pages, and has not begun.
+    pub fn checking(&self) -> bool {
+        self.0.lock().is_checking()
     }
 
     /// One of the two, also while it still waits for the last choices.
@@ -652,31 +678,50 @@ fn list(shared: &Arc<Shared>, printers: &Arc<dyn Printers>) {
     }
 }
 
-fn unchecked() -> (String, String) {
-    (UNCHECKED.0.into(), UNCHECKED.1.into())
-}
-
 /// Lets the app look closely at the pages, on a thread of its own.
 fn look(shared: &Arc<Shared>, source: &Arc<dyn Source>, state: &mut State) {
     let cancel = Cancel::default();
     state.look = cancel.clone();
     state.looking = state.built;
+    state.look_running = true;
     let (built, setup, sheet) = (state.built, state.setup.clone(), state.page);
     let (shared, source) = (shared.clone(), source.clone());
-    std::thread::spawn(move || {
-        let found = guarded(|| source.look(&setup, sheet, &cancel));
-        let found = found.unwrap_or_else(|_| vec![unchecked()]);
+    let thread = std::thread::Builder::new().name("print-look".into());
+    let started = thread.spawn(move || {
+        let tell = |found: Vec<(String, String)>| {
+            let mut state = shared.lock();
+            // Other pages by now, or none.
+            if state.closed || state.wanted != built {
+                return;
+            }
+            state.tell(found);
+            drop(state);
+            shared.changed.notify_all();
+            (shared.notify)();
+        };
+        let result = guarded(|| source.look(&setup, sheet, &cancel, &tell));
         let mut state = shared.lock();
-        if state.closed || state.wanted != built {
-            return;
+        state.look_running = false;
+        if !state.closed && state.wanted == built {
+            match result {
+                Ok(()) => state.unchecked = false,
+                Err(_) => state.cannot_check(),
+            }
+            state.looked = built;
+            if state.late.is_empty() && !state.unchecked {
+                // There is nothing left to read.
+                state.held = false;
+            }
         }
-        state.looked = built;
-        let news = state.tell(found);
-        state.choosing &= news;
         drop(state);
         shared.changed.notify_all();
         (shared.notify)();
     });
+    if started.is_err() {
+        state.look_running = false;
+        state.cannot_check();
+        state.looked = built;
+    }
 }
 
 fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers) {
@@ -723,6 +768,9 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                     state.page = state.page.min(job.sheets.len().saturating_sub(1));
                     state.job = Some(job);
                     state.error = None;
+                    // That was about the pages from before.
+                    state.late.clear();
+                    state.unchecked = false;
                     open = Some((wanted, preview));
                 }
                 // The last good preview stays; the row says what is wrong.
@@ -832,8 +880,8 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                     .0;
                 continue;
             }
+            state.cannot_check();
             state.skipped = state.built;
-            state.tell(vec![unchecked()]);
         } else {
             state = shared
                 .changed
@@ -895,24 +943,47 @@ impl State {
         self.action = Some(action);
     }
 
-    /// Takes the action back until the user asks again.
+    /// Takes the action back until the user asks again. Then these pages are
+    /// not waited for any more.
     fn hold(&mut self) {
         self.action = None;
-        self.held = true;
+        self.skipped = self.built;
+        self.held_at = Some(Instant::now());
+        if !self.printing && self.is_paper_only() {
+            // Asking again would not help.
+            self.missed = true;
+        } else {
+            self.held = true;
+        }
     }
 
-    /// Shows what the look at the pages found. A waiting action is held back if
-    /// something of it is new, which is the answer.
-    fn tell(&mut self, found: Vec<(String, String)>) -> bool {
+    /// Something new is on screen that belongs before printing and saving.
+    fn news(&mut self) {
+        if self.action.is_some() {
+            // Not when the user has asked again.
+            if self.waits_for_look() {
+                self.hold();
+            }
+        } else {
+            self.unread = true;
+        }
+    }
+
+    /// Shows all that the look at the pages found so far.
+    fn tell(&mut self, found: Vec<(String, String)>) {
         let news = found.iter().any(|note| !self.told.contains(note));
         if news {
             self.told.extend(found.iter().cloned());
-            if self.action.is_some() {
-                self.hold();
-            }
+            self.news();
         }
         self.late = found;
-        news
+    }
+
+    fn cannot_check(&mut self) {
+        self.unchecked = true;
+        if !std::mem::replace(&mut self.told_unchecked, true) {
+            self.news();
+        }
     }
 
     /// These pages were built, and [`Source::look`] is not done with them.
@@ -927,6 +998,7 @@ impl State {
     /// The preview comes first, unless the user does not wait for it.
     fn wants_look(&self) -> bool {
         self.is_unseen()
+            && !self.look_running
             && self.looking != self.built
             && (self.action.is_some() || self.stale(self.built).is_none())
     }
@@ -944,6 +1016,10 @@ impl State {
 
     fn is_printing(&self) -> bool {
         self.printing && self.is_acting()
+    }
+
+    fn is_checking(&self) -> bool {
+        !self.acting && self.action.is_some()
     }
 
     fn is_saving(&self) -> bool {
@@ -997,6 +1073,9 @@ impl State {
         };
         let told = job.paper_only.iter().chain(&job.notes).chain(&self.late);
         let mut notes: Vec<String> = told.map(|words| self.of_app(words)).collect();
+        if self.unchecked {
+            notes.push(self.say(UNCHECKED));
+        }
         if self.one_paper && self.chosen_printer().is_some() && self.mixed() {
             notes.push(self.say((
                 "The printer uses one paper size for all pages. Larger pages become smaller.",
@@ -1066,6 +1145,7 @@ impl State {
             busy: drawing || acting || (self.error.is_none() && self.stale(self.built).is_some()),
             printing: self.is_printing(),
             saving: self.is_saving(),
+            checking: self.is_checking(),
             message,
             failed,
             notes: self.notes(),
@@ -1105,13 +1185,13 @@ impl State {
         }
         let missed = self.say(if self.held && self.printing {
             (
-                "Nothing was printed yet. Print again if that is fine.",
-                "لم يُطبع شيء بعد. اطبع مرة أخرى إن كان ذلك مناسبًا.",
+                "Nothing was printed yet. To print anyway, click Print again.",
+                "لم يُطبع شيء بعد. للطباعة رغم ذلك، انقر على «طباعة» مرة أخرى.",
             )
         } else if self.held {
             (
-                "The PDF was not saved yet. Save it again if that is fine.",
-                "لم يُحفظ ملف PDF بعد. احفظه مرة أخرى إن كان ذلك مناسبًا.",
+                "The PDF was not saved yet. To save it anyway, click Save as PDF again.",
+                "لم يُحفظ ملف PDF بعد. للحفظ رغم ذلك، انقر على «حفظ بصيغة PDF» مرة أخرى.",
             )
         } else if self.is_paper_only() {
             // Saving these pages again would not help. The notes say why.
@@ -1208,8 +1288,7 @@ impl State {
         if drawing {
             return (self.say(("Preparing pages…", "جارٍ تجهيز الصفحات…")), false);
         }
-        let undrawn = self.late.iter().any(|note| note.0 != UNCHECKED.0);
-        let partial = |job: &Arc<Printout>| job.partial || undrawn;
+        let partial = |job: &Arc<Printout>| job.partial || !self.late.is_empty();
         if self.job.as_ref().is_some_and(partial) {
             let words = (
                 "Some parts of this document could not be drawn.",

@@ -882,11 +882,12 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   scroll. Only `Printout::partial`, for what could not be drawn, is shown as an error.
 - **What only a closer look tells**, such as a picture that cannot be decoded, comes from
   `Source::look`, so that it does not delay the preview. It runs in the background once the preview
-  is shown, from the sheet on screen on, and what it returns is added to the notes. Print and Save
-  as PDF wait for it. When it finds something new then, nothing is printed or saved yet: the window
-  shows it, and the user prints or saves again. They wait at most ten seconds: then, and when
-  the look fails, the window says that not all pages could be checked, and printing again goes
-  on without it. Closing the window or changing a choice stops it.
+  is shown, from the sheet on screen on. It hands what it found so far to a callback, with the
+  numbers of the pages, and the window adds that to the notes at once. Print and Save as PDF wait
+  for the look. When it finds something new then, nothing is printed or saved yet: the window shows
+  it, and the user prints or saves again to do it anyway. They wait at most ten seconds: then, and
+  when the look fails, the window says that not all pages could be checked. Closing the window or
+  changing a choice stops the look.
 - **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
   then, and the window shows the reason. It is made anew with every choice, so an app can offer a
   switch that allows it. This only turns off Save as PDF; it is no protection. On Windows, printers

@@ -240,6 +240,7 @@ macro_rules! print_window {
                 let state = ui.global::<PrintState>();
                 state.set_printing(session.printing());
                 state.set_saving(session.saving());
+                state.set_checking(session.checking());
             }
 
             fn close(ui: &$window, open: &Rc<Open>, outcome: Outcome) {
@@ -252,6 +253,7 @@ macro_rules! print_window {
                 state.set_open(false);
                 state.set_printing(false);
                 state.set_saving(false);
+                state.set_checking(false);
                 state.set_asking(false);
                 state.set_rows(::slint::ModelRc::default());
                 state.set_preview(::slint::Image::default());
@@ -361,6 +363,7 @@ macro_rules! print_window {
                 state.set_busy(view.busy);
                 state.set_printing(view.printing);
                 state.set_saving(view.saving);
+                state.set_checking(view.checking);
                 if !view.printing && !view.saving {
                     // The work ended while the question was open.
                     state.set_asking(false);

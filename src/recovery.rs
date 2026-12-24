@@ -106,9 +106,9 @@ const YOUNG: Duration = Duration::from_secs(60);
 /// folder is taken for one.
 const FOLDER: &str = "recovery";
 
-/// The folder where `app` keeps its copies, for this user only. On Windows
-/// "Delete my data" of the uninstaller takes it away with the rest of the app's
-/// data. macOS and Linux have no uninstaller: there the person deletes it.
+/// The folder where `app` keeps its copies, for this user only. "Delete my
+/// data" takes it away with the rest of the app's data: in the uninstaller on
+/// Windows, and in Maktab Setup on every system.
 pub fn folder(app: &str) -> Option<PathBuf> {
     let var = |name| {
         std::env::var_os(name)
@@ -531,6 +531,16 @@ pub struct Recovery {
     finished: bool,
 }
 
+/// A copy is being made. Dropping it says that this is over, also when the app
+/// panics on the way there: without that no later copy would be made.
+struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Recovery {
     /// A place in `folder` for the copies of one document: the one that
     /// [`folder`] gives, or another one with the name `recovery`. `None` if it
@@ -611,6 +621,7 @@ impl Recovery {
         if self.has(state) || self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
+        let busy = Busy(self.busy.clone());
         let start = Instant::now();
         let make = prepare();
         let window = start.elapsed() * WINDOW_SHARE;
@@ -619,7 +630,7 @@ impl Recovery {
         let round = self.round.load(Ordering::Acquire);
         let place = self.place.clone();
         let rounds = self.round.clone();
-        let (busy, outcome) = (self.busy.clone(), self.outcome.clone());
+        let outcome = self.outcome.clone();
         let work = move || {
             let current = || rounds.load(Ordering::Acquire) == round;
             let start = Instant::now();
@@ -660,12 +671,11 @@ impl Recovery {
             }
             // An idle worker must not keep the copy of a closed window locked.
             drop(place);
-            busy.store(false, Ordering::Release);
+            drop(busy);
         };
         let worker = std::thread::Builder::new().name("unsaved copy".into());
-        if worker.spawn(work).is_err() {
-            self.busy.store(false, Ordering::Release);
-        }
+        // Without a thread `work` is dropped, and `busy` with it.
+        let _ = worker.spawn(work);
     }
 
     /// Have a copy of this state when this returns, however short ago the last
@@ -1186,6 +1196,13 @@ mod tests {
         assert!(window.copy_now((1, 0), of("/a.xlsx"), LONG, || made("good")));
         assert!(!window.copy_now((2, 0), of("/a.xlsx"), LONG, || || Err("too large".into())));
         assert_eq!(window.failed(), Some(Failure::Document("too large".into())));
+        // A mistake on the window's thread is the app's, and the next copy is made.
+        let broken = catch_unwind(AssertUnwindSafe(|| {
+            window.copy((3, 0), of("/a.xlsx"), || -> fn() -> Result<Made, String> {
+                panic!("a mistake in the app")
+            });
+        }));
+        assert!(broken.is_err() && !window.busy.load(Ordering::Acquire));
         let panics = || || -> Result<Made, String> { panic!("a mistake in the writer") };
         assert!(!window.copy_now((3, 0), of("/a.xlsx"), LONG, panics));
         assert_eq!(fs::read(window.place.copy()).unwrap(), b"good");

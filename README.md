@@ -604,9 +604,8 @@ A crash, a power cut or a shutdown asks nothing. So an app keeps a copy of unsav
 person works, and offers it at the next start. Two parts:
 
 **`recovery`** (feature `recovery`) keeps the copies in the app's data folder, in a folder of its own
-with the name `recovery`; it takes no other one, since it deletes files there. "Delete my data" of
-the Windows uninstaller takes them too. macOS and Linux have no uninstaller, so there the person
-deletes that folder. The app says how a document becomes bytes and back.
+with the name `recovery`; it takes no other one, since it deletes files there. "Delete my data"
+takes them too: in the uninstaller on Windows, and in Maktab Setup on every system. The app says how a document becomes bytes and back.
 
 ```rust
 use maktab_kit::recovery::{self, About, Kind, Made, Recovery};

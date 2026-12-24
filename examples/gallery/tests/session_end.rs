@@ -38,7 +38,7 @@ fn later(milliseconds: u64, then: impl FnOnce() + 'static) {
 /// Three windows with unsaved work in one program.
 fn three(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
-    let (stays, panics) = (has("stays"), has("panics"));
+    let (stays, panics, fails) = (has("stays"), has("panics"), has("fails"));
     let before = Rc::new(Cell::new(maktab_kit::session::TIME));
     let windows: Vec<_> = (1..=3)
         .map(|number| {
@@ -71,6 +71,9 @@ fn three(case: &str) {
                     assert!(number == 1 || left < maktab_kit::session::TIME);
                     std::thread::sleep(Duration::from_millis(50));
                     assert!(!panics || number != 1, "this window has a mistake");
+                    if fails && number == 1 {
+                        return false;
+                    }
                     log(&format!("kept {number}"));
                     true
                 },
@@ -335,6 +338,7 @@ mod system {
             "dock" => send_quit(None),
             "shutdown" => send_quit(Some(b"shut")),
             "signout" => send_quit(Some(b"rlgo")),
+            "hangup" => super::signal("HUP"),
             _ => super::signal("TERM"),
         }
     }
@@ -343,7 +347,14 @@ mod system {
 fn start(case: &str, folder: &Path) -> (Vec<String>, ExitStatus) {
     let path = folder.join(case.replace(' ', "-"));
     std::fs::write(&path, "").unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if case.contains("unheard") {
+        // The terminal is gone, and with it the one who reads standard error.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        command.stderr(writer);
+    }
+    let mut child = command
         .env(CASE, case)
         .env(LOG, &path)
         .env("MAKTAB_SETTINGS_DIR", folder.join("settings"))
@@ -405,6 +416,7 @@ fn main() {
             ("term", nothing),
             ("term three", three_kept),
             ("term three panics", &["ready", "kept 2", "kept 3"]),
+            ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
         ]
     } else {
         &[
@@ -417,6 +429,7 @@ fn main() {
             ("quit dirty menu settings", asked),
             ("quit dirty menu help", asked),
             ("quit dirty menu print", own),
+            ("quit menu", &["ready", "own quit", "closed", "left"]),
             ("quit menu settings", closed),
             ("quit menu help", closed),
             ("quit menu print", &["ready", "own quit", "closed", "left"]),
@@ -433,6 +446,7 @@ fn main() {
             ("term", nothing),
             ("shutdown three", three_kept),
             ("shutdown three panics", &["ready", "kept 2", "kept 3"]),
+            ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
             // One question after the other, and one that goes on stops Quit.
             (
                 "dock three",

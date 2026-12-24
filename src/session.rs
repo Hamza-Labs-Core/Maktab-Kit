@@ -19,6 +19,7 @@
 use slint::ComponentHandle;
 use std::{
     cell::Cell,
+    io::Write as _,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     time::{Duration, Instant},
@@ -45,6 +46,13 @@ fn time_left() -> Duration {
     let over = over.unwrap_or(now + TIME);
     OVER.set(Some(over));
     over.saturating_duration_since(now)
+}
+
+/// Say it on standard error, if anyone listens. That may be closed when the
+/// session ends, and `eprintln!` would panic: the other windows still have to
+/// write their copies.
+fn complain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// How far a window is with closing.
@@ -94,7 +102,7 @@ where
         if !matches!(kept, Ok(true)) {
             // The end of the session goes on: a program that holds it up is
             // ended by force, or stops a shutdown nobody is there to answer.
-            eprintln!("The session ends without a copy of the last unsaved changes.");
+            complain("The session ends without a copy of the last unsaved changes.");
         }
     }
     #[cfg(target_os = "macos")]
@@ -572,7 +580,7 @@ mod macos {
         // The toolkit sets its delegate before the event loop starts.
         ONCE.call_once(|| {
             if !add() {
-                eprintln!("Quit from the Dock cannot ask about unsaved changes.");
+                super::complain("Quit from the Dock cannot ask about unsaved changes.");
             }
         });
     }

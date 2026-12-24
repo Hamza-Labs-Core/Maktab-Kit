@@ -31,7 +31,19 @@ pub trait Rows {
     /// that the caret passes without a stop, such as those outside
     /// [`Self::range`].
     fn letter(&self, row: Self::Row, letter: usize) -> Option<(usize, usize)>;
-    /// The text of the paragraph. Asked for once, for a step by a word.
+    /// How many letters are to the left of the caret in a row where
+    /// [`Self::letter`] has none, such as an item of a list without text. An app
+    /// that has the mark of a list among the letters of its row tells here
+    /// where the mark ends. The others need not: it is where the row starts.
+    fn blank(&self, row: Self::Row) -> usize {
+        if self.starts_right(row) {
+            self.letters(row)
+        } else {
+            0
+        }
+    }
+    /// The text of the paragraph. Asked for once for a step by a word, and for
+    /// a place that no letter has at a side.
     fn paragraph(&self, row: Self::Row) -> Cow<'_, str>;
 
     /// While Shift is held, the place where the selection starts, as seen from
@@ -55,7 +67,9 @@ pub struct Spot<Row> {
 }
 
 /// Where the caret is drawn at a place, when no arrow brought it there: beside
-/// the letter before it, where what is typed goes on.
+/// the letter before it, where what is typed goes on. No letter has a side at a
+/// place right after something that is not drawn in the row, such as a picture
+/// that floats: the caret is where that is. Inside a letter it goes after it.
 pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> {
     let after = at > rows.range(row).start;
     let count = rows.letters(row);
@@ -69,18 +83,25 @@ pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> 
                 .filter(|(at, ..)| *at != usize::MAX)
         })
     };
+    let places = || sides().map(|(place, ..)| place);
+    let near = if places().any(|place| place == at) {
+        Some(at)
+    } else {
+        let before = places().filter(|place| *place < at).max();
+        let next = places().filter(|place| *place > at).min();
+        let text = rows.paragraph(row);
+        let inside = at < text.len() && text.grapheme_indices(true).all(|(i, _)| i != at);
+        if inside {
+            next.or(before)
+        } else {
+            before.or(next)
+        }
+    };
+    let beside = |side: &(usize, usize, bool)| Some(side.0) == near;
     let left = sides()
-        .find(|(place, _, ends)| after && *ends && *place == at)
-        .or_else(|| sides().find(|(place, ..)| *place == at))
-        .or_else(|| {
-            sides()
-                .filter(|(place, ..)| *place > at)
-                .min_by_key(|(place, ..)| *place)
-        })
-        .or_else(|| sides().max_by_key(|(place, ..)| *place))
-        .map_or(if rows.starts_right(row) { count } else { 0 }, |side| {
-            side.1
-        });
+        .find(|side| after && side.2 && beside(side))
+        .or_else(|| sides().find(beside))
+        .map_or_else(|| rows.blank(row), |side| side.1);
     Spot { row, at, left }
 }
 
@@ -111,14 +132,127 @@ pub fn step<R: Rows + ?Sized>(
     (if to == from { from } else { outer(rows, to) }, left_down)
 }
 
-/// The same by a word: to its far side.
+/// Where a step by a word ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Words {
+    /// At the far side of the word that was passed, as on a Mac.
+    Far,
+    /// At the side of a word where the row starts for who reads it, as in Word
+    /// for Windows. On the way back this is the far side too, so both arrows
+    /// stop at the same sides. A mark such as a comma is a word of its own.
+    Start,
+}
+
+impl Words {
+    /// What people expect on this system.
+    pub(super) const HERE: Self = if cfg!(target_vendor = "apple") {
+        Self::Far
+    } else {
+        Self::Start
+    };
+
+    /// The words of a text, in order. In one that is read from right to left a
+    /// date, a time or an amount is one word: its parts run the other way.
+    pub(super) fn of(self, text: &str, rtl: bool) -> Vec<Range<usize>> {
+        let words = self.parts(text);
+        if rtl {
+            whole_numbers(text, words)
+        } else {
+            words
+        }
+    }
+
+    fn parts(self, text: &str) -> Vec<Range<usize>> {
+        let range = |(start, word): (usize, &str)| start..start + word.len();
+        if self == Self::Far {
+            return text.unicode_word_indices().map(range).collect();
+        }
+        // Text from other programs has marks that only tell the direction.
+        let blank = |c: char| {
+            c.is_whitespace()
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        };
+        let marks = |word: &str| !word.contains(char::is_alphanumeric);
+        let mut words: Vec<Range<usize>> = vec![];
+        let parts = text.split_word_bound_indices();
+        for part in parts.filter(|(_, part)| !part.chars().all(blank)) {
+            let part = range(part);
+            match words.last_mut() {
+                // Three dots are one.
+                Some(last)
+                    if last.end == part.start
+                        && marks(&text[last.clone()])
+                        && marks(&text[part.clone()]) =>
+                {
+                    last.end = part.end;
+                }
+                _ => words.push(part),
+            }
+        }
+        words
+    }
+}
+
+/// Whether a word is a number, also with the marks between its digits.
+pub(super) fn is_number(word: &str) -> bool {
+    word.contains(char::is_numeric) && !word.contains(char::is_alphabetic)
+}
+
+/// Joins the parts of each number, such as `12/05/2026`, and its signs, as in
+/// `+966` and `50%`.
+fn whole_numbers(text: &str, words: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut whole: Vec<Range<usize>> = vec![];
+    for mut word in words {
+        // A sign that a number has taken.
+        if whole.last().is_some_and(|last| word.start < last.end) {
+            continue;
+        }
+        if !is_number(&text[word.clone()]) {
+            whole.push(word);
+            continue;
+        }
+        let after = &text[word.end..];
+        let rest = after.trim_start_matches(['%', '٪', '‰', '$', '€', '£', '¥']);
+        word.end += after.len() - rest.len();
+        if let Some(last) = whole.iter().rposition(|w| is_number(&text[w.clone()])) {
+            let between = &text[whole[last].end..word.start];
+            if !between.contains(|c: char| c.is_whitespace() || c.is_alphanumeric()) {
+                whole.truncate(last + 1);
+                whole[last].end = word.end;
+                continue;
+            }
+        }
+        let before = text[..word.start].trim_end_matches(['+', '-', '−', '$', '€', '£', '¥']);
+        if before.is_empty() || before.ends_with(char::is_whitespace) {
+            word.start = before.len();
+            while whole.last().is_some_and(|last| last.start >= word.start) {
+                whole.pop();
+            }
+        }
+        whole.push(word);
+    }
+    whole
+}
+
+/// The same by a word: on a Mac to its far side, and elsewhere to where a word
+/// starts, as in Word for Windows.
 pub fn step_word<R: Rows + ?Sized>(
     rows: &R,
     from: Spot<R::Row>,
     right: bool,
     left_down: Option<bool>,
 ) -> (Spot<R::Row>, Option<bool>) {
-    let (to, left_down) = next_word(rows, from, right, left_down);
+    by_word(rows, from, right, left_down, Words::HERE)
+}
+
+fn by_word<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    left_down: Option<bool>,
+    stop: Words,
+) -> (Spot<R::Row>, Option<bool>) {
+    let (to, left_down) = next_word(rows, from, right, left_down, stop);
     (if to == from { from } else { outer(rows, to) }, left_down)
 }
 
@@ -234,12 +368,12 @@ fn next_word<R: Rows + ?Sized>(
     from: Spot<R::Row>,
     right: bool,
     mut left_down: Option<bool>,
+    stop: Words,
 ) -> (Spot<R::Row>, Option<bool>) {
     let paragraph = rows.paragraph(from.row);
-    let words: Vec<_> = paragraph
-        .unicode_word_indices()
-        .map(|(start, word)| start..start + word.len())
-        .collect();
+    let words = stop.of(&paragraph, rows.starts_right(from.row));
+    // On in the row it stops before a word, and on the way back after it.
+    let before = stop == Words::Start && right != rows.starts_right(from.row);
     let word_of = |letter: usize| {
         let word = words.partition_point(|word| word.end <= letter);
         words
@@ -248,14 +382,20 @@ fn next_word<R: Rows + ?Sized>(
             .then_some(word)
     };
     let mut now = from;
-    let mut inside = None;
+    // The word of the letter passed last, once there is one.
+    let mut passed: Option<Option<usize>> = None;
     loop {
         if let Some((next, letter)) = over(rows, now, right) {
             let word = word_of(letter);
-            if inside.is_some() && word != inside {
+            let ends = match passed {
+                Some(last) if before => word.is_some() && word != last,
+                Some(last) => last.is_some() && word != last,
+                None => false,
+            };
+            if ends {
                 return (now, left_down);
             }
-            inside = word;
+            passed = Some(word);
             now = next;
             continue;
         }
@@ -270,8 +410,11 @@ fn next_word<R: Rows + ?Sized>(
             };
         }
         // The space between the two rows ends a word.
-        if inside.is_some() && now.at != next.at {
-            return (now, left_down);
+        if now.at != next.at {
+            if !before && passed.flatten().is_some() {
+                return (now, left_down);
+            }
+            passed = Some(None);
         }
         (now, left_down) = (next, down);
     }

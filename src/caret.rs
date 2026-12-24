@@ -6,8 +6,9 @@
 //!   letter as the text is drawn. At the side of a row they go to the next row
 //!   or the one before, and one key gets through all rows, whatever way these
 //!   are read; the other key goes all the way back.
-//! - With Ctrl (Option on a Mac) they go to the far side of the word. A number
-//!   in an Arabic row is passed like a word.
+//! - With Ctrl they go to where the next word or punctuation mark starts, and
+//!   back to where one starts. On a Mac, with Option, they go to the far side of
+//!   the word. A number in an Arabic row is passed like a word.
 //! - Home and End go to where the row starts and ends for who reads it: Home
 //!   to the right in an Arabic row.
 //! - In text that an app draws itself, the place at the outer side of a row is
@@ -23,7 +24,7 @@
 mod field;
 mod rows;
 
-pub use field::{Way, line_edge};
+pub use field::{Way, line_edge, word_beside};
 pub use rows::{Rows, Spot, outer, row_edge, spot, step, step_word, toward};
 
 /// Connect the keys of the kit's `Field`s in a window to the rules here.
@@ -50,6 +51,10 @@ macro_rules! install_caret {
         keys.on_step(move |text, at, anchor, right, word, keep| {
             let [at, anchor] = [at, anchor].map(|at| usize::try_from(at).unwrap_or(0));
             let to = way.step(&text, at, anchor, right, word, keep);
+            to.and_then(|to| i32::try_from(to).ok()).unwrap_or(-1)
+        });
+        keys.on_word_beside(|text, at, on| {
+            let to = $crate::caret::word_beside(&text, usize::try_from(at).unwrap_or(0), on);
             to.and_then(|to| i32::try_from(to).ok()).unwrap_or(-1)
         });
     }};

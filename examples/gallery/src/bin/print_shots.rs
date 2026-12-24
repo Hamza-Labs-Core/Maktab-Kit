@@ -129,6 +129,11 @@ fn main() {
         );
         settle(&ui, &window);
         save(&window, &folder.join(format!("print-{name}@2x.png")));
+        // The question before a running job is stopped.
+        state.set_asking(true);
+        draw(&window);
+        save(&window, &folder.join(format!("print-stop-{name}@2x.png")));
+        state.set_asking(false);
 
         // On other paper, in black and white, with a mistake in the pages.
         state.invoke_choose("printer".into(), 1);

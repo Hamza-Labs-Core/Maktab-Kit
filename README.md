@@ -756,6 +756,9 @@ print_window::open(&ui, Config::new(arabic, title), Arc::new(Paper(document)), p
     closed: Box::new(|ui, outcome| { /* focus the document, tell what was done */ }),
     ..Default::default()
 });
+
+// In on_close_requested, before the question about unsaved changes:
+if print_window::hold_close(&ui) { return CloseRequestResponse::KeepWindowShown; }
 ```
 
 ```slint
@@ -768,8 +771,14 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   (ToUnicode, or ActualText), and right-to-left runs are marked. Fonts are embedded as subsets; one
   whose license forbids it is drawn as shapes.
 - **Links** are only `http`, `https` and `mailto`.
-- **Windows** gets each page as a picture at up to 600 dots to the inch, since its printers take no
-  PDF. **macOS and Linux** get the PDF itself, through CUPS.
+- **Windows** gets each page as pictures of its ink at up to 600 dots to the inch, since its
+  printers take no PDF. Each sheet is printed on paper of its own size where the printer has it.
+- **macOS and Linux** get the PDF itself, through CUPS. A job has one paper there, that of its
+  first sheet, or the usual one of the printer if it does not have that. A larger sheet, such as
+  one of A3 in a document of A4, becomes smaller to fit; the others keep their size.
+- **A running job** shows the page it is at on Windows. Closing the print window asks before it
+  stops the job, and `print_window::hold_close` asks the same when the app is to close.
+- **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and

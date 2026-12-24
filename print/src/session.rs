@@ -10,10 +10,11 @@ use crate::preview::{Pixels, Preview};
 use crate::setup::{Margins, Orientation, Paper, Scale};
 use crate::system::{JobOptions, Printer, Sides};
 use crate::{Cancel, Error, Printout, Result, Setup, Source, system};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+pub use crate::save::save;
 
 /// English and Arabic.
 pub type Words = (&'static str, &'static str);
@@ -21,7 +22,14 @@ pub type Words = (&'static str, &'static str);
 /// Where the printers are. [`System`] is this computer; tests bring their own,
 /// so that nothing reaches a real printer.
 pub trait Printers: Send + Sync {
+    /// The printers, at once: none is asked anything yet.
     fn list(&self) -> Result<Vec<Printer>>;
+    /// The printer with what it can do, which may take it a while. Called for
+    /// each one on a thread that nobody waits for.
+    fn ask(&self, printer: &Printer) -> Printer {
+        printer.clone()
+    }
+    /// Tells `cancel` of each sheet, if it knows.
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()>;
 }
 
@@ -30,6 +38,9 @@ pub struct System;
 impl Printers for System {
     fn list(&self) -> Result<Vec<Printer>> {
         system::printers()
+    }
+    fn ask(&self, printer: &Printer) -> Printer {
+        system::ask(printer)
     }
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
         system::print(job, options, cancel)
@@ -130,6 +141,8 @@ pub struct View {
     pub preview: Option<Arc<Pixels>>,
     /// Drawing, printing or saving.
     pub busy: bool,
+    /// On the way to the printer: closing now would stop it.
+    pub printing: bool,
     pub message: String,
     /// The message is bad news.
     pub failed: bool,
@@ -140,8 +153,8 @@ pub struct View {
 
 #[derive(Clone)]
 enum Action {
-    /// The flag: the printer can turn the paper over.
-    Print(JobOptions, bool),
+    /// The printer, and whether it was asked what it can do.
+    Print(JobOptions, Printer, bool),
     Save(PathBuf),
 }
 
@@ -154,6 +167,8 @@ struct State {
     color: bool,
     /// `None` until the system has answered.
     printers: Option<Vec<Printer>>,
+    /// Which of them have said what they can do.
+    asked: Vec<bool>,
     printer: usize,
     /// Goes up with every change of `setup`.
     wanted: u64,
@@ -168,6 +183,9 @@ struct State {
     drawn: Option<Drawn>,
     action: Option<Action>,
     acting: bool,
+    /// The action is a print job, and the sheet it is at.
+    printing: bool,
+    progress: Option<(usize, usize)>,
     outcome: Outcome,
     action_error: Option<Error>,
     build: Cancel,
@@ -214,6 +232,7 @@ impl Session {
                 sides: Sides::One,
                 color: true,
                 printers: None,
+                asked: Vec::new(),
                 printer: 0,
                 wanted: 1,
                 built: 0,
@@ -225,6 +244,8 @@ impl Session {
                 drawn: None,
                 action: None,
                 acting: false,
+                printing: false,
+                progress: None,
                 outcome: Outcome::None,
                 action_error: None,
                 build: Cancel::default(),
@@ -234,20 +255,8 @@ impl Session {
             changed: Condvar::new(),
             notify: Box::new(notify),
         });
-        // The system can take seconds to answer about a network printer.
         let (listed, backend) = (shared.clone(), printers.clone());
-        std::thread::spawn(move || {
-            let found = backend.list().unwrap_or_default();
-            let mut state = listed.lock();
-            if state.closed {
-                return;
-            }
-            state.printer = found.iter().position(|p| p.default).unwrap_or(0);
-            state.printers = Some(found);
-            drop(state);
-            listed.changed.notify_all();
-            (listed.notify)();
-        });
+        std::thread::spawn(move || list(&listed, &backend));
         let worker = shared.clone();
         std::thread::spawn(move || work(&worker, &*source, &*printers));
         Self(shared)
@@ -395,8 +404,11 @@ impl Session {
         let Some(options) = state.job_options() else {
             return;
         };
-        let duplex = state.chosen_printer().is_some_and(|p| p.duplex);
-        state.start(Action::Print(options, duplex));
+        let Some(printer) = state.chosen_printer().cloned() else {
+            return;
+        };
+        let asked = state.asked.get(state.printer) == Some(&true);
+        state.start(Action::Print(options, printer, asked));
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
@@ -412,6 +424,32 @@ impl Session {
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
+    }
+
+    /// A job is on its way to the printer.
+    pub fn printing(&self) -> bool {
+        self.0.lock().is_printing()
+    }
+
+    /// Stops that job. What the printer has already is not brought back.
+    pub fn stop(&self) {
+        let mut state = self.0.lock();
+        if !state.is_printing() {
+            return;
+        }
+        state.act.cancel();
+        // One that waits for the last choices has not begun.
+        if state.action.take().is_some() {
+            state.action_error = Some(Error::Cancelled);
+        }
+        drop(state);
+        self.0.changed.notify_all();
+        (self.0.notify)();
+    }
+
+    /// Tells that there is no window to choose a file in.
+    pub fn no_picker(&self) {
+        self.change(|s| s.action_error = Some(Error::NoPicker));
     }
 
     pub fn view(&self) -> View {
@@ -430,7 +468,50 @@ impl Drop for Session {
     }
 }
 
-fn work(shared: &Shared, source: &dyn Source, printers: &dyn Printers) {
+/// Shows the printers, and then asks each of them what it can do. One that is
+/// switched off holds up nobody else.
+fn list(shared: &Arc<Shared>, printers: &Arc<dyn Printers>) {
+    let found = printers.list().unwrap_or_default();
+    let default = found.iter().position(|p| p.default).unwrap_or(0);
+    let mut waiting: Vec<(usize, Printer)> = found.iter().cloned().enumerate().collect();
+    // Taken from the end: the one that is chosen now comes first.
+    waiting.sort_by_key(|(index, _)| std::cmp::Reverse((*index != default, *index)));
+    let mut state = shared.lock();
+    if state.closed {
+        return;
+    }
+    state.printer = default;
+    state.asked = vec![false; found.len()];
+    state.printers = Some(found);
+    drop(state);
+    shared.changed.notify_all();
+    (shared.notify)();
+    let threads = waiting.len().min(16);
+    let queue = Arc::new(Mutex::new(waiting));
+    for _ in 0..threads {
+        let (shared, printers, queue) = (shared.clone(), printers.clone(), queue.clone());
+        std::thread::spawn(move || {
+            loop {
+                let next = queue.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                let Some((at, printer)) = next else { return };
+                let known = printers.ask(&printer);
+                let mut state = shared.lock();
+                if state.closed {
+                    return;
+                }
+                if let Some(place) = state.printers.as_mut().and_then(|p| p.get_mut(at)) {
+                    *place = known;
+                    state.asked[at] = true;
+                }
+                drop(state);
+                shared.changed.notify_all();
+                (shared.notify)();
+            }
+        });
+    }
+}
+
+fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
     let mut open: Option<(u64, Preview)> = None;
     let mut state = shared.lock();
     loop {
@@ -490,16 +571,29 @@ fn work(shared: &Shared, source: &dyn Source, printers: &dyn Printers) {
         } else if let Some(action) = state.action.take() {
             let job = state.job.clone();
             state.acting = true;
-            let cancel = state.act.clone();
+            let watched = Arc::downgrade(shared);
+            let cancel = state.act.telling(move |at, all| {
+                let Some(shared) = watched.upgrade() else {
+                    return;
+                };
+                shared.lock().progress = Some((at, all));
+                (shared.notify)();
+            });
             drop(state);
             (shared.notify)();
             let result = guarded(|| {
                 let job = job.ok_or(Error::NoPages)?;
                 match action {
-                    Action::Print(mut options, duplex) => {
+                    Action::Print(mut options, mut printer, asked) => {
                         // Known only now that the last choices are built.
-                        if let Some(sides) = job.sides.filter(|_| duplex) {
-                            options.sides = sides;
+                        if let Some(sides) = job.sides {
+                            if !asked {
+                                printer = printers.ask(&printer);
+                                cancel.check()?;
+                            }
+                            if printer.duplex {
+                                options.sides = sides;
+                            }
                         }
                         printers.print(&job, &options, &cancel)?;
                         Ok(Outcome::Printed)
@@ -562,29 +656,6 @@ fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| Err(Error::Document(String::new())))
 }
 
-/// Writes next to the file and then takes its place, so that a full disk
-/// never leaves half a PDF, or destroys the one that was there.
-pub fn save(path: &Path, pdf: &[u8]) -> Result<()> {
-    let failed = |e: std::io::Error| Error::File(e.to_string());
-    let folder = match path.parent() {
-        Some(folder) if !folder.as_os_str().is_empty() => folder,
-        _ => Path::new("."),
-    };
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".maktab-").suffix(".tmp");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // As any new file; the umask of the user takes its part away.
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut file = builder.tempfile_in(folder).map_err(failed)?;
-    file.write_all(pdf).map_err(failed)?;
-    file.as_file().sync_all().map_err(failed)?;
-    file.persist(path).map_err(|e| failed(e.error))?;
-    Ok(())
-}
-
 fn whole(text: &str) -> Option<u16> {
     let text: String = text
         .chars()
@@ -618,7 +689,13 @@ impl State {
         self.outcome = Outcome::None;
         self.action_error = None;
         self.act = Cancel::default();
+        self.printing = matches!(action, Action::Print(..));
+        self.progress = None;
         self.action = Some(action);
+    }
+
+    fn is_printing(&self) -> bool {
+        self.printing && (self.acting || self.action.is_some())
     }
 
     fn chosen_printer(&self) -> Option<&Printer> {
@@ -701,6 +778,7 @@ impl State {
             preview: self.preview.clone(),
             // Until its picture is there, the preview shows another page.
             busy: drawing || acting || (self.error.is_none() && self.stale(self.built).is_some()),
+            printing: self.is_printing(),
             message,
             failed,
             can_print: self.can_print(),
@@ -711,8 +789,15 @@ impl State {
 
     fn message(&self, acting: bool, drawing: bool) -> (String, bool) {
         if acting {
-            let words = ("Working…", "جارٍ العمل…");
-            return (self.say(words), false);
+            let words = match self.progress {
+                Some((at, all)) if self.config.arabic => format!("الصفحة {at} من {all}"),
+                Some((at, all)) => format!("Page {at} of {all}"),
+                None if self.printing => {
+                    self.say(("Sending to the printer…", "جارٍ الإرسال إلى الطابعة…"))
+                }
+                None => self.say(("Saving…", "جارٍ الحفظ…")),
+            };
+            return (words, false);
         }
         let error = self
             .action_error
@@ -736,6 +821,13 @@ impl State {
                     ),
                     "",
                 ),
+                Error::NoPicker => (
+                    (
+                        "No window to choose a file. Install xdg-desktop-portal or zenity.",
+                        "لا توجد نافذة لاختيار ملف. ثبّت xdg-desktop-portal أو zenity.",
+                    ),
+                    "",
+                ),
                 Error::File(why) => (("The file could not be saved.", "تعذّر حفظ الملف."), why),
                 Error::Printer(why) => (
                     (
@@ -746,6 +838,7 @@ impl State {
                 ),
             };
             let words = self.say(words);
+            let why = self.detail(why);
             return if why.is_empty() {
                 (words, true)
             } else {
@@ -769,6 +862,20 @@ impl State {
                 false,
             ),
             Outcome::None => (String::new(), false),
+        }
+    }
+
+    /// What the system said, for the window. An Arabic window keeps only the
+    /// number of an English text.
+    fn detail(&self, why: &str) -> String {
+        let why = why.replace("os error ", "");
+        if !self.config.arabic || !why.contains(|c: char| c.is_ascii_alphabetic()) {
+            return why;
+        }
+        let last = why.rsplit_once('(').map_or("", |(_, last)| last);
+        match last.split_once(')') {
+            Some((code, _)) if whole(code).is_some() => format!("({code})"),
+            _ => String::new(),
         }
     }
 

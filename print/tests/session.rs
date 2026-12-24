@@ -6,6 +6,7 @@ use maktab_print::session::{Config, Extra, Outcome, Printers, Row, Session, View
 use maktab_print::system::{JobOptions, Printer, Sides};
 use maktab_print::{Cancel, Error, Printout, Result, Setup, Source};
 use sample::Report;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 struct Fake {
     printers: Vec<Printer>,
     jobs: Mutex<Vec<(usize, JobOptions)>>,
-    refuse: bool,
+    refuse: Option<&'static str>,
 }
 
 impl Printers for Fake {
@@ -21,8 +22,8 @@ impl Printers for Fake {
         Ok(self.printers.clone())
     }
     fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
-        if self.refuse {
-            return Err(Error::Printer("Out of paper".into()));
+        if let Some(why) = self.refuse {
+            return Err(Error::Printer(why.into()));
         }
         self.jobs
             .lock()
@@ -239,23 +240,94 @@ fn says_what_is_wrong_and_goes_on() {
 
 #[test]
 fn a_printer_that_refuses() {
-    let bed = bed(
+    for (arabic, why, message) in [
+        (
+            false,
+            "Out of paper",
+            "The printer did not take the job. Out of paper",
+        ),
+        // No English in the Arabic window, but the number to look up.
+        (
+            true,
+            "start of the job (1801)",
+            "لم تستقبل الطابعة المستند. (1801)",
+        ),
+        (true, "Out of paper", "لم تستقبل الطابعة المستند."),
+    ] {
+        let bed = bed(
+            Config::new(arabic, "Report"),
+            Report,
+            Fake {
+                printers: office(),
+                refuse: Some(why),
+                ..Fake::default()
+            },
+        );
+        bed.ready();
+        bed.session.print();
+        let view = bed.until("failed", |v| v.failed);
+        assert_eq!(view.message, message);
+        assert!(view.can_print, "it can be tried again");
+    }
+}
+
+/// One printer is switched off, and does not answer until `awake`.
+#[derive(Default)]
+struct Floor {
+    awake: AtomicBool,
+}
+impl Printers for Floor {
+    fn list(&self) -> Result<Vec<Printer>> {
+        Ok(["Off", "Laser"]
+            .map(|name| Printer {
+                name: name.into(),
+                title: name.into(),
+                default: name == "Off",
+                color: true,
+                ..Printer::default()
+            })
+            .into())
+    }
+    fn ask(&self, printer: &Printer) -> Printer {
+        while printer.name == "Off" && !self.awake.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Printer {
+            duplex: true,
+            ..printer.clone()
+        }
+    }
+    fn print(&self, _: &Printout, _: &JobOptions, _: &Cancel) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_printer_that_is_off_holds_up_nobody() {
+    let floor = Arc::new(Floor::default());
+    let session = Session::open(
         Config::new(false, "Report"),
-        Report,
-        Fake {
-            printers: office(),
-            refuse: true,
-            ..Fake::default()
-        },
+        Arc::new(Report),
+        floor.clone(),
+        || {},
     );
-    bed.ready();
-    bed.session.print();
-    let view = bed.until("failed", |v| v.failed);
-    assert_eq!(
-        view.message,
-        "The printer did not take the job. Out of paper"
-    );
-    assert!(view.can_print, "it can be tried again");
+    let until = |what: &str, ready: &dyn Fn(&View) -> bool| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !ready(&session.view()) {
+            assert!(Instant::now() < end, "never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until("listed", &|v| {
+        row(v, "printer").options == ["Off", "Laser"] && v.can_print
+    });
+    assert!(!row(&session.view(), "sides").shown);
+    session.choose("printer", 1);
+    until("asked", &|v| row(v, "sides").shown);
+    session.choose("printer", 0);
+    assert!(!row(&session.view(), "sides").shown);
+    floor.awake.store(true, Ordering::Relaxed);
+    until("awake", &|v| row(v, "sides").shown);
 }
 
 #[test]

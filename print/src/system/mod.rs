@@ -8,8 +8,12 @@ use std::path::PathBuf;
 
 #[cfg(any(unix, test))]
 pub mod cups;
+#[cfg(any(unix, test))]
+mod fit;
 #[cfg(windows)]
 mod gdi;
+#[cfg(any(windows, test))]
+mod tiles;
 
 /// A printer the user can choose.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,9 +23,9 @@ pub struct Printer {
     /// What people call it, when that differs.
     pub title: String,
     pub default: bool,
-    /// It can print on both sides by itself.
+    /// It can print on both sides by itself. Only [`ask`] knows for sure.
     pub duplex: bool,
-    /// It prints colours.
+    /// It prints colours. Only [`ask`] knows for sure.
     pub color: bool,
 }
 
@@ -48,7 +52,9 @@ impl JobOptions {
     pub const MAX_COPIES: u16 = 999;
 }
 
-/// The printers, the default one first. Empty when there is none.
+/// The printers, the default one first. Empty when there is none. No printer
+/// is asked anything here, so one that is switched off does not hold up the
+/// list: see [`ask`].
 pub fn printers() -> Result<Vec<Printer>> {
     #[cfg(windows)]
     let found = gdi::printers();
@@ -62,8 +68,20 @@ pub fn printers() -> Result<Vec<Printer>> {
     })
 }
 
+/// Asks a printer what it can do. A network printer that is switched off can
+/// take a minute over it.
+pub fn ask(printer: &Printer) -> Printer {
+    #[cfg(windows)]
+    return gdi::ask(printer);
+    #[cfg(unix)]
+    return cups::Cups::system().ask(printer);
+    #[cfg(not(any(windows, unix)))]
+    printer.clone()
+}
+
 /// Hands the job to the printer. Returns once the system has taken it, which
-/// is before the paper comes out.
+/// is before the paper comes out. `cancel` is told of each sheet where the
+/// system takes them one by one.
 pub fn print(job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
     #[cfg(windows)]
     return gdi::print(job, options, cancel);

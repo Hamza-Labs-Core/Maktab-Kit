@@ -20,6 +20,8 @@ pub mod pdf;
 #[cfg(all(feature = "preview", not(target_arch = "wasm32")))]
 pub mod preview;
 #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
+mod save;
+#[cfg(all(feature = "system", not(target_arch = "wasm32")))]
 pub mod session;
 pub mod setup;
 #[cfg(all(feature = "system", not(target_arch = "wasm32")))]
@@ -48,6 +50,8 @@ pub enum Error {
     File(String),
     /// The printer is gone, or refused the job.
     Printer(String),
+    /// This desktop has no window to ask for a file.
+    NoPicker,
 }
 
 impl std::fmt::Display for Error {
@@ -56,6 +60,7 @@ impl std::fmt::Display for Error {
             Self::Cancelled => f.write_str("canceled"),
             Self::NoPages => f.write_str("no pages in the range"),
             Self::TooManyPages => f.write_str("too many pages"),
+            Self::NoPicker => f.write_str("no window to choose a file"),
             Self::Document(why) | Self::File(why) | Self::Printer(why) => f.write_str(why),
         }
     }
@@ -64,16 +69,43 @@ impl std::error::Error for Error {}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Tells work on another thread that nobody waits for it any more.
-#[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+/// Tells work on another thread that nobody waits for it any more, and takes
+/// its word on how far it is.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    stop: Arc<AtomicBool>,
+    progress: Option<Arc<Progress>>,
+}
+
+/// Takes the sheet the work is at, and how many there are.
+type Progress = dyn Fn(usize, usize) + Send + Sync;
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cancel").field(&self.is_cancelled()).finish()
+    }
+}
 
 impl Cancel {
+    /// The same one, with someone to tell how far the work is. Called on the
+    /// thread of the work.
+    pub fn telling(&self, progress: impl Fn(usize, usize) + Send + Sync + 'static) -> Self {
+        Self {
+            stop: self.stop.clone(),
+            progress: Some(Arc::new(progress)),
+        }
+    }
+    /// The work is at sheet `at` of `all`, counted from 1.
+    pub fn tell(&self, at: usize, all: usize) {
+        if let Some(progress) = &self.progress {
+            progress(at, all);
+        }
+    }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Relaxed)
     }
     /// `Err(Cancelled)` once cancelled.
     pub fn check(&self) -> Result<()> {
@@ -85,7 +117,7 @@ impl Cancel {
     }
     /// The flag itself, for renderers that take one.
     pub fn flag(&self) -> &AtomicBool {
-        &self.0
+        &self.stop
     }
 }
 

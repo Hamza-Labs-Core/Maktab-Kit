@@ -87,19 +87,23 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y cups cups-client cups-filters ghostscript poppler-utils
+          sudo apt-get install -y cups cups-client cups-filters ghostscript poppler-utils qpdf
           echo 'FileDevice Yes' | sudo tee -a /etc/cups/cups-files.conf
           sudo systemctl restart cups
-          out=$(mktemp -d)
-          sudo touch "$out/job.ps" && sudo chmod 666 "$out/job.ps" && chmod 755 "$out"
-          sudo cp "$out/job.ps" /var/spool/cups/maktab-test.ps && sudo chmod 666 /var/spool/cups/maktab-test.ps
-          sudo lpadmin -p MaktabTest -E -v file:///var/spool/cups/maktab-test.ps -m drv:///sample.drv/generic.ppd
-          MAKTAB_TEST_PRINTER=MaktabTest cargo test -p maktab-print --locked --test printer
-          timeout 60 bash -c 'until [ -z "$(lpstat -o MaktabTest)" ] ; do sleep 1; done'
+          for name in printed mixed; do
+            file=/var/spool/cups/maktab-$name.ps
+            sudo touch "$file" && sudo chmod 666 "$file"
+            sudo lpadmin -p "Maktab-$name" -E -v "file://$file" -m drv:///sample.drv/generic.ppd
+          done
+          MAKTAB_TEST_PRINTER=Maktab-printed MAKTAB_TEST_PRINTER_MIXED=Maktab-mixed \
+            cargo test --no-fail-fast -p maktab-print --locked --test printer
+          timeout 60 bash -c 'until [ -z "$(lpstat -o)" ] ; do sleep 1; done'
           mkdir -p print-files
-          sudo cp /var/spool/cups/maktab-test.ps print-files/printed-linux.ps
-          sudo chmod 644 print-files/printed-linux.ps
-          test -s print-files/printed-linux.ps || { sudo tail -50 /var/log/cups/error_log; exit 1; }
+          for name in printed mixed; do
+            sudo cp "/var/spool/cups/maktab-$name.ps" "print-files/$name-linux.ps"
+            sudo chmod 644 "print-files/$name-linux.ps"
+            test -s "print-files/$name-linux.ps" || { sudo tail -50 /var/log/cups/error_log; exit 1; }
+          done
       - name: Print to a file on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
@@ -118,11 +122,18 @@ jobs:
           $env:MAKTAB_TEST_PRINTER = $printer.Name
           New-Item -ItemType Directory -Force print-files | Out-Null
           $env:MAKTAB_TEST_PRINTER_OUT = "$PWD\print-files\printed-windows.pdf"
-          cargo test -p maktab-print --locked --test printer
+          $env:MAKTAB_TEST_PRINTER_MIXED = $printer.Name
+          $env:MAKTAB_TEST_PRINTER_MIXED_OUT = "$PWD\print-files\mixed-windows.pdf"
+          cargo test --no-fail-fast -p maktab-print --locked --test printer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The queue writes the file after the program is done with it.
           for ($i = 0; $i -lt 60 -and (Get-PrintJob -PrinterName $printer.Name); $i++) { Start-Sleep 1 }
           if ((Get-Item $env:MAKTAB_TEST_PRINTER_OUT).Length -lt 10000) { throw 'nothing was printed' }
+          python -m venv "$env:RUNNER_TEMP\pdf"
+          $python = "$env:RUNNER_TEMP\pdf\Scripts\python.exe"
+          & $python -m pip install --quiet pypdfium2==4.30.0 pillow==12.0.0
+          & $python .github/scripts/check_frames.py $env:MAKTAB_TEST_PRINTER_MIXED_OUT 595x842 842x1191 842x595
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Text, order, fonts and page size as other programs read them.
       - name: Read the PDFs with Poppler and PDFium
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -134,11 +145,20 @@ jobs:
           $check print-files/document.pdf --lines print-files/expected.txt --size 595.28 841.89 --pages 3 \
             --title 'تقرير المبيعات Q3' --language ar --links 1 --outline 3 --png print-files/pages
           $check print-files/letter-landscape.pdf --size 792 612 --pages 2 --links 1 --outline 2 --png print-files/pages
+          # Sheets of A3 for a printer that has only A4: smaller, still text.
+          $check print-files/fitted.pdf --lines print-files/expected.txt --size 595.28 841.89 --pages 3 \
+            --png print-files/pages
+          for file in print-files/*.pdf; do qpdf --check "$file"; done
           # Through pipes: Ghostscript is confined on the runner and may not
           # open files here.
-          cat print-files/printed-linux.ps | ps2pdf - - | cat > print-files/printed-linux.pdf \
-            || { sudo dmesg | grep -i denied | tail -5; head -c 300 print-files/printed-linux.ps; exit 1; }
+          for name in printed mixed; do
+            cat "print-files/$name-linux.ps" | ps2pdf - - | cat > "print-files/$name-linux.pdf" \
+              || { sudo dmesg | grep -i denied | tail -5; head -c 300 "print-files/$name-linux.ps"; exit 1; }
+          done
           test "$(pdfinfo print-files/printed-linux.pdf | awk '/^Pages/ {print $2}')" -ge 3
+          # All four sides of every sheet, on the one paper the job has.
+          "$RUNNER_TEMP/pdf/bin/python" .github/scripts/check_frames.py print-files/mixed-linux.pdf \
+            --turned 595x842 595x842 595x842
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

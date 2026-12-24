@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Printing through GDI. Windows has no printing of PDF files, so each sheet
 //! is drawn at the resolution of the printer, up to 600 dots to the inch, and
-//! sent in bands. Every driver takes pictures, so every printer prints the
-//! same page.
+//! sent in tiles of its ink. Every driver takes pictures, so every printer
+//! prints the same page.
+use super::tiles::{Tile, tiles};
 use super::{JobOptions, Printer, Sides};
 use crate::preview::Preview;
 use crate::setup::Paper;
 use crate::{Cancel, Error, Printout, Result};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_PRINT_CANCELLED, GetLastError};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateDCW, DEVMODEW, DIB_RGB_COLORS,
     DM_COLLATE, DM_COLOR, DM_COPIES, DM_DUPLEX, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER,
     DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, DMCOLLATE_TRUE, DMCOLOR_COLOR, DMCOLOR_MONOCHROME,
-    DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DeleteDC, GetDeviceCaps, HDC, LOGPIXELSX,
-    LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH, ResetDCW, SRCCOPY,
-    SetStretchBltMode, StretchDIBits,
+    DMDUP_HORIZONTAL, DMDUP_SIMPLEX, DMDUP_VERTICAL, DeleteDC, GetDeviceCaps, HDC, HORZRES,
+    LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY, PHYSICALWIDTH,
+    RGBQUAD, ResetDCW, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
     ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
@@ -37,6 +38,10 @@ fn wide(text: &str) -> Vec<u16> {
 fn failed(what: &str) -> Error {
     // SAFETY: takes nothing and only reads this thread's last error.
     let code = unsafe { GetLastError() };
+    // In a window of the driver, or in the queue: nothing went wrong.
+    if matches!(code, ERROR_CANCELLED | ERROR_PRINT_CANCELLED) {
+        return Error::Cancelled;
+    }
     Error::Printer(format!("{what} ({code})"))
 }
 
@@ -117,17 +122,26 @@ pub fn printers() -> Result<Vec<Printer>> {
         .map(|entry| {
             // SAFETY: as above.
             let name = unsafe { read(entry.pPrinterName) };
-            let known = wide(&name);
             Printer {
                 default: default.as_ref() == Some(&name),
-                duplex: capability(&known, DC_DUPLEX) == 1,
-                // -1 is no answer; most printers have colours.
-                color: capability(&known, DC_COLORDEVICE) != 0,
+                duplex: false,
+                color: true,
                 title: name.clone(),
                 name,
             }
         })
         .collect())
+}
+
+/// The printer with what its driver says of it.
+pub fn ask(printer: &Printer) -> Printer {
+    let name = wide(&printer.name);
+    Printer {
+        duplex: capability(&name, DC_DUPLEX) == 1,
+        // -1 is no answer; most printers have colours.
+        color: capability(&name, DC_COLORDEVICE) != 0,
+        ..printer.clone()
+    }
 }
 
 /// A printer that is open for as long as this lives.
@@ -332,9 +346,12 @@ pub fn print(job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()
     }
     context.started = true;
     let mut paper = first;
-    for repeat in 0..if repeats { copies } else { 1 } {
+    let rounds = if repeats { copies } else { 1 };
+    let all = job.sheets.len() * usize::from(rounds);
+    for repeat in 0..rounds {
         for (index, &sheet) in job.sheets.iter().enumerate() {
             cancel.check()?;
+            cancel.tell(usize::from(repeat) * job.sheets.len() + index + 1, all);
             if sheet != paper {
                 settings.paper(sheet)?;
                 // SAFETY: between pages, with the settings of this printer.
@@ -369,7 +386,8 @@ pub fn print(job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()
     Ok(())
 }
 
-/// The rows drawn at once.
+/// The rows drawn at once. Each band draws the whole page again and keeps its
+/// own part, so many small ones would take long.
 const BAND: u32 = 1024;
 
 fn draw(
@@ -385,6 +403,7 @@ fn draw(
     let dots = (cap(LOGPIXELSX).max(72), cap(LOGPIXELSY).max(72));
     let paper = (cap(PHYSICALWIDTH), cap(PHYSICALHEIGHT));
     let offset = (cap(PHYSICALOFFSETX), cap(PHYSICALOFFSETY));
+    let printable = (cap(HORZRES), cap(VERTRES));
     // The size of the sheet in dots. On smaller paper than it was made for it
     // shrinks, so that nothing is lost.
     let natural = (w * dots.0 as f32 / 72., h * dots.1 as f32 / 72.);
@@ -411,52 +430,79 @@ fn draw(
     while top < height {
         let rows = BAND.min(height - top);
         let mut band = pdf.region(index, scale, (0, top), (width as u16, rows as u16), cancel)?;
-        if !band.is_blank() {
-            if !color {
-                band.to_gray();
-            }
-            // Windows wants blue first.
-            for p in band.rgba.as_chunks_mut::<4>().0 {
-                p.swap(0, 2);
-            }
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width as i32,
-                    // Negative: the first row is the top one.
-                    biHeight: -(rows as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let at = |row: u32| (row as f32 * coarse).round() as i32;
-            // SAFETY: the band has `rows` rows of `width` pixels of 4 bytes,
-            // as the header says.
-            let sent = unsafe {
-                StretchDIBits(
-                    dc,
-                    -offset.0,
-                    at(top) - offset.1,
-                    at(width),
-                    at(top + rows) - at(top),
-                    0,
-                    0,
-                    width as i32,
-                    rows as i32,
-                    band.rgba.as_ptr().cast(),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                )
-            };
-            if sent == 0 {
-                return Err(failed("page"));
-            }
+        if !color {
+            band.to_gray();
         }
+        let at = |dot: u32| (dot as f32 * coarse).round() as i32;
+        tiles(&band, |tile| {
+            cancel.check()?;
+            let (left, right) = (at(tile.left), at(tile.left + tile.width));
+            let (upper, lower) = (at(top + tile.top), at(top + tile.top + tile.height));
+            let (x, y) = (left - offset.0, upper - offset.1);
+            let (width, height) = (right - left, lower - upper);
+            // All of it in the edge that the printer cannot reach.
+            if x + width <= 0
+                || y + height <= 0
+                || (printable.0 > 0 && x >= printable.0)
+                || (printable.1 > 0 && y >= printable.1)
+            {
+                return Ok(());
+            }
+            send(dc, tile, [x, y, width, height])
+        })?;
         top += rows;
+    }
+    Ok(())
+}
+
+/// The header of a picture, with room for the grays.
+#[repr(C)]
+struct Header {
+    header: BITMAPINFOHEADER,
+    grays: [RGBQUAD; 256],
+}
+
+/// Draws a tile at `[x, y, width, height]` in the dots of the printer.
+fn send(dc: HDC, tile: &Tile, [x, y, width, height]: [i32; 4]) -> Result<()> {
+    let info = Header {
+        header: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: tile.width as i32,
+            // Negative: the first row is the top one.
+            biHeight: -(tile.height as i32),
+            biPlanes: 1,
+            biBitCount: if tile.gray { 8 } else { 24 },
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        grays: std::array::from_fn(|level| RGBQUAD {
+            rgbBlue: level as u8,
+            rgbGreen: level as u8,
+            rgbRed: level as u8,
+            rgbReserved: 0,
+        }),
+    };
+    // SAFETY: the tile has as many rows and bytes as the header says, and the
+    // header has the 256 colours that 8 bits to the pixel need.
+    let sent = unsafe {
+        StretchDIBits(
+            dc,
+            x,
+            y,
+            width,
+            height,
+            0,
+            0,
+            tile.width as i32,
+            tile.height as i32,
+            tile.bytes.as_ptr().cast(),
+            (&raw const info).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        )
+    };
+    if sent == 0 {
+        return Err(failed("page"));
     }
     Ok(())
 }

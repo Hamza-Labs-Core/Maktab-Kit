@@ -16,7 +16,7 @@ default = ["system"]
 # Draw the finished PDF, for the preview and for Windows printers.
 preview = ["dep:hayro"]
 # Printers, the print job and the state behind the print window.
-system = ["preview", "dep:tempfile", "dep:windows-sys"]
+system = ["preview", "dep:hayro-write", "dep:tempfile", "dep:windows-sys"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
@@ -28,6 +28,11 @@ ttf-parser = "0.25"
 hayro = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
 
+# Fits single pages of a job to the paper, for CUPS. The same `hayro-syntax`
+# and `pdf-writer` as those of `hayro` and `krilla`.
+[target.'cfg(unix)'.dependencies]
+hayro-write = { version = "0.10", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
@@ -37,4 +42,5 @@ windows-sys = { version = "0.61", optional = true, features = [
 ] }
 
 [dev-dependencies]
+hayro-write = "0.10"
 rustybuzz = "0.20"

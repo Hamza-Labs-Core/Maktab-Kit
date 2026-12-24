@@ -5,6 +5,7 @@
 mod sample;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit::files::{self, Answer, Save};
 use maktab_kit::print::session::{Config, Extra, Outcome, Printers};
 use maktab_kit::print::system::{JobOptions, Printer, Sides};
 use maktab_kit::print::{Cancel, Printout, Result};
@@ -12,12 +13,18 @@ use maktab_kit_gallery::{MaktabHelp, MaktabSettings, PrintSample, PrintState, pr
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, SharedString};
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
-struct Notes(Mutex<Vec<JobOptions>>);
+struct Notes {
+    jobs: Mutex<Vec<JobOptions>>,
+    /// The printer does not get on with the job.
+    stuck: AtomicBool,
+}
 impl Printers for Notes {
     fn list(&self) -> Result<Vec<Printer>> {
         let printer = |name: &str| Printer {
@@ -29,8 +36,13 @@ impl Printers for Notes {
         };
         Ok(vec![printer("First"), printer("Second")])
     }
-    fn print(&self, _: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
-        self.0.lock().unwrap().push(options.clone());
+    fn print(&self, _: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
+        self.jobs.lock().unwrap().push(options.clone());
+        while self.stuck.load(Ordering::Relaxed) {
+            cancel.check()?;
+            cancel.tell(3, 7);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 }
@@ -39,9 +51,11 @@ struct Bed {
     ui: PrintSample,
     notes: Arc<Notes>,
     closed: Rc<RefCell<Vec<Outcome>>>,
+    /// Where the system's window was asked to save.
+    asked: Rc<RefCell<Vec<Save>>>,
 }
 
-fn bed(arabic: bool, path: Option<std::path::PathBuf>) -> Bed {
+fn bed(arabic: bool, typed: Option<PathBuf>) -> Bed {
     thread_local!(static BACKEND: () = i_slint_backend_testing::init_no_event_loop());
     BACKEND.with(|()| ());
     let ui = PrintSample::new().unwrap();
@@ -57,19 +71,33 @@ fn bed(arabic: bool, path: Option<std::path::PathBuf>) -> Bed {
         label: ("Comments", "التعليقات"),
         choices: Vec::new(),
     });
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let log = asked.clone();
+    files::stand_in_save(move |save| {
+        log.borrow_mut().push(save.clone());
+        match &typed {
+            Some(path) => Answer::Files(vec![path.clone()]),
+            None => Answer::Cancelled,
+        }
+    });
     let log = closed.clone();
     print_window::open(
         &ui,
         config,
         Arc::new(sample::Report),
         print_window::Hooks {
-            save_as: Box::new(move |_, _| path.clone()),
+            suggest: Box::new(|_| Path::new("Reports").join("Report.pdf")),
             closed: Box::new(move |_, outcome| log.borrow_mut().push(outcome)),
             printers: notes.clone(),
             ..Default::default()
         },
     );
-    let bed = Bed { ui, notes, closed };
+    let bed = Bed {
+        ui,
+        notes,
+        closed,
+        asked,
+    };
     bed.settle();
     bed
 }
@@ -163,7 +191,7 @@ fn it_opens_again_in_the_same_frame() {
     bed.settle();
     bed.state().invoke_print();
     bed.wait(|s| !s.get_open());
-    assert_eq!(bed.notes.0.lock().unwrap()[0].title, "Again");
+    assert_eq!(bed.notes.jobs.lock().unwrap()[0].title, "Again");
 }
 
 #[test]
@@ -293,7 +321,7 @@ fn prints_with_the_keyboard_alone() {
     assert_eq!(bed.value("Copies"), "5");
     bed.click(&bed.element("Print"));
     bed.wait(|s| !s.get_open());
-    let notes = bed.notes.0.lock().unwrap();
+    let notes = bed.notes.jobs.lock().unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(
         (notes[0].printer.as_str(), notes[0].copies, notes[0].sides),
@@ -331,6 +359,104 @@ fn saves_a_pdf_or_thinks_again() {
     bed.wait(|s| !s.get_open());
     assert_eq!(*bed.closed.borrow(), [Outcome::Saved(path.clone())]);
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
+}
+
+#[test]
+fn a_name_that_was_typed_without_its_ending_gets_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let bed = bed(false, Some(folder.path().join("contract")));
+    bed.click(&bed.element("Save as PDF"));
+    bed.wait(|s| !s.get_open());
+    let asked = bed.asked.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].name, "Report.pdf");
+    assert_eq!(asked[0].folder.as_deref(), Some(Path::new("Reports")));
+    let path = folder.path().join("contract.pdf");
+    assert!(path.is_file());
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    assert_eq!(*bed.closed.borrow(), [Outcome::Saved(path)]);
+}
+
+#[test]
+fn an_answer_after_the_end_writes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("late.pdf");
+    let bed = bed(false, None);
+    let (weak, late) = (bed.ui.as_weak(), path.clone());
+    files::stand_in_save(move |_| {
+        weak.unwrap().global::<PrintState>().invoke_close();
+        Answer::Files(vec![late.clone()])
+    });
+    bed.click(&bed.element("Save as PDF"));
+    assert!(!bed.state().get_open());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    assert!(!path.exists());
+    assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+}
+
+#[test]
+fn says_when_the_desktop_has_no_window_for_files() {
+    let bed = bed(false, None);
+    files::stand_in_save(|_| Answer::Unavailable);
+    bed.click(&bed.element("Save as PDF"));
+    bed.wait(|s| s.get_failed());
+    assert!(bed.state().get_message().contains("zenity"));
+    assert!(bed.state().get_open() && bed.state().get_can_save());
+}
+
+#[test]
+fn asks_before_it_stops_a_running_job() {
+    for (arabic, print, page, keep, stop) in [
+        (
+            false,
+            "Print",
+            "Page 3 of 7",
+            "Keep printing",
+            "Stop printing",
+        ),
+        (
+            true,
+            "طباعة",
+            "الصفحة 3 من 7",
+            "متابعة الطباعة",
+            "إيقاف الطباعة",
+        ),
+    ] {
+        let bed = bed(arabic, None);
+        assert!(!print_window::hold_close(&bed.ui), "nothing to lose yet");
+        bed.notes.stuck.store(true, Ordering::Relaxed);
+        bed.click(&bed.element(print));
+        bed.wait(|s| s.get_message() == page);
+        bed.key(Key::Escape);
+        bed.wait(|s| s.get_asking());
+        assert!(bed.state().get_open());
+        // The keyboard is on the answer that loses nothing.
+        bed.element(keep);
+        bed.key(Key::Return);
+        bed.wait(|s| !s.get_asking());
+        assert!(bed.state().get_open() && bed.state().get_printing());
+        // The window of the app is to close.
+        assert!(print_window::hold_close(&bed.ui));
+        bed.wait(|s| s.get_asking());
+        bed.click(&bed.element(stop));
+        assert!(!bed.state().get_open());
+        assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+        assert!(!print_window::hold_close(&bed.ui));
+    }
+}
+
+#[test]
+fn the_question_goes_when_the_job_is_done() {
+    let bed = bed(false, None);
+    bed.notes.stuck.store(true, Ordering::Relaxed);
+    bed.click(&bed.element("Print"));
+    bed.wait(|s| s.get_printing());
+    bed.key(Key::Escape);
+    bed.wait(|s| s.get_asking());
+    bed.notes.stuck.store(false, Ordering::Relaxed);
+    bed.wait(|s| !s.get_open());
+    assert!(!bed.state().get_asking());
+    assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
 }
 
 #[test]

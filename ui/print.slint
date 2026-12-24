@@ -15,6 +15,7 @@ import { AppIcons } from "icons/app.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { MailIcons } from "icons/mail.slint";
 import { Field, Icon, IconButton, IconLabelButton } from "controls.slint";
+import { Choice } from "save.slint";
 import { SharedKeys } from "titlebar.slint";
 
 export enum PrintRowKind { choice, number, text, switch }
@@ -49,6 +50,10 @@ export global PrintState {
     in property <bool> failed;
     in property <bool> can-print;
     in property <bool> can-save;
+    /// A job is on its way to the printer: `close` asks before it stops it.
+    in property <bool> printing;
+    /// That question is open.
+    in-out property <bool> asking;
 
     callback choose(id: string, index: int);
     callback switch(id: string, on: bool);
@@ -64,6 +69,8 @@ export global PrintState {
     callback print();
     callback save();
     callback close();
+    /// The answer to the question: stop the job, and close.
+    callback stop();
     /// Something changed on another thread: read it again.
     callback refresh();
 }
@@ -442,6 +449,67 @@ component Row inherits VerticalLayout {
     }
 }
 
+/// Asks before a job on its way to the printer is stopped.
+component StopQuestion inherits FocusScope {
+    callback stopped();
+    callback kept();
+    init => { keep.take-focus(); }
+    // Nothing below sees a key while the question is open.
+    capture-key-pressed(e) => {
+        if SharedKeys.has(e) { return SharedKeys.run(e); }
+        if e.text == Key.Escape { root.kept(); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            if keep.has-focus { stop.take-focus(); } else { keep.take-focus(); }
+            return accept;
+        }
+        if e.text == Key.Return || e.text == " " { return reject; }
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(e) => { accept } }
+    }
+    Rectangle {
+        width: min(440px, root.width - 32px);
+        height: words.preferred-height + 98px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: words.text;
+        words := Text {
+            x: 22px;
+            y: 20px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: KitText.print-stop-question;
+            wrap: word-wrap;
+            color: Tokens.ink;
+            font-size: 14px;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        keep := Choice {
+            primary: true;
+            x: Tokens.rtl ? parent.width - self.width - 22px : 22px;
+            y: parent.height - 54px;
+            text: KitText.print-keep;
+            description: words.text;
+            clicked => { root.kept(); }
+        }
+        stop := Choice {
+            x: Tokens.rtl ? keep.x - self.width - 10px : keep.x + keep.width + 10px;
+            y: parent.height - 54px;
+            text: KitText.print-stop;
+            clicked => { root.stopped(); }
+        }
+    }
+}
+
 export component PrintPanel inherits Rectangle {
     property <length> side: 332px;
     property <length> pad: 18px;
@@ -450,6 +518,10 @@ export component PrintPanel inherits Rectangle {
     background: Tokens.canvas;
     accessible-role: groupbox;
     accessible-label: KitText.print;
+
+    // The keyboard comes back from the question, however it ended.
+    property <bool> asking: PrintState.asking;
+    changed asking => { if !root.asking { keys.focus(); } }
 
     // Nothing under the panel gets the pointer or the wheel.
     TouchArea { scroll-event(e) => { accept } }
@@ -648,5 +720,11 @@ export component PrintPanel inherits Rectangle {
         height: 0px;
         focus-on-click: false;
         focus-gained => { close-button.focus-button(); }
+    }
+    if PrintState.asking: StopQuestion {
+        width: 100%;
+        height: 100%;
+        kept => { PrintState.asking = false; }
+        stopped => { PrintState.stop(); }
     }
 }

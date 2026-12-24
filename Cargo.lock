@@ -1997,6 +1997,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hayro-write"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7dca43d223ab0fbcfad71f32d900528512b7349d8822174f1aa203a760195c31"
+dependencies = [
+ "flate2",
+ "hayro-syntax",
+ "pdf-writer",
+ "rustc-hash 2.1.5",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2999,6 +3011,7 @@ name = "maktab-print"
 version = "0.9.31"
 dependencies = [
  "hayro",
+ "hayro-write",
  "image",
  "krilla",
  "rustybuzz",

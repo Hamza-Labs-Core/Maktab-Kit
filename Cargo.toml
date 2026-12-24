@@ -27,7 +27,7 @@ slint = ["dep:slint"]
 # for a UI crate that never opens a desktop window.
 winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
 # The print window and "Save as PDF" of the document apps (`print/`).
-print = ["slint", "dep:maktab-print", "dep:rfd"]
+print = ["files", "dep:maktab-print"]
 # The recent files of an app and the system's window for opening files.
 files = ["slint", "slint?/raw-window-handle-06", "dep:rfd", "dep:serde_json", "dep:tempfile"]
 # Attach a GUI-subsystem Windows binary to its parent terminal, detach before

@@ -13,52 +13,35 @@
 //!     closed: Box::new(|ui, outcome| tell(ui, outcome)),
 //!     ..Default::default()
 //! });
+//!
+//! // In the window's `on_close_requested`, before anything else:
+//! if print_window::hold_close(&ui) {
+//!     return slint::CloseRequestResponse::KeepWindowShown;
+//! }
 //! ```
 pub use maktab_print::*;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Asks, with the picker of the system, where to save a PDF. The answer ends
-/// in `.pdf`; `None` when the user thought again.
-pub fn ask_for_pdf(suggested: &Path, arabic: bool) -> Option<PathBuf> {
+/// Where [`crate::files::save`] is to ask for the PDF.
+#[doc(hidden)]
+pub fn pdf_place(suggested: &Path, arabic: bool) -> crate::files::Save {
     let title = if arabic {
         "حفظ بصيغة PDF"
     } else {
         "Save as PDF"
     };
-    let mut dialog = rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter("PDF", &["pdf"]);
-    if let Some(folder) = suggested.parent().filter(|f| f.is_dir()) {
-        dialog = dialog.set_directory(folder);
-    }
-    if let Some(name) = suggested.file_name() {
-        dialog = dialog.set_file_name(name.to_string_lossy());
-    }
-    dialog.save_file().map(with_ending)
-}
-
-/// The path with `.pdf` at its end, unless it has it.
-fn with_ending(path: PathBuf) -> PathBuf {
-    if path
-        .extension()
-        .is_some_and(|end| end.eq_ignore_ascii_case("pdf"))
-    {
-        return path;
-    }
-    let mut name = path.into_os_string();
-    name.push(".pdf");
-    name.into()
-}
-
-#[test]
-fn a_pdf_is_named_as_one() {
-    for (given, name) in [
-        ("a", "a.pdf"),
-        ("a.PDF", "a.PDF"),
-        ("تقرير 1.2", "تقرير 1.2.pdf"),
-    ] {
-        assert_eq!(with_ending(given.into()), PathBuf::from(name));
+    crate::files::Save {
+        title: title.into(),
+        kinds: vec![("PDF".into(), vec!["pdf".into()])],
+        folder: suggested
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        name: suggested
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
     }
 }
 
@@ -70,8 +53,8 @@ macro_rules! print_window {
         /// The print window. Written by `maktab_kit::print_window!`.
         pub mod print_window {
             use super::*;
-            use ::std::cell::RefCell;
-            use ::std::path::{Path, PathBuf};
+            use ::std::cell::{Cell, RefCell};
+            use ::std::path::PathBuf;
             use ::std::rc::Rc;
             use ::std::sync::Arc;
             use $crate::print::Source;
@@ -83,9 +66,6 @@ macro_rules! print_window {
             pub struct Hooks {
                 /// The folder and name offered for the PDF.
                 pub suggest: Box<dyn Fn(&$window) -> PathBuf>,
-                /// Asks where to save it, in Arabic or not. `None`: the user
-                /// thought again. The default is the picker of the system.
-                pub save_as: Box<dyn Fn(&Path, bool) -> Option<PathBuf>>,
                 /// The window was closed, and what it did: the keyboard goes
                 /// back to the document, and the app tells of it.
                 pub closed: Box<dyn Fn(&$window, Outcome)>,
@@ -96,7 +76,6 @@ macro_rules! print_window {
                 fn default() -> Self {
                     Self {
                         suggest: Box::new(|_| PathBuf::new()),
-                        save_as: Box::new($crate::print::ask_for_pdf),
                         closed: Box::new(|_, _| {}),
                         printers: Arc::new(System),
                     }
@@ -111,6 +90,8 @@ macro_rules! print_window {
                 shown: RefCell<Vec<Row>>,
                 rows: Rc<::slint::VecModel<PrintRow>>,
                 preview: RefCell<Option<Arc<$crate::print::preview::Pixels>>>,
+                /// An answer of the system's window can come after the end.
+                closed: Cell<bool>,
             }
 
             /// Opens the print window over the document.
@@ -128,6 +109,7 @@ macro_rules! print_window {
                     shown: RefCell::default(),
                     rows: Rc::default(),
                     preview: RefCell::default(),
+                    closed: Cell::new(false),
                 });
                 let state = ui.global::<PrintState>();
                 state.set_rows(::slint::ModelRc::from(open.rows.clone()));
@@ -150,16 +132,43 @@ macro_rules! print_window {
                     o.session.resize(side(width), side(height))
                 });
                 let o = open.clone();
-                state.on_print(move || o.session.print());
-                let (o, weak) = (open.clone(), ui.as_weak());
-                state.on_save(move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    if let Some(path) = (o.hooks.save_as)(&(o.hooks.suggest)(&ui), arabic) {
-                        o.session.save(path);
+                let weak = ui.as_weak();
+                state.on_print(move || {
+                    o.session.print();
+                    if let Some(ui) = weak.upgrade() {
+                        // At once, for whoever closes the window right now.
+                        ui.global::<PrintState>().set_printing(o.session.printing());
                     }
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());
+                state.on_save(move || {
+                    use $crate::files::Answer;
+                    let Some(ui) = weak.upgrade() else { return };
+                    let place = $crate::print::pdf_place(&(o.hooks.suggest)(&ui), arabic);
+                    let o = Rc::downgrade(&o);
+                    $crate::files::save(ui.window(), place, move |answer| {
+                        let Some(o) = o.upgrade().filter(|o| !o.closed.get()) else {
+                            return;
+                        };
+                        match answer {
+                            Answer::Files(files) => {
+                                files.into_iter().take(1).for_each(|to| o.session.save(to))
+                            }
+                            Answer::Cancelled => {}
+                            Answer::Unavailable => o.session.no_picker(),
+                        }
+                    });
+                });
+                let (o, weak) = (open.clone(), ui.as_weak());
                 state.on_close(move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if !hold_close(&ui) {
+                        close(&ui, &o, Outcome::None);
+                    }
+                });
+                let (o, weak) = (open.clone(), ui.as_weak());
+                state.on_stop(move || {
+                    o.session.stop();
                     if let Some(ui) = weak.upgrade() {
                         close(&ui, &o, Outcome::None);
                     }
@@ -170,9 +179,24 @@ macro_rules! print_window {
                         refresh(&ui, &o, arabic);
                     }
                 });
+                state.set_asking(false);
                 state.invoke_resize(state.get_room_width(), state.get_room_height());
                 refresh(ui, &open, arabic);
                 state.set_open(true);
+            }
+
+            /// Whether a job is still on its way to the printer. The panel
+            /// then asks the user whether to stop it. An app calls this when
+            /// its window is to close, and keeps the window open on `true`.
+            #[allow(dead_code)]
+            pub fn hold_close(ui: &$window) -> bool {
+                use ::slint::ComponentHandle as _;
+                let state = ui.global::<PrintState>();
+                let hold = state.get_open() && state.get_printing();
+                if hold {
+                    state.set_asking(true);
+                }
+                hold
             }
 
             fn close(ui: &$window, open: &Rc<Open>, outcome: Outcome) {
@@ -181,7 +205,10 @@ macro_rules! print_window {
                 if !state.get_open() {
                     return;
                 }
+                open.closed.set(true);
                 state.set_open(false);
+                state.set_printing(false);
+                state.set_asking(false);
                 state.set_rows(::slint::ModelRc::default());
                 state.set_preview(::slint::Image::default());
                 (open.hooks.closed)(ui, outcome);
@@ -203,6 +230,7 @@ macro_rules! print_window {
                     state.on_print(|| {});
                     state.on_save(|| {});
                     state.on_close(|| {});
+                    state.on_stop(|| {});
                     state.on_refresh(|| {});
                 });
             }
@@ -284,6 +312,11 @@ macro_rules! print_window {
                 state.set_pages(view.pages as i32);
                 state.set_position(view.position.into());
                 state.set_busy(view.busy);
+                state.set_printing(view.printing);
+                if !view.printing {
+                    // The job ended while the question was open.
+                    state.set_asking(false);
+                }
                 state.set_message(view.message.into());
                 state.set_failed(view.failed);
                 state.set_can_print(view.can_print);

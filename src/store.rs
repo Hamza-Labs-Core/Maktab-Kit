@@ -163,27 +163,57 @@ fn identity(file: &fs::File) -> io::Result<FileId> {
 
 // Only backups already verified as the previous version qualify. A lock
 // held by an indexer must not turn a successful save into crash recovery.
-static PENDING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, FileId>> =
+static PENDING: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// What tells a backup from another file that has its name later, and from the
+/// same file with a change.
+fn mark(file: &fs::File) -> io::Result<String> {
+    let FileId(drive, number, size) = identity(file)?;
+    let changed = file
+        .metadata()?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos());
+    Ok(format!("{drive:x} {number:x} {size:x} {changed:x}"))
+}
+
+/// The note beside a backup that only waits to be deleted. It is for the next
+/// start of the app, which must not offer that backup as an interrupted save.
+fn note_of(backup: &Path) -> Option<PathBuf> {
+    let name = backup.file_name()?.to_str()?;
+    let rest = name.strip_prefix("Maktab-recovery-")?;
+    name.ends_with(".previous")
+        .then(|| backup.with_file_name(format!("Maktab-working-{rest}")))
+}
+
+/// Delete this backup if a completed save left it. True also while it is still
+/// held: it is nothing to offer.
 fn pending_backup(path: &Path) -> bool {
     let Ok(mut pending) = PENDING.lock() else {
         return false;
     };
-    let Some(id) = pending.get(path) else {
+    let note = note_of(path);
+    let Some(noted) = pending
+        .get(path)
+        .cloned()
+        .or_else(|| fs::read_to_string(note.as_ref()?).ok())
+    else {
         return false;
     };
     let Ok(file) = fs::File::open(path) else {
         return true;
     };
-    if identity(&file).ok() != Some(*id) {
-        pending.remove(path);
-        return false;
+    let same = mark(&file).ok() == Some(noted);
+    drop(file);
+    if same && fs::remove_file(path).is_err() {
+        return true;
     }
-    if fs::remove_file(path).is_ok() {
-        pending.remove(path);
+    pending.remove(path);
+    if let Some(note) = note {
+        let _ = fs::remove_file(note);
     }
-    true
+    same
 }
 
 /// The new file is in place. The version it displaced is not the one that was
@@ -405,7 +435,14 @@ fn sweep(path: &Path) {
                 && m.modified()
                     .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600))
         });
-        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // A note is needed for as long as its backup is there.
+        let needed = name.ends_with(".previous")
+            && folder
+                .join(name.replacen("working", "recovery", 1))
+                .exists();
+        if old && name.starts_with(&prefix) && !needed {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -441,7 +478,10 @@ pub fn restore_missing(path: &Path) -> bool {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with(&prefix) && name.ends_with(".previous")
+            name.starts_with(&prefix)
+                && name.ends_with(".previous")
+                // The old version of a completed save is not the document.
+                && !pending_backup(&e.path())
         })
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
     let restored = previous.is_some_and(|e| move_new(&e.path(), &path).is_ok());
@@ -806,7 +846,13 @@ fn publish_in(
         && fs::remove_file(&backup).is_err()
         && let Ok(mut pending) = PENDING.lock()
     {
-        pending.insert(backup, previous);
+        // Another program holds the old version. The save is done all the same.
+        if let Ok(mark) = mark(&displaced_guard) {
+            if let Some(note) = note_of(&backup) {
+                let _ = fs::write(note, &mark);
+            }
+            pending.insert(backup, mark);
+        }
     }
     #[cfg(unix)]
     let _ = fs::File::open(folder).and_then(|f| f.sync_all());
@@ -2256,33 +2302,78 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
+    /// The file stays open in our save until the old version is dealt with, so
+    /// another program can hold that version only this way: against deleting.
     #[cfg(windows)]
     #[test]
-    fn a_backup_held_for_a_moment_does_not_undo_the_save() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file");
-        fs::write(&path, b"old").unwrap();
-        let doc = Document::from_input(&path, b"old".to_vec());
-        let mut other = None;
-        publish(
-            &Version::read(&path).unwrap(),
-            b"new",
-            |_| true,
-            |phase| {
-                if phase == "exchanged" {
-                    let holder = hold(&doc.recovery_files().pop().unwrap(), 0);
-                    other = Some(std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(150));
-                        drop(holder);
-                    }));
-                }
-                Ok(())
-            },
-        )
-        .unwrap();
-        other.unwrap().join().unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    fn a_held_backup_does_not_undo_the_save_and_goes_after_a_new_start() {
+        for change in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            fs::write(&path, b"old").unwrap();
+            let doc = Document::from_input(&path, b"old".to_vec());
+            let (mut holder, mut backup) = (None, PathBuf::new());
+            publish(
+                &Version::read(&path).unwrap(),
+                b"new",
+                |_| true,
+                |phase| {
+                    if phase == "exchanged" {
+                        backup = doc.recovery_files().pop().unwrap();
+                        holder = Some(hold(&backup, 3));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert!(backup.exists());
+            // The app starts again and knows only what is in the folder.
+            PENDING.lock().unwrap().remove(&backup);
+            let doc = Document::from_input(&path, b"new".to_vec());
+            assert!(doc.take_recovery(false).is_none(), "still held");
+            assert!(backup.exists());
+            drop(holder);
+            if change {
+                // Someone wrote in it since: that is not ours to delete.
+                fs::write(&backup, b"theirs").unwrap();
+                let offer = doc.take_recovery(false).unwrap();
+                assert_eq!(fs::read(offer.path()).unwrap(), b"theirs");
+                assert!(offer.discard());
+            } else {
+                assert!(doc.take_recovery(false).is_none());
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// The same on every system, with the files as such a save leaves them.
+    #[test]
+    fn the_old_version_of_a_completed_save_does_not_come_back() {
+        for next in ["save", "missing"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            fs::write(&path, b"new").unwrap();
+            let full = path.canonicalize().unwrap();
+            let name = format!("{}x.previous", recovery_prefix(&full));
+            let backup = full.with_file_name(name);
+            fs::write(&backup, b"old").unwrap();
+            let note = note_of(&backup).unwrap();
+            fs::write(&note, mark(&fs::File::open(&backup).unwrap()).unwrap()).unwrap();
+            if next == "save" {
+                Document::from_input(&path, b"new".to_vec())
+                    .save(&path, b"last".to_vec(), "", false, false, |_| true)
+                    .unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"last");
+            } else {
+                // The person deleted the document, which is no interrupted save.
+                fs::remove_file(&path).unwrap();
+                assert!(!restore_missing(&full));
+                assert!(!path.exists());
+            }
+            assert!(!backup.exists() && !note.exists(), "{next}");
+        }
     }
 
     #[cfg(windows)]

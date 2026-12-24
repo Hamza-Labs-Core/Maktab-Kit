@@ -3392,7 +3392,7 @@ mod tests {
         let allowlist: BTreeMap<(&str, &str), std::collections::BTreeSet<&str>> = BTreeMap::from([
             // Document saves clean up verified staging and rollback files.
             // Retry only the identified backup left by a completed save.
-            (("src/store.rs", "publish"), ["remove_file"].into()),
+            (("src/store.rs", "publish_in"), ["remove_file"].into()),
             (("src/store.rs", "pending_backup"), ["remove_file"].into()),
             (
                 ("src/store.rs", "exchange"),

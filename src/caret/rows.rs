@@ -111,14 +111,71 @@ pub fn step<R: Rows + ?Sized>(
     (if to == from { from } else { outer(rows, to) }, left_down)
 }
 
-/// The same by a word: to its far side.
+/// Where a step by a word ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Words {
+    /// At the far side of the word that was passed, as on a Mac.
+    Far,
+    /// At the side of a word where the row starts for who reads it, as in Word
+    /// for Windows. On the way back this is the far side too, so both arrows
+    /// stop at the same sides. A mark such as a comma is a word of its own.
+    Start,
+}
+
+impl Words {
+    /// What people expect on this system.
+    pub(super) const HERE: Self = if cfg!(target_vendor = "apple") {
+        Self::Far
+    } else {
+        Self::Start
+    };
+
+    /// The words of a text, in order.
+    pub(super) fn of(self, text: &str) -> Vec<Range<usize>> {
+        let range = |(start, word): (usize, &str)| start..start + word.len();
+        if self == Self::Far {
+            return text.unicode_word_indices().map(range).collect();
+        }
+        let marks = |word: &str| !word.contains(char::is_alphanumeric);
+        let mut words: Vec<Range<usize>> = vec![];
+        let parts = text.split_word_bound_indices();
+        for part in parts.filter(|(_, part)| !part.trim().is_empty()) {
+            let part = range(part);
+            match words.last_mut() {
+                // Three dots are one.
+                Some(last)
+                    if last.end == part.start
+                        && marks(&text[last.clone()])
+                        && marks(&text[part.clone()]) =>
+                {
+                    last.end = part.end;
+                }
+                _ => words.push(part),
+            }
+        }
+        words
+    }
+}
+
+/// The same by a word: on a Mac to its far side, and elsewhere to where a word
+/// starts, as in Word for Windows.
 pub fn step_word<R: Rows + ?Sized>(
     rows: &R,
     from: Spot<R::Row>,
     right: bool,
     left_down: Option<bool>,
 ) -> (Spot<R::Row>, Option<bool>) {
-    let (to, left_down) = next_word(rows, from, right, left_down);
+    by_word(rows, from, right, left_down, Words::HERE)
+}
+
+fn by_word<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    left_down: Option<bool>,
+    stop: Words,
+) -> (Spot<R::Row>, Option<bool>) {
+    let (to, left_down) = next_word(rows, from, right, left_down, stop);
     (if to == from { from } else { outer(rows, to) }, left_down)
 }
 
@@ -234,12 +291,12 @@ fn next_word<R: Rows + ?Sized>(
     from: Spot<R::Row>,
     right: bool,
     mut left_down: Option<bool>,
+    stop: Words,
 ) -> (Spot<R::Row>, Option<bool>) {
     let paragraph = rows.paragraph(from.row);
-    let words: Vec<_> = paragraph
-        .unicode_word_indices()
-        .map(|(start, word)| start..start + word.len())
-        .collect();
+    let words = stop.of(&paragraph);
+    // On in the row it stops before a word, and on the way back after it.
+    let before = stop == Words::Start && right != rows.starts_right(from.row);
     let word_of = |letter: usize| {
         let word = words.partition_point(|word| word.end <= letter);
         words
@@ -248,14 +305,20 @@ fn next_word<R: Rows + ?Sized>(
             .then_some(word)
     };
     let mut now = from;
-    let mut inside = None;
+    // The word of the letter passed last, once there is one.
+    let mut passed: Option<Option<usize>> = None;
     loop {
         if let Some((next, letter)) = over(rows, now, right) {
             let word = word_of(letter);
-            if inside.is_some() && word != inside {
+            let ends = match passed {
+                Some(last) if before => word.is_some() && word != last,
+                Some(last) => last.is_some() && word != last,
+                None => false,
+            };
+            if ends {
                 return (now, left_down);
             }
-            inside = word;
+            passed = Some(word);
             now = next;
             continue;
         }
@@ -270,8 +333,11 @@ fn next_word<R: Rows + ?Sized>(
             };
         }
         // The space between the two rows ends a word.
-        if inside.is_some() && now.at != next.at {
-            return (now, left_down);
+        if now.at != next.at {
+            if !before && passed.flatten().is_some() {
+                return (now, left_down);
+            }
+            passed = Some(None);
         }
         (now, left_down) = (next, down);
     }

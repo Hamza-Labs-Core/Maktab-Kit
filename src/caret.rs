@@ -6,8 +6,9 @@
 //!   letter as the text is drawn. At the side of a row they go to the next row
 //!   or the one before, and one key gets through all rows, whatever way these
 //!   are read; the other key goes all the way back.
-//! - With Ctrl (Option on a Mac) they go to the far side of the word. A number
-//!   in an Arabic row is passed like a word.
+//! - With Ctrl they go to where the next word or punctuation mark starts, and
+//!   back to where one starts. On a Mac, with Option, they go to the far side of
+//!   the word. A number in an Arabic row is passed like a word.
 //! - Home and End go to where the row starts and ends for who reads it: Home
 //!   to the right in an Arabic row.
 //! - In text that an app draws itself, the place at the outer side of a row is

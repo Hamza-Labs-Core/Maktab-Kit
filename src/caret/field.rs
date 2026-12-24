@@ -8,7 +8,9 @@
 //! Slint does not tell where it breaks a long line, so in a field of more than
 //! one row Home and End go to the start and the end of the whole paragraph
 //! when it has Arabic letters.
+use super::rows::Words;
 use std::cell::RefCell;
+use std::ops::Range;
 use unicode_bidi::{BidiClass, BidiInfo, Direction, Level, get_base_direction};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,6 +38,7 @@ impl Way {
         keep: bool,
     ) -> Option<usize> {
         let before = self.0.take().filter(|way| way.0 == text && way.1 == at);
+        let word = word.then_some(Words::HERE);
         let key = Step { right, word, keep };
         let (to, left_down) = step(text, at, anchor, key, before.map(|way| way.2))?;
         self.0
@@ -106,7 +109,7 @@ struct Step {
     /// To the right, else to the left.
     right: bool,
     /// By a word.
-    word: bool,
+    word: Option<Words>,
     /// The selection grows; without it, it ends.
     keep: bool,
 }
@@ -175,14 +178,15 @@ impl Line {
         self.stops[after.saturating_sub(1)].1
     }
 
-    /// The side of each word that a step comes to.
-    fn words(&self, line: &str, right: bool) -> Vec<(usize, usize)> {
-        line.unicode_word_indices()
-            .map(|(start, word)| {
-                let at = if self.levels[start].is_rtl() == right {
-                    start
+    /// The right or the left side of each word.
+    fn sides(&self, words: Vec<Range<usize>>, right: bool) -> Vec<(usize, usize)> {
+        words
+            .into_iter()
+            .map(|word| {
+                let at = if self.levels[word.start].is_rtl() == right {
+                    word.start
                 } else {
-                    start + word.len()
+                    word.end
                 };
                 (at, self.left_of(at))
             })
@@ -191,7 +195,8 @@ impl Line {
 }
 
 /// Where an arrow brings the caret from `at`: to the side it points to. None
-/// where Slint is right, among lines without Arabic letters.
+/// where Slint is right, among lines without Arabic letters; by words it is so
+/// only on a Mac.
 ///
 /// Where the two directions meet, one place in the text has two on the screen,
 /// and Slint draws the caret in one of them. A step goes to the next place
@@ -211,13 +216,14 @@ fn step(
 ) -> Option<(usize, Option<bool>)> {
     let (start, end) = line_at(text, at);
     let line = &text[start..end];
-    let ends = !key.keep && !key.word && anchor != at;
+    let ends = !key.keep && key.word.is_none() && anchor != at;
     let (first, last) = line_at(text, if ends { anchor } else { at });
     // From the edge of a line a step can come to the one before or after.
     let near = |yes: bool, to: usize| line_at(text, if yes { to } else { at });
     let before = near(at == start && start > 0, start.saturating_sub(1));
     let after = near(at == end && end < text.len(), end + 1);
     if left_down.is_none()
+        && key.word != Some(Words::Start)
         && ![(start, end), (first, last), before, after]
             .into_iter()
             .any(|line| text[line.0..line.1].contains(from_right) || runs_left(text, line))
@@ -226,7 +232,7 @@ fn step(
     }
     let rtl = runs_left(text, (start, end));
     let shown = |line: &str, rtl: bool| {
-        if key.word && rtl {
+        if key.word.is_some() && rtl {
             Line::for_words(line)
         } else {
             Line::new(line)
@@ -258,8 +264,10 @@ fn step(
             .filter_map(|(stop, left)| Some((way(*left).filter(|n| *n > 0)?, *stop)))
             .min_by_key(|(way, stop)| (*way, stop.abs_diff(from)))
     };
-    let found = if key.word {
-        next(&seen.words(line, key.right)).or_else(|| {
+    let found = if let Some(stop) = key.word {
+        // The side that the arrow points to, or the one where the line starts.
+        let side = if stop == Words::Far { key.right } else { rtl };
+        next(&seen.sides(stop.of(line), side)).or_else(|| {
             // After the last word there can be a dot.
             seen.stops
                 .iter()
@@ -330,6 +338,7 @@ mod tests {
     }
 
     fn walk(text: &str, from: usize, right: bool, word: bool) -> Vec<usize> {
+        let word = word.then_some(Words::Far);
         walk_on(text, from, right, word, &mut None)
     }
 
@@ -337,7 +346,7 @@ mod tests {
         text: &str,
         from: usize,
         right: bool,
-        word: bool,
+        word: Option<Words>,
         left_down: &mut Option<bool>,
     ) -> Vec<usize> {
         let mut at = from;
@@ -419,7 +428,7 @@ mod tests {
         // With Shift as well.
         let key = Step {
             right: true,
-            word: false,
+            word: None,
             keep: true,
         };
         let to = step("ميناء 12\nبحر", 14, 16, key, None);
@@ -458,7 +467,7 @@ mod tests {
             for (right, goal) in [(!left, last), (left, 0..=a.len())] {
                 let key = Step {
                     right,
-                    word: false,
+                    word: None,
                     keep: true,
                 };
                 for _ in 0..=2 * text.len() {
@@ -483,23 +492,25 @@ mod tests {
         let text = "ميناء 12\nPort";
         let mut left_down = None;
         assert_eq!(
-            walk_on(text, 0, false, false, &mut left_down),
+            walk_on(text, 0, false, None, &mut left_down),
             [2, 4, 6, 8, 10, 13, 12, 11, 18, 17, 16, 15, 14]
         );
         assert_eq!(
-            walk_on(text, 14, true, false, &mut left_down),
+            walk_on(text, 14, true, None, &mut left_down),
             [15, 16, 17, 18, 11, 12, 13, 10, 8, 6, 4, 2, 0]
         );
         let text = "ميناء\nPort\nبحر";
-        let mut left_down = None;
-        assert_eq!(
-            walk_on(text, 0, false, true, &mut left_down),
-            [10, 15, 11, 16, 22]
-        );
-        assert_eq!(
-            walk_on(text, 22, true, true, &mut left_down),
-            [16, 11, 15, 10, 0]
-        );
+        for stop in [Words::Far, Words::Start] {
+            let mut left_down = None;
+            assert_eq!(
+                walk_on(text, 0, false, Some(stop), &mut left_down),
+                [10, 15, 11, 16, 22]
+            );
+            assert_eq!(
+                walk_on(text, 22, true, Some(stop), &mut left_down),
+                [16, 11, 15, 10, 0]
+            );
+        }
     }
 
     #[test]
@@ -525,12 +536,59 @@ mod tests {
         assert_eq!(walk("ميناء بحر.", 0, false, true), [10, 17, 18]);
     }
 
+    /// "The beginning of the next word or to just before the next punctuation
+    /// mark, whichever comes first":
+    /// <https://wordribbon.tips.net/T008336_Jumping_to_the_End_of_a_Word>.
+    #[test]
+    fn on_windows_an_arrow_stops_where_a_word_starts() {
+        let (left, right) = (false, true);
+        #[rustfmt::skip]
+        let table: &[(&str, usize, bool, &[usize])] = &[
+            // Without Arabic letters too: Slint stops at the end of a word.
+            ("one two", 0, right, &[4, 7]),
+            ("one two", 7, left, &[4, 0]),
+            ("one two", 1, right, &[4, 7]),
+            ("one, two...", 0, right, &[3, 5, 8, 11]),
+            ("one, two...", 11, left, &[8, 5, 3, 0]),
+            ("one\ntwo", 0, right, &[3, 4, 7]),
+            ("", 0, right, &[]),
+            ("ميناء بحر", 0, left, &[11, 17]),
+            ("ميناء بحر", 17, right, &[11, 0]),
+            ("ميناء بحر.", 0, left, &[11, 17, 18]),
+            ("ميناء 12", 0, left, &[11, 13]),
+            ("ميناء 12", 13, right, &[11, 0]),
+            ("ميناء ١٢", 0, left, &[11, 15]),
+            ("ميناء 1.5 بحر", 0, left, &[11, 15, 21]),
+            ("بحر\n12\nبر", 0, left, &[6, 7, 9, 10, 14]),
+            // A word that runs the other way: beside it, as the line is read.
+            ("Port ميناء", 0, right, &[15, 5]),
+            ("Port ميناء", 5, left, &[15, 0]),
+            ("ميناء Port 12", 0, left, &[18, 15, 11]),
+            ("ميناء Port 12", 11, right, &[15, 18, 0]),
+        ];
+        for (text, from, right, way) in table {
+            let steps = walk_on(text, *from, *right, Some(Words::Start), &mut None);
+            assert_eq!(steps, *way, "{text} {from}");
+        }
+        // Slint goes by words itself on a Mac.
+        let word = |stop| {
+            let word = Some(stop);
+            let key = Step {
+                right,
+                word,
+                keep: true,
+            };
+            step("one two", 0, 0, key, None).map(|(at, _)| at)
+        };
+        assert_eq!((word(Words::Start), word(Words::Far)), (Some(4), None));
+    }
+
     #[test]
     fn an_arrow_ends_a_selection_on_its_side() {
         let end = |text, at, anchor, right| {
             let key = Step {
                 right,
-                word: false,
+                word: None,
                 keep: false,
             };
             step(text, at, anchor, key, None).map(|(at, _)| at)
@@ -545,7 +603,7 @@ mod tests {
         // With Shift it grows.
         let key = Step {
             right: false,
-            word: false,
+            word: None,
             keep: true,
         };
         assert_eq!(step("ميناء", 4, 0, key, None), Some((6, None)));

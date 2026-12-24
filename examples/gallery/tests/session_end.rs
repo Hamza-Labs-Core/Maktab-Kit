@@ -35,11 +35,72 @@ fn later(milliseconds: u64, then: impl FnOnce() + 'static) {
     Timer::single_shot(Duration::from_millis(milliseconds), then);
 }
 
+/// Three windows with unsaved work in one program.
+fn three(case: &str) {
+    let has = |word: &str| case.split(' ').any(|w| w == word);
+    let (stays, panics) = (has("stays"), has("panics"));
+    let before = Rc::new(Cell::new(maktab_kit::session::TIME));
+    let windows: Vec<_> = (1..=3)
+        .map(|number| {
+            let ui = PrintSample::new().unwrap();
+            ui.set_rtl(false);
+            let weak = ui.as_weak();
+            ui.window().on_close_requested(move || {
+                log(&format!("asked {number}"));
+                let ui = weak.unwrap();
+                ui.set_asks_unsaved(true);
+                let weak = ui.as_weak();
+                later(500, move || {
+                    let ui = weak.unwrap();
+                    ui.set_asks_unsaved(false);
+                    if stays && number == 2 {
+                        log("keeps editing 2");
+                    } else {
+                        log(&format!("closed {number}"));
+                        ui.hide().unwrap();
+                    }
+                });
+                CloseRequestResponse::KeepWindowShown
+            });
+            let before = before.clone();
+            maktab_kit::session::install(
+                &ui,
+                move |_, left| {
+                    // Each one takes some of the time from those after it.
+                    assert!(left <= before.replace(left));
+                    assert!(number == 1 || left < maktab_kit::session::TIME);
+                    std::thread::sleep(Duration::from_millis(50));
+                    assert!(!panics || number != 1, "this window has a mistake");
+                    log(&format!("kept {number}"));
+                    true
+                },
+                |ui| ui.get_asks_unsaved(),
+            );
+            ui.show().unwrap();
+            ui
+        })
+        .collect();
+    let (weak, what) = (windows[0].as_weak(), case.to_owned());
+    later(1500, move || {
+        log("ready");
+        system::end(&weak.unwrap(), &what);
+    });
+    later(8000, || {
+        log("goes on");
+        slint::quit_event_loop().unwrap();
+    });
+    slint::run_event_loop().unwrap();
+    log("left");
+}
+
 fn child(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
     // Without a display there is no window. The signal does not need one.
     if cfg!(target_os = "linux") {
         i_slint_backend_testing::init_integration_test_with_system_time();
+    }
+    if has("three") {
+        return three(case);
     }
     let ui = PrintSample::new().unwrap();
     ui.set_rtl(false);
@@ -80,11 +141,17 @@ fn child(case: &str) {
     });
     if !has("unprotected") {
         let unsaved = dirty.clone();
-        maktab_kit::session::install(&ui, move |_| {
-            if unsaved.get() {
-                log("kept");
-            }
-        });
+        maktab_kit::session::install(
+            &ui,
+            move |_, left| {
+                assert!(left <= maktab_kit::session::TIME && !left.is_zero());
+                if unsaved.get() {
+                    log("kept");
+                }
+                true
+            },
+            |ui| ui.get_asks_unsaved(),
+        );
     }
     ui.show().unwrap();
 
@@ -312,6 +379,8 @@ fn main() {
     let closed: &[&str] = &["ready", "closed", "left"];
     let kept: &[&str] = &["ready", "kept"];
     let nothing: &[&str] = &["ready"];
+    #[cfg_attr(windows, allow(unused))]
+    let three_kept: &[&str] = &["ready", "kept 1", "kept 2", "kept 3"];
     let own: &[&str] = &[
         "ready",
         "own quit",
@@ -334,6 +403,8 @@ fn main() {
             ("term dirty", kept),
             ("hangup dirty", kept),
             ("term", nothing),
+            ("term three", three_kept),
+            ("term three panics", &["ready", "kept 2", "kept 3"]),
         ]
     } else {
         &[
@@ -362,6 +433,28 @@ fn main() {
             ("shutdown", nothing),
             ("term dirty", kept),
             ("term", nothing),
+            ("shutdown three", three_kept),
+            ("shutdown three panics", &["ready", "kept 2", "kept 3"]),
+            // One question after the other, and one that goes on stops Quit.
+            (
+                "dock three",
+                &[
+                    "ready", "asked 1", "closed 1", "asked 2", "closed 2", "asked 3", "closed 3",
+                    "left",
+                ],
+            ),
+            (
+                "dock three stays",
+                &[
+                    "ready",
+                    "asked 1",
+                    "closed 1",
+                    "asked 2",
+                    "keeps editing 2",
+                    "goes on",
+                    "left",
+                ],
+            ),
         ]
     };
     let folder = tempfile::tempdir().unwrap();

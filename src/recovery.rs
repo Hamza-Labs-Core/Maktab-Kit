@@ -14,10 +14,60 @@
 //! An update must never cost anyone their unsaved work. So every version reads
 //! the copies of all versions before it, and leaves one of a newer version as
 //! it is: [`Found::newer`] names those.
-use crate::{plural::ArabicForms, store::retry_while_in_use};
+//!
+//! ```
+//! use maktab_kit::recovery::{self, About, Kind, Made, Recovery};
+//! use std::{path::Path, time::Duration};
+//!
+//! // The ending never changes. `format` goes up when an older version of the app
+//! // could not read what is in the copies.
+//! const KIND: Kind = Kind { extension: "xlsx", format: 1 };
+//!
+//! struct Document { text: String, edits: u64, about: About, recovery: Option<Recovery> }
+//!
+//! // At the start of a window; `file` is the one it opens.
+//! fn start(file: Option<&Path>) -> (recovery::Found, Option<Recovery>) {
+//!     // `None` when the system names no place for the app's data.
+//!     let Some(folder) = recovery::folder("Jadawel") else { return Default::default() };
+//!     let mut found = recovery::found(&folder, KIND);     // before `start`
+//!     found.only_of(file);                                // a window with a file offers only its copies
+//!     (found, Recovery::start(&folder, KIND))             // `None` when it cannot be written
+//! }
+//!
+//! impl Document {
+//!     // In a timer that runs every two seconds, while there is something unsaved.
+//!     fn keep(&mut self) {
+//!         let state = (self.edits, 0);
+//!         let Some(recovery) = &mut self.recovery else { return };
+//!         if recovery.is_due(state) {
+//!             let text = &self.text;
+//!             recovery.copy(state, self.about.clone(), || {
+//!                 let text = text.clone();                // on this thread
+//!                 move || Ok(Made { bytes: text.into_bytes(), lost: None })   // beside it
+//!             });
+//!         }
+//!     }
+//!     // At the end of the session. Whether nothing is missing.
+//!     fn keep_now(&mut self, left: Duration) -> bool {
+//!         let Some(recovery) = &mut self.recovery else { return false };
+//!         let text = self.text.clone();
+//!         recovery.copy_now((self.edits, 0), self.about.clone(), left, || {
+//!             move || Ok(Made { bytes: text.into_bytes(), lost: None })
+//!         })
+//!     }
+//!     // After a save that worked: `state` is what it wrote.
+//!     fn saved(&mut self, state: recovery::State) {
+//!         if let Some(recovery) = &mut self.recovery { recovery.saved(state, (self.edits, 0)) }
+//!     }
+//! }
+//! ```
+use crate::{
+    plural::ArabicForms,
+    store::{identity, retry_while_in_use},
+};
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -48,10 +98,17 @@ const WINDOW_SHARE: u32 = 200;
 const BYTES_A_SECOND: u64 = 4 << 20;
 /// How long the end of a window waits for a copy being written: one that takes
 /// longer is on a drive that has stopped answering.
-pub const LAST_COPY: Duration = Duration::from_secs(10);
+const CLOSING: Duration = Duration::from_secs(10);
+/// A lock without a copy is not touched before it is this old: its window may
+/// just be starting.
+const YOUNG: Duration = Duration::from_secs(60);
+/// The name of every folder with copies. Files are deleted in it, so no other
+/// folder is taken for one.
+const FOLDER: &str = "recovery";
 
-/// The folder where `app` keeps its copies, for this user only. "Delete my
-/// data" of the uninstaller takes it away with the rest of the app's data.
+/// The folder where `app` keeps its copies, for this user only. On Windows
+/// "Delete my data" of the uninstaller takes it away with the rest of the app's
+/// data. macOS and Linux have no uninstaller: there the person deletes it.
 pub fn folder(app: &str) -> Option<PathBuf> {
     let var = |name| {
         std::env::var_os(name)
@@ -65,7 +122,43 @@ pub fn folder(app: &str) -> Option<PathBuf> {
     } else {
         var("XDG_STATE_HOME").or_else(|| Some(var("HOME")?.join(".local/state")))?
     };
-    Some(base.join(app).join("recovery"))
+    Some(base.join(app).join(FOLDER))
+}
+
+/// Whether this may be a folder with copies. One that leads somewhere else is
+/// none.
+fn is_ours(folder: &Path) -> bool {
+    folder.file_name().is_some_and(|name| name == FOLDER)
+        && !fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// The names that [`Recovery::start`] makes: when, which process, which window.
+/// Nothing else in the folder is ours.
+fn is_id(name: &str) -> bool {
+    let is = |part: &str, known: fn(u8) -> bool| !part.is_empty() && part.bytes().all(known);
+    let digit = |b: u8| b.is_ascii_digit();
+    let parts: Vec<&str> = name.split('-').collect();
+    matches!(parts[..], [when, process, window]
+        if is(when, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && is(process, digit)
+            && is(window, digit))
+}
+
+/// Whether there is a document with this name, of this kind or of another one.
+/// When that cannot be told there may be.
+fn has_document(folder: &Path, id: &str) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return true;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_str().is_some_and(|name| is_document(name, id))
+    })
+}
+
+fn is_document(name: &str, id: &str) -> bool {
+    let ending = name.strip_prefix(id).and_then(|n| n.strip_prefix('.'));
+    ending.is_some_and(|ending| !matches!(ending, "txt" | "lock"))
 }
 
 /// What the copies of an app are.
@@ -146,10 +239,51 @@ fn unpacked(line: &str) -> String {
     text
 }
 
+/// A path that is no text, letter for letter. Every other path is `None`.
+fn raw_path(path: &Path) -> Option<String> {
+    if path.to_str().is_some() {
+        return None;
+    }
+    #[cfg(windows)]
+    let units = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str());
+    #[cfg(windows)]
+    return Some(units.map(|unit| format!("{unit:04x}")).collect());
+    #[cfg(not(windows))]
+    {
+        let bytes = path.as_os_str().as_encoded_bytes().iter();
+        Some(bytes.map(|byte| format!("{byte:02x}")).collect())
+    }
+}
+
+fn from_raw_path(text: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    const LETTERS: usize = 4;
+    #[cfg(not(windows))]
+    const LETTERS: usize = 2;
+    if text.is_empty() || !text.len().is_multiple_of(LETTERS) || !text.is_ascii() {
+        return None;
+    }
+    let units = text.as_bytes().chunks(LETTERS).map(|unit| {
+        let unit = std::str::from_utf8(unit).ok()?;
+        u16::from_str_radix(unit, 16).ok()
+    });
+    let units: Vec<u16> = units.collect::<Option<_>>()?;
+    #[cfg(windows)]
+    let path = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units);
+    #[cfg(unix)]
+    let path = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+        units.iter().map(|unit| *unit as u8).collect(),
+    );
+    Some(path.into())
+}
+
 fn note(kind: Kind, about: &About, lost: Option<&[String]>) -> String {
     let mut text = format!("{HEAD}{NOTE}\nformat {}\n", kind.format);
     if let Some(path) = &about.path {
         text += &format!("path {}\n", packed(&path.to_string_lossy()));
+        if let Some(raw) = raw_path(path) {
+            text += &format!("raw-path {raw}\n");
+        }
     }
     if let Some(stamp) = &about.stamp {
         text += &format!("stamp {}\n", packed(stamp));
@@ -189,6 +323,8 @@ fn read_note(kind: Kind, text: &str) -> (About, Option<Vec<String>>, bool) {
         match word {
             "format" => newer |= rest.parse::<u32>().map_or(true, |f| f > kind.format),
             "path" => about.path = Some(PathBuf::from(unpacked(rest))),
+            // After `path`, which is only like it.
+            "raw-path" => about.path = from_raw_path(rest).or(about.path),
             "stamp" => about.stamp = Some(unpacked(rest)),
             "lost" => lost = Some(names(&unpacked(rest))),
             "more" => about.more = unpacked(rest),
@@ -250,31 +386,124 @@ const PART: &str = ".part";
 impl Drop for Place {
     fn drop(&mut self) {
         // A copy that was not removed on purpose stays to be found.
-        if !self.copy().exists() {
+        if !has_document(&self.folder, &self.id) {
             let _ = fs::remove_file(self.file("lock"));
         }
+        held().retain(|lock| *lock != self.file("lock"));
     }
 }
 
-fn lock(folder: &Path, id: &str) -> Option<File> {
-    let file = File::options()
+/// The locks that this process holds, for drives that know no locks.
+fn held() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Hold the lock of a window: a `new` one, or that of one which may be gone.
+/// `None` if it is open, or if there is anything else in that place.
+fn lock(folder: &Path, id: &str, new: bool) -> Option<File> {
+    let path = folder.join(format!("{id}.lock"));
+    if fs::symlink_metadata(&path).is_ok_and(|there| !there.is_file()) {
+        return None;
+    }
+    let mut file = File::options()
+        .read(true)
         .write(true)
         .create(true)
+        .create_new(new)
         .truncate(false)
-        .open(folder.join(format!("{id}.lock")))
+        .open(&path)
         .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        // Some file systems have no locks. A copy there is found by the next
-        // start even while its window is open, which is better than never.
-        Err(TryLockError::Error(_)) => Some(file),
-        Err(TryLockError::WouldBlock) => None,
+    match try_lock(&file) {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return None,
+        // Some drives have no locks. There the file says which process has it.
+        Err(TryLockError::Error(_)) => {
+            let mut text = String::new();
+            let _ = file.read_to_string(&mut text);
+            let own = std::process::id();
+            let first = id
+                .split('-')
+                .nth(1)
+                .and_then(|process| process.parse().ok());
+            let open = match text.trim().parse().ok().or(first) {
+                Some(process) if process == own => held().contains(&path),
+                Some(process) => is_alive(process),
+                None => true,
+            };
+            if open && !new {
+                return None;
+            }
+            let _ = file
+                .set_len(0)
+                .and_then(|()| file.rewind())
+                .and_then(|()| file.write_all(own.to_string().as_bytes()));
+        }
+    }
+    // Between opening and locking, another program may have taken it for that
+    // of a window which is gone, and deleted it. It protects nothing then.
+    if !is_still(&file, &path) {
+        return None;
+    }
+    held().push(path);
+    Some(file)
+}
+
+fn is_still(file: &File, path: &Path) -> bool {
+    let there = || {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        identity(&File::open(path)?)
+    };
+    matches!((identity(file), there()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn try_lock(file: &File) -> Result<(), TryLockError> {
+    #[cfg(test)]
+    if tests::NO_LOCKS.get() {
+        return Err(TryLockError::Error(io::ErrorKind::Unsupported.into()));
+    }
+    file.try_lock()
+}
+
+/// Whether this process runs on this computer. A new one that got the number of
+/// an old one counts too: its copy waits, and is not lost.
+fn is_alive(process: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(process) = libc::pid_t::try_from(process) else {
+            return false;
+        };
+        // SAFETY: signal 0 sends nothing and only looks.
+        let there = unsafe { libc::kill(process, 0) } == 0;
+        there || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        // SAFETY: plain calls, and the handle is closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+            if handle.is_null() {
+                let error = io::Error::last_os_error().raw_os_error();
+                return error != Some(ERROR_INVALID_PARAMETER as i32);
+            }
+            let ended = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            !ended
+        }
     }
 }
 
 /// How the last copy went.
 #[derive(Default)]
 struct Outcome {
+    /// The state of the copy that is there.
+    written: Option<State>,
     failure: Option<Failure>,
     /// The next one is not made before.
     next: Option<Instant>,
@@ -294,8 +523,6 @@ pub struct Recovery {
     round: Arc<AtomicU32>,
     busy: Arc<AtomicBool>,
     outcome: Arc<Mutex<Outcome>>,
-    /// The state of the last copy.
-    copied: Option<State>,
     /// A copy may be there: one was started or taken over, and not removed since.
     kept: bool,
     /// The copy was removed, and none was started since.
@@ -305,10 +532,15 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    /// A place in `folder` for the copies of one document. `None` if the
-    /// folder cannot be written: tell the person that there will be no copy.
+    /// A place in `folder` for the copies of one document: the one that
+    /// [`folder`] gives, or another one with the name `recovery`. `None` if it
+    /// has another name or cannot be written: tell the person that there will
+    /// be no copy.
     pub fn start(folder: &Path, kind: Kind) -> Option<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
+        if !is_ours(folder) {
+            return None;
+        }
         fs::create_dir_all(folder).ok()?;
         #[cfg(unix)]
         {
@@ -318,18 +550,20 @@ impl Recovery {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let id = format!(
-            "{now:x}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let lock = lock(folder, &id)?;
-        Some(Self::at(Place {
-            folder: folder.to_owned(),
-            id,
-            kind,
-            _lock: lock,
-        }))
+        (0..8).find_map(|_| {
+            let id = format!(
+                "{now:x}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let lock = lock(folder, &id, true)?;
+            Some(Self::at(Place {
+                folder: folder.to_owned(),
+                id,
+                kind,
+                _lock: lock,
+            }))
+        })
     }
 
     fn at(place: Place) -> Self {
@@ -338,7 +572,6 @@ impl Recovery {
             round: Arc::default(),
             busy: Arc::default(),
             outcome: Arc::default(),
-            copied: None,
             kept: false,
             cleared: false,
             finished: false,
@@ -349,9 +582,10 @@ impl Recovery {
         self.outcome.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the last copy is of this state, and was written.
+    /// Whether the copy that is there is of this state. Not yet while it is
+    /// being written.
     pub fn has(&self, state: State) -> bool {
-        self.copied == Some(state) && self.outcome().failure.is_none()
+        self.outcome().written == Some(state)
     }
 
     /// Whether it is time for a copy of this state. Ask in a timer that runs
@@ -365,9 +599,10 @@ impl Recovery {
                 .is_none_or(|next| Instant::now() >= next)
     }
 
-    /// Make a copy, unless the last one is of the same state or is still being
-    /// written. `prepare` runs here and takes what the copy needs from the
-    /// document; what it returns runs beside this thread and gives the bytes.
+    /// Make a copy, unless there is one of the same state, or one is still being
+    /// written: [`is_due`](Self::is_due) then asks for this one later. `prepare`
+    /// runs here and takes what the copy needs from the document; what it
+    /// returns runs beside this thread and gives the bytes.
     pub fn copy<M>(&mut self, state: State, about: About, prepare: impl FnOnce() -> M)
     where
         M: FnOnce() -> Result<Made, String> + Send + 'static,
@@ -379,7 +614,6 @@ impl Recovery {
         let start = Instant::now();
         let make = prepare();
         let window = start.elapsed() * WINDOW_SHARE;
-        self.copied = Some(state);
         self.kept = true;
         self.cleared = false;
         let round = self.round.load(Ordering::Acquire);
@@ -390,6 +624,7 @@ impl Recovery {
             let current = || rounds.load(Ordering::Acquire) == round;
             let start = Instant::now();
             let mut size = 0;
+            let mut whole = false;
             let made = catch_unwind(AssertUnwindSafe(make))
                 .unwrap_or_else(|_| Err("the document cannot be written".into()));
             let failure = match made {
@@ -407,6 +642,7 @@ impl Recovery {
                     if !current() {
                         place.remove();
                     }
+                    whole = written.is_ok();
                     written.err().map(|_| Failure::Folder)
                 }
             };
@@ -414,10 +650,14 @@ impl Recovery {
                 .max(window)
                 .max(Duration::from_secs(size / BYTES_A_SECOND))
                 .clamp(EVERY, MOST);
-            *outcome.lock().unwrap_or_else(PoisonError::into_inner) = Outcome {
-                failure,
-                next: Some(Instant::now() + pause),
-            };
+            {
+                let mut outcome = outcome.lock().unwrap_or_else(PoisonError::into_inner);
+                if whole && current() {
+                    outcome.written = Some(state);
+                }
+                outcome.failure = failure;
+                outcome.next = Some(Instant::now() + pause);
+            }
             // An idle worker must not keep the copy of a closed window locked.
             drop(place);
             busy.store(false, Ordering::Release);
@@ -425,7 +665,6 @@ impl Recovery {
         let worker = std::thread::Builder::new().name("unsaved copy".into());
         if worker.spawn(work).is_err() {
             self.busy.store(false, Ordering::Release);
-            self.copied = None;
         }
     }
 
@@ -450,14 +689,29 @@ impl Recovery {
         self.settle(limit.saturating_sub(start.elapsed())) && self.has(state)
     }
 
-    /// The work is saved, or not wanted.
+    /// The work is not wanted, or all of it is saved.
     pub fn clear(&mut self) {
-        self.copied = None;
         self.kept = false;
         self.cleared = true;
-        self.outcome().next = None;
+        // First, so that a worker which ends now does not say it is written.
         self.round.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut outcome = self.outcome();
+            outcome.written = None;
+            outcome.next = None;
+        }
         self.place.remove();
+    }
+
+    /// A save has written the state `saved`, and the document is in the state
+    /// `now`. What was typed while a save ran beside the window is not in the
+    /// file: the copy stays then, and the next one is due at once.
+    pub fn saved(&mut self, saved: State, now: State) {
+        if saved == now {
+            self.clear();
+        } else {
+            self.outcome().next = None;
+        }
     }
 
     /// A copy may be there, or on its way.
@@ -489,7 +743,7 @@ impl Recovery {
         if std::mem::replace(&mut self.finished, true) {
             return;
         }
-        self.settle(LAST_COPY);
+        self.settle(CLOSING);
         if self.cleared {
             self.place.remove();
         }
@@ -581,33 +835,49 @@ fn owner_of_part(name: &str) -> Option<&str> {
     Some(id)
 }
 
+/// Whether the lock of this window was made only just now. One whose time is
+/// in the future or cannot be read may be.
+fn is_young(folder: &Path, id: &str) -> bool {
+    match fs::metadata(folder.join(format!("{id}.lock"))) {
+        Ok(lock) => lock
+            .modified()
+            .and_then(|made| made.elapsed().map_err(io::Error::other))
+            .map_or(true, |age| age < YOUNG),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// Remove what windows that are gone left besides their copies: notes and
-/// locks without a copy, and files that were being written.
+/// locks without a document, and files that were being written.
 fn sweep(folder: &Path, kind: Kind) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    for name in &names {
         let part = owner_of_part(name);
         let Some(id) = part
             .or_else(|| name.strip_suffix(".lock"))
             .or_else(|| name.strip_suffix(".txt"))
-            .filter(|id| !id.is_empty() && !id.starts_with('.'))
+            .filter(|id| is_id(id))
         else {
             continue;
         };
-        let has_copy = folder.join(format!("{id}.{}", kind.extension)).exists();
-        if part.is_none() && has_copy {
+        if part.is_none() && names.iter().any(|name| is_document(name, id)) {
+            continue;
+        }
+        if is_young(folder, id) {
             continue;
         }
         // A window that is open holds its lock.
-        let Some(lock) = lock(folder, id) else {
+        let Some(lock) = lock(folder, id, false) else {
             continue;
         };
         if part.is_some() {
-            let _ = fs::remove_file(entry.path());
+            let _ = fs::remove_file(folder.join(name));
         }
         let place = Place {
             folder: folder.to_owned(),
@@ -616,7 +886,7 @@ fn sweep(folder: &Path, kind: Kind) {
             _lock: lock,
         };
         // The window may have written its copy just before it went.
-        if !place.copy().exists() {
+        if !has_document(folder, id) {
             place.remove();
             // Dropping it takes the lock away.
         }
@@ -625,9 +895,16 @@ fn sweep(folder: &Path, kind: Kind) {
 
 /// The unsaved work left in `folder`. That of a window which is still open is
 /// not listed, and what is listed is held: another window does not offer it.
+///
+/// A drive without file locks cannot tell that by itself. There the process of
+/// the window counts, so a copy waits until that process has ended. Computers
+/// that share such a drive for their recovery folders do not see each other.
 pub fn found(folder: &Path, kind: Kind) -> Found {
-    sweep(folder, kind);
     let mut found = Found::default();
+    if !is_ours(folder) {
+        return found;
+    }
+    sweep(folder, kind);
     let Ok(entries) = fs::read_dir(folder) else {
         return found;
     };
@@ -637,11 +914,11 @@ pub fn found(folder: &Path, kind: Kind) -> Found {
         let Some(id) = name
             .to_str()
             .and_then(|n| n.strip_suffix(ending.as_str()))
-            .filter(|id| !id.is_empty() && !id.starts_with('.'))
+            .filter(|id| is_id(id) && entry.file_type().is_ok_and(|t| t.is_file()))
         else {
             continue;
         };
-        let Some(lock) = lock(folder, id) else {
+        let Some(lock) = lock(folder, id, false) else {
             continue;
         };
         let place = Place {
@@ -650,6 +927,10 @@ pub fn found(folder: &Path, kind: Kind) -> Found {
             kind,
             _lock: lock,
         };
+        // Its window may have saved the work since the folder was listed.
+        if !place.copy().is_file() {
+            continue;
+        }
         let note = match fs::read(place.file("txt")) {
             Ok(note) => String::from_utf8_lossy(&note).into_owned(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -741,13 +1022,41 @@ pub fn ago(when: SystemTime, arabic: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::{cell::Cell, sync::mpsc};
+
+    thread_local! {
+        /// This thread works on a drive without file locks.
+        pub(super) static NO_LOCKS: Cell<bool> = const { Cell::new(false) };
+    }
 
     const KIND: Kind = Kind {
         extension: "xlsx",
         format: 2,
     };
     const LONG: Duration = Duration::from_secs(30);
+
+    /// A folder for copies, as an app has it.
+    struct Home(tempfile::TempDir, PathBuf);
+
+    impl Home {
+        fn path(&self) -> &Path {
+            &self.1
+        }
+    }
+
+    fn home() -> Home {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(FOLDER);
+        fs::create_dir(&folder).unwrap();
+        Home(home, folder)
+    }
+
+    /// As if this file was written two minutes ago.
+    fn age(path: &Path) {
+        let file = File::options().write(true).open(path).unwrap();
+        let before = SystemTime::now() - 2 * YOUNG;
+        file.set_modified(before).unwrap();
+    }
 
     fn made(text: &str) -> impl FnOnce() -> Result<Made, String> + Send + 'static {
         let bytes = text.as_bytes().to_vec();
@@ -790,7 +1099,7 @@ mod tests {
 
     #[test]
     fn work_is_found_only_when_its_window_is_gone() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let folder = folder.path();
         let mut window = start(folder);
         let about = About {
@@ -820,7 +1129,7 @@ mod tests {
 
     #[test]
     fn the_last_seconds_are_copied_at_the_end() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let mut window = start(folder.path());
         window.copy((1, 0), About::default(), || made("one"));
         assert!(window.settle(LONG));
@@ -850,7 +1159,7 @@ mod tests {
 
     #[test]
     fn a_copy_that_comes_after_the_save_is_not_kept() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let mut window = start(folder.path());
         for round in 0..20 {
             window.copy((round, 0), About::default(), || made("late"));
@@ -872,7 +1181,7 @@ mod tests {
 
     #[test]
     fn a_copy_that_cannot_be_made_says_why_and_the_last_one_stays() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let mut window = start(folder.path());
         assert!(window.copy_now((1, 0), of("/a.xlsx"), LONG, || made("good")));
         assert!(!window.copy_now((2, 0), of("/a.xlsx"), LONG, || || Err("too large".into())));
@@ -894,22 +1203,22 @@ mod tests {
 
     #[test]
     fn copies_of_every_older_version_are_read() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let folder = folder.path();
         let write = |name: &str, text: &str| fs::write(folder.join(name), text).unwrap();
         // Before the notes had versions: a stamp or what is missing, the path.
-        write("a.txt", "8-00000000000000ff\n/documents/a.xlsx\n");
-        write("a.xlsx", "a");
-        write("b.txt", "plain charts notes\n\n");
-        write("b.xlsx", "b");
+        write("a-1-0.txt", "8-00000000000000ff\n/documents/a.xlsx\n");
+        write("a-1-0.xlsx", "a");
+        write("b-1-0.txt", "plain charts notes\n\n");
+        write("b-1-0.xlsx", "b");
         // Without any note.
-        write("c.xlsx", "c");
+        write("c-1-0.xlsx", "c");
         // The first notes with a version, and an older format of the app.
         write(
-            "d.txt",
+            "d-1-0.txt",
             "maktab-unsaved 1\nformat 1\npath /documents/d.xlsx\nstamp 1-ab\nlost charts\nmore x\\ny\nlater word\n",
         );
-        write("d.xlsx", "d");
+        write("d-1-0.xlsx", "d");
         let mut offers = found(folder, KIND).offers;
         offers.sort_by(|a, b| a.place.id.cmp(&b.place.id));
         let [a, b, c, d] = &offers[..] else {
@@ -930,13 +1239,13 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_newer_version_is_named_and_left_alone() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let folder = folder.path();
         let files = [
-            ("a.txt", "maktab-unsaved 2\npath /documents/a.xlsx\n"),
-            ("a.xlsx", "a"),
-            ("b.txt", "maktab-unsaved 1\nformat 3\n"),
-            ("b.xlsx", "b"),
+            ("a-1-0.txt", "maktab-unsaved 2\npath /documents/a.xlsx\n"),
+            ("a-1-0.xlsx", "a"),
+            ("b-1-0.txt", "maktab-unsaved 1\nformat 3\n"),
+            ("b-1-0.xlsx", "b"),
         ];
         for (name, text) in files {
             fs::write(folder.join(name), text).unwrap();
@@ -955,12 +1264,24 @@ mod tests {
 
     #[test]
     fn what_windows_that_are_gone_left_is_swept_away() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let folder = folder.path();
-        for name in ["a1.txt", "a1.lock", "b2.txt", ".c3.x1.part", ".d4.y2.part"] {
+        let gone = [
+            "a1-1-0.txt",
+            "a1-1-0.lock",
+            "b2-1-0.txt",
+            ".c3-1-0.x1.part",
+            ".d4-1-0.y2.part",
+        ];
+        for name in gone {
             fs::write(folder.join(name), "x").unwrap();
         }
-        fs::write(folder.join("d4.xlsx"), "whole").unwrap();
+        // Its window is only just starting, for all that can be told.
+        for name in ["e5-1-0.txt", "e5-1-0.lock"] {
+            fs::write(folder.join(name), "x").unwrap();
+        }
+        age(&folder.join("a1-1-0.lock"));
+        fs::write(folder.join("d4-1-0.xlsx"), "whole").unwrap();
         fs::write(folder.join("not ours.docx"), "x").unwrap();
         let mut open = start(folder);
         assert!(open.copy_now((1, 0), About::default(), LONG, || made("open")));
@@ -975,8 +1296,10 @@ mod tests {
             format!("{id}.lock"),
             format!("{id}.txt"),
             format!("{id}.xlsx"),
-            "d4.lock".into(),
-            "d4.xlsx".into(),
+            "d4-1-0.lock".into(),
+            "d4-1-0.xlsx".into(),
+            "e5-1-0.lock".into(),
+            "e5-1-0.txt".into(),
             "not ours.docx".into(),
         ];
         expected.sort();
@@ -984,8 +1307,151 @@ mod tests {
     }
 
     #[test]
+    fn files_of_others_stay_whatever_folder_an_app_gives() {
+        let folder = home();
+        let folder = folder.path();
+        let mut keep = [
+            "recent.txt",
+            "app.lock",
+            "~$1a-2-3.xlsx",
+            "1a-2-4.odt",
+            "1a-2-4.txt",
+        ];
+        keep.sort_unstable();
+        for name in keep.iter().chain(&["1a-2-5.txt"]) {
+            fs::write(folder.join(name), "x").unwrap();
+            age(&folder.join(name));
+        }
+        assert!(found(folder, KIND).offers.is_empty());
+        assert_eq!(names(folder), keep);
+
+        // Not the folder for copies: nothing is touched, not even its own.
+        let other = folder.with_file_name("documents");
+        fs::create_dir(&other).unwrap();
+        for name in ["1a-2-5.txt", "1a-2-6.xlsx"] {
+            fs::write(other.join(name), "x").unwrap();
+        }
+        assert!(found(&other, KIND).offers.is_empty());
+        assert!(Recovery::start(&other, KIND).is_none());
+        assert_eq!(names(&other), ["1a-2-5.txt", "1a-2-6.xlsx"]);
+        for name in ["", "1a-2", "1a-2-3-4", "1a-2-", "1A-2-3", "1a--3", "x-2-3"] {
+            assert!(!is_id(name), "{name:?}");
+        }
+        assert!(is_id("18a3f-4242-0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_leads_to_no_folder_and_is_no_lock() {
+        use std::os::unix::fs::symlink;
+        let folder = home();
+        let aside = tempfile::tempdir().unwrap();
+        let link = aside.path().join(FOLDER);
+        symlink(folder.path(), &link).unwrap();
+        assert!(Recovery::start(&link, KIND).is_none());
+        let target = aside.path().join("target");
+        symlink(&target, folder.path().join("1a-2-3.lock")).unwrap();
+        fs::write(folder.path().join("1a-2-3.xlsx"), "x").unwrap();
+        assert!(found(folder.path(), KIND).offers.is_empty());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_copy_counts_only_once_it_is_written() {
+        let folder = home();
+        let mut window = start(folder.path());
+        let (go, wait) = mpsc::channel();
+        window.copy((1, 0), About::default(), || {
+            move || {
+                wait.recv().unwrap();
+                made("one")()
+            }
+        });
+        assert!(!window.has((1, 0)) && !window.is_due((1, 0)));
+        go.send(()).unwrap();
+        assert!(window.settle(LONG) && window.has((1, 0)));
+        // One that fails changes nothing about the one that is there.
+        assert!(!window.copy_now((2, 0), About::default(), LONG, || || Err("no".into())));
+        assert!(window.has((1, 0)) && !window.has((2, 0)));
+        window.clear();
+        assert!(!window.has((1, 0)));
+    }
+
+    #[test]
+    fn what_was_typed_during_a_save_keeps_its_copy() {
+        let folder = home();
+        let mut window = start(folder.path());
+        assert!(window.copy_now((2, 0), About::default(), LONG, || made("typed since")));
+        window.saved((1, 0), (2, 0));
+        assert!(window.is_kept() && window.has((2, 0)));
+        // Without a copy of it yet, the next one does not wait.
+        assert!(!window.is_due((2, 0)) && window.is_due((3, 0)));
+        window.saved((3, 0), (3, 0));
+        assert!(!window.is_kept() && !window.place.copy().exists());
+    }
+
+    /// Another program can delete the lock file between its opening and its
+    /// locking, when it takes the window for one that is gone.
+    #[test]
+    fn a_lock_whose_file_was_exchanged_protects_nothing() {
+        let folder = home();
+        let path = folder.path().join("1a-2-3.lock");
+        let file = File::create_new(&path).unwrap();
+        assert!(is_still(&file, &path));
+        fs::rename(&path, folder.path().join("away")).unwrap();
+        assert!(!is_still(&file, &path));
+        fs::write(&path, "").unwrap();
+        assert!(!is_still(&file, &path));
+    }
+
+    #[test]
+    fn a_drive_without_locks_goes_by_the_process() {
+        NO_LOCKS.set(true);
+        let folder = home();
+        let folder = folder.path();
+        let mut window = start(folder);
+        assert!(window.copy_now((1, 0), About::default(), LONG, || made("open")));
+        // Of a process that runs, and is not this one: the first of the system.
+        let first = if cfg!(windows) { 4 } else { 1 };
+        fs::write(folder.join(format!("1a-{first}-0.xlsx")), "running").unwrap();
+        // No process has this number.
+        fs::write(folder.join("1a-4294967294-0.xlsx"), "gone").unwrap();
+        let mut offers = found(folder, KIND).offers;
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].read().unwrap(), b"gone");
+        // This process has it now, and says so to the others.
+        let mine = offers.remove(0).adopt();
+        assert!(found(folder, KIND).offers.is_empty());
+        let holder = fs::read_to_string(mine.place.file("lock")).unwrap();
+        assert_eq!(holder, std::process::id().to_string());
+        drop((mine, window));
+        assert_eq!(found(folder, KIND).offers.len(), 2);
+    }
+
+    #[test]
+    fn a_path_that_is_no_text_comes_back_as_it_was() {
+        #[cfg(unix)]
+        let name: std::ffi::OsString =
+            std::os::unix::ffi::OsStringExt::from_vec(b"/a/\xff\xfe b.xlsx".to_vec());
+        #[cfg(windows)]
+        let name: std::ffi::OsString =
+            std::os::windows::ffi::OsStringExt::from_wide(&[0x43, 0x3a, 0x5c, 0xd800, 0x61]);
+        let about = About {
+            path: Some(name.into()),
+            ..About::default()
+        };
+        assert!(about.path.as_ref().unwrap().to_str().is_none());
+        let text = note(KIND, &about, None);
+        assert_eq!(read_note(KIND, &text).0, about);
+        for wrong in ["", "4", "zzzz", "\u{e9}\u{e9}"] {
+            assert_eq!(from_raw_path(wrong), None, "{wrong}");
+        }
+        assert!(!note(KIND, &of("/a.xlsx"), None).contains("raw-path"));
+    }
+
+    #[test]
     fn a_window_with_a_file_offers_only_its_copies() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let (one, two) = (folder.path().join("one"), folder.path().join("two"));
         fs::write(&one, "1").unwrap();
         fs::write(&two, "2").unwrap();
@@ -1006,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_large_document_is_copied_less_often() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = home();
         let mut window = start(folder.path());
         window.copy((1, 0), About::default(), || {
             std::thread::sleep(Duration::from_millis(200));

@@ -141,9 +141,9 @@ fn recovery_prefix(path: &Path) -> String {
 // Never clean up a name alone. A sync client can reuse a staging or
 // backup name while the editor is validating it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileId(u64, u64, u64);
+pub(crate) struct FileId(u64, u64, u64);
 
-fn identity(file: &fs::File) -> io::Result<FileId> {
+pub(crate) fn identity(file: &fs::File) -> io::Result<FileId> {
     #[cfg(windows)]
     {
         let info = file_info(file)?;

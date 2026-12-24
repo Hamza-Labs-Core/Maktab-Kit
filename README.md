@@ -589,7 +589,8 @@ maktab_kit::install_unsaved! { ui: ui, types: crate }
   with the document. The Quit that Slint adds to a window without a menu of its own, also for Cmd+Q
   while Settings or help is active, ends the app without asking; so does Quit from the Dock.
   `session` catches them all, brings the window with the document to the front and closes it like
-  the close button, so the question comes once, and not at all when nothing is unsaved. An app may
+  the close button, so the question comes once for each window with unsaved work, and not at all
+  when nothing is unsaved. An app may
   still have its own Quit in a `MenuBar`, for its own words (`role: quit`, ending in
   `window::act(&ui, "close")`); it never comes twice. A window with a function named `quit` cannot
   use `role: quit`: Slint fails with "Function must be called".
@@ -601,39 +602,71 @@ maktab_kit::install_unsaved! { ui: ui, types: crate }
 A crash, a power cut or a shutdown asks nothing. So an app keeps a copy of unsaved work while the
 person works, and offers it at the next start. Two parts:
 
-**`recovery`** (feature `recovery`) keeps the copies in the app's data folder, where "Delete my
-data" of the uninstaller takes them too. The app says how a document becomes bytes and back.
+**`recovery`** (feature `recovery`) keeps the copies in the app's data folder, in a folder of its own
+with the name `recovery`; it takes no other one, since it deletes files there. "Delete my data" of
+the Windows uninstaller takes them too. macOS and Linux have no uninstaller, so there the person
+deletes that folder. The app says how a document becomes bytes and back.
 
 ```rust
 use maktab_kit::recovery::{self, About, Kind, Made, Recovery};
+use std::{path::Path, time::Duration};
 
 // The ending never changes. `format` goes up when an older version of the app
 // could not read what is in the copies.
 const KIND: Kind = Kind { extension: "xlsx", format: 1 };
 
-let folder = recovery::folder("Jadawel");
-let mut found = recovery::found(&folder, KIND);   // before `start`
-found.only_of(opened_file);                       // a window with a file offers only its copies
-let mut recovery = Recovery::start(&folder, KIND);
+struct Document { text: String, edits: u64, about: About, recovery: Option<Recovery> }
 
-// In a timer that runs every two seconds:
-if !dirty { recovery.clear() } else if recovery.is_due(state) {
-    recovery.copy(state, About { path, stamp, more }, || {
-        let document = document.clone();          // on this thread
-        move || Ok(Made { bytes: write(&document)?, lost: None })   // beside it
-    });
+// At the start of a window; `file` is the one it opens.
+fn start(file: Option<&Path>) -> (recovery::Found, Option<Recovery>) {
+    // `None` when the system names no place for the app's data.
+    let Some(folder) = recovery::folder("Jadawel") else { return Default::default() };
+    let mut found = recovery::found(&folder, KIND);     // before `start`
+    found.only_of(file);                                // a window with a file offers only its copies
+    (found, Recovery::start(&folder, KIND))             // `None` when it cannot be written
+}
+
+impl Document {
+    // In a timer that runs every two seconds, while there is something unsaved.
+    fn keep(&mut self) {
+        let state = (self.edits, 0);
+        let Some(recovery) = &mut self.recovery else { return };
+        if recovery.is_due(state) {
+            let text = &self.text;
+            recovery.copy(state, self.about.clone(), || {
+                let text = text.clone();                // on this thread
+                move || Ok(Made { bytes: text.into_bytes(), lost: None })   // beside it
+            });
+        }
+    }
+    // At the end of the session. Whether nothing is missing.
+    fn keep_now(&mut self, left: Duration) -> bool {
+        let Some(recovery) = &mut self.recovery else { return false };
+        let text = self.text.clone();
+        recovery.copy_now((self.edits, 0), self.about.clone(), left, || {
+            move || Ok(Made { bytes: text.into_bytes(), lost: None })
+        })
+    }
+    // After a save that worked: `state` is what it wrote.
+    fn saved(&mut self, state: recovery::State) {
+        if let Some(recovery) = &mut self.recovery { recovery.saved(state, (self.edits, 0)) }
+    }
 }
 ```
 
 - **Never give up because the ordinary save would.** When the strict writer refuses, write what is
   on screen as a new file and name in `lost` what that lacks. The app then says so after the restore.
-- Call `clear` right after a save that worked and after Discard, and `finish` when the window closes.
+- Call `saved` right after a save that worked, with the state that it wrote: what was typed while it
+  ran is not in the file and keeps its copy. Call `clear` after Discard, and `finish` when the window
+  closes.
 - The copy is written beside the window's thread, at most every ten seconds, and less often when it
   takes long or is large. Keep what runs on the window's thread, the first closure, to a clone.
 - Offer `found.offers[0]` in `RecoveredDialog`. Restore shows it as unsaved changes of its file and
   `adopt`s the copy, so that it stays until the work is saved. `about.stamp` tells whether that file
   changed since: with `store`, `Document::restored` asks before the first save replaces it.
-- A copy that is on offer or belongs to an open window is locked, so no other window offers it.
+- A copy that is on offer or belongs to an open window is locked, so no other window offers it. On a
+  drive without file locks the process of that window counts instead: its copies wait until it has
+  ended. Two computers that share such a drive for this folder do not see each other.
 - **Every later version reads the copies of all older ones.** Keep a copy of each old format in the
   tests. A copy from a newer version is never touched; show `recovery::newer_text` when
   `found.newer` has any.
@@ -641,14 +674,29 @@ if !dirty { recovery.clear() } else if recovery.is_due(state) {
 **`session`** (feature `winit`) hears about the end of the session:
 
 ```rust
-maktab_kit::session::install(&ui, |ui| keep_a_copy_now(ui));   // Recovery::copy_now
+maktab_kit::session::install(
+    &ui,
+    |ui, left| keep_a_copy_now(ui, left),   // Recovery::copy_now; true when nothing is missing
+    |ui| ui.get_asks_unsaved() || is_saving(ui),
+);
 ```
 
 - Shutdown, restart and signing out write the copy at once and ask nothing. Call `copy_now`, also
   when the last copy is only seconds old: it writes only what changed since.
+- **All windows and all messages of the system share three seconds** (`session::TIME`). `left` is what
+  remains of them; give it to `copy_now`. A window that finds nothing left has its last regular copy.
+- The message can come in the middle of a command of the app. Reach the document with `try_borrow`:
+  when it is borrowed, return `false`, and the last regular copy is what is left.
+- **The session ends even when a copy failed**, on every system: a program that holds up a shutdown is
+  ended by force, or stops it with nobody there to answer. The failure goes to standard error, and
+  the other windows still write theirs, also when one panics (unless the app is built with
+  `panic = "abort"`).
 - Windows tells the window, and macOS the app. Where a desktop on Linux ends its apps with a signal,
   that counts too; where it only takes the display away, the last regular copy is what is left.
-- On macOS it also catches Quit: see [Unsaved changes](#unsaved-changes).
+- On macOS it also catches Quit: see [Unsaved changes](#unsaved-changes). The last closure says
+  whether the window is still on its way to closing: its question is open, or the save after it runs.
+  With several windows in one process Quit asks one after the other, and the first one in which the
+  person keeps editing stops it there.
 - It uses no `on_winit_window_event`: that one stays the app's, for [`drops`](#files-dropped-on-the-window).
 - `examples/gallery/tests/session_end.rs` ends real programs this way on each system.
 
@@ -943,7 +991,7 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
 
-## Upgrading to 0.9.36
+## Upgrading to 0.9.37
 
 - Nothing has to change. An app that can lose work calls `session::install` and uses the feature
   `recovery`: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).

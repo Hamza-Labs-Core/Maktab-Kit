@@ -19,6 +19,8 @@ fn preview() -> (UnsavedPreview, Log) {
 }
 
 fn shown(ui: &UnsavedPreview) -> Log {
+    // The kit starts in Arabic.
+    ui.global::<Tokens>().set_rtl(false);
     ui.window().set_size(LogicalSize::new(900., 600.));
     ui.show().unwrap();
     ui.window()

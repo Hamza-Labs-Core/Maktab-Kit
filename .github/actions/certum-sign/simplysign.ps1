@@ -6,6 +6,7 @@
 # Taken from Bareed's packaging/simplysign.ps1.
 #
 #   simplysign.ps1 locate      say where the installer is kept and its cache key
+#   simplysign.ps1 take FOLDER take the installer out of the unpacked cache entry
 #   simplysign.ps1 fetch       have the checked installer there, from the cache or
 #                              from Certum, without installing it
 #   simplysign.ps1 install     install the pinned SimplySign Desktop, find signtool
@@ -23,7 +24,7 @@
 # that this script computes from the TOTP seed of the SimplySign mobile app.
 # Neither secret nor any code is ever printed; each is masked before use.
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'fetch', 'install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
+    [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'take', 'fetch', 'install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
     [Parameter(ValueFromRemainingArguments)][string[]]$Files,
     # The most that getting the installer may take.
     [double]$Minutes = 10
@@ -57,8 +58,40 @@ function Set-Env([string]$Name, [string]$Value) {
 function Get-MsiPlace {
     Set-Output folder $MsiFolder
     Set-Output key "simplysign-$Version-$($MsiSha256.ToLowerInvariant())"
-    # Not when it is there from the start of the job, or installed already.
-    Set-Output needed $(if ((Test-Path -LiteralPath $Exe) -or (Test-Path -LiteralPath $MsiFile)) { 'false' } else { 'true' })
+    # Not when it is installed already, or a good file is there from the start of
+    # the job. Another file goes, so that the cache is asked before Certum.
+    $needed = -not (Test-Path -LiteralPath $Exe)
+    if ($needed -and (Test-Path -LiteralPath $MsiFile)) {
+        $fault = Get-FolderFault $MsiFile $MsiSha256 $MsiSigner
+        if ($fault) {
+            Write-Host "::warning::The installer from the start of the job is not used: $fault"
+            Remove-Item -LiteralPath $MsiFolder -Recurse -Force -ErrorAction SilentlyContinue
+        } else { $needed = $false }
+    }
+    # Everything in the entry goes into one new folder, whatever its path in the
+    # entry is. The action for caches unpacks with the tar of Git, which reads
+    # these options from TAR_OPTIONS. LC_ALL must be C with them: elsewhere the dot
+    # does not match every byte. Another tar does not read them, so without that
+    # one the installer comes from Certum.
+    $folder = "simplysign-cache-$([guid]::NewGuid().ToString('N'))"
+    Set-Output unpacked $folder
+    Set-Output tar-options "--transform=s,.*[/\\:],, --transform=s,^,$folder/,"
+    if ($needed -and -not (Test-Path -LiteralPath "$env:ProgramFiles\Git\usr\bin\tar.exe")) {
+        Write-Host '::warning::This runner has no tar of Git, so the SimplySign installer does not come from the cache'
+        $needed = $false
+    }
+    Set-Output needed $(if ($needed) { 'true' } else { 'false' })
+}
+
+# Only the installer is taken from there. It is checked like any other.
+function Move-Msi([string]$Unpacked) {
+    if (-not (Test-Path -LiteralPath $Unpacked)) { return }
+    $file = Join-Path $Unpacked (Split-Path $MsiFile -Leaf)
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        New-Item -ItemType Directory -Path $MsiFolder -Force | Out-Null
+        Move-Item -LiteralPath $file -Destination $MsiFile -Force
+    }
+    Remove-Item -LiteralPath $Unpacked -Recurse -Force
 }
 
 # The installer, checked just now, wherever it came from.
@@ -79,6 +112,13 @@ function Get-Msi {
     $MsiFile
 }
 
+function Set-SignTool {
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if (-not $signtool) { throw 'signtool.exe from the Windows SDK is not on this runner' }
+    Set-Env MAKTAB_SIGNTOOL $signtool.FullName
+}
+
 function Install-SimplySign {
     # A later call in the same job: SimplySign is running and logged in.
     # Touching its settings now makes it drop the key from signtool's view.
@@ -88,6 +128,7 @@ function Install-SimplySign {
     }
     if (-not (Test-Path -LiteralPath $Exe)) {
         $file = Get-Msi
+        if ($env:MAKTAB_INSTALLER_FROM -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache of this repository, so Certum had to answer. See "Keep the installer in the cache" in docs/RELEASING.md of Maktab-Kit' }
         $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$file`"", '/qn', '/norestart', 'ALLUSERS=1', 'REBOOT=ReallySuppress') -PassThru -Wait
         if ($p.ExitCode -notin 0, 3010) { throw "SimplySign Desktop installation failed (msiexec exit code $($p.ExitCode))" }
         Remove-Item -LiteralPath $file -Force
@@ -105,11 +146,8 @@ function Install-SimplySign {
     }
     foreach ($name in $settings.Keys) { New-ItemProperty -Path $key -Name $name -Value $settings[$name] -PropertyType DWord -Force | Out-Null }
 
-    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-    if (-not $signtool) { throw 'signtool.exe from the Windows SDK is not on this runner' }
-    Set-Env MAKTAB_SIGNTOOL $signtool.FullName
-    Write-Host "SimplySign Desktop $Version installed; signtool $($signtool.FullName)"
+    Set-SignTool
+    Write-Host "SimplySign Desktop $Version installed; signtool $env:MAKTAB_SIGNTOOL"
 }
 
 # RFC 6238. SimplySign codes are HMAC-SHA256, 6 digits, 30 seconds, unless an
@@ -304,6 +342,8 @@ function Test-Signed([string[]]$Paths) {
     $thumbprint = "$env:MAKTAB_SIGN_THUMBPRINT"
     if ($thumbprint -notmatch '^[0-9A-F]{40}$') { throw 'MAKTAB_SIGN_THUMBPRINT is not set' }
     if (-not $Paths) { throw 'Nothing to verify' }
+    # A job that only checks has no SimplySign, and needs none.
+    if (-not $env:MAKTAB_SIGNTOOL) { Set-SignTool }
     $rows = @()
     foreach ($path in $Paths) {
         & $env:MAKTAB_SIGNTOOL verify /pa /v $path
@@ -324,6 +364,7 @@ function Test-Signed([string[]]$Paths) {
 
 switch ($Action) {
     'locate' { Get-MsiPlace }
+    'take' { Move-Msi $Files[0] }
     'fetch' { Get-Msi | Out-Null }
     'install' { Install-SimplySign }
     'connect' { Connect-SimplySign }

@@ -70,8 +70,20 @@ const FAILURE_FLAG_MIN_VERSION: &str = env!("MAKTAB_SETUP_FAILURE_FLAG_MIN_VERSI
 const LINUX_DESKTOP_ID: &str = env!("MAKTAB_SETUP_LINUX_DESKTOP_ID");
 const PAYLOAD_SUBDIR: &str = env!("MAKTAB_SETUP_PAYLOAD_SUBDIR");
 /// The app folder as a .tgz; empty in the uninstaller.
-/// `static` (not `const`) so the payload is never duplicated in the binary.
-static PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
+#[cfg(not(maktab_payload_later))]
+fn payload() -> &'static [u8] {
+    // A `static`, so that the program has it only once.
+    static PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
+    PAYLOAD
+}
+/// The app folder as a .tgz, put into the finished program as a resource.
+#[cfg(maktab_payload_later)]
+fn payload() -> &'static [u8] {
+    platform::payload()
+}
+
+/// A setup that did not get its app.
+const NO_APP: &str = "The app is missing from this setup. Download it again.";
 
 /// Compile-time verification that `Setup` (whether the shared `ui/setup.slint`
 /// or a custom `MAKTAB_SETUP_WINDOW` replacement) exposes every required
@@ -444,7 +456,7 @@ fn install_flat(
     install::install_with_registration(
         layout,
         &lock,
-        PAYLOAD,
+        payload(),
         Some(VERSION),
         allow_close,
         gate,
@@ -529,6 +541,9 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
             .map(|line| localize_runtime_message(line, app, app_ar, rtl))
             .collect();
         return lines.join("\n");
+    }
+    if raw == NO_APP {
+        return "التطبيق غير موجود في برنامج الإعداد هذا. نزّل البرنامج من جديد.".into();
     }
     if raw == "Preparing application files..." || raw == "Preparing application files…" {
         return "جارٍ تجهيز ملفات التطبيق…".into();
@@ -1117,7 +1132,7 @@ fn apply_supervised_update(dir: &Path) -> Result<Option<String>, Error> {
         versioned::run_bounded_typed(
             &app_paths(),
             dir,
-            PAYLOAD,
+            payload(),
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
@@ -1241,7 +1256,16 @@ fn main() -> ExitCode {
         return forward_uninstall(&dir, extra);
     }
 
-    if PAYLOAD.is_empty() {
+    // Never the uninstaller: this is a setup that did not get its app. An update
+    // that is supervised goes on, so that the app starts again when it fails.
+    if cfg!(maktab_payload_later) && payload().is_empty() && !args.supervised_update {
+        if args.quiet || args.apply_update {
+            return fail(NO_APP);
+        }
+        let error = Error::Other(NO_APP.into());
+        return window(&args, dir, false, InitialWindow::Failed(error));
+    }
+    if cfg!(not(maktab_payload_later)) && payload().is_empty() {
         let layout = match flat_layout() {
             Ok(layout) => layout,
             Err(e) => return fail(&e),
@@ -1409,7 +1433,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
         versioned::run_bounded_typed(
             &app_paths(),
             &dir,
-            PAYLOAD,
+            payload(),
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
@@ -1913,7 +1937,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                 versioned::run_bounded_typed(
                     &paths_worker,
                     &target,
-                    PAYLOAD,
+                    payload(),
                     PAYLOAD_SUBDIR,
                     VERSION,
                     UNINSTALLER_NAME,
@@ -3537,9 +3561,11 @@ mod tests {
             "W8: release.yml must explicitly refuse the versioned bareed brand with a clear error"
         );
         assert!(
-            workflow.contains(".maktab-kit -> target/${{ job.workflow_sha }}")
-                && workflow.contains("target/${{ job.workflow_sha }}"),
-            "release.yml must isolate .maktab-kit build outputs per kit revision"
+            !workflow.contains("rust-cache")
+                && !workflow.contains("actions/cache")
+                && workflow.lines().any(|line| line == "cache-mode: read")
+                && workflow.matches("cache-mode:").count() == 1,
+            "release.yml must restore no build cache, and none of its jobs may save a cache"
         );
         assert!(
             workflow.contains("if ($env:MAKTAB_SETUP_TEST_UI)"),

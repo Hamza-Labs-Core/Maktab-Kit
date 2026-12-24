@@ -106,6 +106,60 @@ try {
     Assert ([bool]($output -cmatch '^key=simplysign-[0-9.]+-[0-9a-f]{64}$')) True 'the key has the version and the hash'
     Assert ([bool]($output -cmatch '^folder=.+')) True 'there is a folder'
     Assert ([bool]($output -cmatch '^needed=(true|false)$')) True 'it says whether the installer is needed'
+
+    # A damaged copy from the start of the job is not one: the cache is asked.
+    $temp = $env:RUNNER_TEMP
+    try {
+        $env:RUNNER_TEMP = $dir
+        $copy = Join-Path $dir 'simplysign-installer'
+        New-Item -ItemType Directory -Path $copy | Out-Null
+        $version = ((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cmatch '^key=')[0].Split('-')[1]
+        Set-Content -LiteralPath (Join-Path $copy "SimplySignDesktop-$version.msi") -Value 'damaged'
+        Remove-Item -LiteralPath $env:GITHUB_OUTPUT
+        & (Join-Path $action 'simplysign.ps1') locate
+        Assert ([bool]((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cmatch '^needed=true$')) True 'a damaged copy does not count'
+        Assert (Test-Path -LiteralPath $copy) False 'and is deleted'
+
+        # An entry is unpacked as the action for caches does it, with the options
+        # from locate. Names with other folders in them stay in the one folder.
+        $tar = "$env:ProgramFiles\Git\usr\bin\tar.exe"
+        $entry = Join-Path $dir 'entry.tar'
+        $names = "SimplySignDesktop-$version.msi"
+        python (Join-Path $PSScriptRoot 'make_test_entry.py') $entry (Join-Path $dir 'outside') $names
+        if ($LASTEXITCODE) { throw 'No test entry' }
+        $output = Get-Content -LiteralPath $env:GITHUB_OUTPUT
+        $options = ($output -cmatch '^tar-options=')[0].Substring('tar-options='.Length)
+        $unpacked = ($output -cmatch '^unpacked=')[0].Substring('unpacked='.Length)
+        $seen = @{}
+        # Without the options, with them in another locale, and as the action does.
+        foreach ($case in @('none', '', 'C'), @('utf8', $options, 'C.UTF-8'), @('action', $options, 'C')) {
+            $work = Join-Path $dir "work/a/$($case[0])"
+            New-Item -ItemType Directory -Path $work, (Join-Path $dir 'outside') -Force | Out-Null
+            $env:TAR_OPTIONS = $case[1]
+            $env:LC_ALL = $case[2]
+            $env:MSYS = 'winsymlinks:nativestrict'
+            # Its messages are no errors here: some entries cannot be made.
+            & $tar -xf $entry.Replace('\', '/') -P -C $work.Replace('\', '/') --force-local *> (Join-Path $dir 'tar.txt')
+            $env:TAR_OPTIONS = $env:LC_ALL = $env:MSYS = $null
+            $outside = @(Get-ChildItem -LiteralPath (Join-Path $dir 'outside') -Recurse -File) + @(Get-ChildItem -LiteralPath (Join-Path $dir 'work') -Recurse -File |
+                Where-Object { -not $_.FullName.Contains($unpacked) })
+            $seen[$case[0]] = @($outside | ForEach-Object Name) -join ','
+            Write-Host "$($case[0]): $($seen[$case[0]])"
+            foreach ($file in $outside) { Remove-Item -LiteralPath $file.FullName -Force }
+        }
+        Assert ($seen['none'] -match 'above.txt' -and $seen['none'] -match 'drive.txt') True 'without the options, the test entry writes in other folders'
+        Assert ($seen['utf8'] -match 'byte.txt') True 'in another locale, one name still does'
+        Assert $seen['action'] '' 'as the action does it, none does'
+        $last = $work
+        # They did land, in the one folder: the test is not of an empty one.
+        $inside = @(Get-ChildItem -LiteralPath (Join-Path $last $unpacked) -File -Force | ForEach-Object Name)
+        Write-Host "inside: $($inside -join ',')"
+        foreach ($name in $names, 'above.txt', 'drive.txt', 'byte.txt') { Assert ($inside -ccontains $name) True "$name is in the one folder" }
+        & (Join-Path $action 'simplysign.ps1') take (Join-Path $last $unpacked)
+        Assert (@(Get-ChildItem -LiteralPath $copy -Force | ForEach-Object Name) -join ',') $names 'only the installer is taken from it'
+        Assert (Test-Path -LiteralPath (Join-Path $last $unpacked)) False 'and the rest is deleted'
+        $global:LASTEXITCODE = 0
+    } finally { $env:RUNNER_TEMP = $temp }
 } finally {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 }

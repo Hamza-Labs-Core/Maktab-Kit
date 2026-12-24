@@ -93,6 +93,13 @@ mod native {
             timer.start(TimerMode::SingleShot, Duration::ZERO, self.run(then));
         }
 
+        fn leave(self: &Rc<Self>) {
+            if self.over.running() {
+                self.over.stop();
+                self.soon(&self.left, |state| state.tell(Drag::Left));
+            }
+        }
+
         fn event(self: &Rc<Self>, event: &WindowEvent) {
             match event {
                 // One for every file as well.
@@ -100,14 +107,11 @@ mod native {
                     let look = self.run(|state| state.tell(Drag::Over((state.pointer)())));
                     self.over.start(TimerMode::Repeated, LOOK, look);
                 }
-                // The pointer moves here only when nothing is dragged: a system
-                // can keep the end of a drag to itself.
-                WindowEvent::HoveredFileCancelled | WindowEvent::CursorMoved { .. }
-                    if self.over.running() =>
-                {
-                    self.over.stop();
-                    self.soon(&self.left, |state| state.tell(Drag::Left));
-                }
+                WindowEvent::HoveredFileCancelled => self.leave(),
+                // The pointer moves here only when nothing is dragged: X11 can
+                // keep the end of a drag to itself. macOS always tells it, and
+                // scrolling during a drag counts as a move there.
+                WindowEvent::CursorMoved { .. } if !cfg!(target_os = "macos") => self.leave(),
                 WindowEvent::DroppedFile(path) => {
                     self.over.stop();
                     if self.files.borrow().is_empty() {
@@ -333,8 +337,14 @@ mod native {
             assert_eq!(told.take(), [Drag::Over(None)]);
             drops.hear(&moved);
             drops.hear(&moved);
-            mock_elapsed_time(LOOK * 5);
-            assert_eq!(told.take(), [Drag::Left]);
+            mock_elapsed_time(LOOK);
+            // On macOS this is someone who scrolls while dragging.
+            let then = if cfg!(target_os = "macos") {
+                Drag::Over(None)
+            } else {
+                Drag::Left
+            };
+            assert_eq!(told.take(), [then]);
         }
 
         #[test]

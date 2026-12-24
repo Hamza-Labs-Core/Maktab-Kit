@@ -3,7 +3,7 @@
 # it with pointer and key events. It depends on the kit exactly as an app does.
 [package]
 name = "maktab-kit-gallery"
-version = "0.9.33"
+version = "0.9.35"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

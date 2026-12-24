@@ -104,7 +104,7 @@ export global RecentFiles {
 
 /// The keys of the shared windows: Settings on Ctrl+, and help on F1, in apps
 /// that have them. `ChromeKeys`, the title bar and what opens from it ask here.
-global SharedKeys {
+export global SharedKeys {
     pure function settings(e: KeyEvent) -> bool {
         // The comma, and what the same key gives in the Arabic layout.
         return MaktabSettings.ready && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift

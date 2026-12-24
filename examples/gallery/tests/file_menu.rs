@@ -4,7 +4,9 @@
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::files::{self, Answer, Ask, Save};
 use maktab_kit::recent::{Shown, Store};
-use maktab_kit_gallery::{FileMenuPreview, KitText, PaletteItem, RecentFiles, Tokens};
+use maktab_kit_gallery::{
+    FileMenuPreview, KitText, MaktabHelp, MaktabSettings, PaletteItem, RecentFiles, Tokens,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::path::PathBuf;
@@ -344,6 +346,47 @@ fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
         }
         assert_eq!(bed.kept(), ["a.docx"]);
     }
+}
+
+#[test]
+fn help_and_settings_open_from_the_menu_and_close_it() {
+    i_slint_backend_testing::init_no_event_loop();
+    let bed = bed(false);
+    let hold = |held: Key, key: SharedString| {
+        let held = SharedString::from(held);
+        let window = bed.ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: held.clone() });
+        bed.press(key);
+        window.dispatch_event(WindowEvent::KeyReleased { text: held });
+    };
+    let open = || bed.find("New document").is_some();
+    let (help, settings) = (
+        bed.ui.global::<MaktabHelp>(),
+        bed.ui.global::<MaktabSettings>(),
+    );
+    let sink = bed.log.clone();
+    help.on_open(move |_| sink.borrow_mut().push("help".into()));
+    let sink = bed.log.clone();
+    settings.on_open(move || sink.borrow_mut().push("settings".into()));
+    // An app without them: the menu stays.
+    bed.ui.invoke_open_menu();
+    assert!(open());
+    bed.press(Key::F1);
+    hold(Key::Control, ",".into());
+    assert!(open() && bed.log.borrow().is_empty());
+    help.set_ready(true);
+    settings.set_ready(true);
+    for held in [Key::Control, Key::Shift, Key::Alt, Key::Meta] {
+        hold(held, Key::F1.into());
+        assert!(open() && bed.log.borrow().is_empty(), "{held:?}");
+    }
+    bed.press(Key::F1);
+    assert!(!open());
+    assert_eq!(bed.took(), ["closed", "help"]);
+    bed.ui.invoke_open_menu();
+    hold(Key::Control, ",".into());
+    assert!(!open());
+    assert_eq!(bed.took(), ["closed", "settings"]);
 }
 
 #[test]

@@ -324,10 +324,9 @@ impl Reader {
                     escape(text, &mut line);
                     line.push_str("\u{2069}**");
                 }
-                Span::Code(text) => line.push_str(&format!("`\u{2066}{text}\u{2069}`")),
+                Span::Code(text) => code(text, &mut line),
                 Span::Keys(keys) => {
-                    let keys = guide::keys(keys, self.mac);
-                    line.push_str(&format!("`\u{2066}{keys}\u{2069}`"));
+                    code(&guide::keys(keys, self.mac), &mut line);
                 }
                 Span::Link { text, page, anchor } => {
                     line.push('[');
@@ -353,6 +352,27 @@ fn links(spans: &[Span]) -> impl Iterator<Item = (String, String)> {
         Span::Link { text, page, anchor } => Some((text.clone(), address(page, anchor))),
         _ => None,
     })
+}
+
+/// Code or keys, in the box Slint draws.
+///
+/// Slint draws one box for each stretch of one script, and signs take the
+/// script of what stands before them. In an Arabic line `--rtl` would so get a
+/// box for the dashes and one for the letters. An unseen Latin letter in place
+/// of the space, which is as narrow, makes all of it Latin. The line can still
+/// break there (U+200B).
+fn code(text: &str, line: &mut String) {
+    let sign = text.starts_with(|c: char| !c.is_alphabetic());
+    let latin = text
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(|c| c.is_ascii());
+    let before = line.chars().rev().find(|c| c.is_alphabetic());
+    if sign && latin && before.is_some_and(|c| !c.is_ascii()) && line.ends_with(' ') {
+        line.pop();
+        line.push_str("<font color=\"#00000000\">\u{131}</font>\u{200b}");
+    }
+    line.push_str(&format!("`\u{2066}{text}\u{2069}`"));
 }
 
 fn escape(text: &str, line: &mut String) {
@@ -675,4 +695,34 @@ macro_rules! __help_window {
         });
         state.invoke_look($rtl, $dark);
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_that_starts_with_a_sign_is_one_script_in_an_arabic_line() {
+        let line = |before: &str, text: &str| {
+            let mut line = String::from(before);
+            code(text, &mut line);
+            assert!(StyledText::from_markdown(&line).is_ok(), "{line}");
+            line
+        };
+        let unseen = "<font color=\"#00000000\">\u{131}</font>\u{200b}`";
+        assert!(line("أضف ", "--rtl").starts_with(&format!("أضف{unseen}")));
+        // Nothing to join: a letter first, no letters, Arabic, or English before.
+        for (before, text) in [
+            ("اضغط ", "Ctrl+,"),
+            ("أضف ", "--"),
+            ("أضف ", "-عربي"),
+            ("add ", "--rtl"),
+            ("", "--rtl"),
+        ] {
+            assert_eq!(
+                line(before, text),
+                format!("{before}`\u{2066}{text}\u{2069}`")
+            );
+        }
+    }
 }

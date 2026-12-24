@@ -584,6 +584,8 @@ macro_rules! install_settings {
             true
         });
 
+        $crate::install_caret! { ui: ui, types: $types }
+
         let state = ui.global::<types::MaktabSettings>();
         state.set_shortcut(settings::SHORTCUT.into());
         state.on_commands(|base, query| {
@@ -612,6 +614,7 @@ macro_rules! install_settings {
                         ui.global::<types::Tokens>().get_document_chrome(),
                     );
                 }
+                $crate::install_caret! { ui: window, types: $types }
                 let weak = window.as_weak();
                 settings::follow(move |look| {
                     let Some(window) = weak.upgrade() else {

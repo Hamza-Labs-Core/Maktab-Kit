@@ -2710,6 +2710,8 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
+ "unicode-bidi",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",

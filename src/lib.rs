@@ -20,6 +20,8 @@
 //!   language, theme and dark page, one file for all apps of the user.
 //! - `settings` (behind the `settings` feature): the shared Settings window
 //!   and what it changes in the app's windows.
+//! - `caret` (behind the `caret` feature; no Slint): where the arrows, Home
+//!   and End bring the caret in Arabic, English and mixed text.
 //! - `guide`: an app's user guide, read from a small part of Markdown, with
 //!   the search over it and the build script's half. No dependencies.
 //! - `help` (behind the `help` feature): the shared help window's behaviour.
@@ -34,6 +36,8 @@
 //!
 //! Desktop crates only: nothing here is meant for an app's wasm32 crates.
 
+#[cfg(feature = "caret")]
+pub mod caret;
 #[cfg(feature = "slint")]
 pub mod commands;
 #[cfg(feature = "console")]

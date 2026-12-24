@@ -156,7 +156,13 @@ fn row(page: &Pixels, y: u32) -> Vec<u8> {
 
 /// Squares of black and white, like those of a QR code.
 fn squares() -> Arc<[u8]> {
-    let square = |i: u32| if (i % 8 + i / 8) % 2 == 0 { 0 } else { 255 };
+    let square = |i: u32| {
+        if (i % 8 + i / 8).is_multiple_of(2) {
+            0
+        } else {
+            255
+        }
+    };
     (0..64)
         .flat_map(|i| [square(i), square(i), square(i), 255])
         .collect()
@@ -217,7 +223,7 @@ fn enlarged_pixel_art_stays_sharp() {
     for y in 0..96 {
         let row = row(&page, y);
         for (x, seen) in row[..96].iter().enumerate() {
-            let is_black = (x / 12 + y as usize / 12) % 2 == 0;
+            let is_black = (x / 12 + y as usize / 12).is_multiple_of(2);
             assert_eq!(*seen, if is_black { 0 } else { 255 }, "{x}, {y}");
         }
     }

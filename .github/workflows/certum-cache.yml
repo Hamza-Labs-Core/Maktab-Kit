@@ -42,13 +42,22 @@ jobs:
         run: ./.github/actions/certum-sign/simplysign.ps1 locate
       # This also marks the entry as used, or GitHub would delete it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.place.outputs.needed == 'true'
         continue-on-error: true
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+          TAR_OPTIONS: ${{ steps.place.outputs.tar-options }}
+          LC_ALL: C
         with:
           path: ${{ steps.place.outputs.folder }}
           key: ${{ steps.place.outputs.key }}
           restore-keys: ${{ steps.place.outputs.key }}-
+      - if: steps.place.outputs.needed == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          UNPACKED: ${{ steps.place.outputs.unpacked }}
+        run: ./.github/actions/certum-sign/simplysign.ps1 take (Join-Path $env:GITHUB_WORKSPACE $env:UNPACKED)
       - id: fetch
         shell: pwsh
         run: ./.github/actions/certum-sign/simplysign.ps1 fetch

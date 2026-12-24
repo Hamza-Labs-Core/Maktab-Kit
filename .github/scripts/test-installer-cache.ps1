@@ -131,22 +131,26 @@ try {
         $options = ($output -cmatch '^tar-options=')[0].Substring('tar-options='.Length)
         $unpacked = ($output -cmatch '^unpacked=')[0].Substring('unpacked='.Length)
         $seen = @{}
-        foreach ($with in '', $options) {
-            $work = Join-Path $dir "work/a/b$($with.Length)"
+        # Without the options, with them in another locale, and as the action does.
+        foreach ($case in @('none', '', 'C'), @('utf8', $options, 'C.UTF-8'), @('action', $options, 'C')) {
+            $work = Join-Path $dir "work/a/$($case[0])"
             New-Item -ItemType Directory -Path $work, (Join-Path $dir 'outside') -Force | Out-Null
-            $env:TAR_OPTIONS = $with
+            $env:TAR_OPTIONS = $case[1]
+            $env:LC_ALL = $case[2]
             $env:MSYS = 'winsymlinks:nativestrict'
             # Its messages are no errors here: some entries cannot be made.
             & $tar -xf $entry.Replace('\', '/') -P -C $work.Replace('\', '/') --force-local *> (Join-Path $dir 'tar.txt')
-            $env:TAR_OPTIONS = $env:MSYS = $null
+            $env:TAR_OPTIONS = $env:LC_ALL = $env:MSYS = $null
             $outside = @(Get-ChildItem -LiteralPath (Join-Path $dir 'outside') -Recurse -File) + @(Get-ChildItem -LiteralPath (Join-Path $dir 'work') -Recurse -File |
                 Where-Object { -not $_.FullName.Contains($unpacked) })
-            $seen[[bool]$with] = $outside.Count
-            if ($with) { $last = $work }
+            $seen[$case[0]] = $outside.Name -join ','
+            Write-Host "$($case[0]): $($seen[$case[0]])"
             foreach ($file in $outside) { Remove-Item -LiteralPath $file.FullName -Force }
         }
-        Assert ($seen[$false] -ge 3) True 'without the options, the test entry writes in other folders'
-        Assert $seen[$true] 0 'with them, it does not'
+        Assert ($seen['none'] -match 'above.txt' -and $seen['none'] -match 'drive.txt') True 'without the options, the test entry writes in other folders'
+        Assert ($seen['utf8'] -match 'byte.txt') True 'in another locale, one name still does'
+        Assert $seen['action'] '' 'as the action does it, none does'
+        $last = $work
         & (Join-Path $action 'simplysign.ps1') take (Join-Path $last $unpacked)
         Assert ((Get-ChildItem -LiteralPath $copy -Force).Name -join ',') $names 'only the installer is taken from it'
         Assert (Test-Path -LiteralPath (Join-Path $last $unpacked)) False 'and the rest is deleted'

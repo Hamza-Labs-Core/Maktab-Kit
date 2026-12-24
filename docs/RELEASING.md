@@ -254,7 +254,8 @@ jobs:
     uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v<Kit version>
 ```
 
-It gets no secrets and installs nothing.
+It gets no secrets and installs nothing. Do not set `cache-mode` there: it has to
+save.
 
 - Raise the Kit version in both workflows together.
 - Tag only when this workflow has passed on main for the last merge. When it

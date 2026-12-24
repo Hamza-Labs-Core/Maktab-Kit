@@ -70,8 +70,9 @@ function Get-MsiPlace {
     }
     # Everything in the entry goes into one new folder, whatever its path in the
     # entry is. The action for caches unpacks with the tar of Git, which reads
-    # these options from TAR_OPTIONS. Another tar does not, so without that one
-    # the installer comes from Certum.
+    # these options from TAR_OPTIONS. LC_ALL must be C with them: elsewhere the dot
+    # does not match every byte. Another tar does not read them, so without that
+    # one the installer comes from Certum.
     $folder = "simplysign-cache-$([guid]::NewGuid().ToString('N'))"
     Set-Output unpacked $folder
     Set-Output tar-options "--transform=s,.*[/\\:],, --transform=s,^,$folder/,"

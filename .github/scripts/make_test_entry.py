@@ -14,7 +14,9 @@ def main():
     entry, outside, installer = sys.argv[1:4]
     outside = PureWindowsPath(outside)
     drive = outside.drive[0].lower()
-    with tarfile.open(entry, "w", format=tarfile.PAX_FORMAT) as tar:
+    # The names are written as they are: \udcff is the byte 0xFF.
+    raw = {"format": tarfile.GNU_FORMAT, "encoding": "utf-8", "errors": "surrogateescape"}
+    with tarfile.open(entry, "w", **raw) as tar:
 
         def add(name, **fields):
             info = tarfile.TarInfo(name)
@@ -31,6 +33,8 @@ def main():
         add(f"{outside}\\backslash.txt")
         add("link", type=tarfile.SYMTYPE, linkname=outside.as_posix())
         add("link/through.txt")
+        add("a/\udcff", type=tarfile.DIRTYPE, mode=0o755)
+        add("a/\udcff/../../../byte.txt")
 
 
 if __name__ == "__main__":

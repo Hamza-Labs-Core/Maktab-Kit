@@ -45,7 +45,7 @@ jobs:
     name: Build & sign MaktabSetup-windows-x64.exe
     if: github.event_name != 'release' && !inputs.unix_only
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
     outputs:
       is-stable-tag: ${{ steps.guard.outputs.is-stable-tag }}
     steps:
@@ -123,6 +123,9 @@ jobs:
           if ($env:MAKTAB_SETUP_TEST_UI) {
             throw "MAKTAB_SETUP_TEST_UI must never be set when building release binaries."
           }
+          if ($env:MAKTAB_SETUP_TEST_FEED) {
+            throw "MAKTAB_SETUP_TEST_FEED must never be set when building release binaries."
+          }
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object { $_.name -eq 'maktab-suite-setup' } |
             Select-Object -First 1 -ExpandProperty version
@@ -195,6 +198,35 @@ jobs:
           if (Test-Path "$env:LOCALAPPDATA\Programs\Maktab") { throw 'A quiet run installed Maktab Setup' }
           # A second run finds everything current.
           Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
+      # Installed copies take updates only from the publisher they know. See
+      # "The publisher's name" in docs/RELEASING.md before changing it.
+      - name: The signer is the one of the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download -R $env:GITHUB_REPOSITORY -p MaktabSetup-windows-x64.exe -D dist/published
+          if ($LASTEXITCODE) { throw 'The published release could not be downloaded' }
+          $name = { param($file) (Get-AuthenticodeSignature $file).SignerCertificate.GetNameInfo('SimpleName', $false) }
+          $published = & $name dist/published/MaktabSetup-windows-x64.exe
+          $new = & $name dist/out/MaktabSetup-windows-x64.exe
+          if (!$new -or $new -cne $published) { throw "Signed by '$new', but installed copies expect '$published'" }
+          Write-Output "Both are signed by $new"
+      - name: Installed copies accept this release as their update
+        shell: pwsh
+        env:
+          MAKTAB_SIGNED_SETUP: ${{ github.workspace }}/dist/out/MaktabSetup-windows-x64.exe
+        run: |
+          cargo test --locked --target-dir "target/${{ github.sha }}" -p maktab-suite-setup -- --ignored --exact self_update::tests::windows::a_signed_release_is_accepted | Tee-Object -Variable result
+          if ($LASTEXITCODE) { throw 'Installed copies would refuse this release' }
+          if (!($result -match '\b1 passed')) { throw 'The check did not run' }
+      # From a build of this code to the file that was just signed, which then
+      # is the one that cleans up and goes on: one new version to the next.
+      - name: An installed Maktab updates itself to this release
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-update.ps1 Signed -Setup dist/out/MaktabSetup-windows-x64.exe -Uninstaller dist/uninstaller/uninstall.exe -TargetDir "target/${{ github.sha }}" -Release
       - name: Write MaktabSetup-SHA256SUMS.txt
         shell: pwsh
         run: |
@@ -208,6 +240,24 @@ jobs:
           path: dist/out/*
           if-no-files-found: error
 
+  # A job of its own, because it may wait up to an hour for GitHub's limit and
+  # the next release must be able to sign meanwhile. It never skips the test.
+  published-update:
+    name: The PUBLISHED release can be installed by the self-update
+    needs: build-and-sign
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.STABLE_RUST }}
+      - name: An installed Maktab updates itself to the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/test-self-update.ps1 Published -Release -MustRun
+
   publish:
     # Serialize the Latest comparison and promotion, independently of signing.
     # publish_maktab_setup.sh sets --latest=false when a newer tag won the race.
@@ -215,7 +265,7 @@ jobs:
       group: maktab-setup-publish-${{ github.repository }}
       cancel-in-progress: false
     name: Publish MaktabSetup-windows-x64.exe
-    needs: build-and-sign
+    needs: [build-and-sign, published-update]
     # Z4: Publish ONLY for stable vX.Y.Z tags (never suffixed tags, even by hand).
     if: >-
       startsWith(github.ref, 'refs/tags/v') &&

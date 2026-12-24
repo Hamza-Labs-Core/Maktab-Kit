@@ -143,7 +143,10 @@ component AnswerButton inherits Rectangle {
 
 component Question inherits FocusScope {
     in-out property <bool> open;
-    in property <bool> updating;
+    /// The words on the three buttons, in reading order.
+    in property <string> first;
+    in property <string> middle;
+    in property <string> last;
     in property <string> title;
     in property <string> text;
     in property <string> note;
@@ -320,7 +323,7 @@ component Question inherits FocusScope {
                 width: root.each;
                 x: Tokens.rtl ? row.width - self.width : 0px;
                 y: 0px;
-                text: Tokens.rtl ? "حفظ" : "Save";
+                text: root.first;
                 description: root.title + " " + root.read;
                 awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.save); }
@@ -330,9 +333,7 @@ component Question inherits FocusScope {
                 width: root.each;
                 x: root.stacked ? 0px : Tokens.rtl ? row.width - 2 * root.each - 10px : root.each + 10px;
                 y: root.stacked ? 42px : 0px;
-                text: root.updating
-                    ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
-                    : Tokens.rtl ? "متابعة التحرير" : "Keep editing";
+                text: root.middle;
                 awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.keep); }
                 focus-moved => { root.escaping = false; }
@@ -342,7 +343,7 @@ component Question inherits FocusScope {
                 width: root.each;
                 x: root.stacked ? 0px : Tokens.rtl ? row.width - 3 * root.each - 20px : 2 * root.each + 20px;
                 y: root.stacked ? 84px : 0px;
-                text: Tokens.rtl ? "تجاهل التغييرات" : "Discard changes";
+                text: root.last;
                 awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.discard); }
                 focus-moved => { root.escaping = false; }
@@ -408,12 +409,59 @@ export component UnsavedDialog inherits Rectangle {
     height: 100%;
     if root.open && !PrintState.open: Question {
         open <=> root.open;
-        updating: root.occasion == UnsavedOccasion.update;
+        first: Tokens.rtl ? "حفظ" : "Save";
+        middle: root.occasion == UnsavedOccasion.update
+            ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
+            : Tokens.rtl ? "متابعة التحرير" : "Keep editing";
+        last: Tokens.rtl ? "تجاهل التغييرات" : "Discard changes";
         title: root.title;
         text: root.text;
         note: root.note;
         place: root.count < 2 ? "" : "" + root.number + (Tokens.rtl ? " من " : " of ") + root.count;
         asked: root.asked;
         answered(chosen) => { root.answered(chosen); }
+    }
+}
+
+export enum RecoveredAnswer {
+    /// Show the work again.
+    restore,
+    /// Leave the copy where it is. The next start asks again.
+    later,
+    /// Delete the copy.
+    delete,
+}
+
+/// The offer of unsaved work that a window left which never got to close
+/// (`maktab_kit::recovery`). It fills the window; put it before `UnsavedDialog`.
+/// An answer closes it first and then calls `answered`. Escape and a click
+/// beside the box are `later`. The pointer waits as in `UnsavedDialog`.
+export component RecoveredDialog inherits Rectangle {
+    in-out property <bool> open;
+    /// The name of the file. Empty for one that never had a name.
+    in property <string> name;
+    /// How long ago the copy was made: `maktab_kit::recovery::ago`.
+    in property <string> when;
+    /// What the copy lacks, if it does.
+    in property <string> note;
+    callback answered(RecoveredAnswer);
+    private property <int> asked;
+    /// Offer, or give the focus back to an offer that is open already.
+    public function ask() { root.open = true; root.asked += 1; }
+    width: 100%;
+    height: 100%;
+    if root.open: Question {
+        open <=> root.open;
+        first: Tokens.rtl ? "استعادة" : "Restore";
+        middle: Tokens.rtl ? "لاحقًا" : "Later";
+        last: Tokens.rtl ? "حذف النسخة" : "Delete the copy";
+        title: Tokens.rtl ? "عُثر على عمل لم يُحفظ" : "Unsaved work was found";
+        text: (root.name == "" ? (Tokens.rtl ? "ملف جديد" : "New file") : FileNames.shown(root.name)) + (root.when == "" ? "" : " · " + root.when);
+        note: root.note;
+        asked: root.asked;
+        answered(chosen) => {
+            root.answered(chosen == UnsavedAnswer.save ? RecoveredAnswer.restore
+                : chosen == UnsavedAnswer.keep ? RecoveredAnswer.later : RecoveredAnswer.delete);
+        }
     }
 }

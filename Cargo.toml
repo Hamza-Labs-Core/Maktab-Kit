@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.37"
+version = "0.9.39"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
@@ -16,6 +16,8 @@ include = ["/src", "/ui", "/build.rs", "/LICENSE", "/README.md"]
 [features]
 ooxml = ["dep:zip", "dep:roxmltree"]
 save = ["dep:tempfile", "dep:windows-sys", "dep:libc"]
+# Copies of unsaved work, for getting it back after a crash. No Slint.
+recovery = ["save"]
 # Enabled only by integration-test workers built with xtask setup --test.
 test-registry = []
 default = ["winit"]
@@ -25,7 +27,15 @@ default = ["winit"]
 slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
-winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys", "dep:objc2-app-kit", "dep:x11rb"]
+winit = [
+    "slint",
+    "slint?/unstable-winit-030",
+    "dep:libc",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:windows-sys",
+    "dep:x11rb",
+]
 # The print window and "Save as PDF" of the document apps (`print/`).
 print = ["files", "dep:maktab-print"]
 # The recent files of an app and the system's window for opening files.
@@ -81,7 +91,7 @@ roxmltree = {version="0.21", optional=true}
 ed25519-dalek = { version = "3.0", optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
-maktab-print = { path = "print", version = "0.9.37", optional = true }
+maktab-print = { path = "print", version = "0.9.39", optional = true }
 # Without its own Wayland client, which needs a system library to build: the
 # window comes from the desktop portal either way.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
@@ -127,6 +137,8 @@ windows-sys = { version = "0.61", optional = true, features = [
 # Where the pointer is while files are dragged over the window. The windows of
 # the app bring both crates already.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Quit from the Dock has to ask about unsaved changes.
+objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
     "NSResponder",

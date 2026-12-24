@@ -91,6 +91,9 @@ jobs:
       # The Maktab-wide settings file alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
+      # The copies of unsaved work alone, without Slint.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features recovery --all-targets --locked -- -D warnings
       # The rules for the caret alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
@@ -106,8 +109,9 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.37(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.37'"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | tr -d '\r' | head -1)
+          if [[ -z "$version" || "$lines" -ne 1 || "$tree " != "maktab-kit v$version "* ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v$version'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -130,7 +134,7 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-installer-cache.ps1
       - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features recovery,ooxml --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast --workspace --locked
         env:
@@ -254,6 +258,19 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: ./.github/scripts/test-self-install.ps1
+      - name: An installed Maktab updates itself, and survives a broken release
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-update.ps1 Local
+      # A failure here is about the release that is out, not about this change.
+      - name: The PUBLISHED release can be installed by the self-update
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/test-self-update.ps1 Published
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

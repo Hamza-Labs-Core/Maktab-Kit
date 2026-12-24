@@ -13,6 +13,19 @@ export component PrintSample inherits Window {
     in-out property <bool> dark <=> Tokens.dark;
     in-out property <color> accent <=> Tokens.accent;
     title: "Maktab";
+    /// The app's own menu of macOS, with a Quit that closes this window.
+    in property <bool> app-menu;
+    callback own-quit();
+    if root.app-menu: MenuBar {
+        Menu {
+            title: "Maktab";
+            MenuItem {
+                title: "Quit Maktab";
+                role: quit;
+                activated => { root.own-quit(); }
+            }
+        }
+    }
     width: 1180px;
     height: 780px;
     background: Tokens.base;

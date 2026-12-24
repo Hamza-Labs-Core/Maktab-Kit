@@ -7,6 +7,7 @@
 //! - `-long-name`, `-narrow`, `-note`, `-several` and `-discard-focus`: a long
 //!   name shortened in the middle, the buttons one below another, what saving
 //!   does to the file, one of several files, and the keyboard on the last button.
+//! - `-found`: the offer of unsaved work after a crash.
 use maktab_kit_gallery::{Accents, Tokens, UnsavedOccasion, UnsavedPreview};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
@@ -89,6 +90,15 @@ fn main() {
                 shot(what, 860., 0);
             }
             shot("discard-focus", 860., 2);
+            ui.set_when(pick("قبل 3 دقائق", "3 minutes ago"));
+            ui.set_offering(true);
+            window.set_size(LogicalSize::new(860., 480.));
+            save(
+                &window,
+                &folder.join(format!("unsaved-found-{language}-{theme}@2x.png")),
+            );
+            ui.set_offering(false);
+            slint::platform::update_timers_and_animations();
             shot("narrow", 340., 0);
             ui.set_number(2);
             ui.set_count(5);

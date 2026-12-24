@@ -103,6 +103,14 @@ fn main() {
         surface.set_size(slint::PhysicalSize::new(2 * 620, 2 * 360));
         app.invoke_open(heading.into());
         save(&surface, &shot("help-small"));
+        // Keys and an option in a line of text: one box around each.
+        let look = if rtl {
+            "start#تغيير-المظهر"
+        } else {
+            "start#change-the-look"
+        };
+        app.invoke_open(look.into());
+        save(&surface, &shot("help-code"));
         surface.set_size(slint::PhysicalSize::new(2 * 940, 2 * 660));
         let help = window.global::<MaktabHelp>();
         help.set_query(query.into());

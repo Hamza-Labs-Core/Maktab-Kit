@@ -390,6 +390,22 @@ fn help_and_settings_open_from_the_menu_and_close_it() {
 }
 
 #[test]
+fn the_app_closes_the_menu_from_outside() {
+    i_slint_backend_testing::init_no_event_loop();
+    let bed = bed(false);
+    bed.ui.invoke_open_menu();
+    assert!(bed.find("New document").is_some());
+    bed.ui.invoke_hide_menu();
+    assert!(bed.find("New document").is_none());
+    // The app closed it, so it is not told.
+    assert!(bed.took().is_empty());
+    // Without an open menu it does nothing, and the menu opens again.
+    bed.ui.invoke_hide_menu();
+    bed.ui.invoke_open_menu();
+    assert!(bed.find("New document").is_some());
+}
+
+#[test]
 fn the_command_field_finds_the_files() {
     i_slint_backend_testing::init_no_event_loop();
     for rtl in [true, false] {

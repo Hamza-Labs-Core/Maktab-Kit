@@ -146,10 +146,13 @@ macro_rules! print_window {
                 state.on_save(move || {
                     use $crate::files::Answer;
                     let Some(ui) = weak.upgrade() else { return };
+                    // Asked again after it was held back, it is the same one.
+                    let held = o.session.held_place();
                     let place = $crate::print::pdf_place(
-                        &(o.hooks.suggest)(&ui),
+                        &held.unwrap_or_else(|| (o.hooks.suggest)(&ui)),
                         ui.global::<PrintState>().get_arabic(),
                     );
+                    o.session.choosing();
                     let (o, weak) = (Rc::downgrade(&o), weak.clone());
                     $crate::files::save(ui.window(), place, move |answer| {
                         let Some(o) = o.upgrade().filter(|o| !o.closed.get()) else {
@@ -239,6 +242,7 @@ macro_rules! print_window {
                 let state = ui.global::<PrintState>();
                 state.set_printing(session.printing());
                 state.set_saving(session.saving());
+                state.set_checking(session.checking());
             }
 
             fn close(ui: &$window, open: &Rc<Open>, outcome: Outcome) {
@@ -251,6 +255,7 @@ macro_rules! print_window {
                 state.set_open(false);
                 state.set_printing(false);
                 state.set_saving(false);
+                state.set_checking(false);
                 state.set_asking(false);
                 state.set_rows(::slint::ModelRc::default());
                 state.set_preview(::slint::Image::default());
@@ -360,14 +365,22 @@ macro_rules! print_window {
                 state.set_busy(view.busy);
                 state.set_printing(view.printing);
                 state.set_saving(view.saving);
+                state.set_checking(view.checking);
                 if !view.printing && !view.saving {
                     // The work ended while the question was open.
                     state.set_asking(false);
                 }
-                state.set_message(view.message.into());
+                let message = ::slint::SharedString::from(view.message);
+                let held = |held: bool| if held { message.clone() } else { "".into() };
+                state.set_why_not_printed(held(view.print_held));
+                state.set_why_not_saved(if view.paper_only.is_empty() {
+                    held(view.save_held)
+                } else {
+                    view.paper_only.into()
+                });
+                state.set_message(message);
                 state.set_failed(view.failed);
                 state.set_notes(view.notes.into());
-                state.set_why_not_saved(view.paper_only.into());
                 state.set_can_print(view.can_print);
                 state.set_can_save(view.can_save);
             }

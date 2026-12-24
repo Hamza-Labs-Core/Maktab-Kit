@@ -1778,6 +1778,17 @@ mod tests {
         fs::write(&temp, b"zero").unwrap();
         let link = fs::hard_link(&temp, dir.path().join("link"));
         assert!(link.is_err(), "a drive with hard links proves nothing");
+        // Only to know: whether the drive has the move that replaces nothing,
+        // without which every save failed before `persist_new`.
+        let plain = dir.path().join("plain");
+        match tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .persist_noclobber(&plain)
+        {
+            Ok(_) => println!("persist_noclobber alone: works"),
+            Err(e) => println!("persist_noclobber alone: fails, {:?}", e.error),
+        }
+        let _ = fs::remove_file(&plain);
         drop(fs::File::create_new(&path).unwrap());
         assert_eq!(
             fs::File::create_new(&path).unwrap_err().kind(),

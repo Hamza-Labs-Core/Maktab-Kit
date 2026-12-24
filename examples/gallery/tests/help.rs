@@ -239,6 +239,7 @@ fn the_title_bar_and_the_command_field_take_the_keys_without_chrome_keys() {
 fn the_command_field_finds_settings_help_and_recent_files() {
     let bed = bed(true);
     let dir = tempfile::tempdir().unwrap();
+    maktab_kit::recent::stand_in_temporary(dir.path().join("temporary"));
     let path = dir.path().join("Budget.docx");
     std::fs::write(&path, "x").unwrap();
     let files = Rc::new(RefCell::new(Vec::new()));

@@ -555,7 +555,7 @@ computer. "Clear list" keeps the pinned files. Pass the folder that "Delete my d
 the list goes with it.
 
 ```slint
-import { FileMenu, MissingFile, RecentFile, RecentFiles } from "@maktab-kit/kit.slint";
+import { FileMenu, MissingFile, OpeningFile, RecentFile, RecentFiles } from "@maktab-kit/kit.slint";
 export { RecentFile, RecentFiles }   // and PaletteItem
 
 // Inside the button that opens it, whose `clicked` calls `menu.show()`:
@@ -566,6 +566,7 @@ menu := FileMenu {
     closed => { /* focus the document again */ }
 }
 // Last in the window, over everything else:
+if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
 if RecentFiles.missing != "": MissingFile { width: 100%; height: 100%; answered => { /* focus */ } }
 ```
 
@@ -616,7 +617,18 @@ files::save(ui.window(), save, move |answer| match answer {
 - The list is read again each time the menu or the command field opens, so several windows and
   processes share it. Rows act on the file they show, even if the list changed meanwhile.
 - `open` is called only for a file that is there. For one that is gone, `RecentFiles.missing` is set
-  and `MissingFile` offers to remove it from the list.
+  and `MissingFile` offers to remove it from the list. Return keeps it: its drive can be away.
+- A drive can take a minute to answer. Until then `RecentFiles.opening` has the name of the file, and
+  `OpeningFile` says so at the bottom of the window; an app with a status bar can show
+  `RecentFiles.opening-text` there instead. If another file opens meanwhile, the late answer is
+  dropped. A new document must end the wait too, or the file opens over it a minute later: the app
+  calls `recent.stop()` there. After "Save as" it calls `recent.saved(path)`, not `opened`: that
+  does not end the wait.
+- Each time the menu or the command field opens, the files are looked for beside the window. A row
+  says "Not found" (`gone`) only after its drive has answered.
+- A file under the system's folder for temporary files, or on Windows under the one of Outlook's
+  attachments (`INetCache`), is not listed. Tests have their files there: they call `maktab_kit::recent::stand_in_temporary(folder)`
+  before the window is made, and `files::stand_in_disk` to play a slow drive.
 - `TitleBar` puts the files after the app's commands. They take the ids from
   `RecentFiles.first-command` (9300) on; set another start if the app uses those. A command field
   of the app's own calls `RecentFiles.commands(found, query, RecentFiles.first-command)` and
@@ -730,6 +742,17 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading to 0.9.28
+
+- Add `if RecentFiles.opening != "": OpeningFile { … }` beside `MissingFile`, or show
+  `RecentFiles.opening-text` in the status bar.
+- A test that expects its files in the recent files and has them in a temporary folder calls
+  `maktab_kit::recent::stand_in_temporary` first.
+- In `MissingFile` Return keeps the file. A test that removed it with Return presses Tab before.
+- `RecentFile` has two more fields, `gone` and `opening`.
+- Call `recent.stop()` for a new document. A file on a slow drive would open over it otherwise.
+- Call `recent.saved(path)` instead of `opened` after "Save as".
 
 ## Upgrading to 0.9.27
 

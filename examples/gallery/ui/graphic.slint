@@ -5,6 +5,12 @@ import {
     Tokens, AppIcons, TitleBar, PlainTitleBar, BareedTheme, Suite, Action, IconButton,
     BarGraphic, TitleBarGraphic,
 } from "@maktab-kit/kit.slint";
+import { NososCashmere } from "@maktab-kit/cashmere/nosos.slint";
+import { JadawelCashmere } from "@maktab-kit/cashmere/jadawel.slint";
+import { Shara2e7Cashmere } from "@maktab-kit/cashmere/shara2e7.slint";
+import { WathaeqCashmere } from "@maktab-kit/cashmere/wathaeq.slint";
+import { RosoomCashmere } from "@maktab-kit/cashmere/rosoom.slint";
+import { BareedCashmere } from "@maktab-kit/cashmere/bareed.slint";
 export { BarGraphic }
 
 export component GraphicSample inherits Window {
@@ -12,6 +18,17 @@ export component GraphicSample inherits Window {
     in property <int> app: 1;
     in property <bool> saved: true;
     in property <string> typed;
+    /// What lies on a graphic, to compare with `maktab_kit::graphic::inks`.
+    out property <[color]> inks: [own.bar-ink, own.border, own.saved, own.unsaved, own.quiet, own.ring, Tokens.ink];
+    /// The cashmere of the app in this row of `Suite.apps`; Maktab has none.
+    public pure function cashmere(app: int, dark: bool) -> BarGraphic {
+        return app == 1 ? (dark ? NososCashmere.dark : NososCashmere.light)
+            : app == 2 ? (dark ? JadawelCashmere.dark : JadawelCashmere.light)
+            : app == 3 ? (dark ? Shara2e7Cashmere.dark : Shara2e7Cashmere.light)
+            : app == 4 ? (dark ? WathaeqCashmere.dark : WathaeqCashmere.light)
+            : app == 5 ? (dark ? RosoomCashmere.dark : RosoomCashmere.light)
+            : (dark ? BareedCashmere.dark : BareedCashmere.light);
+    }
 
     no-frame: true;
     preferred-width: 1100px;
@@ -31,14 +48,14 @@ export component GraphicSample inherits Window {
         show-language: true;
         graphic: root.graphic;
     }
-    PlainTitleBar {
+    plain := PlainTitleBar {
         x: 0px;
         y: 40px;
         width: 100%;
         icon: Suite.apps[root.app].icon;
         title: BareedTheme.rtl ? Suite.apps[root.app].ar : Suite.apps[root.app].en;
         graphic: root.graphic;
-        Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; }
+        Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; bar-ink: plain.bar-ink; }
         Rectangle { horizontal-stretch: 1; }
     }
     // A bar of the app's own.

@@ -3,11 +3,17 @@
 //! opening a window:
 //! `cargo run -p maktab-kit-gallery --bin graphic_shots -- <folder>`.
 //!
-//! The graphic is a plain test picture (black and white stripes, the hardest
-//! there is to read on) with the app's accent as its tint, both as strong as the
-//! kit allows. Every picture shows `TitleBar`, `PlainTitleBar` and a bar the app
-//! draws itself. `<app>-<language>-<theme>@<scale>.png` for the seven accents;
-//! `scale-*`, `stretched-*`, `contrast-*` and `none-*` for the other cases.
+//! `cashmere-<app>-<language>-<theme>@<scale>.png`: the cashmere of each app.
+//! `cashmere-wide-*` is a window of 1920px, and one of 2560px, wider than the
+//! cloth, where it repeats.
+//!
+//! `cashmere-document-*` is a dark document window.
+//!
+//! In the others the graphic is a plain test picture (black and white stripes,
+//! the hardest there is to read on) with the app's accent as its tint, both as strong as the
+//! kit allows: `test-<app>-…` for the seven accents, `test-stretched-…`, and
+//! `none-…` without a graphic. Every picture shows `TitleBar`, `PlainTitleBar`
+//! and a bar the app draws itself.
 use maktab_kit_gallery::{
     Accents, BarGraphic, BareedTheme, GraphicSample, TEST_TILE, Tokens, test_picture,
 };
@@ -29,10 +35,14 @@ impl Platform for Headless {
 }
 
 fn save(window: &MinimalSoftwareWindow, scale: f32, path: &Path) {
+    save_wide(window, WIDTH, scale, path);
+}
+
+fn save_wide(window: &MinimalSoftwareWindow, wide: f32, scale: f32, path: &Path) {
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
-    let (width, height) = ((WIDTH * scale) as u32, (HEIGHT * scale) as u32);
+    let (width, height) = ((wide * scale) as u32, (HEIGHT * scale) as u32);
     window.set_size(slint::PhysicalSize::new(width, height));
     slint::platform::update_timers_and_animations();
     let mut pixels = vec![Rgb8Pixel::default(); (width * height) as usize];
@@ -94,31 +104,46 @@ fn main() {
             tokens.set_dark(dark);
             theme.set_rtl(rtl);
             theme.set_dark(dark);
+            // The scale first: the cloth has a picture for each.
+            if index > 0 {
+                for (scale, called) in [(1., "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (2., "2x")] {
+                    if scale.fract() != 0. && app != "nosos" {
+                        continue;
+                    }
+                    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                        scale_factor: scale,
+                    });
+                    ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
+                    let file = format!("cashmere-{app}-{look}@{called}.png");
+                    save(&window, scale, &folder.join(file));
+                }
+            }
+            if app == "nosos" {
+                window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
+                ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
+                for wide in [1920., 2560.] {
+                    let file = format!("cashmere-wide-{look}-{wide}.png");
+                    save_wide(&window, wide, 1., &folder.join(file));
+                }
+                if dark {
+                    tokens.set_document_chrome(true);
+                    let file = format!("cashmere-document-{look}@1x.png");
+                    save(&window, 1., &folder.join(file));
+                    tokens.set_document_chrome(false);
+                }
+            }
             let name = |what: &str, scale: &str| folder.join(format!("{what}-{look}@{scale}.png"));
             ui.set_graphic(graphic.clone());
-            save(&window, 1., &name(app, "1x"));
-            save(&window, 2., &name(app, "2x"));
+            save(&window, 1., &name(&format!("test-{app}"), "1x"));
             // The rest once: it is the same for every accent.
             if app != "nosos" {
                 continue;
             }
-            save(&window, 1.25, &name("scale", "1.25x"));
-            save(&window, 1.5, &name("scale", "1.5x"));
             ui.set_graphic(BarGraphic {
                 stretched: true,
                 ..graphic.clone()
             });
-            save(&window, 1., &name("stretched", "1x"));
-            // Dark document windows, with and without the app's wish for it.
-            tokens.set_document_chrome(true);
-            ui.set_graphic(graphic.clone());
-            save(&window, 1., &name("contrast", "1x"));
-            ui.set_graphic(BarGraphic {
-                in_contrast: true,
-                ..graphic.clone()
-            });
-            save(&window, 1., &name("contrast-allowed", "1x"));
-            tokens.set_document_chrome(false);
+            save(&window, 1., &name("test-stretched", "1x"));
             ui.set_graphic(BarGraphic::default());
             save(&window, 1., &name("none", "1x"));
         }

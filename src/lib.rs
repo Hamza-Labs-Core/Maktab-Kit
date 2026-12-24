@@ -17,6 +17,7 @@
 //!   on macOS, so that neither loses unsaved work.
 //! - `recovery` (behind the `recovery` feature; no Slint): copies of unsaved
 //!   work, for getting it back when the app or the computer stops.
+//! - `graphic`: whether a title bar can be read on a picture that covers it.
 //! - `motion`: the system's reduce-motion setting, for the spinners.
 //! - `names`: a long file name shortened in the middle, for the kit's
 //!   sentences about a file.
@@ -59,6 +60,8 @@ mod drive;
 pub mod drops;
 #[cfg(feature = "files")]
 pub mod files;
+#[cfg(feature = "slint")]
+pub mod graphic;
 pub mod guide;
 #[cfg(feature = "help")]
 pub mod help;

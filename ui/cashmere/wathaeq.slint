@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MPL-2.0
+// Wathaeq's cashmere for the title bar. Only an app that imports this file has
+// these pictures in it, so `kit.slint` does not:
+//     import { WathaeqCashmere } from "@maktab-kit/cashmere/wathaeq.slint";
+//     TitleBar { graphic: WathaeqCashmere.graphic; }
+// `tools/cashmere.py` makes the pictures.
+import { Tokens } from "../tokens.slint";
+import { BarGraphic } from "../titlebar-graphic.slint";
+
+export global WathaeqCashmere {
+    /// The cloth for the theme of `Tokens`.
+    out property <BarGraphic> graphic: Tokens.dark ? dark : light;
+    /// For a bar with another theme, such as `PlainTitleBar`:
+    /// `BareedTheme.dark ? WathaeqCashmere.dark : WathaeqCashmere.light`.
+    out property <BarGraphic> light: {
+        cover: true,
+        tile-width: 2000px,
+        picture: scale < 1.01 ? @image-url("wathaeq-light-100.jpg")
+            : scale < 1.26 ? @image-url("wathaeq-light-125.jpg")
+            : scale < 1.51 ? @image-url("wathaeq-light-150.jpg")
+            : scale < 1.76 ? @image-url("wathaeq-light-175.jpg")
+            : @image-url("wathaeq-light-200.jpg"),
+    };
+    out property <BarGraphic> dark: {
+        cover: true,
+        tile-width: 2000px,
+        picture: scale < 1.01 ? @image-url("wathaeq-dark-100.jpg")
+            : scale < 1.26 ? @image-url("wathaeq-dark-125.jpg")
+            : scale < 1.51 ? @image-url("wathaeq-dark-150.jpg")
+            : scale < 1.76 ? @image-url("wathaeq-dark-175.jpg")
+            : @image-url("wathaeq-dark-200.jpg"),
+    };
+    // Screen pixels to a logical one. Each scale has its own picture; one in
+    // between takes the next larger.
+    private property <float> scale: 1px / 1phx;
+}

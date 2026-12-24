@@ -15,7 +15,8 @@
 //
 // The kit limits how strong a graphic gets. With any picture at all, even one
 // of pure black and white, and any suite accent as its tint, text in
-// `Tokens.ink` keeps 4.5:1, and marks in the colours below 3:1.
+// `Tokens.ink` keeps 4.5:1, and marks in the colours below 3:1. A `cover` has
+// no such limit: `maktab_kit::graphic::check_cover` measures its picture.
 // `examples/gallery/tests/titlebar_graphic.rs` measures it on drawn bars.
 import { Tokens } from "tokens.slint";
 
@@ -41,44 +42,48 @@ export struct BarGraphic {
     tint: color,
     /// How much of the tint shows, from 0 to 1, as `strength`.
     tint-strength: float,
-    /// Also in dark document windows (`Tokens.contrast`), which show no
-    /// graphic otherwise.
-    in-contrast: bool,
+    /// The picture is the bar's surface: all of it shows, without the tint and
+    /// whatever `strength` says. Whoever gives it sees to it that the bar can be
+    /// read: pale for the light theme, deep for the dark one, and tested with
+    /// `maktab_kit::graphic::check_cover`.
+    cover: bool,
 }
 
 export component TitleBarGraphic inherits Rectangle {
     in property <BarGraphic> graphic;
     in property <bool> rtl: Tokens.rtl;
-    in property <bool> contrast: Tokens.contrast;
+    in property <bool> dark: Tokens.dark;
 
     // What `strength` 1 and `tint-strength` 1 are.
     property <float> most-picture: 0.18;
     property <float> most-tint: 0.25;
 
     property <image> picture: root.rtl && root.graphic.picture-rtl.width > 0 ? root.graphic.picture-rtl : root.graphic.picture;
-    property <bool> allowed: !root.contrast || root.graphic.in-contrast;
-    property <bool> has-picture: root.allowed && root.graphic.strength > 0 && root.picture.width > 0 && root.picture.height > 0;
-    property <bool> has-tint: root.allowed && root.graphic.tint-strength > 0;
+    property <bool> has-picture: Tokens.bar-graphics && (root.graphic.cover || root.graphic.strength > 0) && root.picture.width > 0 && root.picture.height > 0;
+    property <bool> has-tint: Tokens.bar-graphics && !root.graphic.cover && root.graphic.tint-strength > 0;
+    property <float> shows: root.graphic.cover ? 1 : clamp(root.graphic.strength, 0, 1) * root.most-picture;
 
     /// There is something behind the contents of the bar.
     out property <bool> shown: root.has-picture || root.has-tint;
 
     // For what lies on the bar. Without a graphic: what the bar always had.
-    /// For `bar-ink` of `IconButton` and `StateIcon`; transparent without a
-    /// graphic, which leaves those as they are.
-    out property <color> bar-ink: root.shown ? Tokens.ink-secondary : transparent;
+    // `maktab_kit::graphic` has the same values; a test compares them.
+    property <color> strong: root.dark ? #f5f7fa : #111827;
+    /// All text and quiet icons, and `bar-ink` of `IconButton`, `StateIcon` and
+    /// `Action`. Transparent without a graphic, which leaves those as they are.
+    out property <color> bar-ink: root.shown ? root.strong : transparent;
     /// Quiet icons.
-    out property <color> quiet: root.shown ? Tokens.ink-secondary : Tokens.ink-body;
+    out property <color> quiet: root.shown ? root.strong : Tokens.ink-body;
     /// Focus rings.
-    out property <color> ring: root.shown ? Tokens.ink-secondary : Tokens.focus;
+    out property <color> ring: root.shown ? root.strong : Tokens.focus;
     /// The border of a control, such as the command field.
-    out property <color> border: !root.shown ? Tokens.border-control : Tokens.dark ? #b4bfcc : #4b5563;
+    out property <color> border: !root.shown ? Tokens.border-control : root.dark ? #c3cdda : #374151;
     /// The command field, and its text and icon.
-    out property <color> field: root.shown ? Tokens.card : Tokens.glass;
-    out property <color> field-ink: root.shown ? Tokens.ink-body : Tokens.ink-muted;
+    out property <color> field: !root.shown ? Tokens.glass : root.dark ? #1b1e24 : #ffffff;
+    out property <color> field-ink: !root.shown ? Tokens.ink-muted : root.dark ? #c3cdda : #4b5563;
     /// The saved state.
-    out property <color> saved: root.shown && !Tokens.dark ? #065f46 : Tokens.valid-ink;
-    out property <color> unsaved: root.shown && !Tokens.dark ? #7c2d12 : Tokens.warn-ink;
+    out property <color> saved: !root.shown ? Tokens.valid-ink : root.dark ? #6ee7b7 : #064e3b;
+    out property <color> unsaved: !root.shown ? Tokens.warn-ink : root.dark ? #fcd34d : #7c2d12;
 
     // Whole pixels of the screen, so that no seam shows between two repeats at
     // any scale, and nothing shimmers while the window gets wider.
@@ -102,11 +107,11 @@ export component TitleBarGraphic inherits Rectangle {
         height: 100%;
         source: root.picture;
         image-fit: fill;
-        opacity: clamp(root.graphic.strength, 0, 1) * root.most-picture;
+        opacity: root.shows;
         accessible-role: none;
     }
     if root.has-picture && !root.graphic.stretched: Rectangle {
-        opacity: clamp(root.graphic.strength, 0, 1) * root.most-picture;
+        opacity: root.shows;
         for i in root.columns * root.rows: Image {
             property <int> column: mod(i, root.columns);
             x: root.rtl ? root.end - (self.column + 1) * root.tile-w : self.column * root.tile-w;

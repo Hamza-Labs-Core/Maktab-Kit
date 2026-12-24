@@ -72,6 +72,10 @@ export component Action inherits Rectangle {
     in property <bool> primary;
     in property <bool> selected;
     in property <bool> round;
+    /// On a title bar with a graphic: `PlainTitleBar.bar-ink`, for the words,
+    /// the icon, the focus ring and the outline, also under the pointer.
+    /// Transparent, the default: the button's own colours.
+    in property <color> bar-ink: transparent;
     in property <bool> checkable;
     in property <bool> checked;
     in property <length> min-btn-width: 52px;
@@ -87,8 +91,10 @@ export component Action inherits Rectangle {
     border-radius: round ? self.height/2 : BareedTheme.radius;
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
-    border-color: root.enabled && keys.has-focus ? (primary ? BareedTheme.ink : BareedTheme.accent) : BareedTheme.edge;
-    border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
+    border-color: root.enabled && keys.has-focus ? (primary ? BareedTheme.ink : on-graphic ? root.bar-ink : BareedTheme.accent)
+        : on-graphic ? root.bar-ink : BareedTheme.edge;
+    border-width: root.enabled && keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") || (on-graphic && hovered && !primary && !joined) ? 1px : 0;
+    property <bool> on-graphic: root.bar-ink != transparent;
     in property <bool> native-hovered;
     in property <bool> native-pressed;
     background: joined ? transparent : primary ? (down ? BareedTheme.accent.darker(0.18) : hovered ? BareedTheme.accent.darker(0.09) : BareedTheme.accent)
@@ -121,11 +127,11 @@ export component Action inherits Rectangle {
     if !root.ribbon: HorizontalLayout {
         padding-left: root.text == "" ? 0px : 8px;
         padding-right: root.text == "" ? 0px : 8px;
-        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (BareedTheme.dark ? #1d1633 : white) : BareedTheme.body; font-weight: 500; }
+        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (BareedTheme.dark ? #1d1633 : white) : root.on-graphic ? root.bar-ink : BareedTheme.body; font-weight: 500; }
     }
     if !root.ribbon && root.icon.width > 0: Image {
         width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
-        colorize: root.primary ? (BareedTheme.dark ? #1d1633 : white) : BareedTheme.ink; }
+        colorize: root.primary ? (BareedTheme.dark ? #1d1633 : white) : root.on-graphic ? root.bar-ink : BareedTheme.ink; }
     in property <bool> show-tip: root.icon.width > 0;
     property <int> request: -1;
     function schedule() {

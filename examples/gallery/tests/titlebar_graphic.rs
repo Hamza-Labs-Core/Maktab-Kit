@@ -5,8 +5,10 @@
 //!
 //! The picture is `test_picture`: pure black and pure white, asked for at full
 //! strength, with each suite accent as the tint. No other picture can make a
-//! bar darker or lighter.
+//! bar darker or lighter. Only a `cover` can: those are measured with a plain
+//! picture made here and with every cashmere of the kit.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit::graphic::check_cover;
 use maktab_kit_gallery::{
     Accents, BarGraphic, BareedTheme, GraphicSample, KitText, TEST_TILE, Tokens, test_picture,
 };
@@ -14,13 +16,18 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{
     Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
-use slint::{Color, ComponentHandle, LogicalPosition, Rgb8Pixel, SharedString};
+use slint::{Color, ComponentHandle, LogicalPosition, Model, Rgb8Pixel, SharedString};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const WIDTH: u32 = 1100;
 const HEIGHT: u32 = 160;
 /// Where each bar starts. Their first two rows have nothing but the picture.
 const BARS: [f32; 3] = [0., 40., 78.];
+/// The apps with a cashmere, in the order of `Suite.apps` from 1.
+const APPS: [&str; 6] = [
+    "nosos", "jadawel", "shara2e7", "wathaeq", "rosoom", "bareed",
+];
 
 struct Headless(Rc<MinimalSoftwareWindow>);
 
@@ -62,6 +69,37 @@ fn strongest(tint: Color) -> BarGraphic {
         tint_strength: 1.,
         ..Default::default()
     }
+}
+
+/// A cover of an app's own: grey-blue, with grain. Measured as the README says.
+fn neutral(dark: bool) -> BarGraphic {
+    let base: [u8; 3] = if dark { [53, 72, 88] } else { [184, 192, 200] };
+    let mut pixels = slint::SharedPixelBuffer::<Rgb8Pixel>::new(400, 80);
+    let mut seed = 7_u32;
+    for pixel in pixels.make_mut_slice() {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let grain = (seed >> 16) as u8 % 29;
+        *pixel = base.map(|v| v - 14 + grain).into();
+    }
+    let picture = slint::Image::from_rgb8(pixels);
+    check_cover(&picture, dark).unwrap();
+    BarGraphic {
+        picture,
+        tile_width: 200.,
+        cover: true,
+        ..Default::default()
+    }
+}
+
+/// The darkest and the lightest pixel anywhere behind each bar. Of a cover,
+/// that of its whole picture: words may lie on any of it.
+fn grounds(graphic: &BarGraphic, drawn: &Picture) -> [[Rgb8Pixel; 2]; 3] {
+    if !graphic.cover {
+        return BARS.map(|bar| extremes(drawn.line(bar).iter().copied()));
+    }
+    let picture = graphic.picture.to_rgba8().expect("the cover is read");
+    let pixels = picture.as_slice().iter();
+    [extremes(pixels.map(|p| Rgb8Pixel::new(p.r, p.g, p.b))); 3]
 }
 
 #[derive(PartialEq)]
@@ -192,6 +230,7 @@ fn a_bar_without_a_graphic_is_as_it_was() {
         (false, true, true),
         (true, false, true),
     ] {
+        let case = format!("{rtl} {dark} {document}");
         bed.look(rtl, dark);
         tokens.set_document_chrome(document);
         bed.ui.set_graphic(BarGraphic::default());
@@ -200,28 +239,177 @@ fn a_bar_without_a_graphic_is_as_it_was() {
         let line = plain.line(BARS[0]);
         assert!(line.iter().all(|p| *p == line[0]));
 
-        // A picture alone draws nothing: the app says how strong it is.
-        bed.ui.set_graphic(BarGraphic {
-            strength: 0.,
-            tint_strength: 0.,
-            ..strongest(accent)
-        });
-        assert!(plain == bed.draw(), "strength 0, {rtl} {dark} {document}");
-
-        bed.ui.set_graphic(strongest(accent));
-        let with = bed.draw();
-        let same = with.line(BARS[0]) == plain.line(BARS[0]);
-        assert_eq!(same, dark && document, "{rtl} {dark} {document}");
-        if dark && document {
-            // Nor is anything else of the bars that follow `Tokens` changed.
-            let rows = 40 * plain.width;
-            assert!(with.pixels[..rows] == plain.pixels[..rows]);
-            bed.ui.set_graphic(BarGraphic {
-                in_contrast: true,
+        // A picture alone draws nothing: the app says how strong it is. A cover
+        // without a picture is none.
+        for nothing in [
+            BarGraphic {
+                strength: 0.,
+                tint_strength: 0.,
                 ..strongest(accent)
-            });
-            assert!(bed.draw().line(BARS[0]) != plain.line(BARS[0]));
+            },
+            BarGraphic {
+                cover: true,
+                tint: accent,
+                tint_strength: 1.,
+                ..Default::default()
+            },
+        ] {
+            bed.ui.set_graphic(nothing);
+            assert!(plain == bed.draw(), "nothing to show, {case}");
         }
+
+        // Dark document windows show it as all others do; the one switch turns
+        // every graphic off, down to the last pixel.
+        for graphic in [strongest(accent), bed.ui.invoke_cashmere(1, dark)] {
+            bed.ui.set_graphic(graphic);
+            let with = bed.draw();
+            for bar in BARS {
+                assert!(with.line(bar) != plain.line(bar), "bar {bar}, {case}");
+            }
+            tokens.set_bar_graphics(false);
+            assert!(plain == bed.draw(), "switched off, {case}");
+            tokens.set_bar_graphics(true);
+            assert!(with == bed.draw(), "switched on again, {case}");
+        }
+    }
+}
+
+/// The picture of a cover, for the right theme and scale, pixel for pixel, from
+/// the start edge and not mirrored.
+#[test]
+fn a_cover_shows_as_it_is() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    // 1.1 takes the picture for 1.25.
+    for (scale, made_for) in [
+        (1., 1.),
+        (1.1, 1.25),
+        (1.25, 1.25),
+        (1.5, 1.5),
+        (1.75, 1.75),
+        (2., 2.),
+        (2.5, 2.),
+    ] {
+        bed.window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        for (app, rtl, dark) in [(1, false, false), (4, true, true), (6, true, false)] {
+            bed.look(rtl, dark);
+            let cloth = bed.ui.invoke_cashmere(app, dark);
+            let picture = cloth.picture.to_rgba8().expect("the cloth is read");
+            let size = (picture.width(), picture.height());
+            let logical = |v: f32| (v * made_for) as u32;
+            assert_eq!(size, (logical(2000.), logical(40.)), "scale {scale}");
+            // A tint does not reach a cover, nor does its strength.
+            bed.ui.set_graphic(BarGraphic {
+                tint: Color::from_rgb_u8(255, 0, 0),
+                tint_strength: 1.,
+                strength: 0.1,
+                ..cloth
+            });
+            // Wider than the cloth, which goes on without a seam.
+            bed.resize((2300. * scale).round());
+            let drawn = bed.draw();
+            if scale != made_for {
+                continue;
+            }
+            let row = (scale as u32 * picture.width()) as usize;
+            let cloth = &picture.as_slice()[row..row + picture.width() as usize];
+            for bar in &BARS[..2] {
+                let line = drawn.line(*bar);
+                let from = if rtl { cloth.len() * 2 - line.len() } else { 0 };
+                let same = line.iter().enumerate().all(|(x, p)| {
+                    let q = cloth[(from + x) % cloth.len()];
+                    (p.r, p.g, p.b) == (q.r, q.g, q.b)
+                });
+                assert!(same, "app {app}, scale {scale}, rtl {rtl}, bar {bar}");
+            }
+        }
+    }
+}
+
+fn cashmere_folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/cashmere")
+}
+
+/// Every cloth the kit has, at every scale.
+#[test]
+fn every_cashmere_can_be_read_on() {
+    for app in APPS {
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            for scale in [100, 125, 150, 175, 200] {
+                let name = format!("{app}-{theme}-{scale}.jpg");
+                let picture = slint::Image::load_from_path(&cashmere_folder().join(&name))
+                    .unwrap_or_else(|_| panic!("{name} is read"));
+                let size = picture.size();
+                assert_eq!((size.width, size.height), (20 * scale, 2 * scale / 5));
+                match check_cover(&picture, dark) {
+                    Ok(has) => println!("{name}: {has:?}"),
+                    Err(why) => panic!("{name}: {why}"),
+                }
+            }
+        }
+    }
+}
+
+/// `check_cover` measures the colours the bars have.
+#[test]
+fn the_measured_inks_are_the_drawn_ones() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    bed.ui.set_graphic(neutral(false));
+    for dark in [false, true] {
+        bed.look(false, dark);
+        let inks = maktab_kit::graphic::inks(dark);
+        let measured = [
+            inks.ink,
+            inks.border,
+            inks.saved,
+            inks.unsaved,
+            // Quiet icons, focus rings and titles.
+            inks.ink,
+            inks.ink,
+            inks.ink,
+        ];
+        let drawn: Vec<_> = bed.ui.get_inks().iter().collect();
+        assert_eq!(
+            drawn,
+            measured.map(|[r, g, b]| Color::from_rgb_u8(r, g, b)),
+            "dark {dark}"
+        );
+    }
+}
+
+/// An app that imports one cashmere has no other in it. `build.rs` compiled
+/// such an app.
+#[test]
+fn an_app_has_only_its_own_cashmere() {
+    let code = include_str!(concat!(env!("OUT_DIR"), "/one-cashmere.rs"));
+    let mut found: Vec<_> = code
+        .split('"')
+        .filter(|text| text.ends_with(".jpg"))
+        .map(|path| path.rsplit(['/', '\\']).next().unwrap())
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found.len(), 10, "two themes at five scales: {found:?}");
+    assert!(found.iter().all(|n| n.starts_with("nosos-")), "{found:?}");
+
+    // The other files are alike, and have a size an app can carry.
+    for app in APPS {
+        let source = std::fs::read_to_string(cashmere_folder().join(format!("{app}.slint")));
+        let source = source.expect("the app's cashmere");
+        let pictures: Vec<_> = source
+            .split('"')
+            .filter(|text| text.ends_with(".jpg"))
+            .collect();
+        assert_eq!(pictures.len(), 10, "{app}: {pictures:?}");
+        let mut bytes = 0;
+        for picture in pictures {
+            assert!(picture.starts_with(&format!("{app}-")), "{app}: {picture}");
+            let file = std::fs::metadata(cashmere_folder().join(picture));
+            bytes += file.expect("the picture").len();
+        }
+        println!("{app}: {} KB", bytes / 1000);
+        assert!(bytes < 1_500_000, "{app} grows by {bytes} bytes");
     }
 }
 
@@ -307,7 +495,7 @@ fn right_to_left_takes_the_mirrored_picture() {
 
 /// Everything on the bars, for each suite accent, with the pointer elsewhere, on
 /// a button and pressing it.
-fn readable(dark: bool, document: bool) {
+fn readable(dark: bool, document: bool, cover: bool) {
     let bed = bed(RepaintBufferType::NewBuffer, 2.);
     let (ui, tokens) = (&bed.ui, bed.ui.global::<Tokens>());
     tokens.set_document_chrome(document);
@@ -325,18 +513,22 @@ fn readable(dark: bool, document: bool) {
         let rtl = i % 2 == 1;
         bed.look(rtl, dark);
         tokens.set_accent(accent);
-        for tint_strength in [0., 1.] {
-            ui.set_graphic(BarGraphic {
-                tint_strength,
-                in_contrast: true,
-                ..strongest(accent)
-            });
-            let case = format!("accent {i}, tint {tint_strength}, {dark} {document}");
-            let ground = |drawn: &Picture, bar: f32| {
-                let [dark, light] = extremes(drawn.line(bar).iter().copied());
-                assert!(contrast(dark, light) > 1.2, "the picture shows, {case}");
-                [dark, light]
-            };
+        let graphics = if !cover {
+            [0., 1.]
+                .map(|tint_strength| BarGraphic {
+                    tint_strength,
+                    ..strongest(accent)
+                })
+                .to_vec()
+        } else if i == 0 {
+            // Maktab has no cashmere.
+            vec![neutral(dark)]
+        } else {
+            vec![ui.invoke_cashmere(i as i32, dark)]
+        };
+        for (n, graphic) in graphics.into_iter().enumerate() {
+            ui.set_graphic(graphic.clone());
+            let case = format!("accent {i}, graphic {n}, cover {cover}, {dark} {document}");
             // The ink in this place: what is furthest from the bar.
             let ink = |drawn: &Picture, [l, t, r, b]: [f32; 4], inset: f32| {
                 let place = [l + inset, t + inset, r - inset, b - inset];
@@ -361,7 +553,12 @@ fn readable(dark: bool, document: bool) {
             ui.set_saved(true);
             bed.point(550., 150.);
             let drawn = bed.draw();
-            let grounds = BARS.map(|bar| ground(&drawn, bar));
+            for bar in BARS {
+                let [dark, light] = extremes(drawn.line(bar).iter().copied());
+                let least = if cover { 1.02 } else { 1.2 };
+                assert!(contrast(dark, light) > least, "the picture shows, {case}");
+            }
+            let grounds = grounds(&graphic, &drawn);
             // Text on the picture.
             check(
                 "title",
@@ -438,10 +635,8 @@ fn readable(dark: bool, document: bool) {
                         "{what} covers, {case}"
                     );
                     check(&what, ink(drawn, place, 3.), [plate; 2], 3.);
-                    // `Action` has no line around it, but a colour of its own.
-                    if bar != 1 {
-                        check(&what, drawn.at(l + 0.5, y), grounds[bar], 3.);
-                    }
+                    // The line around it.
+                    check(&what, drawn.at(l + 0.5, y), grounds[bar], 3.);
                 }
             }
             // The white cross on the red close button.
@@ -457,22 +652,42 @@ fn readable(dark: bool, document: bool) {
 
 #[test]
 fn all_of_it_reads_in_light() {
-    readable(false, false);
+    readable(false, false, false);
+}
+
+#[test]
+fn all_of_it_reads_on_a_cover_in_light() {
+    readable(false, false, true);
 }
 
 #[test]
 fn all_of_it_reads_in_light_document_windows() {
-    readable(false, true);
+    readable(false, true, false);
+}
+
+#[test]
+fn all_of_it_reads_on_a_cover_in_light_document_windows() {
+    readable(false, true, true);
 }
 
 #[test]
 fn all_of_it_reads_in_dark() {
-    readable(true, false);
+    readable(true, false, false);
+}
+
+#[test]
+fn all_of_it_reads_on_a_cover_in_dark() {
+    readable(true, false, true);
 }
 
 #[test]
 fn all_of_it_reads_in_dark_document_windows() {
-    readable(true, true);
+    readable(true, true, false);
+}
+
+#[test]
+fn all_of_it_reads_on_a_cover_in_dark_document_windows() {
+    readable(true, true, true);
 }
 
 #[test]
@@ -489,14 +704,15 @@ fn the_focus_ring_is_clear() {
         (0, t.get_minimize(), 0.5),
         (0, t.get_maximize(), 0.5),
         (0, t.get_close(), 0.5),
-        (1, "Sync".into(), 0.5),
+        // It has a line around it at rest; the ring is thicker.
+        (1, "Sync".into(), 1.5),
         (1, "Minimize".into(), 0.5),
         (1, "Maximize or restore".into(), 0.5),
         (1, "Close".into(), 0.5),
         (2, "Own button".into(), 0.5),
     ];
     let accents = ui.global::<Accents>();
-    for accent in [
+    let accents = [
         accents.get_maktab(),
         accents.get_nosos(),
         accents.get_jadawel(),
@@ -504,13 +720,19 @@ fn the_focus_ring_is_clear() {
         accents.get_wathaeq(),
         accents.get_rosoom(),
         accents.get_bareed(),
-    ] {
-        for dark in [false, true] {
+    ];
+    for (i, accent) in accents.into_iter().enumerate() {
+        for (dark, cover) in [(false, false), (true, false), (false, true), (true, true)] {
             bed.look(false, dark);
-            ui.set_graphic(strongest(accent));
+            let graphic = match (cover, i) {
+                (false, _) => strongest(accent),
+                (true, 0) => neutral(dark),
+                (true, _) => ui.invoke_cashmere(i as i32, dark),
+            };
+            ui.set_graphic(graphic.clone());
             let mut seen = [false; 13];
             let mut before = bed.draw();
-            let grounds = BARS.map(|bar| extremes(before.line(bar).iter().copied()));
+            let grounds = grounds(&graphic, &before);
             // Around once, whichever control had the keyboard first.
             for _ in 0..controls.len() + 4 {
                 let text = SharedString::from(Key::Tab);
@@ -531,7 +753,10 @@ fn the_focus_ring_is_clear() {
                 before = drawn;
             }
             for ((_, label, _), seen) in controls.iter().zip(seen) {
-                assert!(seen, "a clear ring on {label:?}, {accent:?}, dark {dark}");
+                assert!(
+                    seen,
+                    "a clear ring on {label:?}, {accent:?}, dark {dark}, cover {cover}"
+                );
             }
         }
     }
@@ -540,8 +765,6 @@ fn the_focus_ring_is_clear() {
 #[test]
 fn a_bar_at_rest_costs_nothing() {
     let bed = bed(RepaintBufferType::ReusedBuffer, 1.);
-    bed.ui
-        .set_graphic(strongest(bed.ui.global::<Accents>().get_nosos()));
     let mut pixels = vec![Rgb8Pixel::default(); (WIDTH * HEIGHT) as usize];
     let mut draw = || {
         slint::platform::update_timers_and_animations();
@@ -552,16 +775,20 @@ fn a_bar_at_rest_costs_nothing() {
         });
         drawn
     };
-    assert!(draw().is_some());
-    // Nothing asks for another frame.
-    assert!(!bed.ui.window().has_active_animations());
-    assert!(draw().is_none());
-    // Typing below draws the line of text and not the bars.
-    for typed in ["C", "Ca", "Cas"] {
-        bed.ui.set_typed(typed.into());
-        let (at, size) = draw().expect("the text is drawn");
-        assert!(at.y >= 118, "drawn from {at:?}, {size:?}");
-        assert!(size.width < WIDTH / 2, "drawn {size:?}");
+    let accent = bed.ui.global::<Accents>().get_nosos();
+    for graphic in [strongest(accent), bed.ui.invoke_cashmere(1, false)] {
+        bed.ui.set_graphic(graphic);
+        assert!(draw().is_some());
+        // Nothing asks for another frame.
+        assert!(!bed.ui.window().has_active_animations());
+        assert!(draw().is_none());
+        // Typing below draws the line of text and not the bars.
+        for typed in ["C", "Ca", "Cas"] {
+            bed.ui.set_typed(typed.into());
+            let (at, size) = draw().expect("the text is drawn");
+            assert!(at.y >= 118, "drawn from {at:?}, {size:?}");
+            assert!(size.width < WIDTH / 2, "drawn {size:?}");
+        }
+        assert!(draw().is_none());
     }
-    assert!(draw().is_none());
 }

@@ -68,7 +68,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil python3-numpy
       - run: cargo fmt --all --check
       # From here on every step runs, also after one that failed, so that one
       # mistake does not hide the next. The job is red all the same.
@@ -403,7 +403,11 @@ jobs:
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
-      # The title bars with a graphic behind them: a plain test picture.
+      # The cashmere pictures are what their script makes.
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 tools/cashmere.py --check
+      # The title bars with a graphic behind them: each app's cashmere, and a
+      # plain test picture.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin graphic_shots --locked -- screenshots/titlebar-graphic
       # The print window with the sample document.

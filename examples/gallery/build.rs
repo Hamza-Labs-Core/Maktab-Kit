@@ -14,6 +14,14 @@ fn main() {
     )
     .expect("compile the gallery UI with edition 1.19");
 
+    // Only for a test of what an app with one cashmere has in it.
+    slint_build::compile_with_output_path(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/one-cashmere.slint"),
+        std::path::Path::new(&out).join("one-cashmere.rs"),
+        config(),
+    )
+    .expect("compile the app with one cashmere");
+
     slint_build::compile_with_config("ui/gallery.slint", config()).expect("compile the gallery UI");
 }
 

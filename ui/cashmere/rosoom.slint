@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: MPL-2.0
+// Rosoom's cashmere for the title bar. Only an app that imports this file has
+// these pictures in it, so `kit.slint` does not:
+//     import { RosoomCashmere } from "@maktab-kit/cashmere/rosoom.slint";
+//     TitleBar { graphic: RosoomCashmere.graphic; }
+// `tools/cashmere.py` makes the pictures.
+import { Tokens } from "../tokens.slint";
+import { BarGraphic } from "../titlebar-graphic.slint";
+
+export global RosoomCashmere {
+    /// The cloth for the theme of `Tokens`.
+    out property <BarGraphic> graphic: Tokens.dark ? dark : light;
+    /// For a bar with another theme, such as `PlainTitleBar`:
+    /// `BareedTheme.dark ? RosoomCashmere.dark : RosoomCashmere.light`.
+    out property <BarGraphic> light: {
+        cover: true,
+        tile-width: 2000px,
+        picture: scale < 1.01 ? @image-url("rosoom-light-100.jpg")
+            : scale < 1.26 ? @image-url("rosoom-light-125.jpg")
+            : scale < 1.51 ? @image-url("rosoom-light-150.jpg")
+            : scale < 1.76 ? @image-url("rosoom-light-175.jpg")
+            : @image-url("rosoom-light-200.jpg"),
+    };
+    out property <BarGraphic> dark: {
+        cover: true,
+        tile-width: 2000px,
+        picture: scale < 1.01 ? @image-url("rosoom-dark-100.jpg")
+            : scale < 1.26 ? @image-url("rosoom-dark-125.jpg")
+            : scale < 1.51 ? @image-url("rosoom-dark-150.jpg")
+            : scale < 1.76 ? @image-url("rosoom-dark-175.jpg")
+            : @image-url("rosoom-dark-200.jpg"),
+    };
+    // Screen pixels to a logical one. Each scale has its own picture; one in
+    // between takes the next larger.
+    private property <float> scale: 1px / 1phx;
+}

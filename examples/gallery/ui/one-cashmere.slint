@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MPL-2.0
+// An app with its own cashmere. `build.rs` compiles this, and
+// `tests/titlebar_graphic.rs` looks at which pictures went into it.
+import { TitleBar } from "@maktab-kit/kit.slint";
+import { NososCashmere } from "@maktab-kit/cashmere/nosos.slint";
+
+export component OneCashmere inherits Window {
+    TitleBar { app: 1; graphic: NososCashmere.graphic; }
+}

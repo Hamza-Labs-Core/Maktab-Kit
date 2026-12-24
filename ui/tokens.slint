@@ -27,11 +27,14 @@ export global Tokens {
     /// The system asks for less motion: spinners stand still. Set it at
     /// startup from `maktab_kit::motion::reduced()`.
     in-out property <bool> reduced-motion: false;
+    /// The title bars show the graphic the app gave them. False: plain bars,
+    /// for a switch in Settings or a system that asks for high contrast. The
+    /// kit does not read that from the system.
+    in-out property <bool> bar-graphics: true;
 
     // Opt in only for document windows. Embedded components inherit their host.
     in-out property <bool> document-chrome: false;
-    /// Dark document windows, which have lighter ink and borders.
-    out property <bool> contrast: dark && document-chrome;
+    private property <bool> contrast: dark && document-chrome;
     // White on these three accents is only 2.4 to 2.8:1, in both themes.
     out property <color> primary-ink: document-chrome && (accent == Accents.shara2e7
         || accent == Accents.jadawel || accent == Accents.rosoom) ? #101418 : #ffffff;

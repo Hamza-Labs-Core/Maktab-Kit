@@ -87,6 +87,8 @@ fn main() {
                 name: name.into(),
                 folder: folder.into(),
                 pinned,
+                gone: name == samples[3].0,
+                opening: name == samples[4].0,
             });
             let recent = ui.global::<RecentFiles>();
             recent.set_files(Rc::new(slint::VecModel::from(files.to_vec())).into());
@@ -121,6 +123,12 @@ fn main() {
             ui.invoke_open_palette();
             save(&window, &name("recent-search"));
             press(&ui, Key::Escape);
+            recent.set_opening(samples[4].0.into());
+            // It shows after a moment.
+            save(&window, &name("opening-file"));
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            save(&window, &name("opening-file"));
+            recent.set_opening("".into());
             recent.set_missing(samples[2].0.into());
             save(&window, &name("missing-file"));
             ui.hide().expect("hide");

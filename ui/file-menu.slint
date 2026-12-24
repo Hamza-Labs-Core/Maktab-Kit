@@ -18,7 +18,8 @@
 // takes a file off the list, Escape closes.
 import { Tokens } from "tokens.slint";
 import { KitText } from "strings.slint";
-import { Icon } from "controls.slint";
+import { Icon, IconButton } from "controls.slint";
+import { AppIcons } from "icons/app.slint";
 import { MailIcons } from "icons/mail.slint";
 import { RecentFiles, SharedKeys } from "titlebar.slint";
 import { Choice } from "save.slint";
@@ -213,13 +214,14 @@ export component FileMenu inherits Rectangle {
                 for file[i] in RecentFiles.files: Row {
                     property <int> place: root.count + i;
                     property <bool> pin-chosen: self.chosen && root.on-pin;
+                    property <string> note: file.opening ? KitText.file-opening : file.gone ? KitText.file-not-found : "";
                     y: root.files-top + i * 44px; width: rows.width; height: 44px;
                     index: self.place;
                     chosen: root.chosen == self.place;
                     accessible-item-selected: self.chosen && !root.on-pin;
                     hover => { root.chosen = self.place; root.on-pin = false; }
                     clicked => { root.on-pin = false; root.run(self.place); }
-                    accessible-label: file.name + ", " + file.folder;
+                    accessible-label: file.name + ", " + file.folder + (self.note == "" ? "" : ", " + self.note);
                     RowText {
                         x: Tokens.rtl ? 38px : 10px; y: 4px;
                         width: parent.width - 48px; height: 20px;
@@ -228,11 +230,20 @@ export component FileMenu inherits Rectangle {
                     // The pin is an icon: its name takes the folder's place
                     // while it is the one chosen.
                     RowText {
-                        x: Tokens.rtl ? 38px : 10px; y: 23px;
-                        width: parent.width - 48px; height: 17px;
+                        property <length> beside: note == "" ? 0px : note-text.width + 8px;
+                        x: Tokens.rtl ? 38px + self.beside : 10px; y: 23px;
+                        width: parent.width - 48px - self.beside; height: 17px;
                         text: pin-chosen ? (file.pinned ? KitText.unpin : KitText.pin) : "\u{2066}" + file.folder + "\u{2069}";
                         color: Tokens.ink-body;
                         font-size: 11px;
+                    }
+                    note-text := RowText {
+                        x: Tokens.rtl ? 38px : parent.width - self.width - 38px; y: 23px;
+                        width: self.preferred-width; height: 17px;
+                        text: note;
+                        color: Tokens.ink-body;
+                        font-size: 11px;
+                        font-weight: 600;
                     }
                 }
                 // Beside the rows and not in them, so that a screen reader can
@@ -288,7 +299,8 @@ export component FileMenu inherits Rectangle {
 
 /// Asks what to do with a recent file that is gone. Show it over the window
 /// with `if RecentFiles.missing != ""`; it takes the keyboard. `answered`: it
-/// is done, and the app focuses its document again.
+/// is done, and the app focuses its document again. Return keeps the file: its
+/// drive can be away.
 export component MissingFile inherits FocusScope {
     callback answered();
     function answer(remove: bool) { RecentFiles.answer(remove); root.answered(); }
@@ -331,17 +343,57 @@ export component MissingFile inherits FocusScope {
                 Rectangle {
                     height: 46px;
                     first := Choice {
-                        primary: true; text: KitText.remove-from-list; y: 12px;
+                        primary: true; text: KitText.keep-in-list; y: 12px;
                         x: Tokens.rtl ? 0px : parent.width - self.width;
-                        clicked => { root.answer(true); }
+                        clicked => { root.answer(false); }
                     }
                     second := Choice {
-                        text: KitText.keep-in-list; y: 12px;
+                        text: KitText.remove-from-list; y: 12px;
                         x: Tokens.rtl ? first.width + 8px : parent.width - first.width - self.width - 8px;
-                        clicked => { root.answer(false); }
+                        clicked => { root.answer(true); }
                     }
                 }
             }
+        }
+    }
+}
+
+/// Says at the bottom of the window that a recent file is waited for, with a
+/// button that gives up. Show it over the window with
+/// `if RecentFiles.opening != ""`. It does not take the keyboard, and the rest
+/// of the window works on. Most files open at once: it waits a moment, so that
+/// it does not flash.
+export component OpeningFile inherits Rectangle {
+    property <bool> late;
+    Timer {
+        interval: 400ms;
+        running: !root.late;
+        triggered => { root.late = true; }
+    }
+    if root.late: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 24px;
+        width: min(said.preferred-width + 56px, parent.width - 32px);
+        height: 40px;
+        background: Tokens.popover;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        // A press beside the button is not one on the document below.
+        TouchArea { }
+        said := RowText {
+            x: Tokens.rtl ? 42px : 12px;
+            width: parent.width - 54px;
+            height: parent.height;
+            text: RecentFiles.opening-text;
+            accessible-role: text;
+        }
+        IconButton {
+            x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+            y: (parent.height - self.height) / 2;
+            icon: AppIcons.close;
+            text: KitText.stop-waiting;
+            clicked => { RecentFiles.stop(); }
         }
     }
 }

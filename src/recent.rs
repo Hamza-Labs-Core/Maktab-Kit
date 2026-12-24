@@ -10,10 +10,15 @@
 //! file again under a lock, then swaps the new one in whole. A damaged file
 //! counts as an empty list and is replaced by the next change.
 //!
+//! A file under the system's folder for temporary files, or on Windows under the
+//! one of Outlook's attachments, is not listed: it is soon gone. One that the
+//! user pinned stays.
+//!
 //! [`install_recent_files!`](crate::install_recent_files) joins it to the
 //! `RecentFiles` global of `ui/titlebar.slint`.
 use serde_json::{Map, Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -102,8 +107,9 @@ impl List {
         self.files.truncate(SHOWN.max(pinned + 1));
     }
 
-    /// Reads what [`List::text`] wrote. `None`: it is damaged.
-    fn parse(text: &[u8]) -> Option<Self> {
+    /// Reads what [`List::text`] wrote, of the files those that `keep` wants.
+    /// `None`: it is damaged.
+    fn parse(text: &[u8], keep: impl Fn(&Entry) -> bool) -> Option<Self> {
         let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
         let mut value: Map<String, Value> = serde_json::from_slice(text).ok()?;
         let absolute = |v: &Value| from_json(v).filter(|p| p.is_absolute());
@@ -128,12 +134,13 @@ impl List {
                 continue;
             };
             let pinned = other.remove("pinned") == Some(Value::Bool(true));
-            if !list.files.iter().any(|e| same(&e.path, &path)) {
-                list.files.push(Entry {
-                    path,
-                    pinned,
-                    other,
-                });
+            let entry = Entry {
+                path,
+                pinned,
+                other,
+            };
+            if keep(&entry) && !list.files.iter().any(|e| same(&e.path, &entry.path)) {
+                list.files.push(entry);
             }
         }
         list.settle();
@@ -223,6 +230,8 @@ fn plain(path: &Path) -> io::Result<PathBuf> {
 #[derive(Clone, Debug)]
 pub struct Store {
     folder: PathBuf,
+    /// See [`passing`].
+    passing: Vec<PathBuf>,
 }
 
 /// Lets go of the lock before the file closes: on Unix a copy of the
@@ -242,7 +251,14 @@ impl Store {
     pub fn at(folder: impl Into<PathBuf>) -> Self {
         Self {
             folder: folder.into(),
+            passing: passing(),
         }
+    }
+
+    /// Lists made before temporary files were left out can still have some.
+    /// They do not take the place of another one.
+    fn keeps(&self, entry: &Entry) -> bool {
+        entry.pinned || !under(&entry.path, &self.passing)
     }
 
     /// The list now. A file that is missing or damaged is an empty one.
@@ -277,7 +293,7 @@ impl Store {
         };
         Ok(Some(&text)
             .filter(|text| text.len() as u64 <= LONGEST)
-            .and_then(|text| List::parse(text)))
+            .and_then(|text| List::parse(text, |entry| self.keeps(entry))))
     }
 
     fn change(&self, edit: impl FnOnce(&mut List)) -> io::Result<List> {
@@ -291,6 +307,8 @@ impl Store {
         let mut list = retry(|| self.load())?.unwrap_or_default();
         let before = list.clone();
         edit(&mut list);
+        // One that is not pinned any more.
+        list.files.retain(|entry| self.keeps(entry));
         if list != before || list.files.is_empty() {
             self.swap_in(&list.text())?;
         }
@@ -361,6 +379,51 @@ fn retry<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+thread_local! {
+    static PASSING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// For tests, whose files are in the system's folder for temporary files
+/// themselves: from now on, windows of this thread take `folder` for it.
+pub fn stand_in_temporary(folder: impl Into<PathBuf>) {
+    PASSING.set(Some(folder.into()));
+}
+
+/// The folders for temporary files, under each name they have: on macOS the
+/// folder is behind a link, and on Windows it can be written in the short way.
+/// A path under one of them is known by its name: the disk is not asked again.
+fn passing() -> Vec<PathBuf> {
+    let folders = match PASSING.with_borrow(Clone::clone) {
+        Some(folder) => vec![folder],
+        None => {
+            // Where Outlook puts the attachments that it opens.
+            let cache = std::env::var_os("LOCALAPPDATA").filter(|_| cfg!(windows));
+            let cache = cache.map(|data| Path::new(&data).join(r"Microsoft\Windows\INetCache"));
+            cache.into_iter().chain([std::env::temp_dir()]).collect()
+        }
+    };
+    let names = folders.iter().flat_map(|folder| {
+        let real = folder.canonicalize().and_then(|f| plain(&f));
+        plain(folder).into_iter().chain(real)
+    });
+    let home = std::env::home_dir();
+    names
+        .filter(|name| only_passing(name, home.as_deref()))
+        .collect()
+}
+
+/// Windows gives the user's own folder when it knows none for temporary files.
+/// That one, or a whole disk, has files that stay.
+fn only_passing(folder: &Path, home: Option<&Path>) -> bool {
+    let holds_home = home.is_some_and(|home| home.ancestors().any(|f| same(f, folder)));
+    folder.parent().is_some() && !holds_home
+}
+
+fn under(path: &Path, folders: &[PathBuf]) -> bool {
+    path.ancestors()
+        .any(|folder| folders.iter().any(|f| same(folder, f)))
+}
+
 /// The list as one window shows it. What the user does to a row is done to
 /// the file they saw in it, even if another window changed the list since.
 /// Without a store (a test, or no user profile) it lives in this window only.
@@ -370,8 +433,30 @@ pub struct Shown(Rc<Inner>);
 #[derive(Default)]
 struct Inner {
     store: Option<Store>,
+    passing: Vec<PathBuf>,
     list: RefCell<List>,
     missing: RefCell<Option<PathBuf>>,
+    known: RefCell<HashMap<PathBuf, Known>>,
+    /// The file the user chose, while its drive has not answered.
+    opening: RefCell<Option<PathBuf>>,
+    /// Goes up with each file that opens or is asked for: an answer about an
+    /// older one is late.
+    turn: Cell<u64>,
+    draw: RefCell<Option<Draw>>,
+}
+
+type Draw = Rc<dyn Fn(&Shown)>;
+
+/// What the drives have said about a file.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// It is asked for, and there is no answer yet.
+    asked: bool,
+    /// Something may have changed since it was asked for: once the answer is
+    /// there, it is asked again.
+    again: bool,
+    /// The last answer was that it is not there.
+    gone: bool,
 }
 
 /// One row, ready to draw.
@@ -380,6 +465,10 @@ pub struct Row {
     pub name: String,
     pub folder: String,
     pub pinned: bool,
+    /// Its drive said that it is not where it was.
+    pub gone: bool,
+    /// The user chose it, and its drive has not answered yet.
+    pub opening: bool,
 }
 
 impl Row {
@@ -397,17 +486,125 @@ impl Shown {
     pub fn new(store: Option<Store>) -> Self {
         let list = store.as_ref().map(Store::read).unwrap_or_default();
         Self(Rc::new(Inner {
+            passing: store.as_ref().map_or_else(passing, |s| s.passing.clone()),
             store,
             list: RefCell::new(list),
-            missing: RefCell::new(None),
+            ..Inner::default()
         }))
     }
 
-    /// Reads the list again: another window may have changed it.
+    /// `draw` shows the rows, now and after every change. It gets the list
+    /// and must not keep it.
+    pub fn on_change(&self, draw: impl Fn(&Shown) + 'static) {
+        *self.0.draw.borrow_mut() = Some(Rc::new(draw));
+        self.changed();
+    }
+
+    fn changed(&self) {
+        let draw = self.0.draw.borrow().clone();
+        if let Some(draw) = draw {
+            draw(self);
+        }
+    }
+
+    /// Reads the list again, which another window may have changed, and asks
+    /// which files are still there.
     pub fn refresh(&self) {
         if let Some(store) = &self.0.store {
             *self.0.list.borrow_mut() = store.read();
         }
+        self.look();
+        self.changed();
+    }
+
+    /// Asks beside the window: a drive that sleeps must not hold it up.
+    fn look(&self) {
+        // Nobody would see the answers.
+        if self.0.draw.borrow().is_none() {
+            return;
+        }
+        let paths: Vec<_> = {
+            let (list, mut known) = (self.0.list.borrow(), self.0.known.borrow_mut());
+            let listed = |path: &PathBuf| list.files.iter().any(|e| e.path == *path);
+            known.retain(|path, k| k.asked || listed(path));
+            let mut waits = |path: &PathBuf| match known.get_mut(path) {
+                Some(k) => {
+                    k.again = k.asked;
+                    k.asked
+                }
+                None => false,
+            };
+            let paths = list.files.iter().map(|e| e.path.clone());
+            paths.filter(|path| !waits(path)).collect()
+        };
+        self.ask(paths);
+    }
+
+    fn ask(&self, paths: Vec<PathBuf>) {
+        let weak = Rc::downgrade(&self.0);
+        let asked = crate::files::look_for(paths.clone(), move |path, found| {
+            let Some(shown) = weak.upgrade().map(Shown) else {
+                return;
+            };
+            let before = shown.0.known.borrow_mut().remove(&path);
+            shown.learn(&path, found);
+            shown.changed();
+            if before.is_some_and(|k| k.again) {
+                shown.ask(vec![path]);
+            }
+        });
+        for path in paths.into_iter().filter(|_| asked) {
+            self.0.known.borrow_mut().entry(path).or_default().asked = true;
+        }
+    }
+
+    /// An answer that is still to come is older than this.
+    fn learn(&self, path: &Path, found: bool) {
+        let mut known = self.0.known.borrow_mut();
+        let known = known.entry(path.to_owned()).or_default();
+        (known.gone, known.again) = (!found, known.asked);
+    }
+
+    /// Opens the file in this row: calls `then` with its path and whether it
+    /// is there, once its drive has said so. That can take a minute; until then
+    /// the row and [`Shown::opening`] say so. When the user opens something
+    /// else meanwhile, or [`Shown::stop`] is called, `then` is not called.
+    pub fn open(&self, row: i32, then: impl FnOnce(PathBuf, bool) + 'static) {
+        let Some(path) = self.path(row) else { return };
+        self.settle();
+        let turn = self.0.turn.get();
+        *self.0.opening.borrow_mut() = Some(path.clone());
+        let shown = self.clone();
+        crate::files::when_found(path, move |path, found| {
+            if shown.0.turn.get() != turn {
+                return;
+            }
+            shown.settle();
+            shown.learn(&path, found);
+            shown.changed();
+            then(path, found);
+        });
+        if self.0.turn.get() == turn {
+            self.changed();
+        }
+    }
+
+    /// The name of the file that is waited for.
+    pub fn opening(&self) -> Option<String> {
+        self.0.opening.borrow().as_deref().map(name)
+    }
+
+    /// Do not wait any longer for the file that was chosen: the user went on
+    /// to something else, such as a new document. [`Shown::opened`] does this
+    /// too.
+    pub fn stop(&self) {
+        self.settle();
+        self.changed();
+    }
+
+    fn settle(&self) {
+        self.0.turn.set(self.0.turn.get() + 1);
+        *self.0.opening.borrow_mut() = None;
     }
 
     pub fn path(&self, row: i32) -> Option<PathBuf> {
@@ -428,10 +625,26 @@ impl Shown {
             Some(list) => *self.0.list.borrow_mut() = list,
             None => here(&mut self.0.list.borrow_mut()),
         }
+        self.changed();
     }
 
+    /// A file was opened: it comes first, unless it is a temporary one. No
+    /// other file is waited for any longer.
     pub fn opened(&self, path: &Path) {
-        let Ok(path) = plain(path) else { return };
+        self.settle();
+        self.saved(path);
+    }
+
+    /// The document was saved under a new name: that file comes first, unless
+    /// it is a temporary one. A file that is waited for still opens.
+    pub fn saved(&self, path: &Path) {
+        let Ok(path) = plain(path) else {
+            return self.changed();
+        };
+        self.learn(&path, true);
+        if under(&path, &self.0.passing) {
+            return self.changed();
+        }
         self.change(|s| s.opened(&path), |l| l.opened(path.clone()));
     }
 
@@ -444,6 +657,9 @@ impl Shown {
 
     pub fn remove(&self, row: i32) {
         if let Some(path) = self.path(row) {
+            if self.0.opening.borrow().as_ref() == Some(&path) {
+                self.settle();
+            }
             self.forget(&path);
         }
     }
@@ -475,19 +691,52 @@ impl Shown {
     }
 
     pub fn rows(&self) -> Vec<Row> {
-        let list = self.0.list.borrow();
-        let row = |e: &Entry| Row {
-            name: name(&e.path),
-            folder: e.path.parent().map(|f| shorter(f, 44)).unwrap_or_default(),
-            pinned: e.pinned,
+        let (list, known) = (self.0.list.borrow(), self.0.known.borrow());
+        let opening = self.0.opening.borrow();
+        let row = |e: &Entry| {
+            let opening = opening.as_ref() == Some(&e.path);
+            Row {
+                name: name(&e.path),
+                folder: e.path.parent().map(|f| shorter(f, 44)).unwrap_or_default(),
+                pinned: e.pinned,
+                gone: !opening && known.get(&e.path).is_some_and(|k| k.gone),
+                opening,
+            }
         };
         list.files.iter().map(row).collect()
+    }
+
+    /// The rows whose name or folder matches what was typed in the command
+    /// field, with their places. The start of a long folder is not shown, but
+    /// it is searched. The user's own folder is not: its name is in the path of
+    /// almost every file.
+    pub fn matching(&self, query: &str) -> Vec<(i32, Row)> {
+        let rows = (0..).zip(self.rows());
+        let list = self.0.list.borrow();
+        let home = std::env::home_dir();
+        let found = rows.zip(&list.files).filter(|((_, row), entry)| {
+            let folder = entry.path.parent().unwrap_or(Path::new(""));
+            let folder = within(folder, home.as_deref());
+            crate::commands::matches(query, &[&*row.name, &*folder.to_string_lossy()])
+        });
+        found.map(|(row, _)| row).collect()
     }
 }
 
 fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     name.to_string_lossy().into_owned()
+}
+
+/// The part of a folder that is inside the user's own one, or all of it.
+fn within(folder: &Path, home: Option<&Path>) -> PathBuf {
+    match home.filter(|home| folder.ancestors().any(|f| same(f, home))) {
+        Some(home) => folder
+            .components()
+            .skip(home.components().count())
+            .collect(),
+        None => folder.to_owned(),
+    }
 }
 
 /// The folder, with the start of a long one left out: its end is what tells
@@ -513,9 +762,10 @@ fn shorter(folder: &Path, most: usize) -> String {
 
 /// Joins `RecentFiles` of the window `ui` to the list in `folder`, an
 /// `Option<PathBuf>`: the app's own data folder. `open` shows a file; it is
-/// called only for one that is there. The app calls `opened` on what this
-/// returns once a file really opened, or was saved under a new name. The menu
-/// and the command field read the list again each time they open.
+/// called only for one that is there. On what this returns the app calls `opened`
+/// once a file really opened, `saved` once it was saved under a new name, and
+/// `stop` for a new document. The menu and the command field read the list again
+/// each time they open.
 ///
 /// ```ignore
 /// let recent = maktab_kit::install_recent_files!(
@@ -534,70 +784,65 @@ macro_rules! install_recent_files {
         let shown = Shown::new($folder.map(Store::at));
         let view = $window.global::<RecentFiles>();
         let weak = $window.as_weak();
-        let draw = {
-            let (shown, weak) = (shown.clone(), weak.clone());
-            std::rc::Rc::new(move || {
+        {
+            let weak = weak.clone();
+            shown.on_change(move |shown| {
                 let Some(ui) = weak.upgrade() else { return };
+                let view = ui.global::<RecentFiles>();
+                view.set_opening(shown.opening().unwrap_or_default().into());
                 let rows = shown.rows().into_iter().map(|row| RecentFile {
                     name: row.name.into(),
                     folder: row.folder.into(),
                     pinned: row.pinned,
+                    gone: row.gone,
+                    opening: row.opening,
                 });
-                let rows = slint::VecModel::from(rows.collect::<Vec<_>>());
-                ui.global::<RecentFiles>()
-                    .set_files(std::rc::Rc::new(rows).into());
-            })
-        };
-        draw();
-        {
-            let (shown, draw) = (shown.clone(), draw.clone());
-            view.on_refresh(move || {
-                shown.refresh();
-                draw();
+                let rows = rows.collect::<Vec<_>>();
+                // The same rows stay: a new list would draw them all anew.
+                if !view.get_files().iter().eq(rows.iter().cloned()) {
+                    view.set_files(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+                }
             });
         }
         {
-            let (shown, draw) = (shown.clone(), draw.clone());
-            view.on_pin(move |row| {
-                shown.pin(row);
-                draw();
-            });
+            let shown = shown.clone();
+            view.on_refresh(move || shown.refresh());
         }
         {
-            let (shown, draw) = (shown.clone(), draw.clone());
-            view.on_remove(move |row| {
-                shown.remove(row);
-                draw();
-            });
+            let shown = shown.clone();
+            view.on_pin(move |row| shown.pin(row));
         }
         {
-            let (shown, draw) = (shown.clone(), draw.clone());
-            view.on_clear(move || {
-                shown.clear();
-                draw();
-            });
+            let shown = shown.clone();
+            view.on_remove(move |row| shown.remove(row));
         }
         {
-            let (shown, draw, weak) = (shown.clone(), draw.clone(), weak.clone());
+            let shown = shown.clone();
+            view.on_clear(move || shown.clear());
+        }
+        {
+            let shown = shown.clone();
+            view.on_stop(move || shown.stop());
+        }
+        {
+            let (shown, weak) = (shown.clone(), weak.clone());
             view.on_answer(move |remove| {
                 shown.answer(remove);
                 if let Some(ui) = weak.upgrade() {
                     ui.global::<RecentFiles>().set_missing("".into());
                 }
-                draw();
             });
         }
         {
             let (shown, open) = (shown.clone(), std::rc::Rc::new($open));
             view.on_open(move |row| {
-                let Some(path) = shown.path(row) else { return };
-                let (shown, open, weak) = (shown.clone(), open.clone(), weak.clone());
-                $crate::files::when_found(path, move |path, found| {
+                let (gone, open, weak) = (shown.clone(), open.clone(), weak.clone());
+                shown.open(row, move |path, found| {
                     let Some(ui) = weak.upgrade() else { return };
                     if found {
                         open(&ui, path);
                     } else {
-                        let name = shown.missing(path);
+                        let name = gone.missing(path);
                         ui.global::<RecentFiles>().set_missing(name.into());
                     }
                 });
@@ -607,16 +852,14 @@ macro_rules! install_recent_files {
             let shown = shown.clone();
             view.on_commands(move |base, query, first| {
                 let mut rows = base.iter().collect::<Vec<_>>();
-                for (id, row) in (first..).zip(shown.rows()) {
-                    if $crate::commands::matches(&query, &[&row.name, &row.folder]) {
-                        let text = row.line();
-                        rows.push(PaletteItem {
-                            id,
-                            ar: format!("فتح {text}").into(),
-                            en: format!("Open {text}").into(),
-                            keys: "".into(),
-                        });
-                    }
+                for (place, row) in shown.matching(&query) {
+                    let text = row.line();
+                    rows.push(PaletteItem {
+                        id: first + place,
+                        ar: format!("فتح {text}").into(),
+                        en: format!("Open {text}").into(),
+                        keys: "".into(),
+                    });
                 }
                 std::rc::Rc::new(slint::VecModel::from(rows)).into()
             });
@@ -792,7 +1035,8 @@ mod tests {
     fn a_file_with_endless_entries_is_read_only_so_far() {
         let entry = |i| json!({"path": at(&format!("{i}.docx")), "pinned": true});
         let files: Vec<_> = (0..MOST + 50).map(entry).collect();
-        let list = List::parse(json!({"files": files}).to_string().as_bytes()).unwrap();
+        let text = json!({"files": files}).to_string();
+        let list = List::parse(text.as_bytes(), |_| true).unwrap();
         assert_eq!(list.files.len(), MOST);
     }
 
@@ -893,6 +1137,111 @@ mod tests {
     }
 
     #[test]
+    fn a_temporary_file_is_not_listed_unless_it_is_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let passing = dir.path().join("passing");
+        fs::create_dir_all(passing.join("mail")).unwrap();
+        // From before temporary files were left out.
+        stand_in_temporary(dir.path().join("none"));
+        let store = Store::at(dir.path().join("Data"));
+        let letter = passing.join("mail").join("letter.docx");
+        let kept = passing.join("kept.docx");
+        for path in [&letter, &kept] {
+            store.opened(path).unwrap();
+        }
+        store.pin(&kept, true).unwrap();
+        stand_in_temporary(&passing);
+        let store = Store::at(dir.path().join("Data"));
+        let shown = Shown::new(Some(store.clone()));
+        let names = || shown.rows().into_iter().map(|r| r.name).collect::<Vec<_>>();
+        assert_eq!(names(), ["kept.docx"]);
+        for path in [&letter, &at("a.docx"), &dir.path().join("passing on.docx")] {
+            shown.opened(path);
+        }
+        assert_eq!(names(), ["kept.docx", "passing on.docx", "a.docx"]);
+        assert_eq!(shown.folder().as_deref(), Some(dir.path()));
+        // By another name of the folder.
+        fs::write(&letter, "x").unwrap();
+        shown.opened(&letter.canonicalize().unwrap());
+        assert_eq!(names(), ["kept.docx", "passing on.docx", "a.docx"]);
+        if cfg!(windows) {
+            shown.opened(Path::new(&letter.to_str().unwrap().to_uppercase()));
+            assert_eq!(names().len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_temporary_file_takes_no_place_from_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let passing = dir.path().join("passing");
+        // Written by a version that listed them, with more than are shown.
+        let path = |i: usize| match i % 2 {
+            0 => passing.join(format!("{i}.docx")),
+            _ => at(&format!("{i}.docx")),
+        };
+        let files: Vec<_> = (0..2 * SHOWN).map(|i| json!({"path": path(i)})).collect();
+        let text = json!({"files": files}).to_string();
+        fs::write(dir.path().join(FILE), text).unwrap();
+        stand_in_temporary(&passing);
+        let store = Store::at(dir.path());
+        assert_eq!(store.read().files.len(), SHOWN);
+        let list = store.opened(&at("new.docx")).unwrap();
+        assert_eq!(list.files.len(), SHOWN);
+        assert_eq!(names(&list)[..3], ["new.docx", "1.docx", "3.docx"]);
+        // One that is not pinned any more goes.
+        let list = store.pin(&path(0), true).unwrap();
+        assert_eq!(names(&list)[0], "*0.docx");
+        let list = store.pin(&path(0), false).unwrap();
+        assert!(!names(&list).contains(&"0.docx".to_owned()));
+    }
+
+    #[test]
+    fn the_folder_of_the_user_is_not_a_temporary_one() {
+        let home = root().join("someone");
+        let passes = |folder: &Path| only_passing(folder, Some(&home));
+        assert!(passes(&home.join("Temp")));
+        assert!(passes(&at("Temp")));
+        assert!(!passes(&home));
+        assert!(!passes(&root()));
+        assert!(!passes(root().ancestors().last().unwrap()));
+        if cfg!(windows) {
+            assert!(!passes(Path::new(&home.to_str().unwrap().to_uppercase())));
+        }
+        assert!(only_passing(&home, None));
+    }
+
+    #[test]
+    fn the_name_of_the_user_is_not_searched() {
+        let home = root().join("someone");
+        let part = |folder: &Path| within(folder, Some(&home));
+        assert_eq!(
+            part(&home.join("Taxes").join("2026")),
+            Path::new("Taxes").join("2026")
+        );
+        assert_eq!(part(&home), Path::new(""));
+        assert_eq!(part(&at("someone else")), at("someone else"));
+        assert_eq!(within(&home, None), home);
+    }
+
+    #[test]
+    fn the_whole_folder_of_a_file_is_searched() {
+        let shown = Shown::new(None);
+        let long = "a folder with quite a long name";
+        shown.opened(&at("Taxes").join(long).join(long).join("budget.docx"));
+        shown.opened(&at("letter.docx"));
+        assert!(!shown.rows()[1].folder.contains("Taxes"));
+        let found = |query: &str| {
+            let rows = shown.matching(query).into_iter();
+            rows.map(|(place, row)| (place, row.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("taxes"), [(1, "budget.docx".to_owned())]);
+        assert_eq!(found("LETTER"), [(0, "letter.docx".to_owned())]);
+        assert_eq!(found("").len(), 2);
+        assert!(found("nothing").is_empty());
+    }
+
+    #[test]
     fn a_long_folder_keeps_its_end() {
         let short = root().join("reports");
         assert_eq!(shorter(&short, 44), short.to_string_lossy());
@@ -914,6 +1263,8 @@ mod tests {
                 name,
                 folder,
                 pinned,
+                gone: false,
+                opening: false,
             };
             row.line()
         };

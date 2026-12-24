@@ -290,9 +290,9 @@ pub fn print(job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()
     let mut settings = Settings::of(&options.printer)?;
     let copies = options.copies.clamp(1, JobOptions::MAX_COPIES);
     // A driver that cannot repeat the job itself, in order, gets it repeated.
-    let repeats = copies > 1
-        && !(capability(&settings.name, DC_COPIES) >= i32::from(copies)
-            && capability(&settings.name, DC_COLLATE) == 1);
+    let by_itself = capability(&settings.name, DC_COPIES) >= i32::from(copies)
+        && capability(&settings.name, DC_COLLATE) == 1;
+    let repeats = copies > 1 && !by_itself;
     let both = options.sides != Sides::One;
     {
         let mode = settings.mode();

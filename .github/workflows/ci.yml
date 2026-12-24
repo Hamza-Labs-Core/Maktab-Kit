@@ -30,24 +30,37 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # From here on every step runs, also after one that failed, so that one
+      # mistake does not hide the next. The job is red all the same.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The kit alone, without the native window parts (Slint chrome only).
-      - run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
       # The console helper alone, without Slint or windows-sys.
-      - run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
       # The lightweight uninstaller core alone, without HTTP/TLS or Slint.
-      - run: cargo clippy -p maktab-kit --no-default-features --features uninstall --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features uninstall --all-targets --locked -- -D warnings
       # The recent files and the open window, without the native window parts.
-      - run: cargo clippy -p maktab-kit --no-default-features --features files --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features files --all-targets --locked -- -D warnings
       # The Maktab-wide settings file alone, without Slint.
-      - run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
       # The rules for the caret alone, without Slint.
-      - run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
-      - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
-      - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
       - name: Verify the console feature pulls no Slint or external crates
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
@@ -58,7 +71,7 @@ jobs:
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $tokens = $null
@@ -72,12 +85,14 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
-      - run: cargo test --no-fail-fast --workspace --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast --workspace --locked
         env:
           MAKTAB_PRINT_OUT: ${{ github.workspace }}/print-files
       # The PDF writer alone, as the wasm32 crates of the apps use it.
-      - if: runner.os == 'Linux'
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           rustup target add wasm32-unknown-unknown
           cargo clippy -p maktab-print --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
@@ -165,13 +180,18 @@ jobs:
           name: print-files-${{ runner.os }}
           path: print-files/
           if-no-files-found: ignore
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features files --locked
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features caret --locked
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features files --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features caret --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           cargo build -p maktab-suite-setup --locked
@@ -179,18 +199,19 @@ jobs:
           python .github/scripts/check_icons.py target/debug/maktab-suite-setup.exe
           if ($LASTEXITCODE) { throw 'Maktab Setup has no proper icon' }
       # Several real processes write the shared settings at once, on each system.
-      - run: cargo test -p maktab-kit --no-default-features --features shared --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo test -p maktab-kit --no-default-features --features shared --locked --no-fail-fast
       - name: Exercise installed and recovery uninstallers on Windows
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: ./.github/scripts/build-setup-fixtures.ps1
       - name: Maktab Setup installs, updates and removes itself
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         timeout-minutes: 20
         run: ./.github/scripts/test-self-install.ps1
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $vhd = Join-Path $env:RUNNER_TEMP 'maktab-second-drive.vhd'
@@ -219,10 +240,12 @@ jobs:
             $detachScript | diskpart | Out-Host
             Remove-Item -Force -ErrorAction SilentlyContinue $vhd
           }
-      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features update --locked
-      - run: cargo test --no-fail-fast -p maktab-kit --features update --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features update --locked
+      - if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -p maktab-kit --features update --locked
       - name: Verify live sign_feed.py output with Rust updater
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: |
           tmp=$(mktemp -d)
@@ -247,6 +270,7 @@ jobs:
       # just as downstream apps do during release packaging, so Slint release
       # debug-info and a11y checks are caught here first.
       - name: Run maktab-setup tests in release mode
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -255,7 +279,8 @@ jobs:
           MAKTAB_SETUP_BRAND=bareed MAKTAB_SETUP_VERSION=0.6.57 MAKTAB_SETUP_TEST_UI=1 \
             cargo test -p maktab-setup --release --locked --bin maktab-setup -- tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english --exact
       # Render the gallery with the software renderer; no window is opened.
-      - run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The default setup window in its states, Arabic and English.
       # Also after a failed test, to see what it was about.
       - if: ${{ !cancelled() }}
@@ -265,7 +290,7 @@ jobs:
       # Render all six suite apps' setup designs plus Maktab Setup (all 7 side by side,
       # light & dark, EN & AR) and prove Bareed's setup matches its original window pixel for pixel.
       - name: Render all seven setup designs and verify Bareed pixel parity
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -315,17 +340,23 @@ jobs:
             "Bareed original setup.slint" "Maktab-Kit bareed_setup.slint"
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
-      - run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       # The print window with the sample document.
-      - run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
       # The File menu with its recent files, and the question about a missing one.
-      - run: cargo run -p maktab-kit-gallery --bin file_menu_shots --locked -- screenshots/file-menu
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin file_menu_shots --locked -- screenshots/file-menu
       # The shared Settings window, and the title bar with the gear in it.
-      - run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
       # The shared help window with the sample guide.
-      - run: cargo run -p maktab-kit-gallery --bin help_shots --locked -- screenshots/help
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin help_shots --locked -- screenshots/help
       # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
-      - run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: ${{ !cancelled() && runner.os == 'Linux' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

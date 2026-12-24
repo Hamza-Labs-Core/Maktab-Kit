@@ -165,7 +165,8 @@ macro_rules! print_window {
                 state.on_close(move || {
                     let Some(ui) = weak.upgrade() else { return };
                     if !hold_close(&ui) {
-                        close(&ui, &o, Outcome::None);
+                        // It can be done without the window having heard.
+                        close(&ui, &o, o.session.view().outcome);
                     }
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());

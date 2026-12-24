@@ -125,6 +125,16 @@ impl Bed {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    /// Lets the job end, without the window hearing of it.
+    fn printed_unheard(&self) {
+        self.notes.stuck.store(false, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.notes.jobs.lock().unwrap().is_empty() {
+            assert!(Instant::now() < end, "never printed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     /// The control with this name. The title bar and the page under the panel
     /// can have one of the same name; the panel comes last.
     fn element(&self, label: &str) -> ElementHandle {
@@ -508,16 +518,22 @@ fn asks_before_it_loses_a_pdf() {
 #[test]
 fn a_job_that_was_done_before_the_answer_is_printed() {
     let bed = bed(false, None);
+    bed.notes.stuck.store(true, Ordering::Relaxed);
     bed.state().invoke_print();
     assert!(print_window::hold_close(&bed.ui));
-    let end = Instant::now() + Duration::from_secs(60);
-    while bed.notes.jobs.lock().unwrap().is_empty() {
-        assert!(Instant::now() < end, "never printed");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // The window has not heard of the end yet.
-    std::thread::sleep(Duration::from_millis(500));
+    bed.printed_unheard();
     bed.state().invoke_stop();
+    assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
+}
+
+#[test]
+fn a_job_that_was_done_at_once_is_told_on_close() {
+    let bed = bed(false, None);
+    bed.state().invoke_print();
+    bed.printed_unheard();
+    // It was done before the window asked whether it is printing.
+    bed.state().set_printing(false);
+    bed.state().invoke_close();
     assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
 }
 

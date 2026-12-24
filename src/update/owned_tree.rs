@@ -3394,10 +3394,12 @@ mod tests {
             // Retry only the identified backup left by a completed save.
             (("src/store.rs", "publish_in"), ["remove_file"].into()),
             (("src/store.rs", "pending_backup"), ["remove_file"].into()),
-            (
-                ("src/store.rs", "exchange"),
-                ["replace", "renameat2"].into(),
-            ),
+            // ReplaceFileW, which keeps the old file under a backup name.
+            (("src/store.rs", "exchange"), ["replace"].into()),
+            // Swaps the document and its verified new version, never one-way.
+            (("src/store.rs", "swap"), ["renameat2"].into()),
+            // The old version, over the empty file a cut-short save left there.
+            (("src/store.rs", "restore_missing"), ["rename"].into()),
             (
                 ("src/store.rs", "move_new"),
                 ["MoveFileExW", "remove_file", "rename"].into(),

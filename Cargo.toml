@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.30"
+version = "0.9.32"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
@@ -25,7 +25,7 @@ default = ["winit"]
 slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
-winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys"]
+winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys", "dep:objc2-app-kit", "dep:x11rb"]
 # The recent files of an app and the system's window for opening files.
 files = ["slint", "slint?/raw-window-handle-06", "dep:rfd", "dep:serde_json", "dep:tempfile"]
 # Attach a GUI-subsystem Windows binary to its parent terminal, detach before
@@ -120,6 +120,20 @@ windows-sys = { version = "0.61", optional = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Where the pointer is while files are dragged over the window. The windows of
+# the app bring both crates already.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
+    "std",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = { version = "0.13", optional = true, default-features = false }
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"

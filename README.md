@@ -36,6 +36,7 @@ Everything that is the same in every app lives here once:
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
+| Files dragged from another program onto the window, with the place where they are let go | `src/drops.rs` |
 | The files an app opened last, the system's windows for opening and saving files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
 The kit invents nothing app-specific: the app gives its id, title, saved state, which optional
@@ -49,7 +50,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.30" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.32" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -530,6 +531,37 @@ below are the kit's parts from before 0.5, unchanged. They read `Tokens`, draw p
 keep their own tooltip bubble. An app uses one tooltip family in a window: `TipBubble` with
 `Action`, `StatusIcon` and `DropMenu`, or `TooltipLayer` with `IconButton`, `StateIcon` and
 `TitleBar`.
+
+## Files dropped on the window
+
+Slint keeps **one** filter for the native events of a window, and a second `on_winit_window_event`
+replaces the first without a word. So the kit installs none. The app passes the events on to a
+`Listener`, in the filter it has already, or in one like this when it has none:
+
+```rust
+use maktab_kit::drops::{Drag, Listener};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+let drops = Listener::new(&ui, |ui, drag| match drag {
+    Drag::Over(at) => { /* show what happens when the files are let go here */ }
+    Drag::Left => { /* hide it again */ }
+    Drag::Dropped(paths, at) => { /* open them, or put them where `at` is */ }
+});
+ui.window().on_winit_window_event(move |_, event| {
+    if let WindowEvent::Focused(active) = event { /* what the app did here before */ }
+    drops.hear(event);
+    EventResult::Propagate
+});
+```
+
+- Look for `on_winit_window_event` in the app first. There may be only one for each window.
+- A drop opens a file like Open does: ask the same question about unsaved changes first, and ignore
+  the drop while a dialog or a question is open.
+- Read the files right away. Some programs delete theirs as soon as they have handed them over.
+- `at` is the place in the window, from its left and top edge. It is `None` when the system does not
+  say.
+- This works on Windows, macOS and Linux with X11. A window on Wayland is not told about dragged
+  files, so keep a button for choosing files as well.
 
 ## Recent files and the File menu
 

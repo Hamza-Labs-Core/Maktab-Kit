@@ -11,6 +11,8 @@
 //! - `suite`: the seven apps, where to find them and how to launch them.
 //! - `commands`: the command field's filter.
 //! - `snap`: Windows 11 Snap Layouts on the custom maximize button.
+//! - `drops`: files dragged from another program onto the window, with the
+//!   place where they are let go.
 //! - `motion`: the system's reduce-motion setting, for the spinners.
 //! - `console` (behind the `console` feature; pulls no external dependencies
 //!   and no Slint): attach a GUI-subsystem Windows binary to its parent
@@ -42,6 +44,8 @@ pub mod caret;
 pub mod commands;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(feature = "slint")]
+pub mod drops;
 #[cfg(feature = "files")]
 pub mod files;
 pub mod guide;

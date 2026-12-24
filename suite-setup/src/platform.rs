@@ -251,11 +251,10 @@ pub fn cleanup_app_stage_dir(app_stage: &Path) {
     let Some(slug) = app_stage.file_name().and_then(|s| s.to_str()) else {
         return;
     };
-    let Some(name) = [
-        "Bareed", "Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7",
-    ]
-    .into_iter()
-    .find(|n| n.eq_ignore_ascii_case(slug)) else {
+    let Some(name) = crate::stage::APPS
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(slug))
+    else {
         return;
     };
     maktab_kit::update::forget_partial(app_stage, name, "windows-x64");
@@ -371,6 +370,14 @@ pub fn cleanup_stale_staging_dirs(temp_root: &Path, stop: &AtomicBool) -> usize 
     removed
 }
 
+fn has_stage_dir(temp_root: &Path) -> bool {
+    fs::read_dir(temp_root).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| is_generated_stage_dir_name(&entry.file_name().to_string_lossy()))
+    })
+}
+
 /// Cleans folders of earlier runs without holding up this one.
 pub struct BackgroundCleanup {
     stop: Arc<AtomicBool>,
@@ -383,7 +390,20 @@ impl BackgroundCleanup {
         let (tx, done) = mpsc::channel();
         let stopped = Arc::clone(&stop);
         std::thread::spawn(move || {
-            cleanup_stale_staging_dirs(&temp_root, &stopped);
+            // The file that has just updated this copy still runs for a moment
+            // and cannot be deleted yet. A few more looks take care of it.
+            for wait in [0, 2, 5, 15] {
+                for _ in 0..wait * 20 {
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                cleanup_stale_staging_dirs(&temp_root, &stopped);
+                if stopped.load(Ordering::Acquire) || !has_stage_dir(&temp_root) {
+                    break;
+                }
+            }
             let _ = tx.send(());
         });
         Self { stop, done }

@@ -214,6 +214,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: ./.github/scripts/test-self-install.ps1
+      - name: An installed Maktab updates itself to the published release
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-update.ps1
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

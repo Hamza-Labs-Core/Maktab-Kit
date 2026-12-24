@@ -1607,15 +1607,54 @@ pub fn verify_authenticode_with_publisher(
     }
 }
 
+/// Requires the embedded signature of `path` to carry a timestamp, so that it
+/// stays valid after the certificate ends. This only looks for one: call
+/// [`verify_authenticode_with_publisher`] first.
 #[cfg(windows)]
-fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateError> {
+pub fn require_authenticode_timestamp(path: &Path) -> Result<(), UpdateError> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    with_authenticode_signer(&wide_path, |_, signer| {
+        let attributes = &signer.UnauthAttrs;
+        if !attributes.rgAttr.is_null() {
+            // SAFETY: the signer's attribute list is alive for this whole call.
+            let list =
+                unsafe { std::slice::from_raw_parts(attributes.rgAttr, attributes.cAttr as usize) };
+            for attribute in list {
+                // SAFETY: Windows ends every object identifier with NUL.
+                let id = unsafe { std::ffi::CStr::from_ptr(attribute.pszObjId.cast()) };
+                // The older countersignature and the RFC 3161 one.
+                if attribute.cValue > 0
+                    && matches!(
+                        id.to_bytes(),
+                        b"1.2.840.113549.1.9.6" | b"1.3.6.1.4.1.311.3.3.1"
+                    )
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Err(UpdateError::AuthenticodeFailed(
+            "the signature has no timestamp".into(),
+        ))
+    })
+}
+
+/// Reads the embedded signature of a file and hands its certificates and its
+/// signer to `read`.
+#[cfg(windows)]
+fn with_authenticode_signer<T>(
+    wide_path: &[u16],
+    read: impl FnOnce(
+        *mut core::ffi::c_void,
+        &windows_sys::Win32::Security::Cryptography::CMSG_SIGNER_INFO,
+    ) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
     use std::ptr;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
-        CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
-        CertFreeCertificateContext, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
-        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+        CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore,
+        CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
     };
 
     let mut encoding = 0u32;
@@ -1688,6 +1727,24 @@ fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateErro
         // SAFETY: `buf` was populated by `CryptMsgGetParam` with a valid
         // `CMSG_SIGNER_INFO` header.
         let signer = unsafe { &*(buf.as_ptr() as *const CMSG_SIGNER_INFO) };
+        read(store, signer)
+    })();
+
+    unsafe {
+        CertCloseStore(store, 0);
+        CryptMsgClose(msg);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateError> {
+    use std::ptr;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_FIND_SUBJECT_CERT, CERT_INFO, CertFindCertificateInStore, CertFreeCertificateContext,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+    with_authenticode_signer(wide_path, |store, signer| {
         let mut cert_info: CERT_INFO = unsafe { std::mem::zeroed() };
         cert_info.Issuer = signer.Issuer;
         cert_info.SerialNumber = signer.SerialNumber;
@@ -1715,13 +1772,7 @@ fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateErro
             ));
         }
         Ok(subject)
-    })();
-
-    unsafe {
-        CertCloseStore(store, 0);
-        CryptMsgClose(msg);
-    }
-    result
+    })
 }
 
 impl StagedUpdate {

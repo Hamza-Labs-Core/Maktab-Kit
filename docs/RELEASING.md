@@ -518,14 +518,27 @@ top of `maktab-install`.
   Installed apps row.
 - If any step fails, the download opens its own window and installs the apps as
   before. The reason is in `%TEMP%\maktab-suite-setup.log`.
-- `--quiet` never installs Maktab Setup itself.
+- When the check at the start finds a newer stable release, the installed copy
+  updates itself (`self_update.rs`). The window says "Updating Maktab…" while it
+  downloads `MaktabSetup-windows-x64.exe` into a private new folder in `%TEMP%`.
+  The file must have the size and SHA-256 that GitHub states, a valid signature
+  with a timestamp by our publisher, and the version of the release as its own.
+  Then it starts, and takes the place of the open window as described above.
+  Until this window closes nothing has changed. If anything is wrong the
+  download is deleted, and the window stays usable and links to the release.
+  Each version is tried once per start.
+- Copies up to 0.9.36 only show the link. They need one last manual download.
+- `--quiet` never installs or updates Maktab Setup itself.
 - Its uninstaller never touches the apps or their files, and says so.
 
 The build embeds the uninstaller from `MAKTAB_SUITE_UNINSTALLER`: `maktab-uninstall`
 built with `MAKTAB_UNINSTALL_APP=Maktab` and `MAKTAB_UNINSTALL_LAYOUT=versioned`.
 The release workflow signs it first and cannot build without it. A build without
 it, such as `cargo run`, stays where it is.
-`.github/scripts/test-self-install.ps1` goes through all of this in CI.
+`.github/scripts/test-self-install.ps1` goes through all of this in CI, and
+`test-self-update.ps1` lets an older build update itself to the latest published
+release. The release workflow also runs our own checks on the file it has just
+signed, because installed copies would refuse one that fails them.
 
 ### Maktab Setup on Linux and macOS
 

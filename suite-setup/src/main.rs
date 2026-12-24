@@ -29,6 +29,7 @@ mod engine;
 mod home;
 mod look;
 mod platform;
+mod self_update;
 mod source;
 mod stage;
 #[cfg(unix)]
@@ -45,10 +46,11 @@ use engine::{
     AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision, PresentationPhase,
     ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
     SuiteExitCode, SuitePresentation, default_log_path, entry_progress, evaluate_suite_state,
-    format_entry_badge, format_size, parse_newer_suite_version,
+    format_entry_badge, format_size, log_suite_event,
 };
 use maktab_kit::shared::Choices;
-use maktab_kit::update::status::Lang;
+use maktab_kit::update::status::{Lang, UpdateError};
+use self_update::{Release, Step, Updates};
 use semver::Version;
 use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
 use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
@@ -287,6 +289,16 @@ enum ActiveBanner {
     SuiteUpgradeRequired {
         newer_version: Option<Version>,
     },
+    /// The installed copy downloads its own new version and opens it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Updating {
+        received: u64,
+        total: u64,
+    },
+    /// It could not. This copy goes on, with a link to the download.
+    UpdateFailed {
+        version: Version,
+    },
 }
 
 fn from_presentation_phase(phase: PresentationPhase) -> SuitePhase {
@@ -362,6 +374,8 @@ struct UiSnapshot {
     overall_progress: f32,
     activity: OverallActivity,
     banner: ActiveBanner,
+    /// What the window says about a newer Maktab when nothing is more urgent.
+    newer: ActiveBanner,
     cancelling: bool,
     /// Cancel came after a setup had started, so that one still finishes.
     finishing: bool,
@@ -377,6 +391,7 @@ impl UiSnapshot {
             overall_progress: 0.0,
             activity: OverallActivity::None,
             banner: ActiveBanner::None,
+            newer: ActiveBanner::None,
             cancelling: false,
             finishing: false,
         }
@@ -715,6 +730,29 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         }
         _ => pres.overall_status,
     };
+    let updating = matches!(snap.banner, ActiveBanner::Updating { .. });
+    let overall_status = if let ActiveBanner::Updating { received, total } = snap.banner {
+        let part = received as f32 / total.max(1) as f32;
+        let unit = if rtl { "م.ب" } else { "MB" };
+        ui.set_overall_progress(part.min(1.0));
+        ui.set_overall_pct_text(
+            format!(
+                "{} · {} / {} {unit}",
+                downloaded_percent(part, rtl),
+                received / 1048576,
+                total / 1048576
+            )
+            .into(),
+        );
+        if rtl {
+            "جارٍ تحديث مكتب…"
+        } else {
+            "Updating Maktab…"
+        }
+        .into()
+    } else {
+        overall_status
+    };
     ui.set_overall_status(overall_status.into());
 
     // Build combined copyable list of ALL failed/skipped/unconfirmed app reasons (S12).
@@ -734,7 +772,22 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
     ui.set_all_errors_text(all_errors.join("\n").into());
 
     let (title, desc, primary_label) = match &snap.banner {
-        ActiveBanner::None => (String::new(), String::new(), String::new()),
+        ActiveBanner::None | ActiveBanner::Updating { .. } => {
+            (String::new(), String::new(), String::new())
+        }
+        ActiveBanner::UpdateFailed { version } => (
+            if rtl {
+                "تعذّر على مكتب تحديث نفسه".into()
+            } else {
+                "Maktab could not update itself".into()
+            },
+            if rtl {
+                format!("كل شيء يعمل كالمعتاد. يمكنك تنزيل الإصدار {version} بنفسك.")
+            } else {
+                format!("Everything still works. You can download version {version} yourself.")
+            },
+            String::new(),
+        ),
         ActiveBanner::Offline => {
             if rtl {
                 (
@@ -912,9 +965,12 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
             }
         }
     };
-    let show_download_latest = matches!(snap.banner, ActiveBanner::SuiteUpgradeRequired { .. })
-        || snap.entries.iter().any(AppEntry::needs_suite_upgrade);
-    ui.set_show_download_latest(show_download_latest);
+    let show_download_latest = matches!(
+        snap.banner,
+        ActiveBanner::SuiteUpgradeRequired { .. } | ActiveBanner::UpdateFailed { .. }
+    ) || snap.entries.iter().any(AppEntry::needs_suite_upgrade);
+    ui.set_show_download_latest(show_download_latest && !updating);
+    ui.set_updating(updating);
     ui.set_banner_title(title.into());
     ui.set_banner_desc(desc.into());
     ui.set_banner_primary_label(primary_label.into());
@@ -1148,7 +1204,7 @@ type LiveEngine = SuiteEngine<OnlinePackageSource, SystemInstallerRunner, System
 
 /// Best-effort HTTPS check for whether a newer Maktab Setup release exists (Z8),
 /// running on a detached thread so Cancel/Close never waits for it (M5).
-fn check_newer_suite_release_online_with_cancel(cancel: &SuiteCancel) -> Option<Version> {
+fn look_for_newer_suite(updates: &Updates, cancel: &SuiteCancel) -> Option<Release> {
     if cancel.is_cancelled() {
         return None;
     }
@@ -1158,22 +1214,14 @@ fn check_newer_suite_release_online_with_cancel(cancel: &SuiteCancel) -> Option<
         let res = maktab_kit::update::net::fetch_feed_bytes(
             SUITE_LATEST_RELEASE_API_URL,
             Some(&hosts),
-            64 * 1024,
+            256 * 1024,
             std::time::Duration::from_secs(6),
             concat!("MaktabSetup/", env!("CARGO_PKG_VERSION")),
             false,
             None,
         )
-        .ok()
-        .and_then(|bytes| {
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let idx = text.find("\"tag_name\"")?;
-            let after = &text[idx + "\"tag_name\"".len()..];
-            let q1 = after.find('"')?;
-            let rest = &after[q1 + 1..];
-            let q2 = rest.find('"')?;
-            parse_newer_suite_version(SUITE_VERSION, &rest[..q2])
-        });
+        .map_err(|e| e.error)
+        .and_then(|answer| self_update::newer_release(&answer, SUITE_VERSION));
         let _ = tx.send(res);
     });
     loop {
@@ -1181,11 +1229,120 @@ fn check_newer_suite_release_online_with_cancel(cancel: &SuiteCancel) -> Option<
             return None;
         }
         match rx.recv_timeout(std::time::Duration::from_millis(20)) {
-            Ok(v) => return v,
+            Ok(Ok(newer)) => {
+                updates.set_answered();
+                return newer;
+            }
+            Ok(Err(e)) => {
+                log_self_update("looking for a newer version", &e);
+                return None;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
+}
+
+fn log_self_update(what: &str, error: &UpdateError) {
+    log_suite_event(
+        Some(&default_log_path()),
+        "warn",
+        "self-update",
+        &format!("{what}: {error:?}"),
+    );
+}
+
+/// The window as one run on another thread sees it.
+struct RunView {
+    weak: slint::Weak<SuiteSetup>,
+    snapshot: Arc<Mutex<UiSnapshot>>,
+    active_run: Arc<ActiveRun>,
+    run_id: u64,
+}
+
+impl RunView {
+    /// Changes what is shown, unless a newer run has taken over.
+    fn update(&self, change: impl FnOnce(&mut UiSnapshot)) {
+        if !self.active_run.is_current(self.run_id) {
+            return;
+        }
+        change(&mut self.snapshot.lock().unwrap());
+        let (snapshot, active_run) = (self.snapshot.clone(), self.active_run.clone());
+        let run_id = self.run_id;
+        let _ = self.weak.upgrade_in_event_loop(move |ui| {
+            if active_run.is_current(run_id) {
+                let snap = snapshot.lock().unwrap().clone();
+                render_snapshot(&ui, &snap, Lang::from_rtl(ui.get_rtl()));
+            }
+        });
+    }
+
+    /// The language the window shows now.
+    #[cfg(windows)]
+    fn language(&self, otherwise: Lang) -> Lang {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.weak.upgrade_in_event_loop(move |ui| {
+            let _ = tx.send(Lang::from_rtl(ui.get_rtl()));
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(otherwise)
+    }
+}
+
+/// Replaces this copy with `release` if it can. Returns what the window says
+/// about it otherwise, and `None` when the window is closing.
+fn update_itself(
+    release: &Release,
+    updates: &Updates,
+    view: &RunView,
+    cancel: &SuiteCancel,
+    lang: Lang,
+) -> Option<ActiveBanner> {
+    let version = release.version.clone();
+    let asset = match updates.step(release) {
+        Step::Hint => {
+            return Some(ActiveBanner::SuiteUpgradeRequired {
+                newer_version: Some(version),
+            });
+        }
+        Step::Tried => return Some(ActiveBanner::UpdateFailed { version }),
+        Step::Try(asset) => asset,
+    };
+    #[cfg(windows)]
+    {
+        let show = |received| {
+            let total = asset.size;
+            view.update(|snap| {
+                snap.mode = SessionMode::Checking;
+                snap.banner = ActiveBanner::Updating { received, total };
+            });
+        };
+        show(0);
+        let mut shown = 0;
+        let result = self_update::run(
+            &version,
+            &asset,
+            updates,
+            || view.language(lang),
+            cancel,
+            &mut |received, total| {
+                let percent = received * 100 / total.max(1);
+                if percent != shown {
+                    shown = percent;
+                    show(received);
+                }
+            },
+        );
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if let Err(e) = result {
+            log_self_update(&format!("updating to {version}"), &e);
+        }
+    }
+    // Only the installed copy gets here, and there is none yet.
+    #[cfg(not(windows))]
+    let _ = (asset, view, cancel, lang);
+    Some(ActiveBanner::UpdateFailed { version })
 }
 
 fn spawn_refresh(
@@ -1195,6 +1352,7 @@ fn spawn_refresh(
     active_run: Arc<ActiveRun>,
     lang: Lang,
     failed_only: bool,
+    updates: Arc<Updates>,
 ) {
     let (run_id, cancel, _prompts) = active_run.start_new();
     {
@@ -1239,11 +1397,29 @@ fn spawn_refresh(
         let newer_suite = if was_cancelled || pre_pres.phase == PresentationPhase::Offline {
             None
         } else {
-            check_newer_suite_release_online_with_cancel(&cancel)
+            look_for_newer_suite(&updates, &cancel)
         };
         if !active_run.is_current(run_id) {
             return;
         }
+        let newer = if let Some(release) = newer_suite {
+            let view = RunView {
+                weak: weak.clone(),
+                snapshot: snapshot.clone(),
+                active_run: active_run.clone(),
+                run_id,
+            };
+            view.update(|snap| snap.entries = entries.clone());
+            let Some(hint) = update_itself(&release, &updates, &view, &cancel, lang) else {
+                return;
+            };
+            if !active_run.is_current(run_id) {
+                return;
+            }
+            hint
+        } else {
+            ActiveBanner::None
+        };
         {
             let mut snap = snapshot.lock().unwrap();
             snap.entries = entries;
@@ -1257,13 +1433,17 @@ fn spawn_refresh(
             }
             let pres = snap.presentation(lang);
             let any_upgrade_required = snap.entries.iter().any(AppEntry::needs_suite_upgrade);
+            snap.newer = newer;
             snap.banner = match pres.phase {
                 PresentationPhase::Offline => ActiveBanner::Offline,
-                PresentationPhase::Ready if any_upgrade_required || newer_suite.is_some() => {
+                PresentationPhase::Ready
+                    if any_upgrade_required && matches!(snap.newer, ActiveBanner::None) =>
+                {
                     ActiveBanner::SuiteUpgradeRequired {
-                        newer_version: newer_suite,
+                        newer_version: None,
                     }
                 }
+                PresentationPhase::Ready => snap.newer.clone(),
                 _ => ActiveBanner::None,
             };
         }
@@ -1288,6 +1468,7 @@ fn spawn_install(
     active_run: Arc<ActiveRun>,
     lang: Lang,
     retry_failed_only: bool,
+    updates: Arc<Updates>,
 ) {
     let (run_id, cancel, prompts) = active_run.start_new();
     {
@@ -1326,6 +1507,7 @@ fn spawn_install(
             return;
         }
         let mut first_failed_idx: Option<usize> = None;
+        let mut all_done = false;
         {
             let mut snap = snapshot.lock().unwrap();
             snap.entries = entries;
@@ -1374,7 +1556,8 @@ fn spawn_install(
                 _ => {
                     snap.overall_progress = 1.0;
                     snap.activity = OverallActivity::Done;
-                    snap.banner = ActiveBanner::None;
+                    snap.banner = snap.newer.clone();
+                    all_done = true;
                 }
             }
         }
@@ -1393,6 +1576,26 @@ fn spawn_install(
                 ui.invoke_scroll_to_row(idx as i32);
             }
         });
+        // The check at the start got no answer, so Maktab may still be old.
+        // Results that need attention are not replaced by a new window.
+        if all_done
+            && !updates.answered()
+            && let Some(release) = look_for_newer_suite(&updates, &cancel)
+        {
+            let view = RunView {
+                weak,
+                snapshot,
+                active_run,
+                run_id,
+            };
+            if let Some(hint) = update_itself(&release, &updates, &view, &cancel, lang) {
+                view.update(|snap| {
+                    snap.mode = SessionMode::AfterBatch { cancelled: false };
+                    snap.newer = hint.clone();
+                    snap.banner = hint;
+                });
+            }
+        }
     });
 }
 
@@ -1431,6 +1634,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
         .collect();
     let snapshot = Arc::new(Mutex::new(UiSnapshot::new(initial_entries)));
     let active_run = Arc::new(ActiveRun::new());
+    let updates = Arc::new(Updates::new(installed.is_some(), cli.lang.is_some()));
 
     maktab_kit::settings::start(Choices::default());
     look::connect(&ui, &snapshot, cli.lang);
@@ -1520,6 +1724,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
     let engine_go = engine.clone();
     let snap_go = snapshot.clone();
     let run_go = active_run.clone();
+    let updates_go = updates.clone();
     ui.on_start_install(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
@@ -1530,6 +1735,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
                 run_go.clone(),
                 lang,
                 false,
+                updates_go.clone(),
             );
         }
     });
@@ -1538,6 +1744,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
     let engine_retry = engine.clone();
     let snap_retry = snapshot.clone();
     let run_retry = active_run.clone();
+    let updates_retry = updates.clone();
     ui.on_retry_failed(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
@@ -1552,6 +1759,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
                         run_retry.clone(),
                         lang,
                         true,
+                        updates_retry.clone(),
                     );
                 }
                 RetryAction::ContinueBatch => {
@@ -1562,6 +1770,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
                         run_retry.clone(),
                         lang,
                         true,
+                        updates_retry.clone(),
                     );
                 }
                 RetryAction::None => {}
@@ -1573,6 +1782,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
     let engine_online = engine.clone();
     let snap_online = snapshot.clone();
     let run_online = active_run.clone();
+    let updates_online = updates.clone();
     ui.on_retry_online(move || {
         if let Some(ui) = weak.upgrade() {
             let lang = Lang::from_rtl(ui.get_rtl());
@@ -1583,6 +1793,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
                 run_online.clone(),
                 lang,
                 false,
+                updates_online.clone(),
             );
         }
     });
@@ -1693,6 +1904,7 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
         active_run.clone(),
         initial_lang,
         false,
+        updates,
     );
     let _ = platform::fit_and_center_window(ui.window(), DEFAULT_WIN_W, DEFAULT_WIN_H);
     #[cfg(windows)]

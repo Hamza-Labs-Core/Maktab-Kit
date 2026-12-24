@@ -189,6 +189,19 @@ jobs:
           if (Test-Path "$env:LOCALAPPDATA\Programs\Maktab") { throw 'A quiet run installed Maktab Setup' }
           # A second run finds everything current.
           Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
+      - name: Installed copies accept this release as their update
+        shell: pwsh
+        env:
+          MAKTAB_SIGNED_SETUP: ${{ github.workspace }}/dist/out/MaktabSetup-windows-x64.exe
+        run: |
+          cargo test --locked --target-dir "target/${{ github.sha }}" -p maktab-suite-setup -- --ignored --exact self_update::tests::windows::a_signed_release_is_accepted
+          if ($LASTEXITCODE) { throw 'Installed copies would refuse this release' }
+      # This release is not public yet, so an older build of this code updates
+      # itself to the one published before.
+      - name: An installed Maktab updates itself to the published release
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-update.ps1 -Uninstaller dist/uninstaller/uninstall.exe -TargetDir "target/${{ github.sha }}" -Release
       - name: Write MaktabSetup-SHA256SUMS.txt
         shell: pwsh
         run: |

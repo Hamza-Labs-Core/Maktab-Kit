@@ -3620,6 +3620,78 @@ fn screenshots() {
         ("done-en-dark", false, true, "done", SuitePhase::Done, w, h),
         ("done-ar-light", true, false, "done", SuitePhase::Done, w, h),
         ("done-ar-dark", true, true, "done", SuitePhase::Done, w, h),
+        (
+            "updating-en-light",
+            false,
+            false,
+            "updating",
+            SuitePhase::Checking,
+            w,
+            h,
+        ),
+        (
+            "updating-en-dark",
+            false,
+            true,
+            "updating",
+            SuitePhase::Checking,
+            w,
+            h,
+        ),
+        (
+            "updating-ar-light",
+            true,
+            false,
+            "updating",
+            SuitePhase::Checking,
+            w,
+            h,
+        ),
+        (
+            "updating-ar-dark",
+            true,
+            true,
+            "updating",
+            SuitePhase::Checking,
+            w,
+            h,
+        ),
+        (
+            "update-failed-en-light",
+            false,
+            false,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-en-dark",
+            false,
+            true,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-ar-light",
+            true,
+            false,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-ar-dark",
+            true,
+            true,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
     ];
 
     for (name, rtl, dark, mode, phase, rw, rh) in shots {
@@ -3628,6 +3700,7 @@ fn screenshots() {
         ui.set_phase(phase);
         ui.set_is_cancelling(false);
         ui.set_show_download_latest(false);
+        ui.set_updating(false);
         ui.set_all_checked(true);
         ui.set_some_checked(true);
         ui.set_selected_count(5);
@@ -3670,6 +3743,14 @@ fn screenshots() {
         ui.set_apps(sample_rows(&ui, rtl, mode));
         ui.invoke_scroll_to_row(0);
         match mode {
+            "updating" | "update-failed" => {
+                let snap = if mode == "updating" {
+                    updating_snapshot()
+                } else {
+                    update_failed_snapshot()
+                };
+                render_snapshot(&ui, &snap, Lang::from_rtl(rtl));
+            }
             "progress" => {
                 let lang = Lang::from_rtl(rtl);
                 let snap = running_snapshot();
@@ -4150,6 +4231,68 @@ fn the_footer_shows_whole_words_at_the_smallest_size() {
 
 /// A batch midway: one app done, one installing, one ready, two downloading and
 /// one waiting for its turn.
+/// Every app is current, and Maktab downloads its own new version.
+fn updating_snapshot() -> UiSnapshot {
+    let entries = official_catalog().into_iter().map(|spec| {
+        let mut entry = AppEntry::new(spec, true);
+        entry.availability = AppAvailability::UpToDate {
+            installed: Version::new(0, 2, 0),
+        };
+        entry
+    });
+    let mut snap = UiSnapshot::new(entries.collect());
+    snap.banner = ActiveBanner::Updating {
+        received: 9 * 1024 * 1024,
+        total: 21 * 1024 * 1024,
+    };
+    snap
+}
+
+fn update_failed_snapshot() -> UiSnapshot {
+    let mut snap = updating_snapshot();
+    snap.mode = SessionMode::AfterCheck { cancelled: false };
+    snap.banner = ActiveBanner::UpdateFailed {
+        version: Version::new(0, 9, 37),
+    };
+    snap
+}
+
+#[test]
+fn maktab_shows_its_own_update_and_goes_on_when_that_fails() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    for (lang, status, amount, failed) in [
+        (
+            Lang::En,
+            "Updating Maktab…",
+            "42% downloaded · 9 / 21 MB",
+            "Maktab could not update itself",
+        ),
+        (
+            Lang::Ar,
+            "جارٍ تحديث مكتب…",
+            "تم تنزيل 42% · 9 / 21 م.ب",
+            "تعذّر على مكتب تحديث نفسه",
+        ),
+    ] {
+        ui.set_rtl(lang.is_rtl());
+        let updating = updating_snapshot();
+        render_snapshot(&ui, &updating, lang);
+        assert!(ui.get_updating() && !ui.get_show_download_latest());
+        assert_eq!(ui.get_overall_status(), status);
+        assert_eq!(ui.get_overall_pct_text(), amount);
+        assert!(ui.get_selection_locked());
+        // The window can close, so the new version can take its place.
+        #[cfg(windows)]
+        assert!(crate::home::is_idle(&updating));
+
+        render_snapshot(&ui, &update_failed_snapshot(), lang);
+        assert!(!ui.get_updating() && ui.get_show_download_latest());
+        assert_eq!(ui.get_banner_title(), failed);
+        assert!(ui.get_banner_desc().contains("0.9.37"));
+        assert_eq!(ui.get_phase(), SuitePhase::Ready);
+    }
+}
+
 fn running_snapshot() -> UiSnapshot {
     const MB: u64 = 1024 * 1024;
     let sizes = [55, 38, 39, 38, 37, 38];

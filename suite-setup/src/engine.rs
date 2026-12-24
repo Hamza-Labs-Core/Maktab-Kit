@@ -82,6 +82,12 @@ impl SuiteCancel {
         self.batch.load(Ordering::Acquire)
     }
 
+    /// Stops a download of this run that is under way.
+    #[cfg(windows)]
+    pub fn flag(&self) -> &AtomicBool {
+        &self.batch
+    }
+
     /// Registers a fresh per-app `CancelGate` in `Preparing` (immediately
     /// transitioning it to `Cancelled` if the batch is already cancelled).
     pub fn begin_app_gate(&self) -> Arc<CancelGate> {
@@ -1886,7 +1892,7 @@ pub fn wait_for_stages(limit: Duration) -> bool {
     !wait.timed_out()
 }
 
-struct LiveTransfer {
+pub(crate) struct LiveTransfer {
     note: Note,
     path: PathBuf,
     record: PathBuf,
@@ -1895,7 +1901,7 @@ struct LiveTransfer {
 }
 
 impl LiveTransfer {
-    fn new(stage: &Path, name: &str, target: &str, note: Note) -> Self {
+    pub(crate) fn new(stage: &Path, name: &str, target: &str, note: Note) -> Self {
         let (path, record) = download_paths(stage, name, target);
         Self {
             note,
@@ -1906,7 +1912,7 @@ impl LiveTransfer {
         }
     }
 
-    fn observe(&mut self, received: u64) {
+    pub(crate) fn observe(&mut self, received: u64) {
         if !self.created_here || self.output.is_some() {
             return;
         }
@@ -1921,7 +1927,7 @@ impl LiveTransfer {
         }
     }
 
-    fn discard(self, version: &str, hash: &str) {
+    pub(crate) fn discard(self, version: &str, hash: &str) {
         use maktab_kit::update::{fs_ops, install_paths::plain, owned_tree};
         use sha2::{Digest, Sha256};
         if !self.created_here {
@@ -2038,6 +2044,14 @@ impl PrivateStagingDir {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Leaves the folder to the next start, because its file is running.
+    #[cfg(windows)]
+    pub(crate) fn leave(mut self) {
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
     }
 }
 

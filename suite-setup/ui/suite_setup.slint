@@ -247,6 +247,8 @@ export component SuiteSetup inherits Window {
     // What Cancel does in the current state, in the window's language.
     in-out property <string> cancel-note: "";
     in-out property <bool> show-download-latest: false;
+    // Maktab is replacing itself: the header shows its progress.
+    in-out property <bool> updating: false;
 
     in-out property <bool> can-cancel: true;
     in-out property <bool> has-retryable: false;
@@ -351,7 +353,7 @@ export component SuiteSetup inherits Window {
     property <bool> is-busy: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Checking;
     property <bool> is-finished: root.phase == SuitePhase.Done || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled;
     property <bool> is-selection-frozen: root.selection-locked || root.is-busy || root.is-finished || root.phase == SuitePhase.Offline;
-    property <bool> show-overall: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Done;
+    property <bool> show-overall: root.updating || root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Done;
     property <bool> show-banner: root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Offline || root.is-cancelling || root.show-download-latest;
 
     out property <string> window-heading: root.rtl ? "إعداد مكتب" : "Maktab Setup";

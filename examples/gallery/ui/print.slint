@@ -6,6 +6,8 @@ export { PrintState, PrintRow, PrintRowKind }
 export component PrintSample inherits Window {
     in-out property <int> under-clicks;
     in-out property <bool> asks-unsaved;
+    /// The lower edge of the print window, as in a lower window.
+    in-out property <length> tall: 780px;
     callback answered(UnsavedAnswer);
     in-out property <bool> rtl <=> Tokens.rtl;
     in-out property <bool> dark <=> Tokens.dark;
@@ -39,7 +41,7 @@ export component PrintSample inherits Window {
     if PrintState.open: PrintPanel {
         y: 40px;
         width: parent.width;
-        height: parent.height - 40px;
+        height: root.tall - 40px;
     }
     UnsavedDialog {
         open <=> root.asks-unsaved;

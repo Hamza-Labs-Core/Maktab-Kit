@@ -52,6 +52,8 @@ pub enum Error {
     Printer(String),
     /// This desktop has no window to ask for a file.
     NoPicker,
+    /// The printer writes a file, and the pages are for paper only.
+    MakesFile,
 }
 
 impl std::fmt::Display for Error {
@@ -61,6 +63,9 @@ impl std::fmt::Display for Error {
             Self::NoPages => f.write_str("no pages in the range"),
             Self::TooManyPages => f.write_str("too many pages"),
             Self::NoPicker => f.write_str("no window to choose a file"),
+            Self::MakesFile => {
+                f.write_str("the printer makes a file, and the pages are for paper only")
+            }
             Self::Document(why) | Self::File(why) | Self::Printer(why) => f.write_str(why),
         }
     }

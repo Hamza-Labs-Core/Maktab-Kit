@@ -3,7 +3,7 @@
 # alone (no default features) also builds for wasm32.
 [package]
 name = "maktab-print"
-version = "0.9.37"
+version = "0.9.38"
 edition = "2024"
 rust-version = "1.95"
 license = "MPL-2.0"

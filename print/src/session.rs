@@ -34,6 +34,11 @@ pub trait Printers: Send + Sync {
     fn one_paper(&self) -> bool {
         false
     }
+    /// Whether it writes a file and no paper, as far as the system knows. It
+    /// does not get pages that are for paper only.
+    fn makes_files(&self, _: &Printer) -> bool {
+        false
+    }
     /// Tells `cancel` of each sheet, if it knows.
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()>;
 }
@@ -49,6 +54,9 @@ impl Printers for System {
     }
     fn one_paper(&self) -> bool {
         system::one_paper()
+    }
+    fn makes_files(&self, printer: &Printer) -> bool {
+        system::makes_files(printer)
     }
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
         system::print(job, options, cancel)
@@ -77,6 +85,11 @@ pub struct Config {
     /// Whether the app lays its pages out for other margins.
     pub margins: bool,
     pub extras: Vec<Extra>,
+    /// The choice of `extras` that fits the document to a number of sheets.
+    /// It and the scale are one decision: all but its first option put the
+    /// scale to "Fit to page", and another scale brings back its first option,
+    /// which in turn brings back the scale from before.
+    pub fits: Option<&'static str>,
 }
 
 impl Config {
@@ -88,6 +101,7 @@ impl Config {
             scales: vec![Scale::Fit, Scale::Actual, Scale::Percent(100)],
             margins: true,
             extras: Vec::new(),
+            fits: None,
         }
     }
 }
@@ -159,6 +173,11 @@ pub struct View {
     pub message: String,
     /// The message is bad news.
     pub failed: bool,
+    /// What to know about these pages, such as what is not on them. It stays
+    /// while others are drawn.
+    pub notes: String,
+    /// Why these pages cannot be saved as a PDF. It is in `notes` too.
+    pub paper_only: String,
     pub can_print: bool,
     pub can_save: bool,
     pub outcome: Outcome,
@@ -174,6 +193,8 @@ enum Action {
 struct State {
     config: Config,
     setup: Setup,
+    /// The scale that [`Config::fits`] took the place of.
+    before_fits: Option<Scale>,
     percent: String,
     copies: String,
     sides: Sides,
@@ -231,7 +252,7 @@ impl Session {
     /// Starts drawing at once. `notify` is called from other threads after
     /// every change; it must only wake the window.
     pub fn open(
-        config: Config,
+        mut config: Config,
         source: Arc<dyn Source>,
         printers: Arc<dyn Printers>,
         notify: impl Fn() + Send + Sync + 'static,
@@ -240,10 +261,21 @@ impl Session {
             Scale::Percent(p) => p,
             _ => 100,
         };
+        let mut before_fits = None;
+        if let Some(fits) = config.fits {
+            if !config.scales.contains(&Scale::Fit) {
+                config.scales.insert(0, Scale::Fit);
+            }
+            if config.setup.option(fits) > 0 && config.setup.scale != Scale::Fit {
+                before_fits = Some(config.setup.scale);
+                config.setup.scale = Scale::Fit;
+            }
+        }
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 setup: config.setup.clone(),
                 config,
+                before_fits,
                 percent: percent.to_string(),
                 copies: "1".into(),
                 sides: Sides::One,
@@ -335,12 +367,23 @@ impl Session {
                         Scale::Percent(_) => Scale::Percent(percent(&s.percent).unwrap_or(100)),
                         scale => scale,
                     };
+                    s.before_fits = None;
+                    if let Some(fits) = s.config.fits.filter(|_| scale != Scale::Fit) {
+                        s.setup.options.insert(fits, 0);
+                    }
                 }
             }
             _ => {
                 let extra = s.config.extras.iter().find(|e| e.id == id);
                 if let Some(id) = extra.filter(|e| index < e.choices.len()).map(|e| e.id) {
                     s.setup.options.insert(id, index);
+                    let fits = s.config.fits == Some(id);
+                    if fits && index == 0 {
+                        s.setup.scale = s.before_fits.take().unwrap_or(s.setup.scale);
+                    } else if fits && s.setup.scale != Scale::Fit {
+                        s.before_fits = Some(s.setup.scale);
+                        s.setup.scale = Scale::Fit;
+                    }
                 }
             }
         });
@@ -623,6 +666,14 @@ fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
             }
         } else if let Some(action) = state.action.take() {
             let job = state.job.clone();
+            // It was asked for before the last choices were built.
+            if matches!(action, Action::Save(_)) && state.is_paper_only() {
+                state.missed = true;
+                drop(state);
+                (shared.notify)();
+                state = shared.lock();
+                continue;
+            }
             state.acting = true;
             let watched = Arc::downgrade(shared);
             let cancel = state.act.telling(move |at, all| {
@@ -638,6 +689,9 @@ fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
                 let job = job.ok_or(Error::NoPages)?;
                 match action {
                     Action::Print(mut options, mut printer, asked) => {
+                        if job.paper_only.is_some() && printers.makes_files(&printer) {
+                            return Err(Error::MakesFile);
+                        }
                         // Known only now that the last choices are built.
                         if let Some(sides) = job.sides {
                             if !asked {
@@ -781,12 +835,47 @@ impl State {
             && (!matches!(self.setup.scale, Scale::Percent(_)) || percent(&self.percent).is_some())
     }
 
-    fn can_save(&self) -> bool {
+    /// There are pages, or there will be.
+    fn has_pages(&self) -> bool {
         self.valid() && (self.job.is_some() || self.built != self.wanted)
     }
 
+    /// The pages that are drawn, until others say that they are not.
+    fn is_paper_only(&self) -> bool {
+        let job = self.job.as_ref();
+        job.is_some_and(|job| job.paper_only.is_some())
+    }
+
+    fn of_app(&self, (english, arabic): &(String, String)) -> String {
+        if self.config.arabic { arabic } else { english }.clone()
+    }
+
+    fn paper_only(&self) -> String {
+        let why = self.job.as_ref().and_then(|job| job.paper_only.as_ref());
+        why.map_or_else(String::new, |why| self.of_app(why))
+    }
+
+    fn notes(&self) -> String {
+        let Some(job) = &self.job else {
+            return String::new();
+        };
+        let told = job.paper_only.iter().chain(&job.notes);
+        let mut notes: Vec<String> = told.map(|words| self.of_app(words)).collect();
+        if self.one_paper && self.chosen_printer().is_some() && self.mixed() {
+            notes.push(self.say((
+                "The printer uses one paper size for all pages. Larger pages become smaller.",
+                "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+            )));
+        }
+        notes.join(" ")
+    }
+
+    fn can_save(&self) -> bool {
+        self.has_pages() && !self.is_paper_only()
+    }
+
     fn can_print(&self) -> bool {
-        self.can_save() && self.chosen_printer().is_some() && copies(&self.copies).is_some()
+        self.has_pages() && self.chosen_printer().is_some() && copies(&self.copies).is_some()
     }
 
     fn job_options(&self) -> Option<JobOptions> {
@@ -843,6 +932,8 @@ impl State {
             saving: self.is_saving(),
             message,
             failed,
+            notes: self.notes(),
+            paper_only: self.paper_only(),
             can_print: self.can_print(),
             can_save: self.can_save(),
             // The window closes with an outcome, and nobody would read this.
@@ -876,10 +967,15 @@ impl State {
         if !self.missed || acting {
             return (news, failed);
         }
-        let missed = self.say((
-            "The PDF was not saved. Save it again.",
-            "لم يُحفظ ملف PDF. احفظه مرة أخرى.",
-        ));
+        // Saving these pages again would not help. The notes say why.
+        let missed = self.say(if self.is_paper_only() {
+            ("The PDF was not saved.", "لم يُحفظ ملف PDF.")
+        } else {
+            (
+                "The PDF was not saved. Save it again.",
+                "لم يُحفظ ملف PDF. احفظه مرة أخرى.",
+            )
+        });
         if news.is_empty() {
             (missed, true)
         } else {
@@ -936,6 +1032,13 @@ impl State {
                     ),
                     "",
                 ),
+                Error::MakesFile => (
+                    (
+                        "This printer makes a file, and these pages are only for paper. Choose another printer.",
+                        "هذه الطابعة تحفظ في ملف، وهذه الصفحات للورق فقط. اختر طابعة أخرى.",
+                    ),
+                    "",
+                ),
                 Error::File(why) => (("The file could not be saved.", "تعذّر حفظ الملف."), why),
                 Error::Printer(why) => (
                     (
@@ -956,7 +1059,7 @@ impl State {
         if drawing {
             return (self.say(("Preparing pages…", "جارٍ تجهيز الصفحات…")), false);
         }
-        if self.job.as_ref().is_some_and(|j| j.partial) {
+        if self.job.as_ref().is_some_and(|job| job.partial) {
             let words = (
                 "Some parts of this document could not be drawn.",
                 "تعذّر رسم بعض أجزاء هذا المستند.",
@@ -967,13 +1070,6 @@ impl State {
             Outcome::Saved(_) => (self.say(("PDF saved.", "حُفظ ملف PDF.")), false),
             Outcome::Printed => (
                 self.say(("Sent to the printer.", "أُرسل إلى الطابعة.")),
-                false,
-            ),
-            Outcome::None if self.one_paper && self.chosen_printer().is_some() && self.mixed() => (
-                self.say((
-                    "The printer uses one paper size for all pages. Larger pages become smaller.",
-                    "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
-                )),
                 false,
             ),
             Outcome::None | Outcome::Stopped => (String::new(), false),

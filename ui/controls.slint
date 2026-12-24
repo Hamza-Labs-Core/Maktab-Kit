@@ -211,6 +211,8 @@ export component IconButton inherits Rectangle {
 export component IconLabelButton inherits Rectangle {
     in property <IconShape> icon;
     in property <string> label;
+    /// For screen readers, such as why it is not enabled.
+    in property <string> description;
     in property <string> tooltip;
     in property <string> shortcut;
     in property <bool> enabled: true;
@@ -253,7 +255,8 @@ export component IconLabelButton inherits Rectangle {
 
     accessible-role: button;
     accessible-label: root.label;
-    accessible-description: root.tooltip == "" ? root.shortcut
+    accessible-description: root.description != "" ? root.description
+        : root.tooltip == "" ? root.shortcut
         : root.shortcut == "" ? root.tooltip : root.tooltip + " (" + root.shortcut + ")";
     accessible-enabled: root.enabled;
     accessible-action-default => { root.activate(); }

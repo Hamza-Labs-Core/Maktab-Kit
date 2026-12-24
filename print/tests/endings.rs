@@ -189,17 +189,17 @@ fn a_pdf_that_cannot_be_saved_now_is_told() {
 
 #[test]
 fn says_when_one_paper_is_for_all_pages() {
-    let message = |arabic, second| {
+    let notes = |arabic, second| {
         let source = Paper {
             second: Some(second),
         };
-        bed(arabic, false, Ok(()), source).session.view().message
+        bed(arabic, false, Ok(()), source).session.view().notes
     };
     let a3 = (841.89, 1190.55);
     assert_eq!(
-        message(false, a3),
+        notes(false, a3),
         "The printer uses one paper size for all pages. Larger pages become smaller."
     );
-    assert!(message(true, a3).contains("مقاس ورق واحدًا"));
-    assert_eq!(message(false, (841.89, 595.276)), "", "only turned");
+    assert!(notes(true, a3).contains("مقاس ورق واحدًا"));
+    assert_eq!(notes(false, (841.89, 595.276)), "", "only turned");
 }

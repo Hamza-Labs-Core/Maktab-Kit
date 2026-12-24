@@ -108,7 +108,7 @@ fn main() {
             theme.set_dark(dark);
             if index > 0 {
                 ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
-                for (scale, called) in [(1., "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (2., "2x")] {
+                for (scale, called) in [(1_f32, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (2., "2x")] {
                     if scale.fract() != 0. && app != "nosos" {
                         continue;
                     }

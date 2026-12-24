@@ -94,8 +94,8 @@ fn neutral(dark: bool) -> BarGraphic {
 
 /// The picture a bar takes on a screen with this scale.
 fn picture_at(graphic: &BarGraphic, scale: f32) -> slint::Image {
-    let larger = [
-        (1., &graphic.picture),
+    let mut larger = [
+        (1_f32, &graphic.picture),
         (1.25, &graphic.picture_125),
         (1.5, &graphic.picture_150),
         (1.75, &graphic.picture_175),
@@ -104,7 +104,7 @@ fn picture_at(graphic: &BarGraphic, scale: f32) -> slint::Image {
     .into_iter()
     .filter(|(_, picture)| picture.size().width > 0);
     let enough = larger.clone().find(|(made_for, _)| *made_for >= scale);
-    enough.or(larger.last()).expect("a picture").1.clone()
+    enough.or(larger.next_back()).expect("a picture").1.clone()
 }
 
 /// The darkest and the lightest pixel anywhere behind each bar. Of a cover,
@@ -328,7 +328,7 @@ fn a_cover_shows_as_it_is() {
     let bed = bed(RepaintBufferType::NewBuffer, 1.);
     // 1.1 takes the picture for 1.25.
     for (scale, made_for) in [
-        (1., 1.),
+        (1_f32, 1_f32),
         (1.1, 1.25),
         (1.25, 1.25),
         (1.5, 1.5),
@@ -783,7 +783,7 @@ fn the_focus_ring_is_clear() {
     let ui = &bed.ui;
     let t = ui.global::<KitText>();
     let controls = [
-        (0, t.get_save_hint(), 0.5),
+        (0, t.get_save_hint(), 0.5_f32),
         (0, t.get_saved(), -1.5),
         (0, t.get_command_field_label(), 0.5),
         (0, t.get_theme_hint(), 0.5),
@@ -1058,7 +1058,7 @@ fn a_tiny_picture_is_enlarged() {
     for (wide, tile_width, period) in [(2_u32, 0., 32), (2, 2., 32), (64, 64., 512)] {
         let mut pixels = slint::SharedPixelBuffer::<Rgb8Pixel>::new(wide, 1);
         let half = wide as usize / 2;
-        pixels.make_mut_slice()[half..].fill([255; 3].into());
+        pixels.make_mut_slice()[half..].fill(Rgb8Pixel::new(255, 255, 255));
         bed.ui.set_graphic(BarGraphic {
             picture: slint::Image::from_rgb8(pixels),
             tile_width,

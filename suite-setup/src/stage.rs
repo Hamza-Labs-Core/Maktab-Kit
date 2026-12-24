@@ -19,8 +19,9 @@ use std::{
 
 /// Note about the one download a private folder is for.
 pub const NOTE_FILE: &str = ".maktab-stage-download.json";
-const APPS: [&str; 6] = [
-    "Bareed", "Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7",
+/// The six apps, and Maktab Setup's own new version.
+pub const APPS: [&str; 7] = [
+    "Bareed", "Nosos", "Jadawel", "Wathaeq", "Rosoom", "Shara2e7", "Maktab",
 ];
 
 /// The names the updater gives an unfinished download and its record.

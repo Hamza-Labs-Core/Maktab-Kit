@@ -233,7 +233,7 @@ type Answer = Box<dyn Fn(&Watcher, AppId) -> OpenAppDecision + Send + Sync>;
 /// Records every update and answers questions the way the test says.
 #[derive(Default)]
 struct Watcher {
-    updates: Mutex<Vec<(AppId, AppRunState, BatchProgress)>>,
+    updates: Arc<Mutex<Vec<(AppId, AppRunState, BatchProgress)>>>,
     questions: Overlap,
     answer: Option<Answer>,
 }
@@ -380,12 +380,18 @@ fn cancel_during_an_install_lets_it_finish_and_starts_no_other() {
     engine.source.hold(AppId::Bareed, || false);
     let cancel = Arc::new(SuiteCancel::new());
     let stop = Arc::clone(&cancel);
+    let mut watcher = Watcher::default();
+    let updates = Arc::clone(&watcher.updates);
     *engine.runner.fake.on_run.lock().unwrap() = Some(Box::new(move |_| {
         assert!(eventually(|| verified.load(Ordering::SeqCst) == 5));
         stop.request_cancel();
-        std::thread::sleep(Duration::from_millis(100));
+        // The other rows say so at once, not after this setup.
+        assert!(eventually(|| {
+            let updates = updates.lock().unwrap();
+            let cancelled = |update: &&(_, AppRunState, _)| update.1 == AppRunState::Cancelled;
+            updates.iter().filter(cancelled).count() == 5
+        }));
     }));
-    let mut watcher = Watcher::default();
     let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut watcher);
     assert_eq!(summary.exit_code, SuiteExitCode::Cancelled as u8);
     let ran = installed(&engine);
@@ -394,7 +400,6 @@ fn cancel_during_an_install_lets_it_finish_and_starts_no_other() {
     for id in AppId::ALL.iter().filter(|id| **id != ran[0]) {
         assert_eq!(state(&engine, *id), &AppRunState::Cancelled);
     }
-    // The other rows said so at once, not after the running setup.
     let updates = watcher.updates.lock().unwrap();
     assert!(matches!(
         updates.last().unwrap().1,

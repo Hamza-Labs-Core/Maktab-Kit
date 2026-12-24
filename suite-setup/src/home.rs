@@ -68,12 +68,13 @@ impl Installed {
                 .is_ok_and(|f| matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)))
     }
 
-    /// Closes the window when asked, but not in the middle of an install.
+    /// Closes the window when asked, but not in the middle of an install, and
+    /// only if `make_way` agrees.
     pub fn close_when_asked(
         self,
         ui: &SuiteSetup,
         snapshot: Arc<Mutex<UiSnapshot>>,
-        stop: impl Fn() + 'static,
+        make_way: impl Fn() -> bool + 'static,
     ) -> slint::Timer {
         let timer = slint::Timer::default();
         let weak = ui.as_weak();
@@ -84,8 +85,8 @@ impl Installed {
                 if weak.upgrade().is_some()
                     && self.asked_to_close()
                     && snapshot.try_lock().is_ok_and(|snap| is_idle(&snap))
+                    && make_way()
                 {
-                    stop();
                     let _ = slint::quit_event_loop();
                 }
             },

@@ -225,6 +225,65 @@ fn private_file(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
     }
 }
 
+/// Creates a folder that only this user and Windows itself can use, whatever
+/// its parent allows. Everything put into it inherits that.
+#[cfg(windows)]
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::{
+        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        },
+    };
+    let acl = windows_sys::w!("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd = null_mut();
+    // SAFETY: both strings end in NUL, and the descriptor is freed once after
+    // its only use.
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl,
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let made = CreateDirectoryW(name.as_ptr(), &sa);
+        let error = io::Error::last_os_error();
+        LocalFree(sd);
+        if made == 0 {
+            return Err(error);
+        }
+    }
+    let dir = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if !private_acl(&dir) {
+        drop(dir);
+        let _ = fs::remove_dir(path);
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn private_acl(file: &fs::File) -> bool {
     use std::{os::windows::io::AsRawHandle, ptr::null_mut};

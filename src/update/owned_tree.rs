@@ -3504,6 +3504,12 @@ mod tests {
             // These operations never target the install tree or documents.
             (("src/update/reopen.rs", "store"), ["replace"].into()),
             (("src/update/reopen.rs", "put_back"), ["rename"].into()),
+            // Only the empty folder that this call has just made, if the
+            // file system does not keep its access rights.
+            (
+                ("src/update/reopen.rs", "create_private_dir"),
+                ["remove_dir"].into(),
+            ),
             (
                 ("src/update/peers.rs", "delete_request"),
                 ["remove_file"].into(),

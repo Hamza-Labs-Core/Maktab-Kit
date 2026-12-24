@@ -54,7 +54,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.38" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.39" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -1007,11 +1007,16 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
 
-## Upgrading to 0.9.38
+## Upgrading to 0.9.39
 
 - Nothing has to change. An app that can lose work calls `session::install` and uses the feature
   `recovery`: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).
 - An app that shows `RecoveredDialog` exports `RecoveredAnswer` from its `.slint`.
+
+## Upgrading to 0.9.37
+
+- Nothing has to change. Every app that saves documents should take it soon: on a Mac, saving on a
+  USB stick failed with exFAT, and with FAT32 it moved the document to another name.
 
 ## Upgrading to 0.9.36
 

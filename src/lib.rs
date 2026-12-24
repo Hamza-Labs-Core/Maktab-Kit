@@ -52,6 +52,9 @@ pub mod caret;
 pub mod commands;
 #[cfg(feature = "console")]
 pub mod console;
+#[cfg(target_os = "macos")]
+#[cfg(any(feature = "save", feature = "update", feature = "uninstall"))]
+mod drive;
 #[cfg(feature = "slint")]
 pub mod drops;
 #[cfg(feature = "files")]

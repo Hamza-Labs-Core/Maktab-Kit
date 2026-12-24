@@ -3561,9 +3561,11 @@ mod tests {
             "W8: release.yml must explicitly refuse the versioned bareed brand with a clear error"
         );
         assert!(
-            workflow.contains(".maktab-kit -> target/${{ job.workflow_sha }}")
-                && workflow.contains("target/${{ job.workflow_sha }}"),
-            "release.yml must isolate .maktab-kit build outputs per kit revision"
+            !workflow.contains("rust-cache")
+                && !workflow.contains("actions/cache")
+                && workflow.lines().any(|line| line == "cache-mode: read")
+                && workflow.matches("cache-mode:").count() == 1,
+            "release.yml must restore no build cache, and none of its jobs may save a cache"
         );
         assert!(
             workflow.contains("if ($env:MAKTAB_SETUP_TEST_UI)"),

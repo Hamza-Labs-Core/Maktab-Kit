@@ -25,6 +25,7 @@
 import { BareedTheme } from "bareed.slint";
 import { Icons } from "image-icons.slint";
 import { Label, Action } from "action.slint";
+import { BarGraphic, TitleBarGraphic } from "titlebar-graphic.slint";
 
 export component WindowButtons inherits FlexboxLayout {
     /// Hover and press of the maximize button, reported by the native
@@ -60,6 +61,9 @@ export component PlainTitleBar inherits Rectangle {
     /// The app's icon, drawn 24px square, and its name.
     in property <image> icon;
     in property <string> title;
+    /// A picture behind the bar; none at first. See `BarGraphic`. On it, text
+    /// of the app's own takes `BareedTheme.ink` or `body`, not `muted`.
+    in property <BarGraphic> graphic;
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
     in property <string> minimize-text: BareedTheme.rtl ? "تصغير" : "Minimize";
@@ -73,6 +77,7 @@ export component PlainTitleBar inherits Rectangle {
     /// `maximize` or `close`.
     callback chrome(string);
     height: BareedTheme.titlebar-height; background: BareedTheme.paper;
+    TitleBarGraphic { graphic: root.graphic; rtl: BareedTheme.rtl; contrast: false; }
     TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
     FlexboxLayout { flex-direction: BareedTheme.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: BareedTheme.rtl ? 0px : 16px; padding-right: BareedTheme.rtl ? 16px : 0px; spacing: 10px;
         Image { width: 24px; height: 24px; source: root.icon; }

@@ -12,6 +12,7 @@ Everything that is the same in every app lives here once:
 | The Bareed model's menu (`DropMenu`, `MenuRow`) and state mark (`StatusIcon`, `StatusButton`) | `ui/menu.slint`, `ui/status.slint` |
 | The image icons (`Icons`): SVGs on a 24×24 grid, tinted by the control | `ui/image-icons.slint`, `ui/icons/svg/` |
 | The 40px title bar (`TitleBar`): app switcher, quick-save icon, title with rename, saved-state icon, command field, theme and language icons, window buttons | `ui/titlebar.slint` |
+| A picture behind a title bar (`BarGraphic`, `TitleBarGraphic`), off until an app gives one | `ui/titlebar-graphic.slint` |
 | Ctrl+K anywhere in the window (`ChromeKeys`), edge and corner resize (`ResizeFrame`) | `ui/titlebar.slint` |
 | Line icons the UI font lacks (`IconPaths`, `Glyph`), used by the title bar | `ui/icons.slint` |
 | The icon set, one global per group (`EditIcons`, `NavIcons`, `FormatIcons`, `InsertIcons`, `MailIcons`, `AppIcons`, `StateIcons`) | `ui/icons/*.slint` |
@@ -54,7 +55,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.41" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.42" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -211,6 +212,64 @@ snap::install(&ui, snap::Hooks {
   executable, then in `%LOCALAPPDATA%\Programs\<App>\current\`, then
   `%LOCALAPPDATA%\Programs\<App>\`. Otherwise it is shown as not installed and the pick opens
   https://maktab.hamzalabs.dev.
+
+## A picture behind the title bar
+
+A title bar can show a picture behind its contents, repeated or stretched, with a colour under it.
+It is off: a bar without a `graphic` draws the same pixels as before. The kit has no pictures for it.
+
+```slint
+import { BarGraphic, TitleBar, Tokens } from "@maktab-kit/kit.slint";
+
+TitleBar {
+    graphic: Tokens.dark ? {
+        picture: @image-url("bar-dark.png"),
+        tile-width: 256px,              // one repeat; its height follows. 0: one logical pixel per pixel
+        strength: 0.8,                  // 0, the default, shows nothing; 1 is the most
+        tint: Tokens.accent, tint-strength: 1.0,
+    } : {
+        picture: @image-url("bar-light.png"), tile-width: 256px, strength: 1.0,
+        tint: Tokens.accent, tint-strength: 0.8,
+    };
+}
+```
+
+- **`PlainTitleBar`** has the same `graphic`. Choose its light or dark one with `BareedTheme.dark`.
+  Text of the app's own on it takes `BareedTheme.ink` or `body`; `muted` is too faint there. An
+  input field needs a background that lets nothing through.
+- **A bar the app draws itself** puts `TitleBarGraphic` first in it, over the bar's own colour, and
+  takes the colours of what lies on it from there. Without a graphic they are the usual ones:
+
+  ```slint
+  Rectangle {
+      height: Tokens.titlebar-height;
+      background: Tokens.card;
+      under := TitleBarGraphic { graphic: root.graphic; }
+      // … the bar's contents, with
+      //   IconButton, SettingsButton, HelpButton, StateIcon: bar-ink: under.bar-ink;
+      //   icons of its own: under.quiet            (was Tokens.ink-body)
+      //   focus rings of its own: under.ring       (was Tokens.focus)
+      //   the command field: under.field, under.field-ink, under.border
+      //                      (were Tokens.glass, Tokens.ink-muted, Tokens.border-control)
+      //   the saved state: under.saved, under.unsaved
+  }
+  ```
+
+- **Readable with any picture.** `strength` 1 is 18% of the picture and `tint-strength` 1 is 25% of
+  the colour. Up to there text keeps 4.5:1, and icons, focus rings and the command field's border
+  3:1, with every suite accent. More has no effect. While a graphic shows, the bar's quiet icons,
+  rings and borders get stronger colours, and the command field covers the picture.
+- **Right to left** the repeats begin at the right edge. A picture that has a direction needs a
+  mirrored one as well, `picture-rtl`, as the software renderer cannot turn one around.
+- **Dark document windows** (`Tokens.document-chrome` with the dark theme, which is
+  `Tokens.contrast`) show no graphic, unless the app gives `in-contrast: true`. `PlainTitleBar`
+  does not read `Tokens`, so this is not about it.
+- **Sharp at every scale**: the software renderer takes the nearest pixel, so a fine picture looks
+  rough when it has another size than the screen needs. Give one for each scale; `1px / 1phx` is the
+  scale. A repeat is rounded to whole pixels of the screen, so no seam shows.
+- **Cost**: the picture is drawn with the bar, only when the bar is. Nothing runs between. Each
+  repeat is one element, so make a small pattern into a picture at least as high as the bar and
+  some 200px wide.
 
 ## Settings: language, theme and dark page
 
@@ -1019,6 +1078,13 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
 
+## Upgrading to 0.9.42
+
+- Nothing has to change, and nothing looks different. `TitleBar` and `PlainTitleBar` have a new
+  property, `graphic`: see [A picture behind the title bar](#a-picture-behind-the-title-bar).
+- `IconButton` and `StateIcon` have a new property, `bar-ink`. A component of an app that inherits
+  one of them and has a property of that name gives its own another name.
+
 ## Upgrading to 0.9.41
 
 - Nothing has to change. `keep` of `session::install` can now get more time than `session::TIME`: up to
@@ -1161,6 +1227,7 @@ the snippet above).
 cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
+cargo run -p maktab-kit-gallery --bin graphic_shots -- out  # the title bars with a test picture
 cargo run -p maktab-kit-gallery --bin file_menu_shots -- out  # the File menu and the recent files
 cargo run -p maktab-kit-gallery --bin unsaved_shots -- out  # the question about unsaved changes
 cargo run -p maktab-kit-gallery --bin settings_shots -- out  # Settings, and the title bar with the gear
@@ -1172,6 +1239,12 @@ cargo test --workspace
 through the window event API, in Arabic and English: every control, Ctrl+K, palette keyboard
 navigation, double-click right after a click elsewhere, drag, edge resize, zone placement at
 several widths, and the Snap Layouts rectangle.
+
+`examples/gallery/tests/titlebar_graphic.rs` measures the drawn pixels of the bars with a graphic:
+repeats without a seam at several scales, from the start edge in both directions, the mirrored
+picture, the same pixels as before without one, and the contrast of all text, icons, borders, focus
+rings, hover and pressed states over pure black and white with every accent. It also checks that a
+bar at rest and typing below it draw nothing in the bar.
 
 `examples/gallery/tests/controls.rs` does the same for the icon controls, with the testing
 backend's mock clock: the hover delay, focus showing the tooltip at once, Esc, one bubble at a

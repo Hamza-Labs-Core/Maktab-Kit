@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The picture behind the title bars, measured on the pixels the software
+//! renderer draws: where it repeats, how it mirrors, that nothing changes
+//! without one, and that everything on the bars stays readable.
+//!
+//! The picture is `test_picture`: pure black and pure white, asked for at full
+//! strength, with each suite accent as the tint. No other picture can make a
+//! bar darker or lighter.
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use maktab_kit_gallery::{
+    Accents, BarGraphic, BareedTheme, GraphicSample, KitText, TEST_TILE, Tokens, test_picture,
+};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{
+    Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+};
+use slint::{Color, ComponentHandle, LogicalPosition, Rgb8Pixel, SharedString};
+use std::rc::Rc;
+
+const WIDTH: u32 = 1100;
+const HEIGHT: u32 = 160;
+/// Where each bar starts. Their first two rows have nothing but the picture.
+const BARS: [f32; 3] = [0., 40., 78.];
+
+struct Headless(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Bed {
+    window: Rc<MinimalSoftwareWindow>,
+    ui: GraphicSample,
+}
+
+fn bed(buffer: RepaintBufferType, scale: f32) -> Bed {
+    let window = MinimalSoftwareWindow::new(buffer);
+    slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+    let ui = GraphicSample::new().unwrap();
+    ui.show().unwrap();
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let bed = Bed { window, ui };
+    bed.resize(WIDTH as f32 * scale);
+    bed.look(false, false);
+    bed.ui.global::<Tokens>().set_reduced_motion(true);
+    bed
+}
+
+/// Two mirrored test pictures and a tint, as strong as they get.
+fn strongest(tint: Color) -> BarGraphic {
+    BarGraphic {
+        picture: test_picture(false),
+        picture_rtl: test_picture(true),
+        tile_width: TEST_TILE,
+        strength: 1.,
+        tint,
+        tint_strength: 1.,
+        ..Default::default()
+    }
+}
+
+#[derive(PartialEq)]
+struct Picture {
+    pixels: Vec<Rgb8Pixel>,
+    width: usize,
+    scale: f32,
+}
+
+impl Picture {
+    /// The pixel at this logical place.
+    fn at(&self, x: f32, y: f32) -> Rgb8Pixel {
+        self.pixels[(y * self.scale) as usize * self.width + (x * self.scale) as usize]
+    }
+
+    /// The pixels between these logical places.
+    fn inside(&self, [l, t, r, b]: [f32; 4]) -> impl Iterator<Item = Rgb8Pixel> {
+        let [l, t, r, b] = [l, t, r, b].map(|v| (v * self.scale) as usize);
+        (t..b).flat_map(move |y| {
+            self.pixels[y * self.width + l..y * self.width + r]
+                .iter()
+                .copied()
+        })
+    }
+
+    /// One line of a bar's own background, from its first two rows.
+    fn line(&self, bar: f32) -> &[Rgb8Pixel] {
+        let start = ((bar + 1.) * self.scale) as usize * self.width;
+        &self.pixels[start..start + self.width]
+    }
+}
+
+impl Bed {
+    fn resize(&self, physical_width: f32) {
+        let height = HEIGHT as f32 * self.window.scale_factor();
+        self.window.set_size(slint::PhysicalSize::new(
+            physical_width as u32,
+            height as u32,
+        ));
+    }
+
+    fn look(&self, rtl: bool, dark: bool) {
+        let (tokens, theme) = (self.ui.global::<Tokens>(), self.ui.global::<BareedTheme>());
+        tokens.set_rtl(rtl);
+        tokens.set_dark(dark);
+        theme.set_rtl(rtl);
+        theme.set_dark(dark);
+    }
+
+    fn draw(&self) -> Picture {
+        slint::platform::update_timers_and_animations();
+        let size = self.window.size();
+        let width = size.width as usize;
+        let mut pixels = vec![Rgb8Pixel::default(); width * size.height as usize];
+        self.window.request_redraw();
+        self.window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, width);
+        });
+        Picture {
+            pixels,
+            width,
+            scale: self.window.scale_factor(),
+        }
+    }
+
+    /// Left, top, right and bottom of the element with this name in the bar
+    /// that starts at `bar`.
+    fn rect(&self, bar: f32, label: &str) -> [f32; 4] {
+        let mut found: Vec<_> = ElementHandle::find_by_accessible_label(&self.ui, label)
+            .filter(|e| (bar..bar + 38.).contains(&e.absolute_position().y))
+            .collect();
+        // The words in a button have its name too.
+        if found.len() > 1 {
+            found.retain(|e| e.accessible_role() == Some(AccessibleRole::Button));
+        }
+        assert_eq!(found.len(), 1, "one {label:?} in the bar at {bar}");
+        let (p, s) = (found[0].absolute_position(), found[0].size());
+        [p.x, p.y, p.x + s.width, p.y + s.height]
+    }
+
+    fn point(&self, x: f32, y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+    }
+}
+
+fn luminance(p: Rgb8Pixel) -> f64 {
+    let part = |v: u8| {
+        let v = f64::from(v) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * part(p.r) + 0.7152 * part(p.g) + 0.0722 * part(p.b)
+}
+
+fn contrast(a: Rgb8Pixel, b: Rgb8Pixel) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The darkest and the lightest of these pixels.
+fn extremes(pixels: impl Iterator<Item = Rgb8Pixel>) -> [Rgb8Pixel; 2] {
+    let all: Vec<_> = pixels.collect();
+    let by = |a: &&Rgb8Pixel, b: &&Rgb8Pixel| luminance(**a).total_cmp(&luminance(**b));
+    [
+        *all.iter().min_by(by).unwrap(),
+        *all.iter().max_by(by).unwrap(),
+    ]
+}
+
+/// The least contrast of `ink` with any of `grounds`.
+fn least(ink: Rgb8Pixel, grounds: [Rgb8Pixel; 2]) -> f64 {
+    contrast(ink, grounds[0]).min(contrast(ink, grounds[1]))
+}
+
+#[test]
+fn a_bar_without_a_graphic_is_as_it_was() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    let tokens = bed.ui.global::<Tokens>();
+    let accent = bed.ui.global::<Accents>().get_rosoom();
+    for (rtl, dark, document) in [
+        (false, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
+        bed.look(rtl, dark);
+        tokens.set_document_chrome(document);
+        bed.ui.set_graphic(BarGraphic::default());
+        let plain = bed.draw();
+        // The bar's own colour, from end to end.
+        let line = plain.line(BARS[0]);
+        assert!(line.iter().all(|p| *p == line[0]));
+
+        // A picture alone draws nothing: the app says how strong it is.
+        bed.ui.set_graphic(BarGraphic {
+            strength: 0.,
+            tint_strength: 0.,
+            ..strongest(accent)
+        });
+        assert!(plain == bed.draw(), "strength 0, {rtl} {dark} {document}");
+
+        bed.ui.set_graphic(strongest(accent));
+        let with = bed.draw();
+        let same = with.line(BARS[0]) == plain.line(BARS[0]);
+        assert_eq!(same, dark && document, "{rtl} {dark} {document}");
+        if dark && document {
+            // Nor is anything else of the bars that follow `Tokens` changed.
+            let rows = 40 * plain.width;
+            assert!(with.pixels[..rows] == plain.pixels[..rows]);
+            bed.ui.set_graphic(BarGraphic {
+                in_contrast: true,
+                ..strongest(accent)
+            });
+            assert!(bed.draw().line(BARS[0]) != plain.line(BARS[0]));
+        }
+    }
+}
+
+#[test]
+fn the_picture_repeats_without_a_seam_from_the_start_edge() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    // 50 is no whole number of pixels at 1.25 and 1.5: it is rounded.
+    for (scale, tile) in [
+        (1., 64.),
+        (1.25, 64.),
+        (1.25, 50.),
+        (1.5, 64.),
+        (1.5, 33.),
+        (1.75, 50.),
+        (2., 64.),
+    ] {
+        bed.window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        bed.ui.set_graphic(BarGraphic {
+            tile_width: tile,
+            ..strongest(Color::from_rgb_u8(0, 0, 0))
+        });
+        let period = (tile * scale).round() as usize;
+        for rtl in [false, true] {
+            bed.look(rtl, false);
+            let width = 1100. * scale;
+            bed.resize(width);
+            let (narrow, start) = (bed.draw(), |line: &[Rgb8Pixel], n: usize| {
+                if rtl {
+                    line[line.len() - n..].to_vec()
+                } else {
+                    line[..n].to_vec()
+                }
+            });
+            bed.resize(width + 1.);
+            let wide = bed.draw();
+            for bar in BARS {
+                let line = narrow.line(bar);
+                assert!(line.iter().any(|p| *p != line[0]), "drawn");
+                let repeats = line.iter().zip(&line[period..]).all(|(a, b)| a == b);
+                assert!(repeats, "scale {scale}, tile {tile}, rtl {rtl}, bar {bar}");
+                // Nothing moves while the window gets wider.
+                assert!(
+                    start(wide.line(bar), line.len()) == line,
+                    "still, scale {scale}, tile {tile}, rtl {rtl}, bar {bar}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn right_to_left_takes_the_mirrored_picture() {
+    let bed = bed(RepaintBufferType::NewBuffer, 2.);
+    let both = strongest(Color::from_rgb_u8(0, 0, 0));
+    for stretched in [false, true] {
+        let mut lines = Vec::new();
+        for (rtl, mirrored) in [(false, true), (true, true), (true, false)] {
+            bed.look(rtl, true);
+            let mut graphic = both.clone();
+            graphic.stretched = stretched;
+            if !mirrored {
+                graphic.picture_rtl = slint::Image::default();
+            }
+            bed.ui.set_graphic(graphic);
+            let drawn = bed.draw();
+            lines.push(BARS.map(|bar| drawn.line(bar).to_vec()));
+        }
+        for bar in 0..BARS.len() {
+            let turned: Vec<_> = lines[0][bar].iter().rev().copied().collect();
+            let wrong = |line: &[Rgb8Pixel]| {
+                let wrong = line.iter().zip(&turned).filter(|(a, b)| a != b).count();
+                wrong as f32 / line.len() as f32
+            };
+            // Stretched, an edge can fall on either of two pixels.
+            let most = if stretched { 0.02 } else { 0. };
+            assert!(wrong(&lines[1][bar]) <= most, "bar {bar}, {stretched}");
+            assert!(wrong(&lines[2][bar]) > 0.1, "bar {bar}, {stretched}");
+        }
+    }
+}
+
+/// Everything on the bars, for each suite accent, with the pointer elsewhere, on
+/// a button and pressing it.
+fn readable(dark: bool, document: bool) {
+    let bed = bed(RepaintBufferType::NewBuffer, 2.);
+    let (ui, tokens) = (&bed.ui, bed.ui.global::<Tokens>());
+    tokens.set_document_chrome(document);
+    let accents = ui.global::<Accents>();
+    let accents = [
+        accents.get_maktab(),
+        accents.get_nosos(),
+        accents.get_jadawel(),
+        accents.get_shara2e7(),
+        accents.get_wathaeq(),
+        accents.get_rosoom(),
+        accents.get_bareed(),
+    ];
+    for (i, accent) in accents.into_iter().enumerate() {
+        let rtl = i % 2 == 1;
+        bed.look(rtl, dark);
+        tokens.set_accent(accent);
+        for tint_strength in [0., 1.] {
+            ui.set_graphic(BarGraphic {
+                tint_strength,
+                in_contrast: true,
+                ..strongest(accent)
+            });
+            let case = format!("accent {i}, tint {tint_strength}, {dark} {document}");
+            let ground = |drawn: &Picture, bar: f32| {
+                let [dark, light] = extremes(drawn.line(bar).iter().copied());
+                assert!(contrast(dark, light) > 1.2, "the picture shows, {case}");
+                [dark, light]
+            };
+            // The ink in this place: what is furthest from the bar.
+            let ink = |drawn: &Picture, [l, t, r, b]: [f32; 4], inset: f32| {
+                let place = [l + inset, t + inset, r - inset, b - inset];
+                extremes(drawn.inside(place))[usize::from(dark)]
+            };
+            let check = |what: &str, ink, grounds, need: f64| {
+                let has = least(ink, grounds);
+                assert!(has >= need, "{what}: {has:.2} of {need}, {case}");
+            };
+            let t = ui.global::<KitText>();
+            let title = format!(
+                "{}: {}",
+                t.get_document_title(),
+                if rtl {
+                    "تقرير المبيعات.docx"
+                } else {
+                    "Sales report.docx"
+                }
+            );
+            let own = |ar: &'static str, en: &'static str| if rtl { ar } else { en };
+
+            ui.set_saved(true);
+            bed.point(550., 150.);
+            let drawn = bed.draw();
+            let grounds = BARS.map(|bar| ground(&drawn, bar));
+            // Text on the picture.
+            check(
+                "title",
+                ink(&drawn, bed.rect(BARS[0], &title), 0.),
+                grounds[0],
+                4.5,
+            );
+            let sync = bed.rect(BARS[1], own("مزامنة", "Sync"));
+            check("text button", ink(&drawn, sync, 3.), grounds[1], 4.5);
+            let name = bed.rect(BARS[1], own("نصوص", "Nosos"));
+            check("name", ink(&drawn, name, 0.), grounds[1], 4.5);
+            let words = bed.rect(BARS[2], own("شريط التطبيق نفسه", "The app's own bar"));
+            check("own text", ink(&drawn, words, 0.), grounds[2], 4.5);
+            // Icons on the picture.
+            for (bar, label) in [
+                (0, t.get_save_hint()),
+                (0, t.get_theme_hint()),
+                (0, t.get_language_hint()),
+                (0, t.get_minimize()),
+                (0, t.get_maximize()),
+                (0, t.get_close()),
+                (0, t.get_saved()),
+                (1, own("تصغير", "Minimize").into()),
+                (1, own("تكبير أو استعادة", "Maximize or restore").into()),
+                (1, own("إغلاق", "Close").into()),
+                (2, "Own button".into()),
+            ] {
+                let place = bed.rect(BARS[bar], &label);
+                check(&label, ink(&drawn, place, 0.), grounds[bar], 3.);
+            }
+            ui.set_saved(false);
+            let unsaved = bed.draw();
+            let place = bed.rect(BARS[0], &t.get_unsaved());
+            check("unsaved", ink(&unsaved, place, 0.), grounds[0], 3.);
+
+            // The command field: no picture in it, a border around it.
+            let field = bed.rect(BARS[0], &t.get_command_field_label());
+            let [l, top, r, b] = field;
+            let inner = drawn.at(l + 5., top + 4.);
+            let solid = drawn
+                .inside([l + 8., top + 2., r - 8., top + 4.])
+                .all(|p| p == inner);
+            assert!(solid, "the field covers the picture, {case}");
+            check("field text", ink(&drawn, field, 3.), [inner; 2], 4.5);
+            let border = drawn.at(l + 0.5, (top + b) / 2.);
+            check("field border", border, grounds[0], 3.);
+            check("field border from inside", border, [inner; 2], 3.);
+
+            // Under the pointer and pressed: a plate that covers the picture.
+            for (bar, label) in [
+                (0, t.get_save_hint()),
+                (0, t.get_minimize()),
+                (2, "Own button".into()),
+                (1, own("تصغير", "Minimize").into()),
+            ] {
+                let place = bed.rect(BARS[bar], &label);
+                let [l, top, r, b] = place;
+                let (x, y) = ((l + r) / 2., (top + b) / 2.);
+                bed.point(x, y);
+                let hover = bed.draw();
+                let position = LogicalPosition::new(x, y);
+                let button = PointerEventButton::Left;
+                bed.window
+                    .dispatch_event(WindowEvent::PointerPressed { position, button });
+                let pressed = bed.draw();
+                bed.window
+                    .dispatch_event(WindowEvent::PointerReleased { position, button });
+                for (state, drawn) in [("hover", &hover), ("pressed", &pressed)] {
+                    let what = format!("{label} {state}");
+                    let plate = drawn.at(x, top + 3.);
+                    let row = [l + 6., top + 2., r - 6., top + 4.];
+                    assert!(
+                        drawn.inside(row).all(|p| p == plate),
+                        "{what} covers, {case}"
+                    );
+                    check(&what, ink(drawn, place, 3.), [plate; 2], 3.);
+                    // `Action` has no line around it, but a colour of its own.
+                    if bar != 1 {
+                        check(&what, drawn.at(l + 0.5, y), grounds[bar], 3.);
+                    }
+                }
+            }
+            // The white cross on the red close button.
+            let [l, top, r, b] = bed.rect(BARS[0], &t.get_close());
+            bed.point((l + r) / 2., (top + b) / 2.);
+            let hover = bed.draw();
+            let red = extremes(hover.inside([l + 2., top + 7., l + 8., b - 7.]));
+            let white = extremes(hover.inside([l, top, r, b]))[1];
+            check("close", white, red, 3.);
+        }
+    }
+}
+
+#[test]
+fn all_of_it_reads_in_light() {
+    readable(false, false);
+}
+
+#[test]
+fn all_of_it_reads_in_light_document_windows() {
+    readable(false, true);
+}
+
+#[test]
+fn all_of_it_reads_in_dark() {
+    readable(true, false);
+}
+
+#[test]
+fn all_of_it_reads_in_dark_document_windows() {
+    readable(true, true);
+}
+
+#[test]
+fn the_focus_ring_is_clear() {
+    let bed = bed(RepaintBufferType::NewBuffer, 2.);
+    let ui = &bed.ui;
+    let t = ui.global::<KitText>();
+    let controls = [
+        (0, t.get_save_hint(), 0.5),
+        (0, t.get_saved(), -1.5),
+        (0, t.get_command_field_label(), 0.5),
+        (0, t.get_theme_hint(), 0.5),
+        (0, t.get_language_hint(), 0.5),
+        (0, t.get_minimize(), 0.5),
+        (0, t.get_maximize(), 0.5),
+        (0, t.get_close(), 0.5),
+        (1, "Sync".into(), 0.5),
+        (1, "Minimize".into(), 0.5),
+        (1, "Maximize or restore".into(), 0.5),
+        (1, "Close".into(), 0.5),
+        (2, "Own button".into(), 0.5),
+    ];
+    let accents = ui.global::<Accents>();
+    for accent in [
+        accents.get_maktab(),
+        accents.get_nosos(),
+        accents.get_jadawel(),
+        accents.get_shara2e7(),
+        accents.get_wathaeq(),
+        accents.get_rosoom(),
+        accents.get_bareed(),
+    ] {
+        for dark in [false, true] {
+            bed.look(false, dark);
+            ui.set_graphic(strongest(accent));
+            let mut seen = [false; 13];
+            let mut before = bed.draw();
+            let grounds = BARS.map(|bar| extremes(before.line(bar).iter().copied()));
+            // Around once, whichever control had the keyboard first.
+            for _ in 0..controls.len() + 4 {
+                let text = SharedString::from(Key::Tab);
+                bed.window
+                    .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                bed.window.dispatch_event(WindowEvent::KeyReleased { text });
+                let drawn = bed.draw();
+                for (i, (bar, label, inset)) in controls.iter().enumerate() {
+                    let [l, top, _, b] = bed.rect(BARS[*bar], label);
+                    let ring = drawn.at(l + inset, (top + b) / 2.);
+                    // The ring came to this one with the last Tab.
+                    if ring != before.at(l + inset, (top + b) / 2.)
+                        && least(ring, grounds[*bar]) >= 3.
+                    {
+                        seen[i] = true;
+                    }
+                }
+                before = drawn;
+            }
+            for ((_, label, _), seen) in controls.iter().zip(seen) {
+                assert!(seen, "a clear ring on {label:?}, {accent:?}, dark {dark}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bar_at_rest_costs_nothing() {
+    let bed = bed(RepaintBufferType::ReusedBuffer, 1.);
+    bed.ui
+        .set_graphic(strongest(bed.ui.global::<Accents>().get_nosos()));
+    let mut pixels = vec![Rgb8Pixel::default(); (WIDTH * HEIGHT) as usize];
+    let mut draw = || {
+        slint::platform::update_timers_and_animations();
+        let mut drawn = None;
+        bed.window.draw_if_needed(|renderer| {
+            let region = renderer.render(&mut pixels, WIDTH as usize);
+            drawn = Some((region.bounding_box_origin(), region.bounding_box_size()));
+        });
+        drawn
+    };
+    assert!(draw().is_some());
+    // Nothing asks for another frame.
+    assert!(!bed.ui.window().has_active_animations());
+    assert!(draw().is_none());
+    // Typing below draws the line of text and not the bars.
+    for typed in ["C", "Ca", "Cas"] {
+        bed.ui.set_typed(typed.into());
+        let (at, size) = draw().expect("the text is drawn");
+        assert!(at.y >= 118, "drawn from {at:?}, {size:?}");
+        assert!(size.width < WIDTH / 2, "drawn {size:?}");
+    }
+    assert!(draw().is_none());
+}

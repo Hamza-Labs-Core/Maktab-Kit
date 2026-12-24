@@ -111,6 +111,10 @@ export component IconButton inherits Rectangle {
     in property <bool> primary;
     /// Mirror the icon in right-to-left mode.
     in property <bool> directional;
+    /// On a title bar with a graphic: `TitleBarGraphic.bar-ink`, for the icon,
+    /// the focus ring and a line around the button under the pointer.
+    /// Transparent, the default: the button's own colours.
+    in property <color> bar-ink: transparent;
     /// 28px (toolbars, rows) or 32px (ribbons, title areas).
     in property <length> size: 28px;
 
@@ -145,8 +149,8 @@ export component IconButton inherits Rectangle {
         : root.down ? Tokens.control
         : root.hot ? Tokens.surface
         : transparent;
-    border-width: root.checked && !root.primary ? 1px : 0px;
-    border-color: Tokens.accent.with-alpha(0.45);
+    border-width: (root.checked && !root.primary) || (root.hot && root.bar-ink != transparent) ? 1px : 0px;
+    border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.accent.with-alpha(0.45);
     opacity: root.enabled ? 1 : 0.4;
 
     accessible-role: button;
@@ -179,6 +183,7 @@ export component IconButton inherits Rectangle {
             : root.destructive ? Tokens.err-ink
             : root.checked ? Tokens.accent-ink
             : root.hot ? Tokens.ink
+            : root.bar-ink != transparent ? root.bar-ink
             : Tokens.ink-body;
     }
     if root.picture.width > 0: Image {
@@ -202,7 +207,10 @@ export component IconButton inherits Rectangle {
         hovered: area.has-hover;
         focused: focus.has-focus;
     }
-    if focus.has-focus: FocusRing { border-radius: root.border-radius; }
+    if focus.has-focus: FocusRing {
+        border-radius: root.border-radius;
+        border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
+    }
 }
 
 /// A button with an icon and a label, for primary actions that keep their
@@ -329,6 +337,9 @@ export component StateIcon {
     in property <IconShape> icon;
     /// For `custom`, or to replace a state's colour; transparent: the state's.
     in property <color> color: transparent;
+    /// The focus ring's colour on a title bar with a graphic:
+    /// `TitleBarGraphic.bar-ink`; transparent: the usual one.
+    in property <color> bar-ink: transparent;
     /// The icon size, 16px or 20px.
     in property <length> size: 16px;
     /// Let Tab reach it, so keyboard users see its tooltip too.
@@ -427,5 +438,6 @@ export component StateIcon {
         width: parent.width + 4px;
         height: parent.height + 4px;
         border-radius: 4px;
+        border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
     }
 }

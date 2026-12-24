@@ -30,7 +30,8 @@ export global Tokens {
 
     // Opt in only for document windows. Embedded components inherit their host.
     in-out property <bool> document-chrome: false;
-    private property <bool> contrast: dark && document-chrome;
+    /// Dark document windows, which have lighter ink and borders.
+    out property <bool> contrast: dark && document-chrome;
     // White on these three accents is only 2.4 to 2.8:1, in both themes.
     out property <color> primary-ink: document-chrome && (accent == Accents.shara2e7
         || accent == Accents.jadawel || accent == Accents.rosoom) ? #101418 : #ffffff;

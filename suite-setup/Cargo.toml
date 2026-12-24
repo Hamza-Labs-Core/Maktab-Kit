@@ -6,7 +6,7 @@
 # Authenticode publisher, and runs each app's own setup quietly.
 [package]
 name = "maktab-suite-setup"
-version = "0.9.41"
+version = "0.9.42"
 edition = "2024"
 license = "MPL-2.0"
 publish = false

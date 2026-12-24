@@ -986,14 +986,19 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
         ActiveBanner::SuiteUpgradeRequired { .. } | ActiveBanner::UpdateFailed { .. }
     ) || snap.entries.iter().any(AppEntry::needs_suite_upgrade);
     ui.set_show_download_latest(show_download_latest);
-    render_own_update(ui, snap, rtl);
+    render_own_update(ui, snap, pres.phase, rtl);
     ui.set_banner_title(title.into());
     ui.set_banner_desc(desc.into());
     ui.set_banner_primary_label(primary_label.into());
     ui.set_phase(ui_phase);
 }
 
-fn render_own_update(ui: &SuiteSetup, snap: &UiSnapshot, rtl: bool) {
+fn render_own_update(ui: &SuiteSetup, snap: &UiSnapshot, phase: PresentationPhase, rtl: bool) {
+    // Nothing runs, but the results stay until the person has dealt with them.
+    let incomplete = matches!(
+        phase,
+        PresentationPhase::PartialFail | PresentationPhase::Cancelled
+    );
     let (text, progress) = match (snap.own_update, rtl) {
         (OwnUpdate::None, _) => (String::new(), 0.0),
         (OwnUpdate::Downloading { received, total }, _) => {
@@ -1006,6 +1011,14 @@ fn render_own_update(ui: &SuiteSetup, snap: &UiSnapshot, rtl: bool) {
             };
             (text, part)
         }
+        (OwnUpdate::Waiting, true) if incomplete => (
+            "يُفتح الإصدار الجديد من مكتب بعد اكتمال التثبيت، أو في المرة القادمة".into(),
+            1.0,
+        ),
+        (OwnUpdate::Waiting, false) if incomplete => (
+            "The new Maktab opens once everything is installed, or next time".into(),
+            1.0,
+        ),
         (OwnUpdate::Waiting, true) => ("سيُفتح الإصدار الجديد من مكتب بعد الانتهاء".into(), 1.0),
         (OwnUpdate::Waiting, false) => ("The new Maktab opens when this is finished".into(), 1.0),
         (OwnUpdate::Opening, true) => ("جارٍ فتح الإصدار الجديد من مكتب…".into(), 1.0),
@@ -1361,7 +1374,9 @@ fn update_itself(
         let _ = tx.send(Lang::from_rtl(ui.get_rtl()));
     });
     let lang = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(lang);
-    download.open(updates, lang)
+    // The window no longer lets anyone change them.
+    let ticks = self_update::ticks(&snapshot.lock().unwrap().entries);
+    download.open(updates, lang, &ticks)
 }
 
 /// Waits until the window can make way, and keeps new installs from starting
@@ -1627,7 +1642,11 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
         )
         .with_watermark_root(Some(platform::default_watermark_root())),
     ));
-    let initial_entries = engine.lock().unwrap().entries.clone();
+    let initial_entries = {
+        let mut engine = engine.lock().unwrap();
+        self_update::restore_ticks(&mut engine.entries);
+        engine.entries.clone()
+    };
     let official_download_urls: Vec<String> = official_catalog()
         .iter()
         .map(AppSpec::download_page_url)
@@ -1920,8 +1939,11 @@ fn run_window(cli: &CliArgs, temp: PathBuf, installed: Option<Installed>) -> Exi
     let _close_when_asked = installed.map(|installed| {
         let (run, updates) = (active_run.clone(), updates.clone());
         installed.close_when_asked(&ui, snapshot.clone(), move || {
-            updates.set_replaced();
-            run.cancel_current();
+            let closes = updates.make_way();
+            if closes {
+                run.cancel_current();
+            }
+            closes
         })
     });
     #[cfg(not(windows))]

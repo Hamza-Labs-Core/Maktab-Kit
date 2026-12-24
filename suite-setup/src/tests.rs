@@ -4286,6 +4286,18 @@ fn maktab_shows_its_own_update_beside_a_usable_window() {
         assert!(!ui.get_update_text().is_empty());
         assert_eq!(ui.get_phase(), SuitePhase::Running);
 
+        // Results with a failure: nothing runs that could finish.
+        let finishing = ui.get_update_text();
+        running.mode = SessionMode::AfterBatch { cancelled: true };
+        render_snapshot(&ui, &running, lang);
+        assert_ne!(ui.get_phase(), SuitePhase::Running);
+        assert_ne!(ui.get_update_text(), finishing);
+        assert!(ui.get_update_text().contains(if lang.is_rtl() {
+            "المرة القادمة"
+        } else {
+            "next time"
+        }));
+
         // Nothing new starts once the new version opens.
         snap.own_update = OwnUpdate::Opening;
         render_snapshot(&ui, &snap, lang);

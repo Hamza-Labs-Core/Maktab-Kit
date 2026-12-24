@@ -527,6 +527,7 @@ top of `maktab-install`.
   Windows must also get the answer that no certificate is revoked. Then it
   starts and takes the place of the window as described above, once nothing is
   being installed, no question is open and no failure is on the screen.
+  The language, the options and the ticks of the apps go on to the new window.
   If anything is wrong the download is deleted, the new process is ended, and
   the window links to the release. Each version is tried once per start.
 - Copies up to 0.9.37 only show the link. They need one last manual download.
@@ -540,7 +541,9 @@ it, such as `cargo run`, stays where it is.
 `.github/scripts/test-self-install.ps1` goes through all of this in CI.
 `test-self-update.ps1` lets an older build update itself: to a newer build, to a
 broken release, to the one that is published, and in the release workflow to the
-file it has just signed.
+file it has just signed. That file must not contain the address of a test server.
+The test of the published release has a job of its own there, because it may wait
+up to an hour for GitHub's limit. Publishing needs both jobs.
 
 #### A published version is broken
 

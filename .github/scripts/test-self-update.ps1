@@ -76,6 +76,13 @@ function Publish-Locally($version, $file) {
     @{ tag_name = "v$version"; prerelease = $false; draft = $false; assets = @($asset) } |
         ConvertTo-Json -Depth 4 | Out-File "$work\feed\latest" -Encoding ascii
 }
+# Only builds for the test server may contain such an address.
+function Assert-TestAddress($file, $expected) {
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $file)))
+    if ($text.Contains('http://127.0.0.1:') -ne $expected) {
+        throw "$file $(if ($expected) { 'has no' } else { 'contains a' }) test address"
+    }
+}
 function Get-Stages { @(Get-ChildItem $updates -Directory -Filter 'maktab-suite-stage-*' -ErrorAction SilentlyContinue) }
 # Every running copy: installed, first download, or the update.
 function Get-Copies {
@@ -115,7 +122,10 @@ function Test-Update($old, $from, $latest) {
         if ($problem -and $problem.Line -match 'the new version (ended|did not take over)') {
             throw "The PUBLISHED release $latest is broken: it starts and does not take over. This is not about the change under test. See 'A published version is broken' in docs/RELEASING.md. $($problem.Line)"
         }
-        if ($problem) { throw "The update to $latest was refused: $($problem.Line)" }
+        if ($problem) {
+            $about = if ($Mode -eq 'Published') { "This is about the PUBLISHED release $latest or the network, not about the change under test. See 'A published version is broken' in docs/RELEASING.md. " }
+            throw "The update to $latest was refused or could not be downloaded. $about$($problem.Line)"
+        }
         (Test-Path $marker) -and (Get-Content $marker -Raw -ErrorAction SilentlyContinue) -match "^\s*$([regex]::Escape($latest))\s*$"
     }
     Wait-For 'One open window' 60 { Test-OneWindow }
@@ -138,6 +148,8 @@ try {
         $env:MAKTAB_SETUP_TEST_FEED = "http://127.0.0.1:$port"
     }
     $old = Build-Setup '0.0.1'
+    Assert-TestAddress $old ($Mode -ne 'Published')
+    if ($Mode -eq 'Signed') { Assert-TestAddress $Setup $false }
     if ($Mode -eq 'Local') {
         # A program with a version of its own that ends at once.
         $broken = "$env:SystemRoot\System32\where.exe"

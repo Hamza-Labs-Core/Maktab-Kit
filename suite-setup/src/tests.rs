@@ -4272,6 +4272,16 @@ fn maktab_shows_its_own_update_beside_a_usable_window() {
         snap.entries[1].availability = AppAvailability::NotInstalled {
             latest: Version::new(0, 2, 0),
         };
+        // Without a checked download, nothing could be installed anyway.
+        snap.entries[1].verified_asset = Some((
+            Version::new(0, 2, 0),
+            ReleaseAsset {
+                size: 40 * 1024 * 1024,
+                sha256: "00".repeat(32),
+                url: None,
+                filename: None,
+            },
+        ));
         snap.entries[1].selected = true;
         render_snapshot(&ui, &snap, lang);
         assert_eq!(ui.get_update_text(), status);

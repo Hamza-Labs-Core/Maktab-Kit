@@ -174,7 +174,7 @@ fn every_choice_has_a_name_and_a_role() {
             [
                 "Printer",
                 "Copies",
-                "Colour",
+                "Color",
                 "Sides",
                 "Pages",
                 "Paper",

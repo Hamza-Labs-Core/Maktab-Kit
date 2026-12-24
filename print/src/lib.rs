@@ -53,7 +53,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("cancelled"),
+            Self::Cancelled => f.write_str("canceled"),
             Self::NoPages => f.write_str("no pages in the range"),
             Self::TooManyPages => f.write_str("too many pages"),
             Self::Document(why) | Self::File(why) | Self::Printer(why) => f.write_str(why),

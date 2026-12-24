@@ -839,8 +839,8 @@ impl State {
             ..choice(
                 "color",
                 Group::Printer,
-                ("Colour", "اللون"),
-                &[("Colour", "ملوّن"), ("Black and white", "أبيض وأسود")],
+                ("Color", "اللون"),
+                &[("Color", "ملوّن"), ("Black and white", "أبيض وأسود")],
                 usize::from(!self.in_color()),
             )
         });

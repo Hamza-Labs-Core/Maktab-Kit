@@ -3,10 +3,11 @@
 # own .github/workflows/release.yml (see docs/RELEASING.md):
 #
 #   - builds the app on Windows, macOS and Linux;
-#   - Windows: signs <App>.exe and the uninstaller with the Certum
-#     certificate, packs them into <App>Setup-<version>-windows-x64.exe (the
-#     kit's per-user setup program), signs the setup, then installs,
-#     updates and uninstalls it on the runner and checks every signature;
+#   - Windows: in a second job, which builds nothing, signs <App>.exe and the
+#     uninstaller with the Certum certificate, packs them into
+#     <App>Setup-<version>-windows-x64.exe (the kit's per-user setup program)
+#     and signs that. A third job installs, updates and uninstalls it and
+#     checks every signature;
 #   - macOS and Linux: <App>-<version>-<platform>.tar.gz, unsigned;
 #   - writes SHA256SUMS.txt over the signed files;
 #   - with publish: true on a v* tag, publishes the GitHub release with the
@@ -276,17 +277,6 @@ jobs:
             platform: linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
-    concurrency:
-      # Within one repository, serialize the whole Windows job (build, setup
-      # packaging and signing, since it uses the Certum SimplySign identity)
-      # while letting macOS/Linux builds run independently per ref. Note that
-      # GitHub keeps only one pending job per concurrency group, so a third
-      # queued Windows release in the same repo cancels the waiting one.
-      # Across repositories, the TOTP window retries in certum-sign recover
-      # from occasional collisions but do not prevent them (release suite apps
-      # one after another). Never include secret values here.
-      group: ${{ matrix.platform == 'windows-x64' && format('certum-sign-{0}', github.repository) || format('release-build-{0}-{1}-{2}', github.repository, github.ref, matrix.platform) }}
-      cancel-in-progress: false
     env:
       VERSION: ${{ needs.check.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
@@ -296,22 +286,14 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       # The commit this workflow runs from (the check job matched kit-ref to
-      # it), not kit-ref again: a branch or tag can move between the jobs,
-      # and this checkout's signing action gets the signing secrets.
-      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (setup program and signing)
+      # it), not kit-ref again: a branch or tag can move between the jobs.
+      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (setup program)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Hamza-Labs-Core/Maktab-Kit
           ref: ${{ job.workflow_sha }}
           path: .maktab-kit
           persist-credentials: false
-      # Before the long build, and before other caches are restored: by the time
-      # of signing, GitHub may have deleted the entry.
-      - name: Have the SimplySign installer ready
-        if: runner.os == 'Windows'
-        uses: ./.maktab-kit/.github/actions/certum-sign
-        with:
-          prepare: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -355,7 +337,7 @@ jobs:
           tar -czf "dist/out/$name.tar.gz" -C dist "$name"
           tar -tzvf "dist/out/$name.tar.gz"
 
-      - name: Lay out the Windows app folder and build the uninstaller
+      - name: Lay out the Windows app folder, build the uninstaller and the setup program
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -399,8 +381,7 @@ jobs:
           if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
           if ($env:SETUP_COMPACT_LOGO_REL) { $env:MAKTAB_SETUP_COMPACT_LOGO = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_COMPACT_LOGO_REL }
           if ($env:SETUP_WINDOW_REL) { $env:MAKTAB_SETUP_WINDOW = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_WINDOW_REL }
-          $app = New-Item -ItemType Directory -Force dist/app
-          New-Item -ItemType Directory -Force dist/out | Out-Null
+          $app = (New-Item -ItemType Directory -Force dist/unsigned/app).FullName
           Copy-Item "target/release/$env:BINARY.exe" (Join-Path $app "$env:APP.exe")
           Copy-Item $env:MAKTAB_SETUP_ICON (Join-Path $app "$env:APP.ico")
           python .maktab-kit/.github/scripts/embed_icon.py (Join-Path $app "$env:APP.exe") $env:MAKTAB_SETUP_ICON
@@ -412,15 +393,74 @@ jobs:
           Push-Location .maktab-kit
           cargo build --release --locked --target-dir $kitTarget -p maktab-setup
           if ($LASTEXITCODE) { throw 'Building the uninstaller failed' }
+          Copy-Item "$kitTarget/release/maktab-setup.exe" (Join-Path $app 'uninstall.exe')
+          # The setup program, still without the app: that goes in when it is
+          # signed. The window shows this size.
+          tar -czf ../dist/size.tgz -C $app .
+          if ($LASTEXITCODE) { throw 'Packing the app failed' }
+          $env:MAKTAB_SETUP_PAYLOAD_LATER = (Resolve-Path ../dist/size.tgz).Path
+          cargo build --release --locked --target-dir $kitTarget -p maktab-setup
+          if ($LASTEXITCODE) { throw 'Building the setup program failed' }
           Pop-Location
-          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" (Join-Path $app 'uninstall.exe')
-          foreach ($exe in "$env:APP.exe", 'uninstall.exe') {
-            python .maktab-kit/.github/scripts/check_icons.py (Join-Path $app $exe) $env:MAKTAB_SETUP_ICON
+          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" dist/unsigned/setup.exe
+          foreach ($exe in "app/$env:APP.exe", 'app/uninstall.exe', 'setup.exe') {
+            python .maktab-kit/.github/scripts/check_icons.py "dist/unsigned/$exe" $env:MAKTAB_SETUP_ICON
             if ($LASTEXITCODE) { throw "$exe has no proper icon" }
           }
 
-      - name: Sign the app and the uninstaller
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os != 'Windows'
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/out/*
+          if-no-files-found: error
+      # Not a release file: the release job takes only names that end in 64.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'Windows'
+        with:
+          name: unsigned-windows
+          path: dist/unsigned
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  # The only job with the signing secrets. It takes the built files as data: it
+  # builds nothing, checks out no app, restores no build cache, and starts
+  # nothing that the build made.
+  sign:
+    name: Sign (windows-x64)
+    needs: [check, build]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    concurrency:
+      # One signing job at a time in a repository. GitHub keeps only one pending
+      # job per concurrency group, so a third one in the same repository cancels
+      # the waiting one. Across repositories, the TOTP window retries in
+      # certum-sign recover from occasional collisions but do not prevent them
+      # (release suite apps one after another). Never include secret values here.
+      group: certum-sign-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      # Not a secret: it is in each signature.
+      thumbprint: ${{ steps.signed.outputs.thumbprint }}
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      # Before the checkout, so that nothing in it can replace the signing scripts.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-windows
+          path: dist
+      # The commit this workflow runs from, as in the build job: its signing
+      # action gets the signing secrets.
+      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (signing)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Hamza-Labs-Core/Maktab-Kit
+          ref: ${{ job.workflow_sha }}
+          path: .maktab-kit
+          persist-credentials: false
+      - name: Sign the app and the uninstaller
         uses: ./.maktab-kit/.github/actions/certum-sign
         with:
           files: |
@@ -430,66 +470,17 @@ jobs:
           totp-secret: ${{ secrets.CERTUM_TOTP_SECRET }}
           description: ${{ inputs.app-name }}
           url: ${{ env.HOMEPAGE }}
-
-      - name: Build the setup program around the signed app
-        if: runner.os == 'Windows'
+      - name: Put the signed app into the setup program
         shell: pwsh
-        env:
-          MAKTAB_SETUP_APP: ${{ inputs.app-name }}
-          MAKTAB_SETUP_APP_AR: ${{ inputs.app-name-ar }}
-          MAKTAB_SETUP_ACCENT: ${{ inputs.accent }}
-          MAKTAB_SETUP_ICON: ${{ github.workspace }}/${{ inputs.icon }}
-          MAKTAB_SETUP_LOGO: ${{ github.workspace }}/${{ inputs.logo }}
-          MAKTAB_SETUP_BRAND: ${{ inputs.brand }}
-          MAKTAB_SETUP_DELETES_DATA: ${{ inputs.delete-data }}
-          MAKTAB_SETUP_TAGLINE: ${{ inputs.tagline }}
-          MAKTAB_SETUP_TAGLINE_AR: ${{ inputs.tagline-ar }}
-          MAKTAB_SETUP_FONT: ${{ inputs.font }}
-          MAKTAB_SETUP_RADIUS: ${{ inputs.radius }}
-          MAKTAB_SETUP_BG_LIGHT: ${{ inputs.bg-light }}
-          MAKTAB_SETUP_BG_DARK: ${{ inputs.bg-dark }}
-          MAKTAB_SETUP_HEADER_LIGHT: ${{ inputs.header-light }}
-          MAKTAB_SETUP_HEADER_DARK: ${{ inputs.header-dark }}
-          MAKTAB_SETUP_SURFACE_LIGHT: ${{ inputs.surface-light }}
-          MAKTAB_SETUP_SURFACE_DARK: ${{ inputs.surface-dark }}
-          MAKTAB_SETUP_BUTTON_LIGHT: ${{ inputs.button-light }}
-          MAKTAB_SETUP_BUTTON_DARK: ${{ inputs.button-dark }}
-          MAKTAB_SETUP_BUTTON_TEXT_LIGHT: ${{ inputs.button-text-light }}
-          MAKTAB_SETUP_BUTTON_TEXT_DARK: ${{ inputs.button-text-dark }}
-          MAKTAB_SETUP_TEXT_LIGHT: ${{ inputs.text-light }}
-          MAKTAB_SETUP_TEXT_DARK: ${{ inputs.text-dark }}
-          SETUP_ARTWORK_REL: ${{ inputs.artwork }}
-          SETUP_COMPACT_LOGO_REL: ${{ inputs.compact-logo }}
-          SETUP_WINDOW_REL: ${{ inputs.setup-window }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:MAKTAB_SETUP_TEST_UI) {
-            throw "MAKTAB_SETUP_TEST_UI must never be set when building release binaries."
-          }
-          if ($env:MAKTAB_SETUP_BRAND -and $env:MAKTAB_SETUP_BRAND.ToLowerInvariant() -eq 'bareed') {
-            throw "Brand 'bareed' uses a versioned layout and releases through Hamza-Labs-Core/Bareed's own release workflow, not Maktab-Kit's flat release.yml."
-          }
-          $env:MAKTAB_SETUP_VERSION = $env:VERSION
-          $env:MAKTAB_SETUP_URL = $env:HOMEPAGE
-          if ($env:SETUP_ARTWORK_REL) { $env:MAKTAB_SETUP_ARTWORK = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_ARTWORK_REL }
-          if ($env:SETUP_COMPACT_LOGO_REL) { $env:MAKTAB_SETUP_COMPACT_LOGO = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_COMPACT_LOGO_REL }
-          if ($env:SETUP_WINDOW_REL) { $env:MAKTAB_SETUP_WINDOW = Join-Path $env:GITHUB_WORKSPACE $env:SETUP_WINDOW_REL }
+          New-Item -ItemType Directory -Force dist/out | Out-Null
           tar -czf dist/payload.tgz -C dist/app .
           if ($LASTEXITCODE) { throw 'Packing the app failed' }
           tar -tzvf dist/payload.tgz
-          $env:MAKTAB_SETUP_PAYLOAD = (Resolve-Path dist/payload.tgz).Path
-          $kitTarget = "target/${{ job.workflow_sha }}"
-          Push-Location .maktab-kit
-          cargo build --release --locked --target-dir $kitTarget -p maktab-setup
-          if ($LASTEXITCODE) { throw 'Building the setup program failed' }
-          Pop-Location
-          $setup = "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
-          Copy-Item ".maktab-kit/$kitTarget/release/maktab-setup.exe" $setup
-          python .maktab-kit/.github/scripts/check_icons.py $setup $env:MAKTAB_SETUP_ICON
-          if ($LASTEXITCODE) { throw 'The setup program has no proper icon' }
-
+          python .maktab-kit/.github/scripts/embed_payload.py dist/setup.exe dist/payload.tgz "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+          if ($LASTEXITCODE) { throw 'Putting the app into the setup program failed' }
       - name: Sign the setup program
-        if: runner.os == 'Windows'
         uses: ./.maktab-kit/.github/actions/certum-sign
         with:
           files: dist/out/${{ inputs.app-name }}Setup-${{ needs.check.outputs.version }}-windows-x64.exe
@@ -499,26 +490,47 @@ jobs:
           url: ${{ env.HOMEPAGE }}
           disconnect: 'true'
       - name: Close SimplySign
-        if: always() && runner.os == 'Windows'
+        if: always()
         shell: pwsh
         run: if (Test-Path .maktab-kit/.github/actions/certum-sign/simplysign.ps1) { ./.maktab-kit/.github/actions/certum-sign/simplysign.ps1 disconnect }
-
-      - name: Install, update and uninstall on this runner; check the installed signatures
-        if: runner.os == 'Windows'
+      - id: signed
         shell: pwsh
-        timeout-minutes: 10
-        run: |
-          ./.maktab-kit/.github/scripts/test-setup.ps1 -Setup "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
-
+        run: '"thumbprint=$env:MAKTAB_SIGN_THUMBPRINT" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ matrix.platform }}
+          name: windows-x64
           path: dist/out/*
           if-no-files-found: error
 
+  # On a clean runner without secrets, as on a user's computer.
+  test:
+    name: Test the setup (windows-x64)
+    needs: [check, sign]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      MAKTAB_SIGN_THUMBPRINT: ${{ needs.sign.outputs.thumbprint }}
+    steps:
+      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (tests)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Hamza-Labs-Core/Maktab-Kit
+          ref: ${{ job.workflow_sha }}
+          path: .maktab-kit
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-x64
+          path: dist
+      - name: Install, update and uninstall on this runner; check the installed signatures
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./.maktab-kit/.github/scripts/test-setup.ps1 -Setup "dist/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe"
+
   release:
     name: ${{ inputs.publish && 'Publish the release' || 'Collect the release files (dry run)' }}
-    needs: [check, build]
+    needs: [check, build, sign, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

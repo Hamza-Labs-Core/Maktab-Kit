@@ -70,8 +70,17 @@ const FAILURE_FLAG_MIN_VERSION: &str = env!("MAKTAB_SETUP_FAILURE_FLAG_MIN_VERSI
 const LINUX_DESKTOP_ID: &str = env!("MAKTAB_SETUP_LINUX_DESKTOP_ID");
 const PAYLOAD_SUBDIR: &str = env!("MAKTAB_SETUP_PAYLOAD_SUBDIR");
 /// The app folder as a .tgz; empty in the uninstaller.
-/// `static` (not `const`) so the payload is never duplicated in the binary.
-static PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
+#[cfg(not(maktab_payload_later))]
+fn payload() -> &'static [u8] {
+    // A `static`, so that the program has it only once.
+    static PAYLOAD: &[u8] = include_bytes!(env!("MAKTAB_SETUP_PAYLOAD_FILE"));
+    PAYLOAD
+}
+/// The app folder as a .tgz, put into the finished program as a resource.
+#[cfg(maktab_payload_later)]
+fn payload() -> &'static [u8] {
+    platform::payload()
+}
 
 /// Compile-time verification that `Setup` (whether the shared `ui/setup.slint`
 /// or a custom `MAKTAB_SETUP_WINDOW` replacement) exposes every required
@@ -444,7 +453,7 @@ fn install_flat(
     install::install_with_registration(
         layout,
         &lock,
-        PAYLOAD,
+        payload(),
         Some(VERSION),
         allow_close,
         gate,
@@ -1117,7 +1126,7 @@ fn apply_supervised_update(dir: &Path) -> Result<Option<String>, Error> {
         versioned::run_bounded_typed(
             &app_paths(),
             dir,
-            PAYLOAD,
+            payload(),
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
@@ -1241,7 +1250,11 @@ fn main() -> ExitCode {
         return forward_uninstall(&dir, extra);
     }
 
-    if PAYLOAD.is_empty() {
+    if payload().is_empty() {
+        // Never the uninstaller: this is a setup that did not get its app.
+        if cfg!(maktab_payload_later) {
+            return fail("The app is missing from this setup program.");
+        }
         let layout = match flat_layout() {
             Ok(layout) => layout,
             Err(e) => return fail(&e),
@@ -1409,7 +1422,7 @@ fn run_quiet(args: &Args, dir: PathBuf) -> ExitCode {
         versioned::run_bounded_typed(
             &app_paths(),
             &dir,
-            PAYLOAD,
+            payload(),
             PAYLOAD_SUBDIR,
             VERSION,
             UNINSTALLER_NAME,
@@ -1913,7 +1926,7 @@ fn window(args: &Args, dir: PathBuf, uninstall: bool, initial: InitialWindow) ->
                 versioned::run_bounded_typed(
                     &paths_worker,
                     &target,
-                    PAYLOAD,
+                    payload(),
                     PAYLOAD_SUBDIR,
                     VERSION,
                     UNINSTALLER_NAME,

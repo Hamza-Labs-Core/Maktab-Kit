@@ -22,6 +22,28 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// The app folder that `embed_payload.py` put into this program, or nothing.
+#[cfg(maktab_payload_later)]
+pub fn payload() -> &'static [u8] {
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LoadResource, LockResource, SizeofResource,
+    };
+    const ID: *const u16 = ptr::without_provenance(1);
+    const RT_RCDATA: *const u16 = ptr::without_provenance(10);
+    // A resource of the program itself stays where it is until the program ends.
+    unsafe {
+        let found = FindResourceW(ptr::null_mut(), ID, RT_RCDATA);
+        if found.is_null() {
+            return &[];
+        }
+        let data = LockResource(LoadResource(ptr::null_mut(), found));
+        if data.is_null() {
+            return &[];
+        }
+        std::slice::from_raw_parts(data.cast(), SizeofResource(ptr::null_mut(), found) as usize)
+    }
+}
+
 /// The user's Windows display language is Arabic.
 pub fn arabic() -> bool {
     // PRIMARYLANGID: the low 10 bits. LANG_ARABIC = 0x01.

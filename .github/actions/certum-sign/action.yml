@@ -54,9 +54,13 @@ runs:
       shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
-        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate
+        # The first call of the job remembers the scripts, and each later one
+        # compares with that: a build may have run in between.
         $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        if ($env:MAKTAB_SIGN_SCRIPTS -and $scripts -ne $env:MAKTAB_SIGN_SCRIPTS) { throw 'The scripts of the signing action are not what they were at the start of the job' }
+        "MAKTAB_SIGN_SCRIPTS=$scripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
         "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate
     # Kept by certum-cache.yml on the default branch. Only read here: what a tag
     # saves, no other tag can read. The installer itself is checked before it is
     # installed. But a cache is unpacked with full paths, so an altered entry
@@ -87,7 +91,6 @@ runs:
       run: |
         try {
           & "$env:GITHUB_ACTION_PATH/simplysign.ps1" fetch -Minutes 3
-          if ($env:MAKTAB_INSTALLER_FROM -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache of this repository, so Certum had to answer. See "Keep the installer in the cache" in docs/RELEASING.md of Maktab-Kit' }
         } catch { Write-Host "::warning::The SimplySign installer is neither in the cache nor to be had from Certum now. Signing tries again. $($_.Exception.Message)" }
         # Or the step would fail with what curl ended with.
         $global:LASTEXITCODE = 0

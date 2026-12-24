@@ -183,6 +183,17 @@ install, update and uninstall checks.
 
 ## Signing
 
+The Windows files go through three jobs:
+
+1. **Build** compiles the app, the uninstaller and the setup program. It has no
+   secrets. The artifact `unsigned-windows` takes them to the next job, for 3 days.
+2. **Sign** has the secrets. It builds nothing, checks out no app and starts
+   nothing that the build made: it signs the app and the uninstaller, puts them
+   into the setup program and signs that.
+3. **Test** installs, updates and uninstalls on a clean runner without secrets.
+
+The release waits for all of them. No job restores a build cache.
+
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
@@ -213,14 +224,14 @@ Any failure fails the run, so nothing unsigned is published for Windows.
 
 ### Keep the installer in the cache
 
-The release takes the installer (273 MB) from the Actions cache of the app at the
-start of the Windows job (`prepare: true`), long before it signs, because GitHub
-may delete the entry during the build. It warns when there was no entry. Then it
-downloads the installer from `files.certum.eu`: for up to 3 minutes at the start
-of the job, and if that fails, when it signs, in 6 tries that take about 7
-minutes when Certum is silent and never more than 10. From either place, its hash
-and signature are checked before every installation. A file that fails is deleted
-and downloaded again.
+The signing job takes the installer (273 MB) from the Actions cache of the app.
+When it is not there, the job says so in a warning and downloads it from
+`files.certum.eu`, in 6 tries that take about 7 minutes when Certum is silent and
+never more than 10. From either place, its hash and signature are checked before
+every installation. A file that fails is deleted and downloaded again.
+
+A job that also builds should first call the action with `prepare: true`: GitHub
+may delete the entry during a long build. The Maktab Setup release does this.
 
 A tag can read only its own caches and those of the default branch. So add
 `.github/workflows/certum-cache.yml` to the app, with the Kit version of
@@ -256,7 +267,9 @@ It gets no secrets and installs nothing.
 
 `setup/` (the `maktab-setup` crate) is built twice per release from the app's
 inputs: without a payload it is `uninstall.exe`, which goes inside the app
-folder; with the payload (a `.tgz` of the signed app folder) it is the setup.
+folder; with `MAKTAB_SETUP_PAYLOAD_LATER` it is the setup, still without the app.
+Once the app is signed, `embed_payload.py` puts a `.tgz` of its folder into the
+setup as a Windows resource. A setup without it says so and changes nothing.
 The installing itself, without the window, is the `maktab-install` library in
 `install/`.
 

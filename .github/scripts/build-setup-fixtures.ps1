@@ -46,4 +46,21 @@ foreach ($layout in 'flat', 'versioned') {
         Write-Host "Testing $layout uninstall, recovery=$recovery"
         & "$PSScriptRoot/test-setup.ps1" -Setup target/debug/maktab-setup.exe -UnsignedFixture -Versioned:$versioned -Recovery:$recovery
     }
+    if ($versioned) { continue }
+    # As a release makes it: built without the app, which goes in afterwards.
+    $env:MAKTAB_SETUP_PAYLOAD = $null
+    $env:MAKTAB_SETUP_PAYLOAD_LATER = "$stage.tgz"
+    cargo build --locked -p maktab-setup
+    if ($LASTEXITCODE) { throw 'Building the setup without its app failed' }
+    $env:MAKTAB_SETUP_PAYLOAD_LATER = $null
+    $empty = "$env:RUNNER_TEMP/setup-empty.exe"
+    $full = "$env:RUNNER_TEMP/setup-full.exe"
+    Copy-Item target/debug/maktab-setup.exe $empty
+    $p = Start-Process $empty -ArgumentList '--quiet' -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP/setup-empty.txt"
+    if (!$p.ExitCode -or (Get-Content "$env:RUNNER_TEMP/setup-empty.txt" -Raw) -notmatch 'The app is missing') { throw 'A setup without its app did not say so' }
+    python "$PSScriptRoot/embed_payload.py" $empty "$stage.tgz" $full
+    if ($LASTEXITCODE) { throw 'Putting the app into the setup failed' }
+    python "$PSScriptRoot/embed_payload.py" $full "$stage.tgz" "$env:RUNNER_TEMP/setup-twice.exe"
+    if (!$LASTEXITCODE) { throw 'A setup took a second app' }
+    & "$PSScriptRoot/test-setup.ps1" -Setup $full -UnsignedFixture
 }

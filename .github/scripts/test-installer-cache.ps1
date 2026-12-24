@@ -106,6 +106,20 @@ try {
     Assert ([bool]($output -cmatch '^key=simplysign-[0-9.]+-[0-9a-f]{64}$')) True 'the key has the version and the hash'
     Assert ([bool]($output -cmatch '^folder=.+')) True 'there is a folder'
     Assert ([bool]($output -cmatch '^needed=(true|false)$')) True 'it says whether the installer is needed'
+
+    # A damaged copy from the start of the job is not one: the cache is asked.
+    $temp = $env:RUNNER_TEMP
+    try {
+        $env:RUNNER_TEMP = $dir
+        $copy = Join-Path $dir 'simplysign-installer'
+        New-Item -ItemType Directory -Path $copy | Out-Null
+        $version = ((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cmatch '^key=')[0].Split('-')[1]
+        Set-Content -LiteralPath (Join-Path $copy "SimplySignDesktop-$version.msi") -Value 'damaged'
+        Remove-Item -LiteralPath $env:GITHUB_OUTPUT
+        & (Join-Path $action 'simplysign.ps1') locate
+        Assert ([bool]((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cmatch '^needed=true$')) True 'a damaged copy does not count'
+        Assert (Test-Path -LiteralPath $copy) False 'and is deleted'
+    } finally { $env:RUNNER_TEMP = $temp }
 } finally {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 }

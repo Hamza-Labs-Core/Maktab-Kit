@@ -32,6 +32,7 @@
 //! | `MAKTAB_SETUP_PAYLOAD_SUBDIR` | Optional prefix inside payload `.tgz` (e.g. `app`) | empty |
 //! | `MAKTAB_SETUP_DELETES_DATA` | `true`: the uninstaller can also delete `%LOCALAPPDATA%\<App>`, if the user ticks it (`flat` layout) | `false` |
 //! | `MAKTAB_SETUP_PAYLOAD` | `.tgz` of the app folder | none: build the uninstaller |
+//! | `MAKTAB_SETUP_PAYLOAD_LATER` | Windows: a setup without its payload, which `embed_payload.py` puts in once the app is signed. A `.tgz` of about the same size, for the size shown in the window | none |
 
 #[path = "src/theme.rs"]
 #[allow(dead_code)]
@@ -187,6 +188,15 @@ fn main() {
     let artwork = file("MAKTAB_SETUP_ARTWORK").unwrap_or_else(|| manifest.join(preset.artwork_rel));
     let icon = file("MAKTAB_SETUP_ICON");
     let payload = file("MAKTAB_SETUP_PAYLOAD");
+    let later = file("MAKTAB_SETUP_PAYLOAD_LATER");
+    assert!(
+        later.is_none() || payload.is_none() && env::var_os("CARGO_CFG_WINDOWS").is_some(),
+        "MAKTAB_SETUP_PAYLOAD_LATER is only for Windows, and not with MAKTAB_SETUP_PAYLOAD"
+    );
+    println!("cargo::rustc-check-cfg=cfg(maktab_payload_later)");
+    if later.is_some() {
+        println!("cargo::rustc-cfg=maktab_payload_later");
+    }
 
     let layout_mode = var("MAKTAB_SETUP_LAYOUT")
         .unwrap_or_else(|| if is_bareed { "versioned" } else { "flat" }.into());
@@ -271,7 +281,8 @@ fn main() {
     let logo_url = slint_path(&logo);
     let compact_logo_url = slint_path(&compact_logo);
     let artwork_url = slint_path(&artwork);
-    let package_mb = payload
+    let package = later.as_ref().unwrap_or(&payload);
+    let package_mb = package
         .metadata()
         .map_or(0, |m| m.len().div_ceil(1_000_000));
     let (l, d) = (palette.light, palette.dark);
@@ -385,7 +396,7 @@ export global Brand {{\n\
     }
     // The manifest keeps Windows from asking for administrator rights (its
     // installer detection would, for a file named "...Setup" or "uninstall").
-    let uninstaller = payload.metadata().map(|m| m.len() == 0).unwrap_or(true);
+    let uninstaller = package.metadata().map(|m| m.len() == 0).unwrap_or(true);
     let what = if uninstaller { "Uninstall" } else { "Setup" };
     let (a, b, c) = (numbers[0], numbers[1], numbers[2]);
     let quote = |p: &PathBuf| {

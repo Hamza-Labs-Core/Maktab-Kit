@@ -95,10 +95,16 @@ pub fn makes_files(printer: &Printer) -> bool {
 fn is_file_port(ports: &str) -> bool {
     ports.split(',').any(|port| {
         let port = port.trim().to_ascii_uppercase();
-        matches!(port.as_str(), "PORTPROMPT:" | "FILE:" | "XPSPORT:" | "NUL:")
-            || port.contains("PDF")
-            // A file that is written over by each job.
+        if matches!(port.as_str(), "PORTPROMPT:" | "FILE:" | "XPSPORT:" | "NUL:")
             || matches!(port.as_bytes(), [b'A'..=b'Z', b':', b'\\', ..])
+        {
+            return true;
+        }
+        // An address can have PDF in it: a real printer in the PDF room.
+        let name = port.strip_prefix(r"\\.\PIPE\").unwrap_or(&port);
+        let address = [r"\\", "HTTP://", "HTTPS://", "IP_"];
+        !address.iter().any(|start| name.starts_with(start))
+            && (name.starts_with("PDF") || name.ends_with(".PDF"))
     })
 }
 
@@ -141,6 +147,8 @@ mod tests {
             "Documents\\*.pdf",
             "C:\\Users\\Public\\out.prn",
             "USB001, PORTPROMPT:",
+            "PDF24",
+            r"\\.\pipe\PDFPrint",
         ] {
             assert!(super::is_file_port(port), "{port}");
         }
@@ -152,6 +160,11 @@ mod tests {
             "192.168.1.20",
             "IP_192.168.1.20",
             "WSD-9f0e",
+            r"\\server\PDF-Office",
+            "https://host/printers/pdf-room/.printer",
+            "http://host/office.pdf",
+            "IP_PDF",
+            "HP_PDF_Floor3",
             "\\\\server\\office",
         ] {
             assert!(!super::is_file_port(port), "{port}");

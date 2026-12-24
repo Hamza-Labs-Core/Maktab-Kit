@@ -883,8 +883,8 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
   then, and the window shows the reason. It is made anew with every choice, so an app can offer a
   switch that allows it. This only turns off Save as PDF; it is no protection. On Windows, printers
-  known to make a file (those on the ports `PORTPROMPT:`, `FILE:`, `XPSPORT:` and `NUL:`, on a port
-  with PDF in its name, or on a path) refuse these pages with a message. Other printers of that
+  known to make a file (those on the ports `PORTPROMPT:`, `FILE:`, `XPSPORT:` and `NUL:`, on a path
+  such as `C:\out.prn`, or on a local port that starts with PDF or ends in `.pdf`) refuse these pages with a message. Other printers of that
   kind, and all of them on macOS and Linux, still take them.
 - **The document rests** while the window is open: give the title bar an empty list of commands,
   and do nothing in the app's own save, print and focus functions while `PrintState.open`.

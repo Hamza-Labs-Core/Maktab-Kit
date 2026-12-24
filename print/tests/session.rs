@@ -671,7 +671,10 @@ fn what_is_for_paper_only_is_not_saved() {
     let view = bed.session.view();
     if view.busy {
         assert_eq!((view.notes.as_str(), view.can_save), (why, false));
-        assert_eq!(view.message, "");
+        assert_eq!(
+            (view.message.as_str(), view.failed),
+            ("Preparing pages…", false)
+        );
     }
     bed.ready();
     bed.session.switch("open", true);

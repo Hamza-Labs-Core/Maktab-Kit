@@ -816,6 +816,11 @@ fn long_notes_scroll_in_a_low_window() {
             key(Key::UpArrow);
         }
         assert_eq!(text().0, first);
+        let region = ElementHandle::find_by_accessible_label(&ui, "ملاحظات")
+            .next()
+            .expect("the notes have a name");
+        assert_eq!(region.accessible_role(), Some(AccessibleRole::Groupbox));
+        assert_eq!(region.accessible_description().unwrap(), notes);
         // And so does the wheel.
         let at = print.absolute_position();
         ui.window().dispatch_event(WindowEvent::PointerScrolled {

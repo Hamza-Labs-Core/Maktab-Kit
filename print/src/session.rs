@@ -1056,8 +1056,7 @@ impl State {
                 (format!("{words} {why}"), true)
             };
         }
-        // Notes that stay keep their place while other pages are drawn.
-        if drawing && self.notes().is_empty() {
+        if drawing {
             return (self.say(("Preparing pages…", "جارٍ تجهيز الصفحات…")), false);
         }
         if self.job.as_ref().is_some_and(|job| job.partial) {

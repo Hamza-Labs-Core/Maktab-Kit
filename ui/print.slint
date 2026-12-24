@@ -647,6 +647,9 @@ export component PrintPanel inherits Rectangle {
                     height: notes.height + 4px;
                     enabled: notes.visible && notes.longer;
                     focus-on-click: false;
+                    accessible-role: groupbox;
+                    accessible-label: KitText.print-notes;
+                    accessible-description: PrintState.notes;
                     function move(by: length) {
                         notes.content-y = min(0px, max(notes.height - notes.content-height, notes.content-y + by));
                     }

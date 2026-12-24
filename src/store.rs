@@ -1813,10 +1813,27 @@ mod tests {
             fs::File::open(dir.path()).and_then(|folder| folder.sync_all())
         );
 
-        let mut doc = Document::from_input(&path, b"zero".to_vec());
+        // With its steps, so that the log tells which one a drive refuses.
+        let old = Version::read(&path).unwrap();
+        let saved = publish(
+            &old,
+            b"steps",
+            |_| true,
+            |step| {
+                println!("saving: {step}");
+                Ok(())
+            },
+        );
+        println!("saved: {saved:?}, now there: {:?}", names());
+        saved.unwrap();
+
+        let mut doc = Document::from_input(&path, b"steps".to_vec());
         for bytes in [&b"one"[..], b"two, longer"] {
             doc.save(&path, bytes.to_vec(), "", false, false, |_| true)
-                .unwrap_or_else(|_| panic!("not saved: {bytes:?}"));
+                .unwrap_or_else(|stop| match stop {
+                    Stop::Ask(why) | Stop::Copy(why) => panic!("not saved: {why}"),
+                    Stop::Failed => panic!("not saved"),
+                });
             assert_eq!(fs::read(&path).unwrap(), bytes);
             assert_eq!(names(), [path.file_name().unwrap()]);
         }

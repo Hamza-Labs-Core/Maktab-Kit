@@ -40,6 +40,8 @@ for kind in exfat fat32; do
     Windows)
       if [ $kind = exfat ]; then letter=U; else letter=V; fi
       stick="$letter:/"
+      # diskpart wants one kind of slashes.
+      image=$(cygpath -w "$image")
       printf '%s\r\n' "create vdisk file=\"$image.vhd\" maximum=128 type=fixed" 'attach vdisk' \
         'create partition primary' "format fs=$kind quick" "assign letter=$letter" > "$image.txt"
       MSYS_NO_PATHCONV=1 diskpart /s "$image.txt"

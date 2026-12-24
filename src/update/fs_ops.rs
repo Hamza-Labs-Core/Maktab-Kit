@@ -935,6 +935,11 @@ pub fn exchange_dirs(a: &Path, b: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // Some drives say that they did it, and lost one of the two.
+    #[cfg(target_os = "macos")]
+    if !crate::drive::swaps_names(a) {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
     // SAFETY: both C strings remain valid throughout the exchange.
     #[cfg(target_os = "macos")]
     let rc = unsafe { libc::renamex_np(ca.as_ptr(), cb.as_ptr(), libc::RENAME_SWAP) };

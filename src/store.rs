@@ -301,7 +301,9 @@ impl Refused {
             io::ErrorKind::NotFound => Self::Gone,
             io::ErrorKind::AlreadyExists => Self::Changed,
             io::ErrorKind::WouldBlock => Self::Busy,
-            io::ErrorKind::Unsupported => Self::Linked,
+            // Ours says that something would be lost. One of the system only
+            // says that the drive cannot do something.
+            io::ErrorKind::Unsupported if error.raw_os_error().is_none() => Self::Linked,
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::Full,
             io::ErrorKind::Other | io::ErrorKind::InvalidData => Self::Unverified,
             _ => Self::Failed,
@@ -791,7 +793,11 @@ fn publish_in(
                 return Err(io::Error::other(Orphaned(staged)));
             }
             match fs::File::open(&staged) {
-                Ok(new) if identity(&new).ok() == Some(staged_id) => {
+                // Some network drives number a file anew after a rename.
+                Ok(new)
+                    if identity(&new).ok() == Some(staged_id)
+                        || fs::read(&staged).is_ok_and(|now| now == bytes) =>
+                {
                     let mark = mark(&new).ok();
                     drop(new);
                     if fs::remove_file(&staged).is_err() {
@@ -806,6 +812,13 @@ fn publish_in(
         }
     };
     step("exchanged")?;
+    // A drive that says yes to a swap and only renames has no old version left.
+    // The document is saved under its name.
+    #[cfg(unix)]
+    if matches!(backup.try_exists(), Ok(false)) && fs::read(path).is_ok_and(|now| now == bytes) {
+        let _ = fs::File::open(folder).and_then(|f| f.sync_all());
+        return Ok(());
+    }
     // The pathname can change even with a live handle. Check both identities.
     #[cfg(windows)]
     let displaced_guard = patience
@@ -895,9 +908,11 @@ fn publish_in(
         return Err(io::Error::other(Displaced(backup)));
     }
     let previous = identity(&displaced_guard)?;
-    if fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
-        && fs::remove_file(&backup).is_err()
-    {
+    // Some network drives number a file anew each time. An old version that
+    // stayed would be offered as unsaved work.
+    let same = fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
+        || fs::read(&backup).is_ok_and(|now| now == old.bytes);
+    if same && fs::remove_file(&backup).is_err() {
         // Another program holds the old version. The save is done all the same.
         delete_later(backup, mark(&displaced_guard).ok());
     }
@@ -1237,6 +1252,14 @@ fn persist_new(
     file: tempfile::NamedTempFile,
     to: &Path,
 ) -> Result<fs::File, tempfile::PersistError> {
+    // The driver for FAT32 may say yes and replace a file all the same.
+    #[cfg(target_os = "macos")]
+    if !to.parent().is_some_and(crate::drive::swaps_names) {
+        return persist_new_with(file, to, |file, _| {
+            let error = io::Error::from_raw_os_error(libc::ENOTSUP);
+            Err(tempfile::PersistError { error, file })
+        });
+    }
     persist_new_with(file, to, |file, to| file.persist_noclobber(to))
 }
 
@@ -1298,9 +1321,33 @@ fn exchange_by_moves(path: &Path, staged: &Path) -> io::Result<PathBuf> {
 
 #[cfg(unix)]
 fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if !crate::drive::swaps_names(path) {
+        return exchange_by_moves(path, staged);
+    }
+    // In this order, a drive that only renames still leaves the new file under
+    // the name of the document.
+    match swap(staged, path) {
+        Ok(()) => Ok(staged.to_owned()),
+        // Network shares, memory cards and some disks have no exchange.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) =>
+        {
+            exchange_by_moves(path, staged)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Swap two names in one step, as far as the drive tells the truth.
+#[cfg(unix)]
+fn swap(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let a = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let b = std::ffi::CString::new(staged.as_os_str().as_bytes())?;
+    let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both absolute, terminated paths outlive the syscall.
     #[cfg(target_os = "linux")]
     let status = unsafe {
@@ -1326,20 +1373,12 @@ fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let status = {
         let _ = (a, b);
-        return exchange_by_moves(path, staged);
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     };
     if status != 0 {
-        let error = io::Error::last_os_error();
-        // Network shares, memory cards and some disks have no exchange.
-        if matches!(
-            error.raw_os_error(),
-            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-        ) {
-            return exchange_by_moves(path, staged);
-        }
-        return Err(error);
+        return Err(io::Error::last_os_error());
     }
-    Ok(staged.to_owned())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1813,6 +1852,28 @@ mod tests {
             fs::File::open(dir.path()).and_then(|folder| folder.sync_all())
         );
 
+        // What the drive answers to a swap, and what it did.
+        #[cfg(unix)]
+        {
+            let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&a, b"a").unwrap();
+            fs::write(&b, b"b").unwrap();
+            let answer = swap(&a, &b);
+            let honest = answer.is_err()
+                || fs::read(&a).is_ok_and(|now| now == b"b")
+                    && fs::read(&b).is_ok_and(|now| now == b"a");
+            println!("swap: {answer:?}, true: {honest}");
+            #[cfg(target_os = "macos")]
+            {
+                println!("drive: {:?}", crate::drive::kind(dir.path()));
+                assert!(!crate::drive::swaps_names(dir.path()));
+            }
+            // Elsewhere nothing asks before a swap.
+            #[cfg(not(target_os = "macos"))]
+            assert!(honest);
+            let _ = (fs::remove_file(a), fs::remove_file(b));
+        }
+
         // With its steps, so that the log tells which one a drive refuses.
         let old = Version::read(&path).unwrap();
         let saved = publish(
@@ -1828,7 +1889,7 @@ mod tests {
         saved.unwrap();
 
         let mut doc = Document::from_input(&path, b"steps".to_vec());
-        for bytes in [&b"one"[..], b"two, longer"] {
+        for bytes in [&b"one"[..], b"two, longer", b"3"] {
             doc.save(&path, bytes.to_vec(), "", false, false, |_| true)
                 .unwrap_or_else(|stop| match stop {
                     Stop::Ask(why) | Stop::Copy(why) => panic!("not saved: {why}"),
@@ -1840,8 +1901,46 @@ mod tests {
         // Saved by another program meanwhile: its version stays.
         fs::write(&path, b"other").unwrap();
         let saved = doc.save(&path, b"mine".to_vec(), "", false, false, |_| true);
-        assert!(saved.is_err());
+        assert!(matches!(saved, Err(Stop::Ask(_))));
         assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(names(), [path.file_name().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_only_renames_keeps_the_document_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        // The new file has replaced the old one, which is gone.
+        publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    for file in fs::read_dir(dir.path())?.flatten() {
+                        if file.file_name() != "file" {
+                            fs::remove_file(file.path())?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_drives_of_macos_are_trusted_to_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(crate::drive::kind(dir.path()).as_deref(), Some("apfs"));
+        assert!(crate::drive::swaps_names(dir.path()));
+        assert!(!crate::drive::swaps_names(Path::new("/dev")));
+        assert!(!crate::drive::swaps_names(&dir.path().join("missing")));
     }
 
     #[cfg(unix)]

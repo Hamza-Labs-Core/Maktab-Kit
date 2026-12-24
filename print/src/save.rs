@@ -95,7 +95,7 @@ fn left_behind(entry: &std::fs::DirEntry, age: Duration) -> std::io::Result<bool
         return Ok(false);
     }
     let mut start = Vec::new();
-    file.by_ref().take(5).read_to_end(&mut start)?;
+    Read::by_ref(&mut file).take(5).read_to_end(&mut start)?;
     Ok(start.is_empty() || start == b"%PDF-")
 }
 

@@ -6,7 +6,7 @@
 //! crash, [`Document::take_recovery`] offers what the save left behind.
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -859,8 +859,15 @@ fn publish_in(
         if mark(&current).ok() != ours {
             // Another program saved the document after the swap. Its version
             // stays, and the save is refused like after any other change. The
-            // old version is of no use then, unless nobody has seen it.
-            if !linked
+            // old version goes only when a whole document is in its place: the
+            // other program may have stopped halfway. Else the next opening
+            // offers it.
+            let mut again = Vec::new();
+            let whole = (&current).read_to_end(&mut again).is_ok()
+                && !again.is_empty()
+                && installed.as_ref().is_ok_and(|bytes| *bytes == again);
+            if whole
+                && !linked
                 && displaced.as_deref().ok() == Some(old.bytes.as_slice())
                 && fs::remove_file(&backup).is_err()
             {
@@ -2435,6 +2442,32 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"theirs");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_old_version_stays_when_another_program_empties_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let error = publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    drop(fs::File::create(&path)?);
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        let offer = Document::from_input(&path, Vec::new())
+            .take_recovery(false)
+            .unwrap();
+        assert_eq!(fs::read(offer.path()).unwrap(), b"old");
     }
 
     #[cfg(windows)]

@@ -24,7 +24,9 @@
 # Neither secret nor any code is ever printed; each is masked before use.
 param(
     [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'fetch', 'install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
-    [Parameter(ValueFromRemainingArguments)][string[]]$Files
+    [Parameter(ValueFromRemainingArguments)][string[]]$Files,
+    # The most that getting the installer may take.
+    [double]$Minutes = 10
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -34,7 +36,8 @@ $Msi = "https://files.certum.eu/software/SimplySignDesktop/Windows/$Version/Simp
 $MsiSha256 = 'CE2B38EF0124A574BC08E5558726099CAAC79A7C58B8D3D712F629371FE1BCB7'
 $MsiSigner = 'Asseco|Certum'
 $MsiFolder = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) 'simplysign-installer'
-# 6 tries: 4 to 7 minutes when the host is silent, at most 34.
+$MsiFile = Join-Path $MsiFolder "SimplySignDesktop-$Version.msi"
+# 6 tries: about 7 minutes when the host is silent, and never more than $Minutes.
 $MsiPauses = 15, 30, 45, 60, 90
 $Exe = Join-Path $env:ProgramFiles 'Certum\SimplySign Desktop\SimplySignDesktop.exe'
 $CodeSigning = '1.3.6.1.5.5.7.3.3'
@@ -54,24 +57,26 @@ function Set-Env([string]$Name, [string]$Value) {
 function Get-MsiPlace {
     Set-Output folder $MsiFolder
     Set-Output key "simplysign-$Version-$($MsiSha256.ToLowerInvariant())"
-    # Not in a later call in the same job.
-    Set-Output needed $(if (Test-Path -LiteralPath $Exe) { 'false' } else { 'true' })
+    # Not when it is there from the start of the job, or installed already.
+    Set-Output needed $(if ((Test-Path -LiteralPath $Exe) -or (Test-Path -LiteralPath $MsiFile)) { 'false' } else { 'true' })
 }
 
 # The installer, checked just now, wherever it came from.
 function Get-Msi {
-    $file = Join-Path $MsiFolder "SimplySignDesktop-$Version.msi"
-    $source = Get-Installer $file $MsiSha256 $MsiSigner {
-        param($to)
+    $source = Get-Installer $MsiFile $MsiSha256 $MsiSigner {
+        param($to, $seconds)
         # At most 5 minutes each, and 1 without an answer or without data. The
         # curl of Windows: Invoke-WebRequest has no limit for the whole of it.
         & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location --proto '=https' --ssl-revoke-best-effort `
-            --connect-timeout 30 --speed-limit 1 --speed-time 60 --max-time 300 --output $to $Msi
+            --connect-timeout 30 --speed-limit 1 --speed-time 60 --max-time $seconds --output $to $Msi
         if ($LASTEXITCODE) { throw "curl ended with $LASTEXITCODE" }
-    } $MsiPauses
-    Write-Host "SimplySign Desktop $Version installer: $source, hash and signature checked"
+    } $MsiPauses $Minutes
+    # A file that is there from the start of the job came from where it says then.
+    $from = if ($source -eq 'cache' -and $env:MAKTAB_INSTALLER_FROM) { "$env:MAKTAB_INSTALLER_FROM, at the start of the job" } else { $source }
+    Write-Host "SimplySign Desktop $Version installer: $from; hash and signature checked"
     Set-Output source $source
-    $file
+    if (-not $env:MAKTAB_INSTALLER_FROM) { Set-Env MAKTAB_INSTALLER_FROM $source }
+    $MsiFile
 }
 
 function Install-SimplySign {

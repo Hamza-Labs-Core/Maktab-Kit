@@ -23,9 +23,10 @@ function Get-FolderFault([string]$Path, [string]$Sha256, [string]$Signer) {
 }
 
 # Leaves the checked installer at $Path, alone in its folder, and returns where
-# it came from: 'cache' or 'download'. $Download gets the path to write to. There
-# is one try more than there are pauses (in seconds). Throws when none succeeds.
-function Get-Installer([string]$Path, [string]$Sha256, [string]$Signer, [scriptblock]$Download, [int[]]$Pauses) {
+# it came from: 'cache' or 'download'. $Download gets the path to write to and the
+# seconds it may take. There is one try more than there are pauses (in seconds),
+# and all of them end within $Minutes. Throws when none succeeds.
+function Get-Installer([string]$Path, [string]$Sha256, [string]$Signer, [scriptblock]$Download, [int[]]$Pauses, [double]$Minutes) {
     $folder = Split-Path $Path
     if (Test-Path -LiteralPath $Path) {
         $fault = Get-FolderFault $Path $Sha256 $Signer
@@ -33,17 +34,19 @@ function Get-Installer([string]$Path, [string]$Sha256, [string]$Signer, [scriptb
         Write-Host "::warning::The installer in the cache is thrown away: $fault"
     }
     $tries = $Pauses.Count + 1
+    $end = (Get-Date).AddMinutes($Minutes)
     for ($i = 1; ; $i++) {
         try {
             if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
             New-Item -ItemType Directory -Path $folder -Force | Out-Null
-            & $Download $Path | Out-Null
+            & $Download $Path ([int][Math]::Max(1, [Math]::Min(300, ($end - (Get-Date)).TotalSeconds))) | Out-Null
             $fault = Get-FolderFault $Path $Sha256 $Signer
         } catch { $fault = $_.Exception.Message }
         if (-not $fault) { return 'download' }
-        if ($i -eq $tries) {
+        # No time for another try is the same as no try left.
+        if ($i -eq $tries -or (Get-Date).AddSeconds($Pauses[$i - 1]) -ge $end) {
             Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
-            throw "No installer after $tries tries: $fault"
+            throw "No installer after $i tries: $fault"
         }
         Write-Host "Download try $i of $tries failed: $fault. The next one is in $($Pauses[$i - 1]) s"
         Start-Sleep -Seconds $Pauses[$i - 1]

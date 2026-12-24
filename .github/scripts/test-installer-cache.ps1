@@ -24,8 +24,8 @@ function Reset([scriptblock]$Put = {}) {
     $script:calls = 0
     & $Put
 }
-function Get-It([scriptblock]$Download, [string]$Hash = $sha, [string]$Signer = 'Microsoft') {
-    try { Get-Installer $file $Hash $Signer $Download @(0, 0, 0, 0, 0) } catch { "refused: $($_.Exception.Message)" }
+function Get-It([scriptblock]$Download, [string]$Hash = $sha, [string]$Signer = 'Microsoft', [double]$Minutes = 1) {
+    try { Get-Installer $file $Hash $Signer $Download @(0, 0, 0, 0, 0) $Minutes } catch { "refused: $($_.Exception.Message)" }
 }
 $good = { param($to) $script:calls++; Copy-Item -LiteralPath $source -Destination $to }
 $altered = { param($to) $script:calls++; Copy-Item -LiteralPath $source -Destination $to; Add-Content -LiteralPath $to -Value 'x' }
@@ -60,6 +60,17 @@ try {
     $late = { param($to) if ($script:calls -lt 5) { & $silent $to } else { & $good $to } }
     Assert (Get-It $late) 'download' 'the sixth try can succeed'
     Assert $calls 6 'and is the last'
+
+    # All tries together have a limit, and each gets what is left of it.
+    Reset
+    Assert ((Get-It $silent -Minutes 0) -like 'refused: No installer after 1 tries*') True 'without time left there is no other try'
+    Reset
+    $times = { param($to, $seconds) $script:left = $seconds; & $good $to }
+    Assert (Get-It $times -Minutes 60) 'download' 'a long limit'
+    Assert $script:left 300 'gives a try 5 minutes'
+    Reset
+    Assert (Get-It $times -Minutes 1) 'download' 'a short limit'
+    Assert ($script:left -gt 30 -and $script:left -le 60) True 'gives it what is left'
 
     # Only the installer stays in its folder.
     Reset { & $good $file; Set-Content -LiteralPath (Join-Path (Split-Path $file) 'other.dll') -Value 'x'

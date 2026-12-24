@@ -213,10 +213,14 @@ Any failure fails the run, so nothing unsigned is published for Windows.
 
 ### Keep the installer in the cache
 
-The action takes the installer (273 MB) from the Actions cache of the app, and
-downloads it from `files.certum.eu` only when it is not there, in 6 tries over
-about 5 minutes. From either place, its hash and signature are checked before
-every installation. A file that fails is deleted and downloaded again.
+The release takes the installer (273 MB) from the Actions cache of the app at the
+start of the Windows job (`prepare: true`), long before it signs, because GitHub
+may delete the entry during the build. It warns when there was no entry. Then it
+downloads the installer from `files.certum.eu`: for up to 3 minutes at the start
+of the job, and if that fails, when it signs, in 6 tries that take about 7
+minutes when Certum is silent and never more than 10. From either place, its hash
+and signature are checked before every installation. A file that fails is deleted
+and downloaded again.
 
 A tag can read only its own caches and those of the default branch. So add
 `.github/workflows/certum-cache.yml` to the app, with the Kit version of

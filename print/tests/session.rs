@@ -935,6 +935,8 @@ struct Steps {
     /// How many looks may tell their part, and end.
     parts: AtomicUsize,
     end: AtomicBool,
+    /// It ends with an error.
+    fail: AtomicBool,
     /// Does not find anything.
     clean: bool,
     looks: AtomicUsize,
@@ -976,6 +978,9 @@ impl Source for Stepped {
             std::thread::yield_now();
         }
         steps.looks.fetch_sub(1, Ordering::SeqCst);
+        if steps.fail.load(Ordering::Relaxed) {
+            return Err(Error::Document("a damaged page".into()));
+        }
         cancel.check()
     }
 }
@@ -1047,9 +1052,13 @@ fn findings_are_told_one_by_one() {
     steps.parts.store(2, Ordering::Relaxed);
     let view = bed.until("held", |v| !v.printing);
     assert_eq!(view.notes, format!("Pages: 1, 2. {NOT_ALL}"));
-    std::thread::sleep(Duration::from_millis(800));
+    // More of them do not keep the button from working.
+    for parts in 3..=6 {
+        std::thread::sleep(Duration::from_millis(200));
+        steps.parts.store(parts, Ordering::Relaxed);
+    }
+    std::thread::sleep(Duration::from_millis(50));
     bed.session.print();
-    steps.parts.store(3, Ordering::Relaxed);
     bed.until("printed", |v| v.outcome == Outcome::Printed);
     assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
 }
@@ -1080,11 +1089,48 @@ fn one_look_at_a_time() {
     assert!(bed.printers.jobs.lock().unwrap().is_empty());
 }
 
-/// What is found after a job was held back is told before a PDF is saved, however
-/// long the user looks for its place.
+/// What is found while the user looks for a place is told before the PDF is
+/// saved, and so is what appeared only just before the click. Asked again, it
+/// saves, whatever is found after that.
 #[test]
 fn what_is_found_while_a_place_is_chosen_is_always_told() {
     let to = std::env::temp_dir().join(format!("maktab-later-{}.pdf", std::process::id()));
+    for just_before in [false, true] {
+        let (bed, steps) = stepped(Steps {
+            build: true.into(),
+            ..Steps::default()
+        });
+        bed.ready();
+        if !just_before {
+            bed.session.choosing();
+        }
+        let start = Instant::now();
+        steps.parts.store(1, Ordering::Relaxed);
+        bed.until("found", |v| v.notes == "Pages: 1.");
+        if just_before {
+            bed.session.choosing();
+        }
+        if just_before && start.elapsed() > Duration::from_millis(600) {
+            // This computer is too slow to tell.
+            continue;
+        }
+        bed.session.save(to.clone());
+        let view = bed.session.view();
+        assert!(!view.saving && view.message.contains("The PDF was not saved yet."));
+        assert_eq!(view.notes, format!("Pages: 1. {NOT_ALL}"));
+        assert!(!to.exists());
+        bed.session.choosing();
+        steps.parts.store(2, Ordering::Relaxed);
+        bed.until("more", |v| v.notes.starts_with("Pages: 1, 2."));
+        bed.session.save(to.clone());
+        bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+        std::fs::remove_file(&to).unwrap();
+    }
+}
+
+/// A warning that was taken back is news again when the next look fails.
+#[test]
+fn a_look_that_fails_later_is_told_again() {
     let (bed, steps) = stepped(Steps {
         build: true.into(),
         ..Steps::default()
@@ -1093,22 +1139,20 @@ fn what_is_found_while_a_place_is_chosen_is_always_told() {
     bed.session.print();
     bed.until("waiting", |v| v.checking);
     steps.parts.store(1, Ordering::Relaxed);
-    let view = bed.until("held", |v| !v.printing);
-    assert_eq!(view.notes, format!("Pages: 1. {NOT_ALL}"));
-    bed.session.choosing();
-    steps.parts.store(2, Ordering::Relaxed);
-    bed.until("more", |v| v.notes.starts_with("Pages: 1, 2."));
-    bed.session.save(to.clone());
-    let view = bed.session.view();
-    assert!(!view.saving && view.message.contains("The PDF was not saved yet."));
-    assert!(!to.exists() && bed.printers.jobs.lock().unwrap().is_empty());
-    // A look that ends well takes its warning back, and nothing is new then.
+    bed.until("held", |v| !v.printing && v.notes.ends_with(NOT_ALL));
     steps.end.store(true, Ordering::Relaxed);
-    bed.until("all", |v| v.notes == "Pages: 1, 2.");
-    bed.session.choosing();
-    bed.session.save(to.clone());
-    bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
-    std::fs::remove_file(&to).unwrap();
+    bed.until("checked", |v| v.notes == "Pages: 1.");
+    steps.end.store(false, Ordering::Relaxed);
+    steps.fail.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(800));
+    bed.session.choose("paper", 3);
+    bed.session.print();
+    bed.until("waiting again", |v| v.checking);
+    steps.end.store(true, Ordering::Relaxed);
+    let view = bed.until("held again", |v| !v.printing);
+    assert!(view.notes.ends_with(NOT_ALL));
+    assert!(view.message.contains("Nothing was printed yet."));
+    assert!(bed.printers.jobs.lock().unwrap().is_empty());
 }
 
 /// A PDF that must not be saved is refused at once, and printing waits for the

@@ -23,8 +23,9 @@ pub type Words = (&'static str, &'static str);
 /// How long printing and saving wait for [`Source::look`].
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Nothing is printed this soon after a new note. A click or a key that was on
-/// its way before the note was on screen is no answer to it.
+/// Nothing is printed this soon after the first note about these pages, or
+/// after a job was held back. A click or a key that was on its way before the
+/// note was on screen is no answer to it.
 const QUIET: Duration = Duration::from_millis(700);
 
 /// Told when it did not end in that time, or failed.
@@ -254,11 +255,12 @@ struct State {
     skipped: u64,
     /// Since when the action waits for it.
     since: Option<Instant>,
-    /// Something new was found since the user last asked to print or save.
-    unread: bool,
+    /// When something new was found last, since the user asked to print or save.
+    unread: Option<Instant>,
     /// An action was held back, for the user to read that first.
     held: bool,
-    /// When the last new note appeared.
+    /// When the first new note about these pages appeared, or the last action
+    /// was held back. Later notes do not count: the user could wait for ever.
     news_at: Option<Instant>,
     /// See [`Printers::one_paper`].
     one_paper: bool,
@@ -344,7 +346,7 @@ impl Session {
                 looked: 0,
                 skipped: 0,
                 since: None,
-                unread: false,
+                unread: None,
                 held: false,
                 news_at: None,
                 one_paper: printers.one_paper(),
@@ -541,7 +543,9 @@ impl Session {
     /// The user looks for a place to save. What is found out about the pages
     /// meanwhile is told before [`Session::save`] saves them.
     pub fn choosing(&self) {
-        self.0.lock().unread = false;
+        let mut state = self.0.lock();
+        // One that has only just appeared was not read before the click.
+        state.unread = state.unread.filter(|at| at.elapsed() < QUIET);
     }
 
     /// Writes the PDF to a file, in the colours of the document. The choices
@@ -549,7 +553,8 @@ impl Session {
     /// [`View::can_save`] says it cannot be saved now, the message tells so.
     pub fn save(&self, path: PathBuf) {
         let mut state = self.0.lock();
-        let unread = state.unread;
+        // Asked again for the same pages, it saves them anyway.
+        let unread = state.unread.is_some() && state.skipped != state.built;
         if state.can_save() {
             state.start(Action::Save(path));
             if unread {
@@ -700,14 +705,19 @@ fn look(shared: &Arc<Shared>, source: &Arc<dyn Source>, state: &mut State) {
         state.look_running = false;
         if !state.closed && state.wanted == built {
             match result {
-                Ok(()) => state.unchecked = false,
+                Ok(()) => {
+                    if std::mem::take(&mut state.unchecked) {
+                        // It was taken back, so the next time it is news.
+                        state.told_unchecked = false;
+                    }
+                }
                 Err(_) => state.cannot_check(),
             }
             state.looked = built;
             if state.late.is_empty() && !state.unchecked {
                 // There is nothing left to read.
                 state.held = false;
-                state.unread = false;
+                state.unread = None;
                 state.news_at = None;
             }
         }
@@ -769,7 +779,7 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                     // That was about the pages from before.
                     state.late.clear();
                     state.unchecked = false;
-                    state.unread = false;
+                    state.unread = None;
                     state.news_at = None;
                     open = Some((wanted, preview));
                 }
@@ -936,7 +946,7 @@ impl State {
         self.action_error = None;
         self.missed = false;
         self.held = false;
-        self.unread = false;
+        self.unread = None;
         self.since = None;
         self.act = Cancel::default();
         self.printing = matches!(action, Action::Print(..));
@@ -951,6 +961,7 @@ impl State {
         self.action = None;
         self.held = true;
         self.skipped = self.built;
+        self.news_at = Some(Instant::now());
         if self.is_unseen() {
             self.unchecked = true;
             self.told_unchecked = true;
@@ -959,9 +970,10 @@ impl State {
 
     /// Something new is on screen that belongs before printing and saving.
     fn found_news(&mut self) {
-        self.news_at = Some(Instant::now());
+        let now = Instant::now();
+        self.news_at = self.news_at.or(Some(now));
         if self.action.is_none() {
-            self.unread = true;
+            self.unread = Some(now);
         } else if self.waits_for_look() {
             // Not when the user has asked again.
             self.hold();

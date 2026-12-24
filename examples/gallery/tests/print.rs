@@ -90,7 +90,6 @@ fn bed(arabic: bool, typed: Option<PathBuf>) -> Bed {
             suggest: Box::new(|_| Path::new("Reports").join("Report.pdf")),
             closed: Box::new(move |_, outcome| log.borrow_mut().push(outcome)),
             printers: notes.clone(),
-            ..Default::default()
         },
     );
     let bed = Bed {

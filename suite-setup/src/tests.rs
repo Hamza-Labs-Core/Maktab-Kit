@@ -4229,8 +4229,6 @@ fn the_footer_shows_whole_words_at_the_smallest_size() {
     }
 }
 
-/// A batch midway: one app done, one installing, one ready, two downloading and
-/// one waiting for its turn.
 /// Every app is current, and Maktab downloads its own new version.
 fn updating_snapshot() -> UiSnapshot {
     let entries = official_catalog().into_iter().map(|spec| {
@@ -4293,6 +4291,8 @@ fn maktab_shows_its_own_update_and_goes_on_when_that_fails() {
     }
 }
 
+/// A batch midway: one app done, one installing, one ready, two downloading and
+/// one waiting for its turn.
 fn running_snapshot() -> UiSnapshot {
     const MB: u64 = 1024 * 1024;
     let sizes = [55, 38, 39, 38, 37, 38];

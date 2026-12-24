@@ -66,8 +66,10 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.36(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.39'"
+          # The version of the package, so that a new one needs no change here.
+          want="maktab-kit v$(sed -n '/^version = "/{s/^version = "\([^"]*\)".*/\1/p;q;}' Cargo.toml)"
+          if [[ "$lines" -ne 1 || ( "$tree" != "$want" && "$tree" != "$want "* ) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting '$want'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax

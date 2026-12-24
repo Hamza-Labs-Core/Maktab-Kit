@@ -858,7 +858,11 @@ fn a_closer_look_ends_with_its_window() {
         assert!(Instant::now() < end, "still looking");
         std::thread::yield_now();
     }
-    let second = bed(Config::new(false, "Other"), Report, Fake::default());
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let second = bed(Config::new(false, "Other"), Report, printers);
     let view = second.ready();
     assert!(view.notes.is_empty() && !view.failed);
 }

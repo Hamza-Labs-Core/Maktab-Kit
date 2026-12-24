@@ -482,6 +482,8 @@ macro_rules! install_help {
         let weak = ui.as_weak();
         settings::app_window(move || weak.upgrade().is_some_and(|ui| ui.window().is_visible()));
 
+        $crate::install_caret! { ui: ui, types: $types }
+
         let state = ui.global::<types::MaktabHelp>();
         state.on_commands(|base, query| {
             let mut rows = base.iter().collect::<Vec<_>>();
@@ -509,6 +511,7 @@ macro_rules! install_help {
                 let tokens = window.global::<types::Tokens>();
                 tokens.set_accent(app.accent());
                 tokens.set_reduced_motion($crate::motion::reduced());
+                $crate::install_caret! { ui: window, types: $types }
                 $crate::__help_window!(window, types, guide, rtl, dark, site);
                 let weak = window.as_weak();
                 settings::follow(move |look| {

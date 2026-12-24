@@ -6,8 +6,8 @@ use maktab_kit::help::{Kind, Reader};
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, Language, Theme};
 use maktab_kit_gallery::{
-    BareBar, GUIDE, Gallery, HelpWindow, KitText, MaktabHelp, MaktabSettings, Tokens, adopt_help,
-    adopt_settings, wire,
+    BareBar, GUIDE, Gallery, HelpWindow, KitText, MaktabHelp, MaktabSettings, PasswordPreview,
+    Tokens, adopt_help, adopt_settings, wire,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -399,6 +399,73 @@ fn search_finds_arabic_without_marks_and_enter_opens_it() {
     assert!(open.window().is_visible());
     key(&open, Key::Escape);
     assert!(!open.window().is_visible());
+}
+
+/// The rules themselves are tested in the kit (`maktab_kit::caret`). An app
+/// that has Settings or help has them in its fields without a line of its own.
+#[test]
+fn the_arrows_home_and_end_follow_arabic_text_in_every_window() {
+    let bed = bed(true);
+    settings::change(Choices {
+        language: Some(Language::Arabic),
+        ..Choices::default()
+    });
+    fn write<T: ComponentHandle>(ui: &T) {
+        let letter = |c: char| key(ui, SharedString::from(c.to_string()));
+        "بحر".chars().for_each(letter);
+        key(ui, Key::Home);
+        letter('م');
+        // Over one letter, to the left.
+        key(ui, Key::LeftArrow);
+        letter('و');
+        key(ui, Key::End);
+        letter('ة');
+        // The last two, and back over the first one of them.
+        with(ui, Key::Shift, Key::RightArrow);
+        with(ui, Key::Shift, Key::RightArrow);
+        with(ui, Key::Shift, Key::LeftArrow);
+        letter('ن');
+    }
+    let written = "مبوحرن";
+
+    // The kit's field in the app's own window: the name of the document.
+    let ui = &bed.ui;
+    let label = {
+        let texts = ui.global::<KitText>();
+        format!("{}: {}", texts.get_document_title(), ui.get_document())
+    };
+    let title = ElementHandle::find_by_accessible_label(ui, &label)
+        .next()
+        .expect("the name of the document");
+    click(ui, &title);
+    write(ui);
+    key(ui, Key::Return);
+    assert_eq!(ui.get_document(), written);
+
+    // And in a window of the kit, where the field has keys of its own.
+    ui.global::<MaktabHelp>().invoke_open("start".into());
+    let open = window();
+    with(&open, Key::Control, "f");
+    write(&open);
+    assert_eq!(open.global::<MaktabHelp>().get_query(), written);
+}
+
+/// The dots of a password run from left to right, so an arrow steps as in an
+/// English word.
+#[test]
+fn a_password_has_none_of_the_rules() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = PasswordPreview::new().unwrap();
+    maktab_kit::install_caret! { ui: ui, types: maktab_kit_gallery }
+    ui.show().unwrap();
+    ui.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    for c in "بحر".chars() {
+        key(&ui, SharedString::from(c.to_string()));
+    }
+    key(&ui, Key::LeftArrow);
+    key(&ui, "م");
+    assert_eq!(ui.get_typed(), "بحمر");
 }
 
 #[test]

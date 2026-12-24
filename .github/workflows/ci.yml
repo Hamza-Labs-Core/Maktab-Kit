@@ -42,6 +42,8 @@ jobs:
       - run: cargo clippy -p maktab-kit --no-default-features --features files --all-targets --locked -- -D warnings
       # The Maktab-wide settings file alone, without Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
+      # The rules for the caret alone, without Slint.
+      - run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
       - run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
@@ -51,7 +53,7 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.27(\ |$) ]]; then
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.29(\ |$) ]]; then
             echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.29'"
             exit 1
           fi
@@ -75,6 +77,7 @@ jobs:
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features files --locked
+      - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features caret --locked
       - run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
       - name: Maktab Setup has its icon
         if: runner.os == 'Windows'

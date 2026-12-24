@@ -520,7 +520,7 @@ export component TitleBar inherits Rectangle {
                         root.editing = false;
                         if self.text != "" && self.text != root.document { root.rename(self.text); }
                     }
-                    key-pressed(e) => {
+                    pressed(e) => {
                         if e.text == Key.Escape { root.editing = false; return accept; }
                         return reject;
                     }

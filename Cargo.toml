@@ -47,8 +47,11 @@ uninstall = [
 # The Maktab-wide settings file (language, theme, dark page): read, write and
 # follow it. No Slint, so an app with its own Settings window can use it.
 shared = ["dep:libc", "dep:serde_json", "dep:windows-sys"]
+# Where the keys bring the caret in Arabic, English and mixed text: for the
+# kit's text fields, and for text that an app draws itself. No Slint.
+caret = ["dep:unicode-bidi", "dep:unicode-segmentation"]
 # The shared Settings window's Rust half, on top of `shared`.
-settings = ["shared", "slint"]
+settings = ["shared", "slint", "caret"]
 # The shared help window's Rust half. The guide's reader and build helper
 # (`maktab_kit::guide`) need no feature.
 help = ["settings"]
@@ -87,6 +90,8 @@ slint = { version = "=1.19.1", optional = true, default-features = false, featur
 tar = { version = "0.4", default-features = false, optional = true }
 tempfile = { version = "3", optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+unicode-bidi = { version = "0.3", optional = true }
+unicode-segmentation = { version = "1", optional = true }
 ureq = { version = "3.1", default-features = false, features = ["rustls"], optional = true }
 url = { version = "2.5", optional = true }
 

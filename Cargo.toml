@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.26"
+version = "0.9.27"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."

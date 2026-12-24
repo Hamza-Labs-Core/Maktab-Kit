@@ -154,6 +154,9 @@ thread_local! {
     static WINDOWS: RefCell<Vec<Extra>> = const { RefCell::new(Vec::new()) };
     static LAST_WINDOW: slint::Timer = slint::Timer::default();
     static DELIVERING: Cell<bool> = const { Cell::new(false) };
+    /// The last two sizes the Settings window got from here. A system may
+    /// still be busy with the last one.
+    static FITTED: Cell<[Option<slint::LogicalSize>; 2]> = const { Cell::new([None; 2]) };
 }
 
 /// Read the shared settings of this user and follow them. `own` is what this
@@ -447,6 +450,96 @@ fn front(window: &slint::Window) {
 #[cfg(not(feature = "winit"))]
 fn front(_window: &slint::Window) {}
 
+/// How tall a window can be on its screen, with some space for the system's
+/// own bars.
+#[cfg(feature = "winit")]
+fn room(window: &slint::Window) -> Option<f32> {
+    use slint::winit_030::WinitWindowAccessor;
+    let screen = window.with_winit_window(|w| w.current_monitor().map(|m| m.size().height))??;
+    Some(screen as f32 / window.scale_factor() - 96.)
+}
+
+#[cfg(not(feature = "winit"))]
+fn room(_window: &slint::Window) -> Option<f32> {
+    None
+}
+
+/// Move the window up when `height` would reach below its screen.
+#[cfg(feature = "winit")]
+fn move_up(window: &slint::Window, height: f32) {
+    use slint::winit_030::{WinitWindowAccessor, winit};
+    window.with_winit_window(|w| {
+        // Some systems do not say where a window is, nor let it move itself.
+        let (Some(screen), Ok(at)) = (w.current_monitor(), w.outer_position()) else {
+            return;
+        };
+        let scale = window.scale_factor();
+        let top = screen.position().y;
+        let bottom = top + screen.size().height as i32 - (60. * scale) as i32;
+        let y = (bottom - (height * scale) as i32).max(top + (30. * scale) as i32);
+        if y < at.y {
+            w.set_outer_position(winit::dpi::PhysicalPosition::new(at.x, y));
+        }
+    });
+}
+
+#[cfg(not(feature = "winit"))]
+fn move_up(_window: &slint::Window, _height: f32) {}
+
+fn logical_size(window: &slint::Window) -> Option<slint::LogicalSize> {
+    let size = window.size().to_logical(window.scale_factor());
+    (size.width >= 1. && size.height >= 1.).then_some(size)
+}
+
+/// The Settings window has just been shown. It opens as tall as its sections;
+/// on a screen that is too small for that it gets smaller, and scrolls.
+#[doc(hidden)]
+pub fn opened<W: ComponentHandle + 'static>(window: &W) {
+    let note = |window: &slint::Window| {
+        if FITTED.get()[1].is_none() {
+            FITTED.set([None, logical_size(window)]);
+        }
+    };
+    note(window.window());
+    let weak = window.as_weak();
+    // The system's window may be made only after this.
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        let Some(window) = weak.upgrade() else { return };
+        let window = window.window();
+        note(window);
+        if let Some(size) = logical_size(window) {
+            if room(window).is_some_and(|room| size.height > room) {
+                fit(window, size.height);
+            } else {
+                move_up(window, size.height);
+            }
+        }
+    });
+}
+
+/// Make the Settings window `height` tall, as its sections now need, unless
+/// the user has given it a size.
+#[doc(hidden)]
+pub fn fit(window: &slint::Window, height: f32) {
+    let Some(size) = logical_size(window) else {
+        return;
+    };
+    let near = |a: slint::LogicalSize| {
+        (a.width - size.width).abs() < 2. && (a.height - size.height).abs() < 2.
+    };
+    let [before, last] = FITTED.get();
+    if last.is_some_and(|last| !near(last) && !before.is_some_and(near)) {
+        return;
+    }
+    let height = room(window).map_or(height, |room| height.min(room.max(240.)));
+    let wanted = slint::LogicalSize::new(size.width, height);
+    FITTED.set([Some(size), Some(wanted)]);
+    if !near(wanted) {
+        window.set_size(wanted);
+    }
+    move_up(window, height);
+}
+
 /// Give a window of the app the shared Settings: the gear, Ctrl+, and the
 /// command open the Settings window, and language, theme and dark page follow
 /// the Maktab-wide choices. This is all an app needs to adopt it.
@@ -551,6 +644,12 @@ macro_rules! install_settings {
                     settings::choose_page(choice);
                 });
                 let weak = window.as_weak();
+                state.on_fit(move |height| {
+                    if let Some(window) = weak.upgrade() {
+                        settings::fit(window.window(), height);
+                    }
+                });
+                let weak = window.as_weak();
                 state.on_frame(move |action| {
                     let Some(window) = weak.upgrade() else { return };
                     if action == "close" {
@@ -562,6 +661,9 @@ macro_rules! install_settings {
                 $( ($opened)(&window); )?
                 Ok(window)
             });
+            if let Some(window) = settings::window::<types::$window>() {
+                settings::opened(&window);
+            }
         });
         // Last: only now does the title bar give up its own two buttons.
         state.set_ready(true);

@@ -49,7 +49,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.21" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.22" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -295,6 +295,9 @@ export component AppSettings inherits SettingsWindow {
     }
 }
 ```
+
+The window is as tall as its sections, and follows when they change until the user gives it a size of
+its own. It scrolls only on a screen that is too small for all of it.
 
 `SettingsRow` takes any control; `SettingsChoice` is one of a few, `SettingsSwitch` on or off.
 Both work with the keyboard and screen readers.

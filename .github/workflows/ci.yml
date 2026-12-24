@@ -87,6 +87,9 @@ jobs:
       # The Maktab-wide settings file alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
+      # The copies of unsaved work alone, without Slint.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features recovery --all-targets --locked -- -D warnings
       # The rules for the caret alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
@@ -127,7 +130,7 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-installer-cache.ps1
       - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features recovery,ooxml --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast --workspace --locked
         env:

@@ -3,7 +3,7 @@
 //! screen reader, held keys, the focus before and after it, both directions
 //! and narrow windows.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use maktab_kit_gallery::{Tokens, UnsavedAnswer, UnsavedOccasion, UnsavedPreview};
+use maktab_kit_gallery::{RecoveredAnswer, Tokens, UnsavedAnswer, UnsavedOccasion, UnsavedPreview};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, LogicalSize, SharedString};
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -595,4 +595,69 @@ fn the_red_words_read_on_their_button() {
             assert!(found >= 4.5, "{found} in dark={dark}");
         }
     }
+}
+
+#[test]
+fn work_that_was_left_is_offered_in_the_same_box() {
+    let (ui, _) = preview();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = log.clone();
+    ui.on_recovered(move |answer| sink.borrow_mut().push(answer));
+    ui.set_when("3 minutes ago".into());
+    let offer = || {
+        ui.set_offering(true);
+        wait(0);
+    };
+    let answers = [
+        RecoveredAnswer::Restore,
+        RecoveredAnswer::Later,
+        RecoveredAnswer::Delete,
+    ];
+    for (rtl, title, words) in [
+        (
+            false,
+            "Unsaved work was found",
+            ["Restore", "Later", "Delete the copy"],
+        ),
+        (
+            true,
+            "عُثر على عمل لم يُحفظ",
+            ["استعادة", "لاحقًا", "حذف النسخة"],
+        ),
+    ] {
+        ui.global::<Tokens>().set_rtl(rtl);
+        for (word, answer) in words.into_iter().zip(answers) {
+            offer();
+            let said = dialog(&ui, title).accessible_description().unwrap();
+            assert!(said.contains("· 3 minutes ago"), "{said}");
+            // The click that started the app is no answer.
+            click(&ui, middle(&ui, word));
+            assert!(log.borrow().is_empty());
+            read_it();
+            click(&ui, middle(&ui, word));
+            assert_eq!(log.take(), [answer]);
+            assert!(!ui.get_offering() && ui.get_document_has_focus());
+        }
+        offer();
+        press(&ui, Key::Escape);
+        assert_eq!(log.take(), [RecoveredAnswer::Later]);
+        offer();
+        press(&ui, Key::Return);
+        assert_eq!(log.take(), [RecoveredAnswer::Restore]);
+    }
+    ui.global::<Tokens>().set_rtl(false);
+    // The app offers again while the offer is open, as after its own dialog.
+    ui.invoke_offer();
+    wait(0);
+    ui.invoke_edit();
+    assert!(ui.get_document_has_focus());
+    ui.invoke_offer();
+    wait(0);
+    assert!(!ui.get_document_has_focus());
+    press(&ui, Key::Escape);
+    assert_eq!(log.take(), [RecoveredAnswer::Later]);
+    ui.set_document("".into());
+    offer();
+    let said = dialog(&ui, "Unsaved work was found").accessible_description();
+    assert_eq!(said.unwrap(), "New file · 3 minutes ago");
 }

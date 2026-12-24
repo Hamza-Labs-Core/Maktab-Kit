@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // The question about unsaved changes as an app has it: over the document, last
 // in the window. Return in the document asks it, as a command of an app would.
-import { Tokens, TitleBar, FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog } from "@maktab-kit/kit.slint";
-export { FileNames, UnsavedAnswer, UnsavedOccasion }
+import { Tokens, TitleBar, FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog, RecoveredAnswer, RecoveredDialog } from "@maktab-kit/kit.slint";
+export { FileNames, UnsavedAnswer, UnsavedOccasion, RecoveredAnswer }
 
 export component UnsavedPreview inherits Window {
     in-out property <string> document: Tokens.rtl ? "مخطط الشبكة.drawio" : "Network plan.drawio";
@@ -15,8 +15,13 @@ export component UnsavedPreview inherits Window {
     in-out property <string> typed;
     out property <bool> document-has-focus: page.has-focus;
     callback answered(UnsavedAnswer);
+    /// The offer of unsaved work, as after a crash.
+    in-out property <bool> offering;
+    in property <string> when;
+    callback recovered(RecoveredAnswer);
     public function edit() { page.focus(); }
     public function ask() { unsaved.ask(); }
+    public function offer() { recovered-work.ask(); }
     title: "Maktab";
     min-width: 200px;
     min-height: 200px;
@@ -49,6 +54,16 @@ export component UnsavedPreview inherits Window {
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
             }
+        }
+    }
+    recovered-work := RecoveredDialog {
+        open <=> root.offering;
+        name: root.document;
+        when: root.when;
+        note: root.note;
+        answered(answer) => {
+            page.focus();
+            root.recovered(answer);
         }
     }
     unsaved := UnsavedDialog {

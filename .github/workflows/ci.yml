@@ -95,6 +95,58 @@ jobs:
         run: cargo test --no-fail-fast --workspace --locked
         env:
           MAKTAB_PRINT_OUT: ${{ github.workspace }}/print-files
+      # USB sticks have exFAT or FAT32, which know no hard links and more.
+      - name: Save on real exFAT and FAT32 drives
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for kind in exfat fat32; do
+            image="$RUNNER_TEMP/$kind"
+            if [ "$RUNNER_OS" = macOS ]; then
+              [ $kind = exfat ] && fs=ExFAT || fs='MS-DOS FAT32'
+              hdiutil create -size 128m -layout MBRSPUD -fs "$fs" -volname "STICK$kind" "$image.dmg"
+              stick="$RUNNER_TEMP/stick-$kind"
+              hdiutil attach "$image.dmg" -nobrowse -mountpoint "$stick"
+            else
+              stick="$RUNNER_TEMP/stick-$kind"
+              mkdir "$stick" && truncate -s 128M "$image.img"
+              if [ $kind = exfat ]; then
+                sudo apt-get install -y exfatprogs "linux-modules-extra-$(uname -r)"
+                mkfs.exfat "$image.img"
+                sudo mount -t exfat -o "loop,uid=$(id -u),gid=$(id -g)" "$image.img" "$stick"
+              else
+                mkfs.vfat -F 32 "$image.img"
+                sudo mount -t vfat -o "loop,utf8=1,uid=$(id -u),gid=$(id -g)" "$image.img" "$stick"
+              fi
+            fi
+            mount | grep "stick-$kind"
+            MAKTAB_TEST_STICK="$stick" cargo test -p maktab-kit --no-default-features --features save,ooxml \
+              --locked --lib saves_on_a_usb_stick -- --ignored --nocapture | tee "$image.log"
+            grep -q '1 passed' "$image.log"
+          done
+      - name: Save on real exFAT and FAT32 drives (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          foreach ($kind in 'exfat', 'fat32') {
+            $letter = if ($kind -eq 'exfat') { 'U' } else { 'V' }
+            @"
+          create vdisk file="$env:RUNNER_TEMP\$kind.vhd" maximum=128 type=fixed
+          attach vdisk
+          create partition primary
+          format fs=$kind quick
+          assign letter=$letter
+          "@ | Set-Content "$env:RUNNER_TEMP\$kind.txt"
+            diskpart /s "$env:RUNNER_TEMP\$kind.txt"
+            if ($LASTEXITCODE -ne 0) { throw "no $kind drive" }
+            $found = (Get-Volume -DriveLetter $letter).FileSystem
+            if ($found -ne $kind) { throw "$found, not $kind" }
+            $env:MAKTAB_TEST_STICK = "${letter}:\"
+            cargo test -p maktab-kit --no-default-features --features save,ooxml --locked --lib saves_on_a_usb_stick -- --ignored --nocapture | Tee-Object -Variable log
+            if ($LASTEXITCODE -ne 0) { throw "cannot save on $kind" }
+            if (-not ($log -match '1 passed')) { throw 'the test did not run' }
+          }
       # The PDF writer alone, as the wasm32 crates of the apps use it.
       - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |

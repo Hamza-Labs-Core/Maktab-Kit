@@ -750,7 +750,7 @@ fn publish_in(
     let mut tmp = Some(tmp);
     drop(patience.run(in_use_or_denied, || {
         let file = tmp.take().ok_or(io::ErrorKind::NotFound)?;
-        file.persist_noclobber(&staged).map_err(|e| {
+        persist_new(file, &staged).map_err(|e| {
             tmp = Some(e.file);
             e.error
         })
@@ -841,7 +841,7 @@ fn publish_in(
                 .to_string_lossy()
                 .trim_start_matches(&working)
         ));
-        copy.persist_noclobber(&name).map_err(|e| e.error)?;
+        persist_new(copy, &name).map_err(|e| e.error)?;
         if !linked && displaced.as_deref().ok() == Some(old.bytes.as_slice()) {
             let _ = fs::remove_file(backup);
         }
@@ -1230,6 +1230,35 @@ fn copy_marks(old: &fs::File, new: &fs::File) -> io::Result<()> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn copy_marks(_: &fs::File, _: &fs::File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Give a finished file its name, which must be free.
+fn persist_new(
+    file: tempfile::NamedTempFile,
+    to: &Path,
+) -> Result<fs::File, tempfile::PersistError> {
+    persist_new_with(file, to, |file, to| file.persist_noclobber(to))
+}
+
+fn persist_new_with(
+    file: tempfile::NamedTempFile,
+    to: &Path,
+    persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<fs::File, tempfile::PersistError> {
+    match persist(file, to) {
+        // Memory cards can lack both the move that replaces nothing and links.
+        #[cfg(unix)]
+        Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => {
+            match move_new(e.file.path(), to) {
+                Ok(()) => Ok(e.file.into_file()),
+                Err(error) => Err(tempfile::PersistError {
+                    error,
+                    file: e.file,
+                }),
+            }
+        }
+        done => done,
+    }
 }
 
 /// A move that never writes over a file which appeared at the new name.
@@ -1700,6 +1729,76 @@ mod tests {
             );
             assert_eq!(fs::read(&path).unwrap(), b"old");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_its_name_on_a_drive_that_only_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("file");
+        let made = |bytes: &[u8]| {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        };
+        // What macOS says when the drive cannot promise to replace nothing.
+        let refuse = |file, _: &Path| {
+            Err(tempfile::PersistError {
+                error: io::Error::from_raw_os_error(libc::ENOTSUP),
+                file,
+            })
+        };
+        persist_new_with(made(b"new"), &to, refuse).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A file that is there stays, and nothing is left beside it.
+        assert!(persist_new_with(made(b"late"), &to, refuse).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// On a real drive with exFAT or FAT32, which CI makes. The apps count on
+    /// what is asked of the drive here for their new files.
+    #[test]
+    #[ignore = "needs MAKTAB_TEST_STICK, a folder on a USB stick"]
+    fn saves_on_a_usb_stick() {
+        let stick = std::env::var_os("MAKTAB_TEST_STICK").expect("MAKTAB_TEST_STICK");
+        let dir = tempfile::tempdir_in(stick).unwrap();
+        let path = dir.path().join("عقد report.docx");
+        let names = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(|file| file.unwrap().file_name())
+                // macOS keeps its marks in files of its own on such a drive.
+                .filter(|name| !name.to_string_lossy().starts_with("._"))
+                .collect::<Vec<_>>()
+        };
+        // A new file, the way the apps make one.
+        let temp = dir.path().join("temp");
+        fs::write(&temp, b"zero").unwrap();
+        let link = fs::hard_link(&temp, dir.path().join("link"));
+        assert!(link.is_err(), "a drive with hard links proves nothing");
+        drop(fs::File::create_new(&path).unwrap());
+        assert_eq!(
+            fs::File::create_new(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::rename(&temp, &path).unwrap();
+        #[cfg(unix)]
+        fs::File::open(dir.path()).unwrap().sync_all().unwrap();
+
+        let mut doc = Document::from_input(&path, b"zero".to_vec());
+        for bytes in [&b"one"[..], b"two, longer"] {
+            doc.save(&path, bytes.to_vec(), "", false, false, |_| true)
+                .unwrap_or_else(|_| panic!("not saved: {bytes:?}"));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(names(), [path.file_name().unwrap()]);
+        }
+        // Saved by another program meanwhile: its version stays.
+        fs::write(&path, b"other").unwrap();
+        let saved = doc.save(&path, b"mine".to_vec(), "", false, false, |_| true);
+        assert!(saved.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
     }
 
     #[cfg(unix)]

@@ -1,0 +1,14 @@
+[
+  {"crates": ["accesskit", "accesskit_*"], "files": ["accesskit-MIT.txt", "accesskit-chromium.txt"], "source": "https://github.com/AccessKit/accesskit"},
+  {"crates": ["accesskit_winit"], "files": ["accesskit-APACHE.txt"], "source": "https://github.com/AccessKit/accesskit"},
+  {"crates": ["alloc-stdlib"], "files": ["alloc-stdlib.txt"], "source": "https://github.com/dropbox/rust-alloc-no-stdlib"},
+  {"crates": ["betteroffice-*"], "files": ["betteroffice.txt"], "source": "https://github.com/openooxml/betteroffice"},
+  {"crates": ["block2", "dispatch2", "objc-sys", "objc2", "objc2-*"], "files": ["objc2.txt"], "source": "https://github.com/madsmtm/objc2"},
+  {"crates": ["clipboard-win"], "files": ["clipboard-win.txt"], "source": "https://github.com/DoumanAsh/clipboard-win"},
+  {"crates": ["const-field-offset", "vtable"], "files": ["slint-MIT.txt"], "source": "https://github.com/slint-ui/slint (LICENSES/MIT.txt, with the holder named in the source files)"},
+  {"crates": ["dispatch"], "files": ["dispatch.txt"], "source": "No license file upstream. Cargo.toml names MIT and the author."},
+  {"crates": ["hyphenation_commons"], "files": ["hyphenation.txt"], "source": "https://github.com/tapeinosyne/hyphenation"},
+  {"crates": ["lyon_*"], "files": ["lyon.txt"], "source": "https://github.com/nical/lyon"},
+  {"crates": ["taffy"], "files": ["taffy.txt"], "source": "https://github.com/DioxusLabs/taffy"},
+  {"crates": ["unicode-casefold"], "files": ["unicode-casefold.txt"], "source": "No license file upstream. Cargo.toml names MIT and the author."}
+]

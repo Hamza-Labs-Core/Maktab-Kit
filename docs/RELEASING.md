@@ -59,11 +59,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.23
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.24
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.23                 # the same ref as in `uses:`
+      kit-ref: v0.9.24                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -95,6 +95,27 @@ whose `targets` include the desktop `bin`). Optional inputs:
 | `linux-packages` | `libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev` | the Linux build needs more, e.g. Jadawel's `libdbus-1-dev`: copy the list from the app's `ci.yml` |
 | `extra-files` | `LICENSE` | more files to ship beside the app, one per line |
 | `homepage` | the GitHub repository | another page for Installed apps and the signature |
+
+### Licenses of the libraries
+
+The release writes `LIBRARY-LICENSES.txt` from the app's `Cargo.lock` and ships
+it beside the app on every system. It has the license of every Rust library in
+the app, its setup and its uninstaller, and of code inside those libraries. The
+app's repository does not keep this file. It keeps the licenses of what it
+bundles itself, such as fonts and icons, and ships them through `extra-files`.
+
+Check it on every pull request, so a release cannot first fail on the tag. Add
+a step to a CI job that has Rust, with the Kit version of `release.yml`:
+
+```yaml
+- uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.24
+  with:
+    package: jadawel
+```
+
+It fails when a library has no license text in its package. Add the text by
+hand in the Kit: the file goes in `.github/library-notices`, and its libraries
+and source in `missing.json` there.
 
 ### Optional in-app update feed inputs
 
@@ -164,7 +185,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.23
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.24
   with:
     files: |
       dist/app/App.exe
@@ -290,7 +311,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.23", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.24", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -421,9 +442,10 @@ state and app floors first:
   assets are attached, and publishes.
 - Already-published release → fails with an error and never overwrites live
   release assets.
-- **Notices**: `suite-setup/THIRD-PARTY-NOTICES.txt` has the licenses of the
-  fonts and data inside Maktab Setup. It is in the Linux archive and the macOS
-  app, and beside the downloads of all systems as `MaktabSetup-NOTICES.txt`.
+- **Notices**: `MaktabSetup-NOTICES.txt` has the licenses of the fonts
+  (`suite-setup/THIRD-PARTY-NOTICES.txt`) and of the Rust libraries, written
+  from `Cargo.lock`. It is in the Linux archive and the macOS app, and beside
+  the downloads of all systems.
 - Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
   workflow (neither automatically on tag push nor manually via
   `workflow_dispatch`) and never marked Latest.

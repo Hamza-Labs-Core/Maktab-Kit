@@ -1841,7 +1841,7 @@ fn s1_and_s10_release_workflow_enforces_gh_repo_stable_tags_draft_verify_and_che
 }
 
 #[test]
-fn the_licenses_of_the_fonts_and_data_ship() {
+fn the_licenses_of_the_fonts_and_libraries_ship() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1849,17 +1849,13 @@ fn the_licenses_of_the_fonts_and_data_ship() {
     assert!(words(&notices).contains(&words(&read("ui/fonts/Alexandria-OFL.txt"))));
     // winit draws window frames on Linux with a font of its own.
     assert!(read("Cargo.lock").contains("name = \"sctk-adwaita\""));
-    for part in [
-        "Cantarell",
-        "Understanding Limited",
-        "UNICODE LICENSE V3",
-        "Community Data License Agreement - Permissive - Version 2.0",
-    ] {
+    for part in ["Cantarell", "Understanding Limited"] {
         assert!(notices.contains(part), "{part}");
     }
     let workflow = read(".github/workflows/maktab-setup-release.yml");
     for step in [
-        "notices=suite-setup/THIRD-PARTY-NOTICES.txt",
+        "--from .:maktab-suite-setup --from .:maktab-uninstall",
+        "--first suite-setup/THIRD-PARTY-NOTICES.txt --output \"$notices\"",
         "-C release \"$name\" MaktabSetup-NOTICES.txt",
         "\"$app/Contents/Resources/NOTICES.txt\"",
         "MaktabSetup-macos-arm64.zip MaktabSetup-NOTICES.txt \"$sums\"",

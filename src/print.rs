@@ -101,7 +101,6 @@ macro_rules! print_window {
                 if ui.global::<PrintState>().get_open() {
                     return;
                 }
-                let arabic = config.arabic;
                 let weak = ui.as_weak();
                 let session = Session::open(config, source, hooks.printers.clone(), move || {
                     let _ =
@@ -147,7 +146,10 @@ macro_rules! print_window {
                 state.on_save(move || {
                     use $crate::files::Answer;
                     let Some(ui) = weak.upgrade() else { return };
-                    let place = $crate::print::pdf_place(&(o.hooks.suggest)(&ui), arabic);
+                    let place = $crate::print::pdf_place(
+                        &(o.hooks.suggest)(&ui),
+                        ui.global::<PrintState>().get_arabic(),
+                    );
                     let (o, weak) = (Rc::downgrade(&o), weak.clone());
                     $crate::files::save(ui.window(), place, move |answer| {
                         let Some(o) = o.upgrade().filter(|o| !o.closed.get()) else {
@@ -178,18 +180,18 @@ macro_rules! print_window {
                     let Some(ui) = weak.upgrade() else { return };
                     match o.session.stop() {
                         Some(outcome) => close(&ui, &o, outcome),
-                        None => refresh(&ui, &o, arabic),
+                        None => refresh(&ui, &o),
                     }
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());
                 state.on_refresh(move || {
                     if let Some(ui) = weak.upgrade() {
-                        refresh(&ui, &o, arabic);
+                        refresh(&ui, &o);
                     }
                 });
                 state.set_asking(false);
                 state.invoke_resize(state.get_room_width(), state.get_room_height());
-                refresh(ui, &open, arabic);
+                refresh(ui, &open);
                 state.set_open(true);
             }
 
@@ -276,8 +278,11 @@ macro_rules! print_window {
                 });
             }
 
-            fn refresh(ui: &$window, open: &Rc<Open>, arabic: bool) {
+            fn refresh(ui: &$window, open: &Rc<Open>) {
                 use ::slint::{ComponentHandle as _, Model as _};
+                // The language can be switched while the window is open.
+                let arabic = ui.global::<PrintState>().get_arabic();
+                open.session.speak(arabic);
                 let view = open.session.view();
                 if view.outcome != Outcome::None {
                     close(ui, open, view.outcome);

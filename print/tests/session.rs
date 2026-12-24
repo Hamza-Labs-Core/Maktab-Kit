@@ -96,6 +96,49 @@ fn row<'a>(view: &'a View, id: &str) -> &'a Row {
     view.rows.iter().find(|r| r.id == id).unwrap()
 }
 
+/// Whether a text has Arabic letters.
+fn arabic(text: &str) -> bool {
+    text.contains(|c| matches!(c, '\u{620}'..='\u{64a}'))
+}
+
+/// Everything that is said follows the language, and the choices stay.
+#[test]
+fn speaks_the_language_of_the_window() {
+    let mut config = Config::new(false, "Report");
+    config.extras.push(Extra {
+        id: "comments",
+        label: ("Comments", "التعليقات"),
+        choices: vec![("None", "بلا"), ("At the end", "في النهاية")],
+    });
+    let bed = bed(
+        config,
+        Report,
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    bed.ready();
+    bed.session.choose("paper", 5);
+    bed.session.choose("comments", 1);
+    bed.session.write("copies", "3");
+    let english = bed.ready();
+    bed.session.speak(true);
+    let other = bed.session.view();
+    assert!(!other.busy, "nothing is drawn again");
+    assert_eq!(english.position, "1 of 3");
+    assert_eq!(other.position, "1 من 3");
+    assert_eq!(english.rows.len(), other.rows.len());
+    for (a, b) in english.rows.iter().zip(&other.rows) {
+        assert!(!arabic(&a.label) && arabic(&b.label), "{a:?} {b:?}");
+        assert!(!a.options.iter().any(|o| arabic(o)), "{a:?}");
+        assert_eq!((a.id, a.index, &a.text), (b.id, b.index, &b.text));
+    }
+    assert_eq!(row(&other, "comments").options, ["بلا", "في النهاية"]);
+    bed.session.speak(false);
+    assert_eq!(bed.session.view().rows, english.rows);
+}
+
 #[test]
 fn prints_what_was_chosen() {
     let bed = bed(

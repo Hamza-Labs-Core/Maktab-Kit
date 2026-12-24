@@ -306,6 +306,13 @@ impl Session {
         (self.0.notify)();
     }
 
+    /// The language of the window has changed. Only the words do: the choices
+    /// stay, and so does a job that is on its way. Nothing happens when it is
+    /// the language already.
+    pub fn speak(&self, arabic: bool) {
+        self.0.lock().config.arabic = arabic;
+    }
+
     /// Picks an option of a choice.
     pub fn choose(&self, id: &str, index: usize) {
         self.change(|s| match id {

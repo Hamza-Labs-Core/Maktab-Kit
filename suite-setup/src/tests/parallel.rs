@@ -381,14 +381,14 @@ fn cancel_during_an_install_lets_it_finish_and_starts_no_other() {
     let cancel = Arc::new(SuiteCancel::new());
     let stop = Arc::clone(&cancel);
     let mut watcher = Watcher::default();
-    let seen = Arc::clone(&watcher.updates);
+    let updates = Arc::clone(&watcher.updates);
     *engine.runner.fake.on_run.lock().unwrap() = Some(Box::new(move |_| {
         assert!(eventually(|| verified.load(Ordering::SeqCst) == 5));
         stop.request_cancel();
-        // The other rows say so at once, while this setup is still running.
+        // The other rows say so at once, not after this setup.
         assert!(eventually(|| {
-            let updates = seen.lock().unwrap();
-            let cancelled = |u: &&(AppId, AppRunState, _)| u.1 == AppRunState::Cancelled;
+            let updates = updates.lock().unwrap();
+            let cancelled = |update: &&(_, AppRunState, _)| update.1 == AppRunState::Cancelled;
             updates.iter().filter(cancelled).count() == 5
         }));
     }));

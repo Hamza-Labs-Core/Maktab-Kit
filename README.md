@@ -1013,6 +1013,11 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   `recovery`: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).
 - An app that shows `RecoveredDialog` exports `RecoveredAnswer` from its `.slint`.
 
+## Upgrading to 0.9.38
+
+- Nothing has to change. `update::handoff::verify_authenticode_not_revoked` is new: it also needs an
+  answer that no certificate is revoked. Maktab uses it for its own update only.
+
 ## Upgrading to 0.9.37
 
 - Nothing has to change. Every app that saves documents should take it soon: on a Mac, saving on a

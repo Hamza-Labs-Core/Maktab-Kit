@@ -518,7 +518,20 @@ top of `maktab-install`.
   Installed apps row.
 - If any step fails, the download opens its own window and installs the apps as
   before. The reason is in `%TEMP%\maktab-suite-setup.log`.
-- `--quiet` never installs Maktab Setup itself.
+- When there is a newer stable release, the installed copy updates itself
+  (`self_update.rs`). It downloads `MaktabSetup-windows-x64.exe` beside
+  everything else, into a new folder below `%LOCALAPPDATA%\MaktabSetup` that
+  only this user can open. "Cancel update" skips it until the next start.
+  The file must have the size and SHA-256 that GitHub states, a valid signature
+  with a timestamp by our publisher, and the version of the release as its own.
+  Windows must also get the answer that no certificate is revoked. Then it
+  starts and takes the place of the window as described above, once nothing is
+  being installed, no question is open and no failure is on the screen.
+  The language, the options and the ticks of the apps go on to the new window.
+  If anything is wrong the download is deleted, the new process is ended, and
+  the window links to the release. Each version is tried once per start.
+- Copies up to 0.9.37 only show the link. They need one last manual download.
+- `--quiet` never installs or updates Maktab Setup itself.
 - Its uninstaller never touches the apps or their files, and says so.
 
 The build embeds the uninstaller from `MAKTAB_SUITE_UNINSTALLER`: `maktab-uninstall`
@@ -526,6 +539,32 @@ built with `MAKTAB_UNINSTALL_APP=Maktab` and `MAKTAB_UNINSTALL_LAYOUT=versioned`
 The release workflow signs it first and cannot build without it. A build without
 it, such as `cargo run`, stays where it is.
 `.github/scripts/test-self-install.ps1` goes through all of this in CI.
+`test-self-update.ps1` lets an older build update itself: to a newer build, to a
+broken release, to the one that is published, and in the release workflow to the
+file it has just signed. That file must not contain the address of a test server.
+The test of the published release has a job of its own there, because it may wait
+up to an hour for GitHub's limit. Publishing needs both jobs.
+
+#### A published version is broken
+
+Installed copies that try it go on as they are, but the test of the published
+release fails for every change, also for the repair:
+
+1. Mark the broken release as a prerelease on GitHub. GitHub then names the
+   version before it as the latest, so no more copies try the broken one.
+2. If that is not possible, add its version to
+   `.github/known-bad-releases.txt`. The test then skips exactly that version.
+3. Release the repair under a higher number.
+
+#### The publisher's name
+
+Installed copies accept an update only if the signer's name is
+`OFFICIAL_PUBLISHER` in `suite-setup/src/catalog.rs`. The release workflow stops
+when a new file has another signer than the published one. Before the
+certificate's name changes, first release a version, still signed with the old
+name, that accepts both. Only the release after it may be signed with the new
+name, with that workflow step changed in the same pull request. Copies that
+skipped the version in between need one manual download.
 
 ### Maktab Setup on Linux and macOS
 

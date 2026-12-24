@@ -190,7 +190,7 @@ fn cleaning_runs_beside_the_app_and_stops_between_folders() {
     );
     assert!(left.file.exists());
 
-    let cleanup = platform::BackgroundCleanup::start(left.temp.path().to_owned());
+    let cleanup = platform::BackgroundCleanup::start(vec![left.temp.path().to_owned()]);
     let start = std::time::Instant::now();
     while left.stage.exists() {
         assert!(start.elapsed().as_secs() < 10);
@@ -241,7 +241,7 @@ fn leftovers_cost_a_start_nothing() {
         assert_eq!(removed, 6);
         make();
         let start = Instant::now();
-        let cleanup = platform::BackgroundCleanup::start(temp.path().to_owned());
+        let cleanup = platform::BackgroundCleanup::start(vec![temp.path().to_owned()]);
         let begun = start.elapsed();
         std::thread::sleep(Duration::from_millis(20));
         let start = Instant::now();

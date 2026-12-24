@@ -82,6 +82,12 @@ impl SuiteCancel {
         self.batch.load(Ordering::Acquire)
     }
 
+    /// Stops a download of this run that is under way.
+    #[cfg(windows)]
+    pub fn flag(&self) -> &AtomicBool {
+        &self.batch
+    }
+
     /// Registers a fresh per-app `CancelGate` in `Preparing` (immediately
     /// transitioning it to `Cancelled` if the batch is already cancelled).
     pub fn begin_app_gate(&self) -> Arc<CancelGate> {
@@ -1886,7 +1892,7 @@ pub fn wait_for_stages(limit: Duration) -> bool {
     !wait.timed_out()
 }
 
-struct LiveTransfer {
+pub(crate) struct LiveTransfer {
     note: Note,
     path: PathBuf,
     record: PathBuf,
@@ -1895,7 +1901,7 @@ struct LiveTransfer {
 }
 
 impl LiveTransfer {
-    fn new(stage: &Path, name: &str, target: &str, note: Note) -> Self {
+    pub(crate) fn new(stage: &Path, name: &str, target: &str, note: Note) -> Self {
         let (path, record) = download_paths(stage, name, target);
         Self {
             note,
@@ -1906,7 +1912,7 @@ impl LiveTransfer {
         }
     }
 
-    fn observe(&mut self, received: u64) {
+    pub(crate) fn observe(&mut self, received: u64) {
         if !self.created_here || self.output.is_some() {
             return;
         }
@@ -1921,7 +1927,7 @@ impl LiveTransfer {
         }
     }
 
-    fn discard(self, version: &str, hash: &str) {
+    pub(crate) fn discard(self, version: &str, hash: &str) {
         use maktab_kit::update::{fs_ops, install_paths::plain, owned_tree};
         use sha2::{Digest, Sha256};
         if !self.created_here {
@@ -1994,6 +2000,19 @@ fn create_private_dir_once(path: &Path) -> std::io::Result<()> {
 
 impl PrivateStagingDir {
     pub(crate) fn create_in(parent: &Path) -> std::io::Result<Self> {
+        Self::create_with(parent, create_private_dir_once)
+    }
+
+    /// Only this user can use the folder, whatever `parent` allows.
+    #[cfg(windows)]
+    pub(crate) fn create_for_user(parent: &Path) -> std::io::Result<Self> {
+        Self::create_with(parent, maktab_kit::update::reopen::create_private_dir)
+    }
+
+    fn create_with(
+        parent: &Path,
+        make: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         #[cfg(unix)]
         let parent = &maktab_kit::update::fs_ops::resolve_user_path(parent);
         #[cfg(unix)]
@@ -2002,7 +2021,7 @@ impl PrivateStagingDir {
         for _ in 0..16 {
             let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir_path = parent.join(generate_stage_dir_name(n));
-            match create_private_dir_once(&dir_path) {
+            match make(&dir_path) {
                 Ok(()) => {
                     // Acquire exclusive OS lock FIRST, then write our ownership marker.
                     let lock_file = fs::OpenOptions::new()
@@ -2038,6 +2057,14 @@ impl PrivateStagingDir {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Leaves the folder to the next start, because its file is running.
+    #[cfg(windows)]
+    pub(crate) fn leave(mut self) {
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.unlock();
+        }
     }
 }
 

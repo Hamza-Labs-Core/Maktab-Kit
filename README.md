@@ -49,7 +49,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.26" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.27" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -216,8 +216,8 @@ window that every document app shares. An app adopts it in one step:
 2. The app's `.slint`: export what the macro fills.
 
    ```slint
-   import { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem } from "@maktab-kit/kit.slint";
-   export { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem }
+   import { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem, CaretKeys } from "@maktab-kit/kit.slint";
+   export { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem, CaretKeys }
    ```
 
 3. After making the window, once for each window with a title bar:
@@ -387,6 +387,53 @@ In the window: `Ctrl+F` goes to the search, which finds Arabic with or without m
 form of alef, ya and ta marbuta; `Alt+Left` and `Alt+Right` go back and forward; the arrow keys,
 Page Up, Page Down, Home and End scroll; Tab reaches every link; Esc leaves the search, then
 closes the window.
+
+## The caret: arrows, Home and End
+
+Slint's arrows step back and on in the text, so in an Arabic word each goes to the other side,
+and its Home and End are the wrong ways round. The kit's `Field` goes where the reader looks:
+
+| Key | Where the caret goes |
+| --- | --- |
+| Left, Right | Over one letter, to that side, as the text is drawn. From the side of a line on to the next one or back; one key gets through all lines, also where Arabic and English lines alternate. |
+| Ctrl (macOS: Option) + arrow | To the far side of the word. A number in an Arabic line is passed like a word. |
+| Home, End (macOS also Cmd + arrow) | To the start or the end of the line in its reading direction. |
+| Any of them + Shift | The same, and the selection grows. |
+
+This is Word's "visual" movement of the caret. Word for Windows differs in one thing: its Ctrl +
+arrow stops before the next word, not after the one it passed.
+
+**Fields.** Use `Field` instead of `TextInput`. `install_settings!` and `install_help!` connect the
+rules in the window they are given and in their own; the app only exports `CaretKeys`. An app
+that shows further windows calls `maktab_kit::install_caret! { ui: window, types: crate }` for each
+of them. For keys of its own a field sets `pressed`, not `key-pressed`, which would switch the rules off:
+
+```slint
+Field {
+    pressed(e) => {
+        if e.text == Key.Escape { root.cancel(); return accept; }
+        return reject;
+    }
+}
+```
+
+`pressed` gets every other key, but Left, Right, Home and End only when the rules have nothing to
+do: a field that needs the arrows for itself, as to choose in a list, sets `key-pressed`. A field with
+`input-type: password` has none of the rules, as its dots run from left to right.
+
+The read-only details of an error in the setup programs are a bare `TextInput` and move as
+Slint does.
+
+A text input that cannot be a `Field` asks `CaretKeys.place(...)` in its own `key-pressed`; the
+comment in `ui/caret.slint` shows how. Slint does not tell where it breaks a long line, so in a
+field of more than one row Home and End go to the edges of the whole paragraph if it has
+Arabic letters.
+
+**Text the app draws itself** has the rules in `maktab_kit::caret`, behind the `caret` feature
+(part of `settings`; no Slint). The app implements `Rows` for the rows it has already laid out:
+which way a row is read, the two sides of each letter from the left, and the row above and
+below. Only the rows a key passes are asked for. `step`, `step_word`, `row_edge` and `toward` then give the next
+`Spot`, which also tells beside which letter the caret is drawn where Arabic and English meet.
 
 ## The Bareed model
 
@@ -666,6 +713,13 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading to 0.9.27
+
+- An app that calls `install_settings!` or `install_help!` exports one more global from its
+  `.slint`: `CaretKeys`. Without it the build stops with "cannot find `CaretKeys`".
+- A `Field` that sets `key-pressed` works as before, without the new rules for the arrows, Home and
+  End. Call that handler `pressed` to have both.
 
 ## Upgrading: tooltips are names
 

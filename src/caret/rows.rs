@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The arrows along rows that an app has drawn.
+use std::borrow::Cow;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The rows of a text as they are drawn. An app lends the ones it has: only
+/// the rows that a key passes are asked for, and nothing is laid out again.
+///
+/// Places are bytes in the paragraph of the row. Letters are counted from the
+/// left of the row, whatever way they run.
+pub trait Rows {
+    /// Names a row. Rows further down are greater.
+    type Row: Copy + Ord;
+
+    /// The row below, also in the next paragraph. None in the last one.
+    fn below(&self, row: Self::Row) -> Option<Self::Row>;
+    /// The row above.
+    fn above(&self, row: Self::Row) -> Option<Self::Row>;
+    /// Whether two rows belong to the same paragraph.
+    fn same_paragraph(&self, a: Self::Row, b: Self::Row) -> bool;
+    /// Whether the row is read from right to left.
+    fn starts_right(&self, row: Self::Row) -> bool;
+    /// The first and the last place for the caret in the row. The space where
+    /// a line is broken is after the last one, and the mark of a list before
+    /// the first.
+    fn range(&self, row: Self::Row) -> Range<usize>;
+    /// How many letters are drawn in the row.
+    fn letters(&self, row: Self::Row) -> usize;
+    /// The places at the left and at the right side of a letter. None for one
+    /// that the caret passes without a stop, such as those outside
+    /// [`Self::range`].
+    fn letter(&self, row: Self::Row, letter: usize) -> Option<(usize, usize)>;
+    /// The text of the paragraph. Asked for once, for a step by a word.
+    fn paragraph(&self, row: Self::Row) -> Cow<'_, str>;
+
+    /// While Shift is held, the place where the selection starts, as seen from
+    /// the paragraph of the row: 0 when it is in a paragraph before it, and
+    /// `usize::MAX` when it is in one after it.
+    fn anchor(&self, _row: Self::Row) -> Option<usize> {
+        None
+    }
+}
+
+/// The caret as it is drawn. Where letters of two directions meet, one place
+/// in the text has two on the screen: beside the letter before it, and beside
+/// the one after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot<Row> {
+    pub row: Row,
+    /// The place in the text.
+    pub at: usize,
+    /// How many letters of the row are to the left of the caret.
+    pub left: usize,
+}
+
+/// Where the caret is drawn at a place, when no arrow brought it there: beside
+/// the letter before it, where what is typed goes on.
+pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> {
+    let after = at > rows.range(row).start;
+    let count = rows.letters(row);
+    // The sides of the letters from the left: the caret's place at each, how
+    // many letters are to the left there, and whether the letter ends there.
+    let sides = || {
+        (0..count).flat_map(|i| {
+            let (a, b) = rows.letter(row, i).unwrap_or((usize::MAX, usize::MAX));
+            [(a, i, a > b), (b, i + 1, b > a)]
+                .into_iter()
+                .filter(|(at, ..)| *at != usize::MAX)
+        })
+    };
+    let left = sides()
+        .find(|(place, _, ends)| after && *ends && *place == at)
+        .or_else(|| sides().find(|(place, ..)| *place == at))
+        .or_else(|| {
+            sides()
+                .filter(|(place, ..)| *place > at)
+                .min_by_key(|(place, ..)| *place)
+        })
+        .or_else(|| sides().max_by_key(|(place, ..)| *place))
+        .map_or(if rows.starts_right(row) { count } else { 0 }, |side| {
+            side.1
+        });
+    Spot { row, at, left }
+}
+
+/// Where Home and End bring the caret: to the start or the end of the row for
+/// who reads it.
+pub fn row_edge<R: Rows + ?Sized>(rows: &R, row: R::Row, end: bool) -> Spot<R::Row> {
+    let range = rows.range(row);
+    spot(rows, row, if end { range.end } else { range.start })
+}
+
+/// Where the left or the right arrow brings the caret: over one letter, or from
+/// the side of a row to the next row or the one before.
+///
+/// Rows can start at different sides. An arrow that comes to a row from the
+/// one before goes over its letters and on to the one after, and the other
+/// arrow goes all the way back. So `left_down` goes from step to step: whether
+/// the left arrow goes down, once that is known. Any other key and a press of
+/// the pointer start again with None.
+///
+/// The caret stays where it is when there is no further row.
+pub fn step<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    left_down: Option<bool>,
+) -> (Spot<R::Row>, Option<bool>) {
+    let (to, left_down) = next(rows, from, right, left_down);
+    (if to == from { from } else { outer(rows, to) }, left_down)
+}
+
+/// The same by a word: to its far side.
+pub fn step_word<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    left_down: Option<bool>,
+) -> (Spot<R::Row>, Option<bool>) {
+    let (to, left_down) = next_word(rows, from, right, left_down);
+    (if to == from { from } else { outer(rows, to) }, left_down)
+}
+
+/// The one of two spots that is on the side an arrow points to: there an arrow
+/// without Shift ends a selection.
+pub fn toward<R: Rows + ?Sized>(
+    rows: &R,
+    a: Spot<R::Row>,
+    b: Spot<R::Row>,
+    right: bool,
+) -> Spot<R::Row> {
+    let further = if a.row == b.row {
+        (b.left > a.left) == right
+    } else {
+        (b.row > a.row) == (right != rows.starts_right(a.row))
+    };
+    if further { b } else { a }
+}
+
+/// The spot over the next letter of the row to one side, and where the letter
+/// starts in the text.
+fn over<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+) -> Option<(Spot<R::Row>, usize)> {
+    let count = rows.letters(from.row);
+    let mut left = from.left;
+    loop {
+        let letter = if right {
+            Some(left).filter(|left| *left < count)?
+        } else {
+            left.checked_sub(1)?
+        };
+        left = if right { left + 1 } else { letter };
+        if let Some((a, b)) = rows.letter(from.row, letter) {
+            let at = if right { b } else { a };
+            return Some((Spot { at, left, ..from }, a.min(b)));
+        }
+    }
+}
+
+/// Where a row is entered that the caret comes to from the left, or else from
+/// the right.
+fn enter<R: Rows + ?Sized>(rows: &R, row: R::Row, from_left: bool) -> Spot<R::Row> {
+    let shown = |left: usize| Some((left, rows.letter(row, left)?));
+    let mut letters = 0..rows.letters(row);
+    let first = if from_left {
+        letters.find_map(shown)
+    } else {
+        letters.rev().find_map(shown)
+    };
+    match first {
+        Some((left, (at, _))) if from_left => Spot { row, at, left },
+        Some((left, (_, at))) => Spot {
+            row,
+            at,
+            left: left + 1,
+        },
+        None => spot(rows, row, rows.range(row).start),
+    }
+}
+
+/// The place of a spot at the outer side of a row. A number at the end of an
+/// Arabic row is drawn from the left, so its left side is before its first
+/// digit; but there the row ends for who reads it, and what is typed goes on
+/// after the number. The same at the start of a row.
+///
+/// A side that is the start or the end of the row anyway stays so, as in an
+/// Arabic word in a paragraph from left to right. And who chooses letters gets
+/// all that the caret passed.
+///
+/// The arrows here do this by themselves. An app does it for the spot that a
+/// press of the pointer or the up or down arrow finds.
+pub fn outer<R: Rows + ?Sized>(rows: &R, spot: Spot<R::Row>) -> Spot<R::Row> {
+    let side = |right| over(rows, spot, right).is_none();
+    let Range { start, end } = rows.range(spot.row);
+    if side(false) == side(true) || spot.at == start || spot.at == end {
+        return spot;
+    }
+    let at = if side(false) == rows.starts_right(spot.row) {
+        end
+    } else {
+        start
+    };
+    match rows.anchor(spot.row) {
+        Some(from) if spot.at.abs_diff(from) >= at.abs_diff(from) => spot,
+        _ => Spot { at, ..spot },
+    }
+}
+
+fn next<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    left_down: Option<bool>,
+) -> (Spot<R::Row>, Option<bool>) {
+    if let Some((spot, _)) = over(rows, from, right) {
+        return (spot, left_down);
+    }
+    let left_down = left_down.unwrap_or_else(|| rows.starts_right(from.row));
+    let row = if right != left_down {
+        rows.below(from.row)
+    } else {
+        rows.above(from.row)
+    };
+    let to = row.map_or(from, |row| enter(rows, row, right));
+    (to, Some(left_down))
+}
+
+fn next_word<R: Rows + ?Sized>(
+    rows: &R,
+    from: Spot<R::Row>,
+    right: bool,
+    mut left_down: Option<bool>,
+) -> (Spot<R::Row>, Option<bool>) {
+    let paragraph = rows.paragraph(from.row);
+    let words: Vec<_> = paragraph
+        .unicode_word_indices()
+        .map(|(start, word)| start..start + word.len())
+        .collect();
+    let word_of = |letter: usize| {
+        let word = words.partition_point(|word| word.end <= letter);
+        words
+            .get(word)
+            .is_some_and(|word| word.contains(&letter))
+            .then_some(word)
+    };
+    let mut now = from;
+    let mut inside = None;
+    loop {
+        if let Some((next, letter)) = over(rows, now, right) {
+            let word = word_of(letter);
+            if inside.is_some() && word != inside {
+                return (now, left_down);
+            }
+            inside = word;
+            now = next;
+            continue;
+        }
+        let (next, down) = next(rows, now, right, left_down);
+        // A word goes on in the next row of its paragraph. Another paragraph
+        // is a step of its own.
+        if next == now || !rows.same_paragraph(next.row, now.row) {
+            return if now == from {
+                (next, down)
+            } else {
+                (now, left_down)
+            };
+        }
+        // The space between the two rows ends a word.
+        if inside.is_some() && now.at != next.at {
+            return (now, left_down);
+        }
+        (now, left_down) = (next, down);
+    }
+}
+
+#[cfg(test)]
+mod tests;

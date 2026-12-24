@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MPL-2.0
+// Where the keys bring the caret of a text field, in Arabic, English and mixed
+// text. The rules are in the kit's Rust half (`maktab_kit::caret`), which
+// `install_settings!` and `install_help!` connect. In a window that calls none
+// of them, a field goes where Slint brings it.
+export global CaretKeys {
+    /// Connected by the kit: where Home (0), End (1), or Cmd with the left (2)
+    /// or the right (3) arrow brings the caret of a text. -1: where Slint does.
+    pure callback line-edge(string, int, int) -> int;
+    line-edge(text, at, key) => { return -1; }
+    /// Connected by the kit: where the left or the right arrow brings the
+    /// caret: the text, from, the other end of the selection, to the right, by
+    /// a word, and with Shift. -1: where Slint does.
+    callback step(string, int, int, bool, bool, bool) -> int;
+    step(text, at, anchor, right, word, keep) => { return -1; }
+
+    /// Where a key brings the caret of a text, or -1 when it does not or Slint
+    /// is right. `Field` asks for itself; another text input, but not one for a
+    /// password, does it so:
+    ///
+    ///     key-pressed(e) => {
+    ///         to = CaretKeys.place(e, self.text, self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+    ///         if to >= 0 {
+    ///             self.set-selection-offsets(e.modifiers.shift ? self.anchor-position-byte-offset : to, to);
+    ///             return accept;
+    ///         }
+    ///         return reject;
+    ///     }
+    public function place(e: KeyEvent, text: string, at: int, anchor: int) -> int {
+        // On a Mac `control` is the Cmd key, and Option goes by words.
+        let mac = Platform.os == OperatingSystemType.macos;
+        let arrow = e.text == Key.LeftArrow || e.text == Key.RightArrow;
+        if e.modifiers.meta { return -1; }
+        if arrow && !(mac ? e.modifiers.control : e.modifiers.alt) {
+            return root.step(text, at, anchor, e.text == Key.RightArrow,
+                e.modifiers.control || e.modifiers.alt, e.modifiers.shift);
+        }
+        if e.modifiers.alt { return -1; }
+        if e.modifiers.control {
+            return mac && arrow ? root.line-edge(text, at, e.text == Key.LeftArrow ? 2 : 3) : -1;
+        }
+        return e.text == Key.Home ? root.line-edge(text, at, 0)
+            : e.text == Key.End ? root.line-edge(text, at, 1) : -1;
+    }
+}

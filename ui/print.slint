@@ -15,6 +15,7 @@ import { AppIcons } from "icons/app.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { MailIcons } from "icons/mail.slint";
 import { Field, Icon, IconButton, IconLabelButton } from "controls.slint";
+import { SharedKeys } from "titlebar.slint";
 
 export enum PrintRowKind { choice, number, text, switch }
 
@@ -166,6 +167,8 @@ component Chooser inherits Rectangle {
             keys := FocusScope {
                 init => { self.focus(); sheet.reveal(); }
                 key-pressed(e) => {
+                    // This popup has its own keys: none reach the panel.
+                    if SharedKeys.has(e) { root.pick(-1); return SharedKeys.run(e); }
                     if e.text == Key.Escape || e.text == Key.Tab || e.text == Key.Backtab { root.pick(-1); return accept; }
                     if e.text == Key.Return || e.text == " " { root.pick(root.current); return accept; }
                     if e.text == Key.UpArrow { root.current = max(0, root.current - 1); }
@@ -462,6 +465,8 @@ export component PrintPanel inherits Rectangle {
     keys := FocusScope {
         init => { self.focus(); }
         key-pressed(e) => {
+            // Help and Settings are windows of their own: the panel stays.
+            if SharedKeys.has(e) { return SharedKeys.run(e); }
             if e.text == Key.Escape { PrintState.close(); return accept; }
             if e.text == Key.PageUp { PrintState.go-to(max(0, PrintState.page - 1)); return accept; }
             if e.text == Key.PageDown { PrintState.go-to(PrintState.page + 1); return accept; }

@@ -20,7 +20,7 @@ import { Tokens } from "tokens.slint";
 import { KitText } from "strings.slint";
 import { Icon } from "controls.slint";
 import { MailIcons } from "icons/mail.slint";
-import { RecentFiles } from "titlebar.slint";
+import { RecentFiles, SharedKeys } from "titlebar.slint";
 import { Choice } from "save.slint";
 
 /// A command of the app in its File menu.
@@ -89,6 +89,9 @@ export component FileMenu inherits Rectangle {
         root.on-pin = false;
         popup.show();
     }
+    /// Close it from outside, without `closed`: the app has another menu to
+    /// show, or the window closes.
+    public function hide() { popup.close(); }
 
     /// The row's distance from the top.
     pure function top(row: int) -> length {
@@ -144,6 +147,8 @@ export component FileMenu inherits Rectangle {
                 if y + 44px + rows.content-y > rows.height { rows.content-y = max(rows.height - root.full, rows.height - y - 44px); }
             }
             key-pressed(e) => {
+                // This popup has its own keys: none reach `ChromeKeys`.
+                if SharedKeys.has(e) { popup.close(); root.closed(); return SharedKeys.run(e); }
                 if e.text == Key.Escape { popup.close(); root.closed(); return accept; }
                 if e.text == Key.DownArrow || (e.text == Key.Tab && !e.modifiers.shift) {
                     self.go(root.chosen >= root.last ? 0 : root.chosen + 1); return accept;
@@ -294,7 +299,8 @@ export component MissingFile inherits FocusScope {
             if first.has-focus { second.take-focus(); } else { first.take-focus(); }
             return accept;
         }
-        return reject;
+        // Help and Settings are windows of their own: the question stays.
+        return SharedKeys.run(e);
     }
     Rectangle {
         background: #00000066;

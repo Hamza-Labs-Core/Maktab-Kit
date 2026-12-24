@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MPL-2.0
+# Writes the licenses of the Rust libraries in an app, as its release does, and
+# fails when one has no license text. For an app's CI on pull requests:
+#
+#   - uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.25
+#     with:
+#       package: jadawel
+#
+# Use the same Kit version as in the app's release.yml. It needs Cargo and the
+# app's checkout, no secrets, and compiles nothing.
+name: Licenses of the libraries
+description: Check that every Rust library in an app has its license text
+inputs:
+  package:
+    description: The Cargo package of the app
+    required: true
+  title:
+    description: The app's name; defaults to the package
+    default: ''
+  output:
+    description: Where to write the file
+    default: target/LIBRARY-LICENSES.txt
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        TITLE: ${{ inputs.title || inputs.package }}
+        OUTPUT: ${{ inputs.output }}
+      run: |
+        python=python3; [[ "$RUNNER_OS" == Windows ]] && python=python
+        kit=$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)
+        "$python" "$kit/.github/scripts/library_notices.py" \
+          --from ".:$PACKAGE" --from "$kit:maktab-setup" --title "$TITLE" --output "$OUTPUT"

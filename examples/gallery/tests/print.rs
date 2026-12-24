@@ -8,7 +8,7 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::print::session::{Config, Extra, Outcome, Printers};
 use maktab_kit::print::system::{JobOptions, Printer, Sides};
 use maktab_kit::print::{Cancel, Printout, Result};
-use maktab_kit_gallery::{PrintSample, PrintState, print_window};
+use maktab_kit_gallery::{MaktabHelp, MaktabSettings, PrintSample, PrintState, print_window};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, SharedString};
 use std::cell::RefCell;
@@ -244,6 +244,40 @@ fn a_list_is_picked_from_with_the_pointer_and_the_keyboard() {
     assert_eq!(bed.value("Paper"), "A5");
     bed.key(Key::Escape);
     assert!(!bed.state().get_open());
+}
+
+#[test]
+fn help_and_settings_open_over_it() {
+    let bed = bed(false, None);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (help, settings) = (
+        bed.ui.global::<MaktabHelp>(),
+        bed.ui.global::<MaktabSettings>(),
+    );
+    help.set_ready(true);
+    settings.set_ready(true);
+    let sink = log.clone();
+    help.on_open(move |_| sink.borrow_mut().push("help"));
+    let sink = log.clone();
+    settings.on_open(move || sink.borrow_mut().push("settings"));
+    let comma = || {
+        let window = bed.ui.window();
+        let text = SharedString::from(Key::Control);
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        bed.key(",");
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    bed.key(Key::F1);
+    comma();
+    assert_eq!(log.take(), ["help", "settings"]);
+    // From an open list too, which closes.
+    bed.click(&bed.element("Paper"));
+    bed.key(Key::F1);
+    assert_eq!(log.take(), ["help"]);
+    bed.key(Key::DownArrow);
+    bed.settle();
+    assert_ne!(bed.value("Paper"), "As in the document");
+    assert!(bed.state().get_open());
 }
 
 #[test]

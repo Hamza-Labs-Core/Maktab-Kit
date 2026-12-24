@@ -162,47 +162,56 @@ component PaperMenu inherits Rectangle {
         width: 248px;
         height: 78px + PageView.samples.length * 40px + (PageView.pdf ? 40px : 0px);
         close-policy: close-on-click-outside;
-        Rectangle {
-            background: Tokens.popover; border-radius: 8px;
-            border-width: 1px; border-color: Tokens.border-strong;
-            Text { y: 4px; height: 26px; color: Tokens.ink-body; font-size: 12px;
-                horizontal-alignment: center;
-                text: (Tokens.rtl ? "عرض الصفحة  " : "Page view  ") + PageView.shortcut;
+        // This popup has its own keys: none reach `ChromeKeys`. The focus is here
+        // and not on the first row: Slint makes the rows before it gives the popup
+        // the keyboard, so a row would lose it at once. Tab goes to the rows.
+        FocusScope {
+            focus-on-tab-navigation: false;
+            init => { self.focus(); }
+            key-pressed(e) => {
+                if SharedKeys.has(e) { root.dismiss-menu(); return SharedKeys.run(e); }
+                if e.text == Key.Escape { root.dismiss-menu(); return accept; }
+                return reject;
             }
-            for i in PageView.samples.length + (PageView.pdf ? 2 : 1): Rectangle {
-                x: 6px; width: parent.width - 12px; y: 32px + i * 40px; height: 38px;
-                property <bool> sample: i > 0 && i <= PageView.samples.length;
-                property <PageSample> palette: PageView.samples[max(0, min(i - 1, PageView.samples.length - 1))];
-                property <bool> selected: i == 4 ? PageView.force : i == PageView.active;
-                property <string> caption: self.sample ? (Tokens.rtl ? self.palette.arabic : self.palette.name)
-                    : i == 0 ? (Tokens.rtl ? "بيضاء" : "White")
-                    : (Tokens.rtl ? "تطبيق على كل الصفحات" : "Apply to all pages");
-                background: area.has-hover ? Tokens.control : transparent;
-                border-radius: 5px; border-width: keys.has-focus ? 2px : 0px; border-color: Tokens.focus;
-                accessible-role: button; accessible-label: self.caption;
-                accessible-checkable: true; accessible-checked: self.selected;
-                accessible-action-default => { root.apply-choice(i); }
-                if i > 0 && i <= PageView.samples.length: Rectangle {
-                    x: Tokens.rtl ? parent.width - 44px : 8px; y: 5px; width: 36px; height: 28px;
-                    property <color> sample-ink: parent.palette.ink;
-                    background: parent.palette.page; border-color: parent.palette.edge; border-width: 1px;
-                    Text { color: parent.sample-ink; text: Tokens.rtl ? "أب" : "Aa"; horizontal-alignment: center; vertical-alignment: center; }
+            Rectangle {
+                background: Tokens.popover; border-radius: 8px;
+                border-width: 1px; border-color: Tokens.border-strong;
+                Text { y: 4px; height: 26px; color: Tokens.ink-body; font-size: 12px;
+                    horizontal-alignment: center;
+                    text: (Tokens.rtl ? "عرض الصفحة  " : "Page view  ") + PageView.shortcut;
                 }
-                Text { x: Tokens.rtl ? 26px : 49px; width: parent.width - 75px;
-                    text: parent.caption; color: Tokens.ink; font-size: 13px;
-                    horizontal-alignment: Tokens.rtl ? right : left; vertical-alignment: center;
-                }
-                if (i == 4 ? PageView.force : i == PageView.active): Text { x: Tokens.rtl ? 7px : parent.width - 23px; width: 18px; text: "✓"; color: Tokens.ink; vertical-alignment: center; }
-                keys := FocusScope {
-                    init => { if i == 0 { self.focus(); } }
-                    key-pressed(e) => {
-                        if SharedKeys.has(e) { root.dismiss-menu(); return SharedKeys.run(e); }
-                        if e.text == Key.Escape { root.dismiss-menu(); return accept; }
-                        if e.text == Key.Return || e.text == " " { root.apply-choice(i); return accept; }
-                        return reject;
+                for i in PageView.samples.length + (PageView.pdf ? 2 : 1): Rectangle {
+                    x: 6px; width: parent.width - 12px; y: 32px + i * 40px; height: 38px;
+                    property <bool> sample: i > 0 && i <= PageView.samples.length;
+                    property <PageSample> palette: PageView.samples[max(0, min(i - 1, PageView.samples.length - 1))];
+                    property <bool> selected: i == 4 ? PageView.force : i == PageView.active;
+                    property <string> caption: self.sample ? (Tokens.rtl ? self.palette.arabic : self.palette.name)
+                        : i == 0 ? (Tokens.rtl ? "بيضاء" : "White")
+                        : (Tokens.rtl ? "تطبيق على كل الصفحات" : "Apply to all pages");
+                    background: area.has-hover ? Tokens.control : transparent;
+                    border-radius: 5px; border-width: keys.has-focus ? 2px : 0px; border-color: Tokens.focus;
+                    accessible-role: button; accessible-label: self.caption;
+                    accessible-checkable: true; accessible-checked: self.selected;
+                    accessible-action-default => { root.apply-choice(i); }
+                    if i > 0 && i <= PageView.samples.length: Rectangle {
+                        x: Tokens.rtl ? parent.width - 44px : 8px; y: 5px; width: 36px; height: 28px;
+                        property <color> sample-ink: parent.palette.ink;
+                        background: parent.palette.page; border-color: parent.palette.edge; border-width: 1px;
+                        Text { color: parent.sample-ink; text: Tokens.rtl ? "أب" : "Aa"; horizontal-alignment: center; vertical-alignment: center; }
                     }
+                    Text { x: Tokens.rtl ? 26px : 49px; width: parent.width - 75px;
+                        text: parent.caption; color: Tokens.ink; font-size: 13px;
+                        horizontal-alignment: Tokens.rtl ? right : left; vertical-alignment: center;
+                    }
+                    if (i == 4 ? PageView.force : i == PageView.active): Text { x: Tokens.rtl ? 7px : parent.width - 23px; width: 18px; text: "✓"; color: Tokens.ink; vertical-alignment: center; }
+                    keys := FocusScope {
+                        key-pressed(e) => {
+                            if e.text == Key.Return || e.text == " " { root.apply-choice(i); return accept; }
+                            return reject;
+                        }
+                    }
+                    area := TouchArea { clicked => { root.apply-choice(i); } }
                 }
-                area := TouchArea { clicked => { root.apply-choice(i); } }
             }
         }
     }

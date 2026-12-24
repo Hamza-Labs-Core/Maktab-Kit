@@ -32,7 +32,7 @@ fn shown<T: ComponentHandle>(ui: &T, label: &str) -> bool {
 }
 
 /// `open` shows one thing over the window, and `label` is on it while it is
-/// there.
+/// there. A menu closes on Escape too.
 fn takes_the_keys<T: ComponentHandle>(
     ui: &T,
     name: &str,
@@ -81,6 +81,13 @@ fn takes_the_keys<T: ComponentHandle>(
         key(ui, held, text);
         assert_eq!(log.take(), [window], "{name}");
         assert_eq!(shown(ui, label), question, "{name} after {window}");
+    }
+    if !question {
+        open(ui);
+        assert!(shown(ui, label), "{name} did not open again");
+        key(ui, None, Key::Escape);
+        assert!(!shown(ui, label), "{name} after Escape");
+        assert!(log.borrow().is_empty(), "{name} after Escape");
     }
 }
 

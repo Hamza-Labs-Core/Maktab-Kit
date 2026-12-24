@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: MPL-2.0
+# Keeps the installer of SimplySign Desktop in the Actions cache, so that a
+# release can sign while files.certum.eu does not answer. No secrets, and it
+# installs nothing: it checks the pinned hash and the signature, as the signing
+# action does again before it installs.
+#
+# A cache belongs to one repository, and a tag can read only its own caches and
+# those of the default branch. So each app calls this on main (see
+# docs/RELEASING.md, "Signing").
+name: Certum cache
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 4 * * *'
+  # Without saving, when what it runs has changed.
+  pull_request:
+    paths:
+      - .github/actions/certum-sign/**
+      - .github/workflows/certum-cache.yml
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  keep:
+    name: Keep the SimplySign installer
+    # The same as in the releases: a cache is found only by the same system.
+    runs-on: windows-2025
+    timeout-minutes: 45
+    concurrency:
+      group: certum-cache-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: Hamza-Labs-Core/Maktab-Kit
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - id: place
+        shell: pwsh
+        run: ./.github/actions/certum-sign/simplysign.ps1 locate
+      # This also marks the entry as used, or GitHub would delete it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}
+          restore-keys: ${{ steps.place.outputs.key }}-
+      - id: fetch
+        shell: pwsh
+        run: ./.github/actions/certum-sign/simplysign.ps1 fetch
+      # An entry cannot be replaced. With the run in its key, a new one takes the
+      # place of a damaged one: the newest is restored.
+      - if: >-
+          steps.fetch.outputs.source == 'download' &&
+          (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # Saving only warns when it fails. Green has to mean that the entry is there.
+      - name: Look up the saved entry
+        if: >-
+          steps.fetch.outputs.source == 'download' &&
+          (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.place.outputs.folder }}
+          key: ${{ steps.place.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true

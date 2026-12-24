@@ -27,6 +27,7 @@ Everything that is the same in every app lives here once:
 | The per-user Windows setup program and uninstaller (`maktab-setup`) | `setup/` |
 | Its install, update and removal code, without a window (`maktab-install`) | `install/` |
 | Authenticode signing with the Certum certificate | `.github/actions/certum-sign/` |
+| Keeping the installer that signing needs in an app's Actions cache | `.github/workflows/certum-cache.yml` |
 | The release workflow every app calls | `.github/workflows/release.yml` |
 | The Settings window (`SettingsWindow`): language, theme and dark page for all Maktab apps, room for the app's own sections, updates | `ui/settings.slint`, `src/settings.rs` (`settings` feature) |
 | The help window (`HelpWindow`): contents, search, back and forward, the page | `ui/help.slint`, `src/help.rs` (`help` feature) |

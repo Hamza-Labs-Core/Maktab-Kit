@@ -8,6 +8,7 @@
   {"crates": ["const-field-offset", "vtable"], "files": ["slint-MIT.txt"], "source": "https://github.com/slint-ui/slint (LICENSES/MIT.txt, with the holder named in the source files)"},
   {"crates": ["dispatch"], "files": ["dispatch.txt"], "source": "No license file upstream. Cargo.toml names MIT and the author."},
   {"crates": ["hyphenation_commons"], "files": ["hyphenation.txt"], "source": "https://github.com/tapeinosyne/hyphenation"},
+  {"crates": ["krilla"], "files": ["krilla-MIT.txt", "krilla-NOTICE.txt", "krilla-APACHE.txt"], "source": "https://github.com/LaurenzV/krilla (the notice names copied code, under the Apache license and the MPL)"},
   {"crates": ["lyon_*"], "files": ["lyon.txt"], "source": "https://github.com/nical/lyon"},
   {"crates": ["taffy"], "files": ["taffy.txt"], "source": "https://github.com/DioxusLabs/taffy"},
   {"crates": ["unicode-casefold"], "files": ["unicode-casefold.txt"], "source": "No license file upstream. Cargo.toml names MIT and the author."}

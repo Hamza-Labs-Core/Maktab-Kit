@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.32"
+version = "0.9.34"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
@@ -26,6 +26,8 @@ slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
 winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys", "dep:objc2-app-kit", "dep:x11rb"]
+# The print window and "Save as PDF" of the document apps (`print/`).
+print = ["files", "dep:maktab-print"]
 # The recent files of an app and the system's window for opening files.
 files = ["slint", "slint?/raw-window-handle-06", "dep:rfd", "dep:serde_json", "dep:tempfile"]
 # Attach a GUI-subsystem Windows binary to its parent terminal, detach before
@@ -79,6 +81,7 @@ roxmltree = {version="0.21", optional=true}
 ed25519-dalek = { version = "3.0", optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
+maktab-print = { path = "print", version = "0.9.34", optional = true }
 # Without its own Wayland client, which needs a system library to build: the
 # window comes from the desktop portal either way.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
@@ -149,7 +152,7 @@ harness = false
 required-features = ["shared"]
 
 [workspace]
-members = ["examples/gallery", "install", "setup", "suite-setup", "uninstaller"]
+members = ["examples/gallery", "install", "print", "setup", "suite-setup", "uninstaller"]
 # The kit has no renderer of its own (apps choose theirs): build it together
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]

@@ -421,6 +421,9 @@ state and app floors first:
   assets are attached, and publishes.
 - Already-published release → fails with an error and never overwrites live
   release assets.
+- **Notices**: `suite-setup/THIRD-PARTY-NOTICES.txt` has the licenses of the
+  fonts and data inside Maktab Setup. It is in the Linux archive and the macOS
+  app, and beside the downloads of all systems as `MaktabSetup-NOTICES.txt`.
 - Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
   workflow (neither automatically on tag push nor manually via
   `workflow_dispatch`) and never marked Latest.

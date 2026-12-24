@@ -4,9 +4,10 @@
 //! that share no code with this crate.
 mod sample;
 
-use maktab_print::preview::Preview;
+use maktab_print::pdf::{Canvas, Writer};
+use maktab_print::preview::{Pixels, Preview};
 use maktab_print::setup::{Orientation, Paper, Scale};
-use maktab_print::{Cancel, Error, Printout, Setup, Source};
+use maktab_print::{Cancel, Error, Info, Printout, Setup, Source};
 use sample::Report;
 use std::sync::Arc;
 
@@ -120,4 +121,113 @@ fn a_page_in_bands_is_the_page_in_one_piece() {
         .count();
     assert_eq!(whole.rgba.len(), bands.len());
     assert!(far < 100, "{far} values differ");
+}
+
+/// A page of 100 by 100 points as a file, and `scale` pixels to the point.
+fn small_page(scale: f32, draw: impl FnOnce(&mut Canvas<'_>)) -> (Vec<u8>, Pixels) {
+    let mut writer = Writer::new(&Info::default());
+    let page = writer.page((100., 100.), |canvas| {
+        draw(canvas);
+        Ok(())
+    });
+    page.unwrap();
+    assert!(!writer.partial());
+    let pdf = writer.finish().unwrap();
+    let preview = Preview::open(Arc::new(pdf.clone())).unwrap();
+    let pixels = preview.page(0, scale, &Cancel::default()).unwrap();
+    (pdf, pixels)
+}
+
+fn is_smooth(pdf: &[u8]) -> bool {
+    let mark = b"/Interpolate true";
+    pdf.windows(mark.len()).any(|part| part == mark)
+}
+
+/// How bright the pixels of a row are.
+fn row(page: &Pixels, y: u32) -> Vec<u8> {
+    let width = page.width as usize;
+    let row = page.rgba.as_chunks::<4>().0.chunks(width);
+    row.skip(y as usize)
+        .flatten()
+        .map(|p| p[0])
+        .take(width)
+        .collect()
+}
+
+/// Squares of black and white, like those of a QR code.
+fn squares() -> Arc<[u8]> {
+    let square = |i: u32| if (i % 8 + i / 8) % 2 == 0 { 0 } else { 255 };
+    (0..64)
+        .flat_map(|i| [square(i), square(i), square(i), 255])
+        .collect()
+}
+
+#[test]
+fn an_enlarged_photo_is_smooth() {
+    // A hundred colours, brighter from left to right.
+    let photo = image::RgbaImage::from_fn(10, 10, |x, y| {
+        image::Rgba([28 * x as u8, 28 * y as u8, 90, 255])
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    photo.write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let file: Arc<[u8]> = file.into_inner().into();
+    let (pdf, page) = small_page(1., |canvas| {
+        assert!(canvas.picture(&file, 0., 0., 100., 100.));
+    });
+    assert!(is_smooth(&pdf));
+    let row = row(&page, 50);
+    let step = row.windows(2).map(|p| p[0].abs_diff(p[1])).max();
+    assert!(step < Some(8), "{row:?}");
+}
+
+#[test]
+fn a_turned_picture_has_no_steps() {
+    // Black on the left and white on the right, much finer than the page.
+    let halves: Arc<[u8]> = (0..200 * 200)
+        .flat_map(|i| {
+            if i % 200 < 100 {
+                [0, 0, 0, 255]
+            } else {
+                [255; 4]
+            }
+        })
+        .collect();
+    let (pdf, page) = small_page(2., |canvas| {
+        let (sin, cos) = 15_f32.to_radians().sin_cos();
+        canvas.push_transform([cos, sin, -sin, cos, 50., 50.]);
+        assert!(canvas.pixels(&halves, (200, 200), false, -25., -25., 50., 50.));
+        canvas.pop();
+    });
+    assert!(is_smooth(&pdf));
+    // The slanted edge goes through the middle of the page.
+    let is_gray = |v: &u8| (20..=235).contains(v);
+    let gray = (80..120).filter(|y| row(&page, *y)[75..125].iter().any(is_gray));
+    let gray = gray.count();
+    assert!(gray > 20, "only {gray} of 40 rows are smooth");
+}
+
+#[test]
+fn enlarged_pixel_art_stays_sharp() {
+    let squares = squares();
+    let place = |canvas: &mut Canvas<'_>, side: f32| {
+        assert!(canvas.pixels(&squares, (8, 8), false, 0., 0., side, side));
+    };
+    let (pdf, page) = small_page(1., |canvas| place(canvas, 96.));
+    assert!(!is_smooth(&pdf));
+    for y in 0..96 {
+        let row = row(&page, y);
+        for (x, seen) in row[..96].iter().enumerate() {
+            let is_black = (x / 12 + y as usize / 12) % 2 == 0;
+            assert_eq!(*seen, if is_black { 0 } else { 255 }, "{x}, {y}");
+        }
+    }
+    // What counts is the size on the page.
+    let (pdf, _) = small_page(1., |canvas| {
+        canvas.push_transform([12., 0., 0., 12., 0., 0.]);
+        place(canvas, 8.);
+        canvas.pop();
+    });
+    assert!(!is_smooth(&pdf));
+    let (pdf, _) = small_page(1., |canvas| place(canvas, 6.));
+    assert!(is_smooth(&pdf));
 }

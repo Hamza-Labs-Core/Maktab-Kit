@@ -14,7 +14,7 @@ use krilla::geom::{Path as KPath, PathBuilder as KPathBuilder, Point, Rect, Size
 use krilla::num::NormalizedF32;
 use krilla::paint::{self as kp, SpreadMethod};
 use krilla::text::{Font, GlyphId, KrillaGlyph, Tag};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 use tiny_skia_path::{Path, PathSegment};
@@ -247,7 +247,7 @@ impl Typeface {
 struct Shared {
     faces: HashMap<usize, Option<Typeface>>,
     /// By the address of the bytes, which are kept so that it stays theirs.
-    images: HashMap<usize, (Arc<[u8]>, Option<krilla::image::Image>)>,
+    images: HashMap<usize, (Arc<[u8]>, Option<Picture>)>,
     /// Pixels decoded so far.
     decoded: u64,
     partial: bool,
@@ -653,6 +653,11 @@ impl Canvas<'_> {
 
     /// Draws a picture file (PNG, JPEG, GIF, BMP or WebP) over this rectangle.
     /// False when it cannot be read; the caller shows its placeholder.
+    ///
+    /// Pictures are drawn smoothly when they are turned or scaled. Enlarged
+    /// pixel art, such as a QR code or a small icon, keeps its sharp squares:
+    /// at most 256 pixels on each side and 64 colours, with each pixel at least
+    /// one point large on the page. A JPEG file is always smooth.
     pub fn picture(&mut self, data: &Arc<[u8]>, x: f32, y: f32, w: f32, h: f32) -> bool {
         let key = data.as_ptr() as usize;
         if !self.shared.images.contains_key(&key) {
@@ -669,7 +674,8 @@ impl Canvas<'_> {
     }
 
     /// Draws pixels over this rectangle: rows of red, green, blue and opacity,
-    /// `premultiplied` or not.
+    /// `premultiplied` or not. They are smooth or sharp like a
+    /// [`Canvas::picture`].
     #[allow(clippy::too_many_arguments)]
     pub fn pixels(
         &mut self,
@@ -705,8 +711,7 @@ impl Canvas<'_> {
                         }
                     }
                 }
-                let image = krilla::image::Image::from_rgba8(plain, width, height);
-                (data.clone(), Some(image))
+                (data.clone(), Picture::new(plain, (width, height)))
             })
             .1
             .clone();
@@ -716,7 +721,7 @@ impl Canvas<'_> {
         true
     }
 
-    fn place(&mut self, image: krilla::image::Image, x: f32, y: f32, w: f32, h: f32) {
+    fn place(&mut self, picture: Picture, x: f32, y: f32, w: f32, h: f32) {
         // A negative width or height is a mirrored picture.
         let (Some(size), true) = (
             Size::from_wh(w.abs(), h.abs()),
@@ -724,6 +729,11 @@ impl Canvas<'_> {
         ) else {
             return;
         };
+        let top = self.top();
+        let image = picture.at((
+            w.abs() * top.sx.hypot(top.ky),
+            h.abs() * top.kx.hypot(top.sy),
+        ));
         self.surface
             .push_transform(&Transform::from_row(w.signum(), 0., 0., h.signum(), x, y));
         self.surface.draw_image(image, size);
@@ -854,10 +864,109 @@ fn convert_paint(paint: &Paint) -> Option<(kp::Paint, NormalizedF32)> {
     }
 }
 
+/// Pixel art has at most this many pixels on each side: enough for the largest
+/// QR code with its white edge.
+const ART_SIDE: u32 = 256;
+/// Pixel art has at most this many colours. Photos and shaded drawings have
+/// more, however small they are.
+const ART_COLOURS: usize = 64;
+/// The pixels of pixel art stay sharp when they are at least this many points
+/// large. Smaller squares are hardly seen, but their steps are when the picture
+/// is turned.
+const ART_PIXEL: f32 = 1.;
+
+/// A picture as it goes into the PDF.
+#[derive(Clone)]
+struct Picture {
+    /// With `/Interpolate`: readers mix the colours of neighbouring pixels.
+    smooth: krilla::image::Image,
+    /// Pixel art also has this one, for places where it is enlarged.
+    sharp: Option<krilla::image::Image>,
+}
+
+impl Picture {
+    /// From rows of red, green, blue and opacity.
+    fn new(rgba: Vec<u8>, size: (u32, u32)) -> Option<Self> {
+        let sharp = is_pixel_art(&rgba, size)
+            .then(|| krilla::image::Image::from_rgba8(rgba.clone(), size.0, size.1));
+        let smooth = krilla::image::Image::from_custom(Pixels::new(&rgba, size), true).ok()?;
+        Some(Self { smooth, sharp })
+    }
+
+    /// The one for a place that is this many points wide and high.
+    fn at(self, (w, h): (f32, f32)) -> krilla::image::Image {
+        let (across, down) = self.smooth.size();
+        let pixel = (w / across as f32).min(h / down as f32);
+        match self.sharp {
+            Some(sharp) if pixel >= ART_PIXEL => sharp,
+            _ => self.smooth,
+        }
+    }
+}
+
+fn is_pixel_art(rgba: &[u8], (w, h): (u32, u32)) -> bool {
+    if w.max(h) > ART_SIDE {
+        return false;
+    }
+    let mut colours = HashSet::new();
+    rgba.as_chunks::<4>().0.iter().all(|&pixel| {
+        colours.insert(if pixel[3] == 0 { [0; 4] } else { pixel });
+        colours.len() <= ART_COLOURS
+    })
+}
+
+/// Pixels for krilla, whose own way in for them has no smooth drawing.
+#[derive(Clone, Hash)]
+struct Pixels {
+    colours: Arc<[u8]>,
+    opacity: Option<Arc<[u8]>>,
+    size: (u32, u32),
+}
+
+impl Pixels {
+    fn new(rgba: &[u8], size: (u32, u32)) -> Self {
+        let pixels = rgba.as_chunks::<4>().0;
+        let mut colours = Vec::with_capacity(pixels.len() * 3);
+        for [r, g, b, _] in pixels {
+            colours.extend([*r, *g, *b]);
+        }
+        let opacity = pixels
+            .iter()
+            .any(|p| p[3] < 255)
+            .then(|| pixels.iter().map(|p| p[3]).collect());
+        Self {
+            colours: colours.into(),
+            opacity,
+            size,
+        }
+    }
+}
+
+impl krilla::image::CustomImage for Pixels {
+    fn color_channel(&self) -> &[u8] {
+        &self.colours
+    }
+    fn alpha_channel(&self) -> Option<&[u8]> {
+        self.opacity.as_deref()
+    }
+    fn bits_per_component(&self) -> krilla::image::BitsPerComponent {
+        krilla::image::BitsPerComponent::Eight
+    }
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn icc_profile(&self) -> Option<&[u8]> {
+        None
+    }
+    fn color_space(&self) -> krilla::image::ImageColorspace {
+        krilla::image::ImageColorspace::Rgb
+    }
+}
+
 /// Pixels one document may decode: about 60 photos of a phone.
 const DECODED: u64 = 800_000_000;
 
-fn decode(data: &Arc<[u8]>, decoded: &mut u64) -> Option<krilla::image::Image> {
+fn decode(data: &Arc<[u8]>, decoded: &mut u64) -> Option<Picture> {
     use image::{ColorType, ImageDecoder, ImageFormat, ImageReader};
     let reader = || {
         ImageReader::new(std::io::Cursor::new(&data[..]))
@@ -888,10 +997,12 @@ fn decode(data: &Arc<[u8]>, decoded: &mut u64) -> Option<krilla::image::Image> {
         && plain
         && let Ok(image) = krilla::image::Image::from_jpeg(data.to_vec().into(), true)
     {
-        return Some(image);
+        return Some(Picture {
+            smooth: image,
+            sharp: None,
+        });
     }
-    let picture = picture.into_rgba8();
-    Some(krilla::image::Image::from_rgba8(picture.into_raw(), w, h))
+    Picture::new(picture.into_rgba8().into_raw(), (w, h))
 }
 
 #[cfg(test)]

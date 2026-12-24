@@ -52,7 +52,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.37" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.38" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -893,6 +893,11 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.38
+
+- Nothing has to change. `update::handoff::verify_authenticode_not_revoked` is new: it also needs an
+  answer that no certificate is revoked. Maktab uses it for its own update only.
 
 ## Upgrading to 0.9.37
 

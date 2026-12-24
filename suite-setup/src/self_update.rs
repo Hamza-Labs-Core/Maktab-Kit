@@ -771,8 +771,13 @@ mod tests {
             let changed = asset(serve(Duration::ZERO), sha256_bytes(b"something else"));
             assert!(get(temp.path(), &changed, "127.0.0.1").is_err());
             assert!(is_empty(temp.path()));
-            let elsewhere = asset(serve(Duration::ZERO), sha256_bytes(BODY));
-            assert!(get(temp.path(), &elsewhere, "github.com").is_err());
+            // Refused before anything connects to it.
+            let url = format!("https://elsewhere.example/{SETUP_FILE}");
+            let elsewhere = asset(url, sha256_bytes(BODY));
+            assert_eq!(
+                get(temp.path(), &elsewhere, "github.com").err(),
+                Some(UpdateError::DisallowedHost("elsewhere.example".into()))
+            );
             assert!(is_empty(temp.path()));
         }
 

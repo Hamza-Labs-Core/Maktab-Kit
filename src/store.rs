@@ -178,16 +178,33 @@ fn mark(file: &fs::File) -> io::Result<String> {
     Ok(format!("{drive:x} {number:x} {size:x} {changed:x}"))
 }
 
-/// The note beside a backup that only waits to be deleted. It is for the next
-/// start of the app, which must not offer that backup as an interrupted save.
-fn note_of(backup: &Path) -> Option<PathBuf> {
-    let name = backup.file_name()?.to_str()?;
-    let rest = name.strip_prefix("Maktab-recovery-")?;
-    name.ends_with(".previous")
-        .then(|| backup.with_file_name(format!("Maktab-working-{rest}")))
+/// The note beside a file that only waits to be deleted. It is for the next
+/// start of the app, which must not offer that file as an interrupted save.
+fn note_of(file: &Path) -> Option<PathBuf> {
+    let rest = file.file_name()?.to_str()?;
+    let rest = rest.strip_prefix("Maktab-recovery-")?;
+    Some(file.with_file_name(format!("Maktab-working-{rest}")))
 }
 
-/// Delete this backup if a completed save left it. True also while it is still
+/// Another program holds a file that a save is done with. Delete it later.
+fn delete_later(file: PathBuf, mark: Option<String>) {
+    let (Some(mark), true) = (mark, file.exists()) else {
+        return;
+    };
+    // Only a new file: a link that someone put there is not followed.
+    if let Some(note) = note_of(&file) {
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(note)
+            .and_then(|mut f| f.write_all(mark.as_bytes()));
+    }
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.insert(file, mark);
+    }
+}
+
+/// Delete this file if a save was done with it. True also while it is still
 /// held: it is nothing to offer.
 fn pending_backup(path: &Path) -> bool {
     let Ok(mut pending) = PENDING.lock() else {
@@ -437,11 +454,10 @@ fn sweep(path: &Path) {
         });
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // A note is needed for as long as its backup is there.
-        let needed = name.ends_with(".previous")
-            && folder
-                .join(name.replacen("working", "recovery", 1))
-                .exists();
+        // A note is needed for as long as its file is there.
+        let needed = folder
+            .join(name.replacen("working", "recovery", 1))
+            .exists();
         if old && name.starts_with(&prefix) && !needed {
             let _ = fs::remove_file(entry.path());
         }
@@ -739,6 +755,9 @@ fn publish_in(
             e.error
         })
     })?);
+    // The new file as it goes under the name of the document. Its time is
+    // certain only now that it is closed.
+    let mut ours = fs::File::open(&staged).and_then(|f| mark(&f)).ok();
     // Every attempt looks again whether the file is still the one that was
     // read. Nothing of ours is open between two attempts, so another program
     // can finish its own save, and then this one is refused.
@@ -762,6 +781,7 @@ fn publish_in(
         single_link(&file)?;
         single_link(&fs::File::open(path)?)?;
         step("staged")?;
+        ours = Some(mark(&fs::File::open(&staged)?)?);
         let backup = exchange(path, &staged)?;
         Ok((file, backup))
     }) {
@@ -770,8 +790,17 @@ fn publish_in(
             if matches!(path.try_exists(), Ok(false)) && staged.exists() {
                 return Err(io::Error::other(Orphaned(staged)));
             }
-            if fs::File::open(&staged).and_then(|f| identity(&f)).ok() == Some(staged_id) {
-                let _ = fs::remove_file(staged);
+            match fs::File::open(&staged) {
+                Ok(new) if identity(&new).ok() == Some(staged_id) => {
+                    let mark = mark(&new).ok();
+                    drop(new);
+                    if fs::remove_file(&staged).is_err() {
+                        delete_later(staged, mark);
+                    }
+                }
+                Ok(_) => {}
+                // Held so that nobody can look at it.
+                Err(_) => delete_later(staged, ours),
             }
             return Err(e);
         }
@@ -821,9 +850,26 @@ fn publish_in(
     if installed.as_deref().ok() != Some(bytes) || linked {
         // Never leave an unverified installation in place. Keep unexpected
         // bytes under a recovery name rather than deleting a third party edit.
+        let previous = mark(&displaced_guard).ok();
         drop(displaced_guard);
         drop(file);
+        // On Windows nobody can write it from here until it is swapped back. A
+        // program that is writing it now makes this fail, and it stays too.
+        let current = deny_writers(path).map_err(|_| io::Error::other("rollback failed"))?;
+        if mark(&current).ok() != ours {
+            // Another program saved the document after the swap. Its version
+            // stays, and the save is refused like after any other change. The
+            // old version is of no use then, unless nobody has seen it.
+            if !linked
+                && displaced.as_deref().ok() == Some(old.bytes.as_slice())
+                && fs::remove_file(&backup).is_err()
+            {
+                delete_later(backup, previous);
+            }
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let rejected = exchange(path, &backup).map_err(|_| io::Error::other("rollback failed"))?;
+        drop(current);
         if displaced.is_err() || fs::read(path).ok() != displaced.ok() {
             return Err(io::Error::other("verify recovery copy"));
         }
@@ -844,15 +890,9 @@ fn publish_in(
     let previous = identity(&displaced_guard)?;
     if fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
         && fs::remove_file(&backup).is_err()
-        && let Ok(mut pending) = PENDING.lock()
     {
         // Another program holds the old version. The save is done all the same.
-        if let Ok(mark) = mark(&displaced_guard) {
-            if let Some(note) = note_of(&backup) {
-                let _ = fs::write(note, &mark);
-            }
-            pending.insert(backup, mark);
-        }
+        delete_later(backup, mark(&displaced_guard).ok());
     }
     #[cfg(unix)]
     let _ = fs::File::open(folder).and_then(|f| f.sync_all());
@@ -947,6 +987,12 @@ fn deny_writers(path: &Path) -> io::Result<fs::File> {
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
         .open(path)
+}
+
+/// Only Windows can keep writers out.
+#[cfg(unix)]
+fn deny_writers(path: &Path) -> io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 #[cfg(unix)]
@@ -2346,6 +2392,99 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), b"new");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_save_of_another_program_after_the_swap_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let mut other = None;
+        let error = publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    let mut options = fs::OpenOptions::new();
+                    options.write(true);
+                    #[cfg(windows)]
+                    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+                    let mut file = options.open(&path)?;
+                    let mut save = move || {
+                        file.set_len(0).unwrap();
+                        file.write_all(b"theirs").unwrap();
+                    };
+                    if cfg!(windows) {
+                        // Nobody may read it meanwhile, so our save waits.
+                        other = Some(std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(150));
+                            save();
+                        }));
+                    } else {
+                        save();
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        if let Some(other) = other {
+            other.join().unwrap();
+        }
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_held_new_file_of_a_failed_save_is_not_offered() {
+        for share in [3, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            fs::write(&path, b"old").unwrap();
+            let doc = Document::from_input(&path, b"old".to_vec());
+            let (mut holder, mut new) = (None, PathBuf::new());
+            publish(
+                &Version::read(&path).unwrap(),
+                b"new",
+                |_| true,
+                |phase| {
+                    if phase == "replace" && holder.is_none() {
+                        new = doc.recovery_files().pop().unwrap();
+                        holder = Some(hold(&new, share));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+            assert!(new.exists());
+            // The app starts again and knows only what is in the folder.
+            PENDING.lock().unwrap().remove(&new);
+            let mut doc = Document::from_input(&path, b"old".to_vec());
+            assert!(doc.take_recovery(false).is_none(), "held with {share}");
+            drop(holder);
+            doc.save(&path, b"next".to_vec(), "", false, false, |_| true)
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"next");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_name_of_a_note_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine");
+        fs::write(&mine, b"mine").unwrap();
+        let backup = dir.path().join("Maktab-recovery-0-x.previous");
+        fs::write(&backup, b"old").unwrap();
+        std::os::unix::fs::symlink(&mine, note_of(&backup).unwrap()).unwrap();
+        delete_later(backup.clone(), Some("note".into()));
+        assert_eq!(fs::read(&mine).unwrap(), b"mine");
+        PENDING.lock().unwrap().remove(&backup);
     }
 
     /// The same on every system, with the files as such a save leaves them.

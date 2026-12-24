@@ -11,10 +11,10 @@
 //!
 //! These pages give no places for mixed rows. The places below follow from the
 //! rules and from the order in which the Unicode Bidirectional Algorithm draws
-//! the letters (<https://www.unicode.org/reports/tr9/>). In one thing they are
-//! not Word's on Windows: there Ctrl and an arrow stop before the next word
-//! (<https://wordribbon.tips.net/T008336_Jumping_to_the_End_of_a_Word>), here
-//! at the far side of the word that was passed.
+//! the letters (<https://www.unicode.org/reports/tr9/>). Ctrl and an arrow stop
+//! before the next word or the next punctuation mark, whichever comes first
+//! (<https://wordribbon.tips.net/T008336_Jumping_to_the_End_of_a_Word>); on a
+//! Mac, Option and an arrow stop at the far side of the word.
 use super::*;
 use unicode_bidi::{BidiInfo, Level};
 
@@ -110,16 +110,15 @@ impl Text {
         &self,
         from: Spot<usize>,
         right: bool,
-        word: bool,
+        word: Option<Words>,
         left_down: &mut Option<bool>,
     ) -> Vec<Spot<usize>> {
         let mut way = vec![from];
         loop {
             let now = way[way.len() - 1];
-            let (next, down) = if word {
-                step_word(self, now, right, *left_down)
-            } else {
-                step(self, now, right, *left_down)
+            let (next, down) = match word {
+                Some(stop) => by_word(self, now, right, *left_down, stop),
+                None => step(self, now, right, *left_down),
             };
             *left_down = down;
             if next == now {
@@ -130,7 +129,7 @@ impl Text {
         }
     }
 
-    fn walk(&self, from: usize, right: bool, word: bool) -> Vec<usize> {
+    fn walk(&self, from: usize, right: bool, word: Option<Words>) -> Vec<usize> {
         let way = self.walk_on(self.spot(from), right, word, &mut None);
         way[1..].iter().map(|spot| self.at(*spot)).collect()
     }
@@ -161,6 +160,15 @@ impl Rows for Text {
         let (a, b) = self.rows[row].letters[letter];
         let range = &self.rows[row].range;
         (a.min(b) >= range.start && a.max(b) <= range.end).then_some((a, b))
+    }
+    fn blank(&self, row: usize) -> usize {
+        let Row { range, letters, .. } = &self.rows[row];
+        let marks = letters.iter().filter(|(a, b)| *a.max(b) <= range.start);
+        if self.starts_right(row) {
+            letters.len() - marks.count()
+        } else {
+            marks.count()
+        }
     }
     fn paragraph(&self, row: usize) -> Cow<'_, str> {
         self.paragraphs[self.rows[row].paragraph].0.into()
@@ -207,16 +215,46 @@ fn an_arrow_goes_to_its_side() {
     ];
     for (paragraphs, from, right, way) in table {
         let text = text(paragraphs);
-        assert_eq!(text.walk(*from, *right, false), *way, "{paragraphs:?}");
+        assert_eq!(text.walk(*from, *right, None), *way, "{paragraphs:?}");
     }
+}
+
+/// What is typed in an item without text goes after its mark.
+#[test]
+fn the_caret_of_an_empty_item_is_after_its_mark() {
+    for (rtl, after) in [(LTR, 2), (RTL, 0)] {
+        let mut text = text(&[("- ", rtl), ("I", rtl)]);
+        text.rows[0].range.start = 2;
+        let item = Spot {
+            row: 0,
+            at: 2,
+            left: after,
+        };
+        assert_eq!(text.spot(2), item);
+        assert_eq!(row_edge(&text, 0, false), item);
+        // An arrow that comes back to it, too.
+        let mut down = None;
+        let way = text.walk_on(item, !rtl, None, &mut down);
+        let back = text.walk_on(way[way.len() - 1], rtl, None, &mut down);
+        assert_eq!(back[back.len() - 1], item);
+    }
+}
+
+/// The picture has three bytes between `b` and `c`, and is not drawn in the row.
+#[test]
+fn the_caret_after_a_picture_that_floats_is_at_its_place() {
+    let mut text = text(&[("ab\u{fffc}cd", LTR)]);
+    text.rows[0].letters = vec![(0, 1), (1, 2), (2, 6), (6, 7)];
+    let left = [0, 1, 2, 5, 6, 7].map(|at| spot(&text, 0, at).left);
+    assert_eq!(left, [0, 1, 2, 2, 3, 4]);
 }
 
 #[test]
 fn the_other_arrow_goes_all_the_way_back() {
     let text = text(&[("مرفأ", RTL), ("III", LTR), ("بحر", RTL)]);
     let mut down = None;
-    let on = text.walk_on(text.spot(0), false, false, &mut down);
-    let back = text.walk_on(on[on.len() - 1], true, false, &mut down);
+    let on = text.walk_on(text.spot(0), false, None, &mut down);
+    let back = text.walk_on(on[on.len() - 1], true, None, &mut down);
     let back: Vec<_> = back.into_iter().map(|spot| text.at(spot)).collect();
     assert_eq!(back, [19, 17, 15, 13, 9, 10, 11, 12, 8, 6, 4, 2, 0]);
 }
@@ -243,12 +281,12 @@ fn an_arrow_gets_through_all_rows() {
             for c in rows() {
                 let text = text(&[a, b, c]);
                 let mut down = None;
-                let begin = text.walk_on(text.spot(0), a.1, false, &mut down);
+                let begin = text.walk_on(text.spot(0), a.1, None, &mut down);
                 // The way there starts at the side of the first row.
                 let begin = begin[begin.len() - 1];
                 assert_eq!(begin.row, 0, "{a:?} {b:?} {c:?}");
-                let on = text.walk_on(begin, !a.1, false, &mut down);
-                let back = text.walk_on(on[on.len() - 1], a.1, false, &mut down);
+                let on = text.walk_on(begin, !a.1, None, &mut down);
+                let back = text.walk_on(on[on.len() - 1], a.1, None, &mut down);
                 let stops: usize = (0..text.rows.len())
                     .map(|row| {
                         let shown = |letter: &usize| text.letter(row, *letter).is_some();
@@ -268,7 +306,7 @@ fn an_arrow_gets_through_all_rows() {
 }
 
 #[test]
-fn ctrl_and_an_arrow_go_by_words() {
+fn on_a_mac_an_arrow_goes_to_the_far_side_of_a_word() {
     let left = false;
     let right = true;
     #[rustfmt::skip]
@@ -291,7 +329,58 @@ fn ctrl_and_an_arrow_go_by_words() {
     ];
     for (paragraphs, from, right, way) in table {
         let text = text(paragraphs);
-        assert_eq!(text.walk(*from, *right, true), *way, "{paragraphs:?}");
+        assert_eq!(
+            text.walk(*from, *right, Some(Words::Far)),
+            *way,
+            "{paragraphs:?}"
+        );
+    }
+}
+
+/// Both arrows stop at the side of a word where the row starts.
+#[test]
+fn on_windows_an_arrow_stops_where_a_word_starts() {
+    let left = false;
+    let right = true;
+    #[rustfmt::skip]
+    let table: &[Walk] = &[
+        (&[("one two", LTR)], 0, right, &[4, 7]),
+        (&[("one two", LTR)], 7, left, &[4, 0]),
+        (&[("one two", LTR)], 1, right, &[4, 7]),
+        (&[("one two", LTR)], 3, right, &[4, 7]),
+        (&[("ميناء بحر", RTL)], 0, left, &[11, 17]),
+        (&[("ميناء بحر", RTL)], 17, right, &[11, 0]),
+        // A punctuation mark is a stop of its own, and three dots are one.
+        (&[("one, two...", LTR)], 0, right, &[3, 5, 8, 11]),
+        (&[("one, two...", LTR)], 11, left, &[8, 5, 3, 0]),
+        (&[("ميناء، بحر", RTL)], 0, left, &[10, 13, 19]),
+        (&[("ميناء، بحر", RTL)], 19, right, &[13, 10, 0]),
+        // A number too, in both kinds of digits.
+        (&[("ميناء 12", RTL)], 0, left, &[11, 13]),
+        (&[("ميناء ١٢", RTL)], 0, left, &[11, 15]),
+        // A date is one word in an Arabic row.
+        (&[("موعد 12/05/2026 غدا", RTL)], 0, left, &[9, 20, 26]),
+        (&[("موعد 12/05/2026 غدا", RTL)], 26, right, &[20, 19, 0]),
+        // The marks for the direction are no words.
+        (&[("one \u{200f} two", LTR)], 0, right, &[8, 11]),
+        // In a word that runs the other way: at the same side.
+        (&[("ميناء Port 12 بحر", RTL)], 0, left, &[11, 15, 19, 25]),
+        (&[("ميناء Port 12 بحر", RTL)], 25, right, &[19, 15, 18, 0]),
+        (&[("abc ميناء xyz", LTR)], 0, right, &[4, 15, 18]),
+        (&[("abc ميناء xyz", LTR)], 18, left, &[15, 14, 0]),
+        // On to the next row, also in the middle of a word.
+        (&[("ميناء |بحر", RTL)], 0, left, &[11, 17]),
+        (&[("ميناء |بحر", RTL)], 17, right, &[11, 0]),
+        (&[("abc |de", LTR)], 3, right, &[4, 6]),
+        (&[("abc|def gh", LTR)], 0, right, &[7, 9]),
+        // Another paragraph is a step of its own.
+        (&[("ميناء", RTL), ("Port", LTR)], 0, left, &[10, 15, 11]),
+        (&[("one ", LTR), ("two", LTR)], 0, right, &[4, 5, 8]),
+    ];
+    for (paragraphs, from, right, way) in table {
+        let text = text(paragraphs);
+        let steps = text.walk(*from, *right, Some(Words::Start));
+        assert_eq!(steps, *way, "{paragraphs:?} {from}");
     }
 }
 
@@ -335,11 +424,11 @@ fn the_outer_sides_of_a_row_are_its_start_and_end() {
         // There and back, so that the caret comes to each side with a step.
         let mut now = text.spot(0);
         for right in [true, false, true] {
-            let way = text.walk_on(now, right, false, &mut None);
+            let way = text.walk_on(now, right, None, &mut None);
             now = way[way.len() - 1];
         }
         assert_eq!(now.at, right, "{source} {rtl}");
-        let way = text.walk_on(now, false, false, &mut None);
+        let way = text.walk_on(now, false, None, &mut None);
         assert_eq!(way[way.len() - 1].at, left, "{source} {rtl}");
     }
 }
@@ -399,8 +488,10 @@ fn one_place_with_two_sides() {
 fn the_mark_of_a_list_is_passed_over() {
     let mut text = text(&[("1. ab", LTR), ("cd", LTR)]);
     text.rows[0].range.start = 3;
-    assert_eq!(text.walk(5, false, false), [4, 3]);
-    assert_eq!(text.walk(5, false, true), [3]);
-    assert_eq!(text.walk(8, false, false), [7, 6, 5, 4, 3]);
+    assert_eq!(text.walk(5, false, None), [4, 3]);
+    for stop in [Words::Far, Words::Start] {
+        assert_eq!(text.walk(5, false, Some(stop)), [3]);
+    }
+    assert_eq!(text.walk(8, false, None), [7, 6, 5, 4, 3]);
     assert_eq!(row_edge(&text, 0, false).at, 3);
 }

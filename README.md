@@ -49,7 +49,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.28" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.30" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -396,12 +396,13 @@ and its Home and End are the wrong ways round. The kit's `Field` goes where the 
 | Key | Where the caret goes |
 | --- | --- |
 | Left, Right | Over one letter, to that side, as the text is drawn. From the side of a line on to the next one or back; one key gets through all lines, also where Arabic and English lines alternate. |
-| Ctrl (macOS: Option) + arrow | To the far side of the word. A number in an Arabic line is passed like a word. |
+| Ctrl + arrow (Windows, Linux) | To the start of the next word or punctuation mark on that side, as in Word: on its left in an English line, on its right in an Arabic one. In an Arabic line a number is one word, also a date, a time or an amount. |
+| Ctrl + Backspace, Delete (Windows, Linux) | Deletes to where a word starts, in the order of the text. |
+| Option + arrow (macOS) | To the far side of the word. |
 | Home, End (macOS also Cmd + arrow) | To the start or the end of the line in its reading direction. |
 | Any of them + Shift | The same, and the selection grows. |
 
-This is Word's "visual" movement of the caret. Word for Windows differs in one thing: its Ctrl +
-arrow stops before the next word, not after the one it passed.
+This is Word's "visual" movement of the caret.
 
 **Fields.** Use `Field` instead of `TextInput`. `install_settings!` and `install_help!` connect the
 rules in the window they are given and in their own; the app only exports `CaretKeys`. An app
@@ -725,6 +726,19 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Upgrading to 0.9.30
+
+- Ctrl and an arrow stop where a word starts on Windows and Linux, in every `Field` and in text
+  that goes by `caret::step_word`. A test of an app that presses them expects other places there
+  than on macOS.
+- In an Arabic line each press by words moves the caret to the side of the arrow, also beside a
+  number, on every system. Before a number it stops at the end of the word before.
+- Ctrl with Backspace or Delete in a `Field` deletes to where Ctrl with an arrow stops. A text input
+  of the app's own asks `CaretKeys.word-to-delete(...)`, selects up to there and returns `reject`.
+- `caret::spot` puts the caret right after something that no letter stands for, such as a picture
+  that floats, at its place and no longer after the next letter. An app whose rows have the marks
+  of lists among their letters adds `Rows::blank`: where the caret is in an item without text.
 
 ## Upgrading to 0.9.28
 

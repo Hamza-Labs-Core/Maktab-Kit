@@ -448,7 +448,24 @@ fn the_arrows_home_and_end_follow_arabic_text_in_every_window() {
     let open = window();
     with(&open, Key::Control, "f");
     write(&open);
-    assert_eq!(open.global::<MaktabHelp>().get_query(), written);
+    let help = open.global::<MaktabHelp>();
+    assert_eq!(help.get_query(), written);
+    // Ctrl and Backspace delete to where Ctrl and the arrow stop.
+    if cfg!(not(target_os = "macos")) {
+        for c in " بر.".chars() {
+            key(&open, SharedString::from(c.to_string()));
+        }
+        with(&open, Key::Control, Key::Backspace);
+        assert_eq!(help.get_query(), format!("{written} بر"));
+        with(&open, Key::Control, Key::Backspace);
+        assert_eq!(help.get_query(), format!("{written} "));
+        // Slint takes back what was deleted in a row together.
+        with(&open, Key::Control, "z");
+        assert_eq!(help.get_query(), format!("{written} بر."));
+        key(&open, Key::Home);
+        with(&open, Key::Control, Key::Delete);
+        assert_eq!(help.get_query(), "بر.");
+    }
 }
 
 /// The dots of a password run from left to right, so an arrow steps as in an

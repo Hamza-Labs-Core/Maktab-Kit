@@ -123,6 +123,34 @@ fn three(case: &str) {
     log("left");
 }
 
+/// Go on once the window that should be in front is: the app's own, or the
+/// one that was opened over it. Its menu is the one that shows then. A program
+/// that has just started can need long for that.
+#[cfg(target_os = "macos")]
+fn in_front(ui: &PrintSample, own: bool, start: Instant, then: impl FnOnce() + 'static) {
+    let is_so = system::is_own_in_front(ui) == Some(own);
+    if !is_so && start.elapsed() > Duration::from_secs(20) {
+        let name = if own {
+            "the app's window"
+        } else {
+            "the opened window"
+        };
+        // In the list of what happened, where the failure is read.
+        log(&format!("{name} was not in front after 20 seconds"));
+        panic!("{name} was not in front after 20 seconds");
+    }
+    let weak = ui.as_weak();
+    later(200, move || {
+        let ui = weak.unwrap();
+        // In front the whole time: the window has heard of it as well.
+        if is_so && system::is_own_in_front(&ui) == Some(own) {
+            then();
+        } else {
+            in_front(&ui, own, start, then);
+        }
+    });
+}
+
 fn child(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
     // Without a display there is no window. The signal does not need one.
@@ -188,16 +216,9 @@ fn child(case: &str) {
 
     let weak = ui.as_weak();
     let over = case.to_owned();
-    later(1000, move || {
+    let open = move || {
         let ui = weak.unwrap();
         let has = |word: &str| over.split(' ').any(|w| w == word);
-        if cfg!(target_os = "macos") {
-            // Started by a program and not by a person, it is not the active
-            // app, and only an active window sets its menu.
-            use slint::winit_030::WinitWindowAccessor;
-            ui.window()
-                .with_winit_window(|window| window.focus_window());
-        }
         if has("settings") {
             ui.global::<MaktabSettings>().invoke_open();
         }
@@ -213,32 +234,60 @@ fn child(case: &str) {
             );
             assert!(ui.global::<PrintState>().get_open());
         }
-    });
+    };
     let weak = ui.as_weak();
     let what = case.to_owned();
-    later(2500, move || {
+    let end = move || {
         log("ready");
-        system::end(&[weak.unwrap()], &what);
-    });
-    // Still here: the person is being asked, or goes on.
-    let weak = ui.as_weak();
-    later(4500, move || {
         let ui = weak.unwrap();
-        log(if ui.get_asks_unsaved() {
-            "waits for the answer"
-        } else {
-            "goes on"
+        // Still here: the person is being asked, or goes on.
+        let weak = ui.as_weak();
+        later(2000, move || see(&weak.unwrap()));
+        system::end(&[ui], &what);
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        later(1000, open);
+        later(2500, end);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The print window lies over the document, in the same window.
+        let own = !has("settings") && !has("help");
+        let weak = ui.as_weak();
+        later(1000, move || {
+            use slint::winit_030::WinitWindowAccessor;
+            let ui = weak.unwrap();
+            // Started by a program and not by a person, it is not the active
+            // app, and only an active window sets its menu.
+            ui.window()
+                .with_winit_window(|window| window.focus_window());
+            let weak = ui.as_weak();
+            // Opened earlier, the other window could lose the front to this one.
+            in_front(&ui, true, Instant::now(), move || {
+                open();
+                in_front(&weak.unwrap(), own, Instant::now(), end);
+            });
         });
-        assert!(!ui.get_asks_unsaved() || !ui.global::<PrintState>().get_open());
-        if ui.get_asks_unsaved() {
-            ui.set_asks_unsaved(false);
-            ui.invoke_answered(UnsavedAnswer::Discard);
-        } else {
-            slint::quit_event_loop().unwrap();
-        }
-    });
+    }
     slint::run_event_loop().unwrap();
     log("left");
+}
+
+/// What the person sees some time after the end was sent.
+fn see(ui: &PrintSample) {
+    log(if ui.get_asks_unsaved() {
+        "waits for the answer"
+    } else {
+        "goes on"
+    });
+    assert!(!ui.get_asks_unsaved() || !ui.global::<PrintState>().get_open());
+    if ui.get_asks_unsaved() {
+        ui.set_asks_unsaved(false);
+        ui.invoke_answered(UnsavedAnswer::Discard);
+    } else {
+        slint::quit_event_loop().unwrap();
+    }
 }
 
 #[cfg(windows)]
@@ -324,11 +373,34 @@ mod system {
     use maktab_kit_gallery::PrintSample;
     use objc2::runtime::{AnyObject, Sel};
     use objc2::{class, msg_send};
+    use slint::ComponentHandle;
+    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::{CStr, c_char};
     use std::ptr::null_mut;
 
     const fn code(letters: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*letters)
+    }
+
+    /// Whether the window with the keys is this one, or `None` if the app has none.
+    pub fn is_own_in_front(ui: &PrintSample) -> Option<bool> {
+        let own = ui.window().with_winit_window(|window| {
+            let handle = window.window_handle().unwrap().as_raw();
+            let RawWindowHandle::AppKit(handle) = handle else {
+                panic!("no window of macOS")
+            };
+            let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+            // SAFETY: a view of this thread that its window holds.
+            let own: *mut AnyObject = unsafe { msg_send![view, window] };
+            own
+        });
+        // SAFETY: plain messages of AppKit on the main thread, with its types.
+        let front: *mut AnyObject = unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            msg_send![app, keyWindow]
+        };
+        (!front.is_null()).then(|| own == Some(front))
     }
 
     /// The Quit item of the menu that shows now: that of the active window.

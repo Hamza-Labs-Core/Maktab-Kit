@@ -7,7 +7,8 @@
 //! `cashmere-wide-*` is a window of 1920px, and one of 2560px, wider than the
 //! cloth, where it repeats.
 //!
-//! `cashmere-document-*` is a dark document window.
+//! `cashmere-document-*` is a dark document window, `cashmere-buttons-*` one
+//! with the page, help and settings buttons.
 //!
 //! In the others the graphic is a plain test picture (black and white stripes,
 //! the hardest there is to read on) with the app's accent as its tint, both as strong as the
@@ -15,7 +16,8 @@
 //! `none-…` without a graphic. Every picture shows `TitleBar`, `PlainTitleBar`
 //! and a bar the app draws itself.
 use maktab_kit_gallery::{
-    Accents, BarGraphic, BareedTheme, GraphicSample, TEST_TILE, Tokens, test_picture,
+    Accents, BarGraphic, BareedTheme, GraphicSample, MaktabHelp, MaktabSettings, PageSample,
+    PageView, TEST_TILE, Tokens, test_picture,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
@@ -104,23 +106,17 @@ fn main() {
             tokens.set_dark(dark);
             theme.set_rtl(rtl);
             theme.set_dark(dark);
-            // The scale first: the cloth has a picture for each.
             if index > 0 {
+                ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
                 for (scale, called) in [(1., "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (2., "2x")] {
                     if scale.fract() != 0. && app != "nosos" {
                         continue;
                     }
-                    window.dispatch_event(WindowEvent::ScaleFactorChanged {
-                        scale_factor: scale,
-                    });
-                    ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
                     let file = format!("cashmere-{app}-{look}@{called}.png");
                     save(&window, scale, &folder.join(file));
                 }
             }
             if app == "nosos" {
-                window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
-                ui.set_graphic(ui.invoke_cashmere(index as i32, dark));
                 for wide in [1920., 2560.] {
                     let file = format!("cashmere-wide-{look}-{wide}.png");
                     save_wide(&window, wide, 1., &folder.join(file));
@@ -129,6 +125,17 @@ fn main() {
                     tokens.set_document_chrome(true);
                     let file = format!("cashmere-document-{look}@1x.png");
                     save(&window, 1., &folder.join(file));
+                    let (help, settings) =
+                        (ui.global::<MaktabHelp>(), ui.global::<MaktabSettings>());
+                    let page = ui.global::<PageView>();
+                    help.set_ready(true);
+                    settings.set_ready(true);
+                    page.set_samples(slint::ModelRc::from([PageSample::default()]));
+                    let file = format!("cashmere-buttons-{look}@1x.png");
+                    save_wide(&window, 1200., 1., &folder.join(file));
+                    help.set_ready(false);
+                    settings.set_ready(false);
+                    page.set_samples(slint::ModelRc::default());
                     tokens.set_document_chrome(false);
                 }
             }

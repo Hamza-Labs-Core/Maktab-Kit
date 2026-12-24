@@ -27,11 +27,19 @@ export struct BarGraphic {
     /// The picture, repeated from the start edge. What is transparent in it
     /// shows the bar.
     picture: image,
+    /// The same picture for screens at 125, 150, 175 and 200%, each that much
+    /// larger. The bar takes the smallest that is large enough, or the largest
+    /// there is. Not needed: without them it always takes `picture`.
+    picture-125: image,
+    picture-150: image,
+    picture-175: image,
+    picture-200: image,
     /// The mirrored picture for right to left; without one `picture` is used
     /// as it is.
     picture-rtl: image,
     /// How wide one repeat is; its height follows. 0: one logical pixel for
-    /// each pixel of the picture.
+    /// each pixel of the picture. At least 32px wide and 8px high: put more of
+    /// a smaller pattern into one picture.
     tile-width: length,
     /// One picture over the whole bar instead of repeats.
     stretched: bool,
@@ -58,7 +66,19 @@ export component TitleBarGraphic inherits Rectangle {
     property <float> most-picture: 0.18;
     property <float> most-tint: 0.25;
 
-    property <image> picture: root.rtl && root.graphic.picture-rtl.width > 0 ? root.graphic.picture-rtl : root.graphic.picture;
+    // Screen pixels to a logical one. Here and not where the pictures are: a
+    // global does not know it.
+    property <float> scale: 1px / 1phx;
+    property <image> sharp: root.scale < 1.01 ? root.graphic.picture
+        : root.scale < 1.26 && root.graphic.picture-125.width > 0 ? root.graphic.picture-125
+        : root.scale < 1.51 && root.graphic.picture-150.width > 0 ? root.graphic.picture-150
+        : root.scale < 1.76 && root.graphic.picture-175.width > 0 ? root.graphic.picture-175
+        : root.graphic.picture-200.width > 0 ? root.graphic.picture-200
+        : root.graphic.picture-175.width > 0 ? root.graphic.picture-175
+        : root.graphic.picture-150.width > 0 ? root.graphic.picture-150
+        : root.graphic.picture-125.width > 0 ? root.graphic.picture-125
+        : root.graphic.picture;
+    property <image> picture: root.rtl && root.graphic.picture-rtl.width > 0 ? root.graphic.picture-rtl : root.sharp;
     property <bool> has-picture: Tokens.bar-graphics && (root.graphic.cover || root.graphic.strength > 0) && root.picture.width > 0 && root.picture.height > 0;
     property <bool> has-tint: Tokens.bar-graphics && !root.graphic.cover && root.graphic.tint-strength > 0;
     property <float> shows: root.graphic.cover ? 1 : clamp(root.graphic.strength, 0, 1) * root.most-picture;
@@ -85,9 +105,13 @@ export component TitleBarGraphic inherits Rectangle {
     out property <color> saved: !root.shown ? Tokens.valid-ink : root.dark ? #6ee7b7 : #064e3b;
     out property <color> unsaved: !root.shown ? Tokens.warn-ink : root.dark ? #fcd34d : #7c2d12;
 
+    // Each repeat is an element, so a tiny picture is enlarged: the widest
+    // screen then has some hundreds of them and not a hundred thousand.
+    property <length> asked: max(32px, 8px * root.picture.width / max(1, root.picture.height),
+        root.graphic.tile-width > 0px ? root.graphic.tile-width
+            : root.graphic.picture.width * 1px);
     // Whole pixels of the screen, so that no seam shows between two repeats at
     // any scale, and nothing shimmers while the window gets wider.
-    property <length> asked: root.graphic.tile-width > 0px ? root.graphic.tile-width : root.picture.width * 1px;
     property <physical-length> tile-across: root.asked;
     property <physical-length> tile-down: root.asked * root.picture.height / max(1, root.picture.width);
     property <physical-length> across: root.width;

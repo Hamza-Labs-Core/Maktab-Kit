@@ -147,6 +147,7 @@ component PaperMenu inherits Rectangle {
     toggle := IconLabelButton {
         x: Tokens.rtl ? 32px : 0px;
         visible: !root.compact;
+        bar-ink: root.bar-ink;
         border-color: root.bar-ink != transparent ? root.border : PageView.active > 0 ? Tokens.focus : Tokens.border-control;
         label: PageView.action;
         shortcut: PageView.shortcut;

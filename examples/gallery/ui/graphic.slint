@@ -2,7 +2,7 @@
 // The title bars with a graphic behind them: the suite's bar, the Bareed
 // model's, and one an app draws itself around the kit's parts.
 import {
-    Tokens, AppIcons, TitleBar, PlainTitleBar, BareedTheme, Suite, Action, IconButton,
+    Tokens, AppIcons, TitleBar, PlainTitleBar, BareedTheme, Suite, Action, IconButton, IconLabelButton,
     BarGraphic, TitleBarGraphic,
 } from "@maktab-kit/kit.slint";
 import { NososCashmere } from "@maktab-kit/cashmere/nosos.slint";
@@ -18,6 +18,8 @@ export component GraphicSample inherits Window {
     in property <int> app: 1;
     in property <bool> saved: true;
     in property <string> typed;
+    /// What a bar asked for.
+    callback did(string);
     /// What lies on a graphic, to compare with `maktab_kit::graphic::inks`.
     out property <[color]> inks: [own.bar-ink, own.border, own.saved, own.unsaved, own.quiet, own.ring, Tokens.ink];
     /// The cashmere of the app in this row of `Suite.apps`; Maktab has none.
@@ -46,16 +48,21 @@ export component GraphicSample inherits Window {
         unsaved: !root.saved;
         show-save: true;
         show-language: true;
+        can-rename: true;
+        chrome(action) => { root.did(action); }
+        save => { root.did("save"); }
+        rename(name) => { root.did("rename " + name); }
         graphic: root.graphic;
     }
     plain := PlainTitleBar {
+        chrome(action) => { root.did("plain " + action); }
         x: 0px;
         y: 40px;
         width: 100%;
         icon: Suite.apps[root.app].icon;
         title: BareedTheme.rtl ? Suite.apps[root.app].ar : Suite.apps[root.app].en;
         graphic: root.graphic;
-        Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; bar-ink: plain.bar-ink; }
+        Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; bar-ink: plain.bar-ink; trigger => { root.did("sync"); } }
         Rectangle { horizontal-stretch: 1; }
     }
     // A bar of the app's own.
@@ -75,6 +82,35 @@ export component GraphicSample inherits Window {
             x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
             icon: AppIcons.info;
             text: "Own button";
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
+            icon: AppIcons.info;
+            text: "Checked";
+            checked: true;
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 74px : parent.width - self.width - 74px;
+            icon: AppIcons.info;
+            text: "Delete";
+            destructive: true;
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 108px : parent.width - self.width - 108px;
+            icon: AppIcons.info;
+            text: "Checked delete";
+            destructive: true;
+            checked: true;
+            bar-ink: own.bar-ink;
+        }
+        // The page button of an app with a bar of its own.
+        IconLabelButton {
+            x: Tokens.rtl ? 142px : parent.width - self.width - 142px;
+            icon: AppIcons.dark-page;
+            label: "Own page";
             bar-ink: own.bar-ink;
         }
     }

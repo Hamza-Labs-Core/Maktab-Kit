@@ -10,7 +10,8 @@
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::graphic::check_cover;
 use maktab_kit_gallery::{
-    Accents, BarGraphic, BareedTheme, GraphicSample, KitText, TEST_TILE, Tokens, test_picture,
+    Accents, BarGraphic, BareedTheme, GraphicSample, KitText, MaktabHelp, MaktabSettings,
+    PageSample, PageView, TEST_TILE, Tokens, test_picture,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
@@ -18,7 +19,7 @@ use slint::platform::{
 };
 use slint::{Color, ComponentHandle, LogicalPosition, Model, Rgb8Pixel, SharedString};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 const WIDTH: u32 = 1100;
 const HEIGHT: u32 = 160;
@@ -91,13 +92,29 @@ fn neutral(dark: bool) -> BarGraphic {
     }
 }
 
+/// The picture a bar takes on a screen with this scale.
+fn picture_at(graphic: &BarGraphic, scale: f32) -> slint::Image {
+    let larger = [
+        (1., &graphic.picture),
+        (1.25, &graphic.picture_125),
+        (1.5, &graphic.picture_150),
+        (1.75, &graphic.picture_175),
+        (2., &graphic.picture_200),
+    ]
+    .into_iter()
+    .filter(|(_, picture)| picture.size().width > 0);
+    let enough = larger.clone().find(|(made_for, _)| *made_for >= scale);
+    enough.or(larger.last()).expect("a picture").1.clone()
+}
+
 /// The darkest and the lightest pixel anywhere behind each bar. Of a cover,
 /// that of its whole picture: words may lie on any of it.
 fn grounds(graphic: &BarGraphic, drawn: &Picture) -> [[Rgb8Pixel; 2]; 3] {
     if !graphic.cover {
         return BARS.map(|bar| extremes(drawn.line(bar).iter().copied()));
     }
-    let picture = graphic.picture.to_rgba8().expect("the cover is read");
+    let picture = picture_at(graphic, drawn.scale).to_rgba8();
+    let picture = picture.expect("the cover is read");
     let pixels = picture.as_slice().iter();
     [extremes(pixels.map(|p| Rgb8Pixel::new(p.r, p.g, p.b))); 3]
 }
@@ -184,6 +201,36 @@ impl Bed {
         self.window.dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(x, y),
         });
+    }
+
+    fn press(&self, x: f32, y: f32) {
+        self.point(x, y);
+        self.window.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    fn release(&self, x: f32, y: f32) {
+        self.window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    /// Click the middle of this place.
+    fn click(&self, [l, t, r, b]: [f32; 4]) {
+        let (x, y) = ((l + r) / 2., (t + b) / 2.);
+        self.press(x, y);
+        self.release(x, y);
+    }
+
+    fn key(&self, text: impl Into<SharedString>) {
+        let text = text.into();
+        self.window
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.window
+            .dispatch_event(WindowEvent::KeyReleased { text });
     }
 }
 
@@ -295,7 +342,8 @@ fn a_cover_shows_as_it_is() {
         for (app, rtl, dark) in [(1, false, false), (4, true, true), (6, true, false)] {
             bed.look(rtl, dark);
             let cloth = bed.ui.invoke_cashmere(app, dark);
-            let picture = cloth.picture.to_rgba8().expect("the cloth is read");
+            let picture = picture_at(&cloth, scale).to_rgba8();
+            let picture = picture.expect("the cloth is read");
             let size = (picture.width(), picture.height());
             let logical = |v: f32| (v * made_for) as u32;
             assert_eq!(size, (logical(2000.), logical(40.)), "scale {scale}");
@@ -585,6 +633,7 @@ fn readable(dark: bool, document: bool, cover: bool) {
                 (1, own("تكبير أو استعادة", "Maximize or restore").into()),
                 (1, own("إغلاق", "Close").into()),
                 (2, "Own button".into()),
+                (2, "Delete".into()),
             ] {
                 let place = bed.rect(BARS[bar], &label);
                 check(&label, ink(&drawn, place, 0.), grounds[bar], 3.);
@@ -612,6 +661,8 @@ fn readable(dark: bool, document: bool, cover: bool) {
                 (0, t.get_save_hint()),
                 (0, t.get_minimize()),
                 (2, "Own button".into()),
+                (2, "Delete".into()),
+                (2, "Own page".into()),
                 (1, own("تصغير", "Minimize").into()),
             ] {
                 let place = bed.rect(BARS[bar], &label);
@@ -639,6 +690,42 @@ fn readable(dark: bool, document: bool, cover: bool) {
                     check(&what, drawn.at(l + 0.5, y), grounds[bar], 3.);
                 }
             }
+            // A checked button is a plate that stands out from the picture, and
+            // from one that is only under the pointer, with its icon on it.
+            for label in ["Checked", "Checked delete"] {
+                let [l, top, r, b] = bed.rect(BARS[2], label);
+                let (x, y) = ((l + r) / 2., (top + b) / 2.);
+                bed.point(550., 150.);
+                let rest = bed.draw();
+                bed.press(x, y);
+                let pressed = bed.draw();
+                bed.release(x, y);
+                let hover = bed.draw();
+                for (state, drawn) in [("rest", &rest), ("hover", &hover), ("pressed", &pressed)] {
+                    let what = format!("{label} {state}");
+                    let plate = drawn.at(x, top + 3.);
+                    let row = [l + 6., top + 2., r - 6., top + 4.];
+                    assert!(
+                        drawn.inside(row).all(|p| p == plate),
+                        "{what} covers, {case}"
+                    );
+                    check(&what, plate, grounds[2], 3.);
+                    let icon = extremes(drawn.inside([l + 5., top + 5., r - 5., b - 5.]));
+                    check(&what, icon[usize::from(!dark)], [plate; 2], 3.);
+                }
+                let [l, top, r, b] = bed.rect(BARS[2], "Own button");
+                bed.point((l + r) / 2., (top + b) / 2.);
+                let other = bed.draw().at((l + r) / 2., top + 3.);
+                let plate = rest.at(x, bed.rect(BARS[2], label)[1] + 3.);
+                check("checked and hovered differ", plate, [other; 2], 3.);
+            }
+            // The page button of an app's own bar: words on a plate.
+            let [l, top, r, b] = bed.rect(BARS[2], "Own page");
+            let plate = drawn.at((l + r) / 2., top + 3.);
+            let words = ink(&drawn, [l, top, r, b], 3.);
+            check("own page button", words, [plate; 2], 4.5);
+            let line = drawn.at(l + 0.5, (top + b) / 2.);
+            check("line around it", line, grounds[2], 3.);
             // The white cross on the red close button.
             let [l, top, r, b] = bed.rect(BARS[0], &t.get_close());
             bed.point((l + r) / 2., (top + b) / 2.);
@@ -734,7 +821,8 @@ fn the_focus_ring_is_clear() {
             let mut before = bed.draw();
             let grounds = grounds(&graphic, &before);
             // Around once, whichever control had the keyboard first.
-            for _ in 0..controls.len() + 4 {
+            // Four more buttons of the app's own bar come in between.
+            for _ in 0..controls.len() + 8 {
                 let text = SharedString::from(Key::Tab);
                 bed.window
                     .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -758,6 +846,234 @@ fn the_focus_ring_is_clear() {
                     "a clear ring on {label:?}, {accent:?}, dark {dark}, cover {cover}"
                 );
             }
+        }
+    }
+}
+
+/// The buttons that come with the dark page, help and Settings, also with the
+/// page button too narrow for its words, and the checked ones: their icons, and
+/// their focus rings.
+fn more_buttons(cover: bool) {
+    let bed = bed(RepaintBufferType::NewBuffer, 2.);
+    let (ui, tokens) = (&bed.ui, bed.ui.global::<Tokens>());
+    ui.global::<MaktabHelp>().set_ready(true);
+    ui.global::<MaktabSettings>().set_ready(true);
+    let page = ui.global::<PageView>();
+    page.set_samples(slint::ModelRc::from([PageSample::default()]));
+    let accents = ui.global::<Accents>();
+    let accents = [
+        accents.get_maktab(),
+        accents.get_nosos(),
+        accents.get_jadawel(),
+        accents.get_shara2e7(),
+        accents.get_wathaeq(),
+        accents.get_rosoom(),
+        accents.get_bareed(),
+    ];
+    for (i, accent) in accents.into_iter().enumerate() {
+        tokens.set_accent(accent);
+        // The page button is there in the dark theme only.
+        for (dark, wide, active, document) in [
+            (false, true, false, false),
+            (true, true, false, i % 2 == 0),
+            (true, true, true, i % 2 == 1),
+            (true, false, false, i % 2 == 1),
+            (true, false, true, i % 2 == 0),
+        ] {
+            let case = format!("accent {i}, cover {cover}, {dark} {wide} {active} {document}");
+            bed.look(false, dark);
+            tokens.set_document_chrome(document);
+            page.set_choice(if active { 1 } else { -1 });
+            bed.resize(if wide { 2400. } else { 2200. });
+            let graphic = match (cover, i) {
+                (false, _) => strongest(accent),
+                (true, 0) => neutral(dark),
+                (true, _) => ui.invoke_cashmere(i as i32, dark),
+            };
+            ui.set_graphic(graphic.clone());
+            bed.point(550., 150.);
+            let rest = bed.draw();
+            let grounds = grounds(&graphic, &rest);
+            let t = ui.global::<KitText>();
+            let mut places = vec![
+                ("help", bed.rect(BARS[0], &t.get_help())),
+                ("settings", bed.rect(BARS[0], &t.get_settings())),
+                ("own page", bed.rect(BARS[2], "Own page")),
+                ("checked", bed.rect(BARS[2], "Checked")),
+                ("checked delete", bed.rect(BARS[2], "Checked delete")),
+                ("delete", bed.rect(BARS[2], "Delete")),
+            ];
+            if dark {
+                let menu = bed.rect(BARS[0], "Page view");
+                let [l, top, _, b] = menu;
+                places.push(("page view", menu));
+                places.push(if wide {
+                    ("page", bed.rect(BARS[0], &page.get_action()))
+                } else {
+                    // Its words are gone; the icon is beside the menu.
+                    ("page icon", [l - 32., top, l - 4., b])
+                });
+            }
+            // What is directly under the icon or the words of each.
+            let under = |drawn: &Picture, what: &str, [l, top, r, _]: [f32; 4]| {
+                let plate = matches!(what, "own page" | "page" | "checked" | "checked delete")
+                    || active && matches!(what, "page view" | "page icon");
+                if plate {
+                    [drawn.at((l + r) / 2., top + 5.); 2]
+                } else {
+                    grounds[0]
+                }
+            };
+            for (what, place) in &places {
+                let [l, top, r, b] = *place;
+                let seen = extremes(rest.inside([l + 5., top + 5., r - 5., b - 5.]));
+                let light = dark != what.starts_with("checked");
+                let has = least(seen[usize::from(light)], under(&rest, what, *place));
+                let need = if matches!(*what, "own page" | "page") {
+                    4.5
+                } else {
+                    3.
+                };
+                assert!(has >= need, "{what}: {has:.2} of {need}, {case}");
+            }
+
+            let mut ringed = vec![false; places.len()];
+            let mut before = rest;
+            for _ in 0..28 {
+                bed.key(Key::Tab);
+                let drawn = bed.draw();
+                for ((what, place), ringed) in places.iter().zip(&mut ringed) {
+                    let [l, top, _, b] = *place;
+                    // Inside the plate of a checked button, else at the edge.
+                    let x = l + if what.starts_with("checked") { 3. } else { 1.5 };
+                    let y = (top + b) / 2.;
+                    let ring = drawn.at(x, y);
+                    // Clear beside it, and against what was there without it.
+                    let mut clear = least(ring, under(&drawn, what, *place)) >= 3.;
+                    if !what.starts_with("checked") {
+                        clear &= least(ring, grounds[0]) >= 3.;
+                    }
+                    if ring != before.at(x, y) && clear && contrast(ring, before.at(x, y)) >= 3. {
+                        *ringed = true;
+                    }
+                }
+                before = drawn;
+            }
+            for ((what, _), ringed) in places.iter().zip(ringed) {
+                assert!(ringed, "a clear ring on {what}, {case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn page_help_settings_and_checked_buttons_read_on_a_picture() {
+    more_buttons(false);
+}
+
+#[test]
+fn page_help_settings_and_checked_buttons_read_on_a_cover() {
+    more_buttons(true);
+}
+
+/// The graphic lies under everything: clicks, dragging and renaming work, and
+/// the name can be read while it is typed.
+#[test]
+fn the_graphic_takes_no_click() {
+    let bed = bed(RepaintBufferType::NewBuffer, 2.);
+    let ui = &bed.ui;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let l = log.clone();
+    ui.on_did(move |what| l.borrow_mut().push(what.to_string()));
+    let did = || std::mem::take(&mut *log.borrow_mut());
+    let accent = ui.global::<Accents>().get_nosos();
+    for (rtl, dark) in [(false, false), (true, true)] {
+        bed.look(rtl, dark);
+        for graphic in [
+            strongest(accent),
+            BarGraphic {
+                stretched: true,
+                ..strongest(accent)
+            },
+            ui.invoke_cashmere(1, dark),
+        ] {
+            ui.set_graphic(graphic.clone());
+            let drawn = bed.draw();
+            let grounds = grounds(&graphic, &drawn);
+            let t = ui.global::<KitText>();
+            bed.click(bed.rect(BARS[0], &t.get_save_hint()));
+            assert_eq!(did(), ["save"]);
+            bed.click(bed.rect(BARS[0], &t.get_minimize()));
+            assert_eq!(did(), ["minimize"]);
+            bed.click(bed.rect(BARS[1], if rtl { "مزامنة" } else { "Sync" }));
+            assert_eq!(did(), ["sync"]);
+            bed.click(bed.rect(BARS[1], if rtl { "إغلاق" } else { "Close" }));
+            assert_eq!(did(), ["plain close"]);
+
+            // The empty bar, beside the command field.
+            let field = bed.rect(BARS[0], &t.get_command_field_label());
+            let x = if rtl { field[2] + 14. } else { field[0] - 14. };
+            bed.press(x, 20.);
+            bed.release(x, 20.);
+            assert_eq!(did(), ["click"]);
+            bed.press(x, 20.);
+            bed.point(x + 10., 22.);
+            bed.release(x + 10., 22.);
+            assert_eq!(did(), ["drag"]);
+            bed.press(550., 59.);
+            bed.release(550., 59.);
+            assert_eq!(did(), ["plain drag"]);
+
+            // Rename in place.
+            let (name, new) = if rtl {
+                ("تقرير المبيعات.docx", "خطة.docx")
+            } else {
+                ("Sales report.docx", "Plan.docx")
+            };
+            let place = bed.rect(BARS[0], &format!("{}: {name}", t.get_document_title()));
+            bed.click(place);
+            // The field comes with the next frame.
+            bed.draw();
+            for c in new.chars() {
+                bed.key(c);
+            }
+            bed.point(550., 150.);
+            let typing = bed.draw();
+            let [l, top, r, b] = place;
+            let y = (top + b) / 2.;
+            let plate = typing.at(l + 3., y);
+            assert!(least(typing.at(l + 0.5, y), grounds[0]) >= 3., "its border");
+            let words = extremes(typing.inside([l + 3., top + 3., r - 3., b - 3.]));
+            assert!(contrast(words[usize::from(dark)], plate) >= 4.5, "the name");
+            bed.key(Key::Return);
+            assert_eq!(did(), [format!("rename {new}")]);
+        }
+    }
+}
+
+/// Each repeat is an element, so a tiny picture does not make thousands.
+#[test]
+fn a_tiny_picture_is_enlarged() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    for (wide, tile_width, period) in [(2_u32, 0., 32), (2, 2., 32), (64, 64., 512)] {
+        let mut pixels = slint::SharedPixelBuffer::<Rgb8Pixel>::new(wide, 1);
+        let half = wide as usize / 2;
+        pixels.make_mut_slice()[half..].fill([255; 3].into());
+        bed.ui.set_graphic(BarGraphic {
+            picture: slint::Image::from_rgb8(pixels),
+            tile_width,
+            cover: true,
+            ..Default::default()
+        });
+        let drawn = bed.draw();
+        for bar in BARS {
+            let line = drawn.line(bar);
+            let same = |from: usize, to: usize| line[from..to].iter().all(|p| *p == line[from]);
+            // The edges may fall on either of two pixels.
+            assert!(same(0, period / 2 - 1), "{wide} {tile_width}");
+            assert!(same(period / 2 + 1, period - 1), "{wide} {tile_width}");
+            assert!(line[0] != line[period / 2 + 1], "{wide} {tile_width}");
+            assert!(line.iter().zip(&line[period..]).all(|(a, b)| a == b));
         }
     }
 }

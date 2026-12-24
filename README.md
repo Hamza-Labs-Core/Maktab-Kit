@@ -240,7 +240,7 @@ TitleBar { graphic: NososCashmere.graphic; }
 | Rosoom | `cashmere/rosoom.slint` | `RosoomCashmere` | 315 KB |
 | Wathaeq | `cashmere/wathaeq.slint` | `WathaeqCashmere` | 313 KB |
 
-- It follows the theme of `Tokens` and the scale of the screen by itself: there is a picture for
+- It follows the theme of `Tokens`, and the bar the scale of the screen: there is a picture for
   100, 125, 150, 175 and 200%. A scale in between takes the next larger one, and above 200% the
   largest is enlarged.
 - `PlainTitleBar` follows `BareedTheme`:
@@ -248,7 +248,7 @@ TitleBar { graphic: NososCashmere.graphic; }
 - Only the imported file's pictures get into the app, which is why `kit.slint` does not export them.
 - The cloth is 2000 × 40 logical pixels and goes on without a seam in wider windows. A bar higher
   than 40px shows a second row, which fits as well. In Arabic it is the same cloth, not mirrored.
-- `python tools/cashmere.py` (numpy, Pillow) makes the pictures, always the same; CI compares.
+- `python tools/cashmere.py` (numpy, Pillow) makes the pictures, the same cloth each time; CI compares.
 
 ### Turning graphics off
 
@@ -290,7 +290,8 @@ TitleBar {
       background: Tokens.card;
       under := TitleBarGraphic { graphic: root.graphic; }
       // … the bar's contents, with
-      //   IconButton, SettingsButton, HelpButton, StateIcon: bar-ink: under.bar-ink;
+      //   IconButton, IconLabelButton (such as the page button), SettingsButton,
+      //   HelpButton, StateIcon: bar-ink: under.bar-ink;
       //   icons of its own: under.quiet            (was Tokens.ink-body)
       //   focus rings of its own: under.ring       (was Tokens.focus)
       //   the command field: under.field, under.field-ink, under.border
@@ -315,11 +316,11 @@ TitleBar {
 - **Right to left** the repeats begin at the right edge. A picture that has a direction needs a
   mirrored one as well, `picture-rtl`, as the software renderer cannot turn one around.
 - **Sharp at every scale**: the software renderer takes the nearest pixel, so a fine picture looks
-  rough when it has another size than the screen needs. Give one for each scale; `1px / 1phx` is the
-  scale. A repeat is rounded to whole pixels of the screen, so no seam shows.
+  rough when it has another size than the screen needs. Give larger ones too, as `picture-125`,
+  `picture-150`, `picture-175` and `picture-200`; the bar takes the one for its screen. A repeat is rounded to whole pixels of the screen, so no seam shows.
 - **Cost**: the picture is drawn with the bar, only when the bar is. Nothing runs between. Each
   repeat is one element, so make a small pattern into a picture at least as high as the bar and
-  some 200px wide.
+  some 200px wide. A repeat narrower than 32px or lower than 8px is enlarged to that.
 
 ## Settings: language, theme and dark page
 
@@ -1133,8 +1134,9 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - Nothing has to change, and nothing looks different. `TitleBar` and `PlainTitleBar` have a new
   property, `graphic`: see [A picture behind the title bar](#a-picture-behind-the-title-bar). For the
   app's cashmere, import its file and give it to the bar.
-- `IconButton`, `StateIcon`, `Action`, `WindowButtons` and `PlainTitleBar` have a new property, `bar-ink`. A component of an app that inherits
-  one of them and has a property of that name gives its own another name.
+- `IconButton`, `IconLabelButton`, `StateIcon`, `Action`, `WindowButtons` and `PlainTitleBar` have a
+  new property, `bar-ink`; `TitleBar` and `PlainTitleBar` have `graphic`. A component of an app that
+  inherits one of them and has a property of that name gives its own another name.
 
 ## Upgrading to 0.9.41
 

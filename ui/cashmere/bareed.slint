@@ -15,22 +15,19 @@ export global BareedCashmere {
     out property <BarGraphic> light: {
         cover: true,
         tile-width: 2000px,
-        picture: scale < 1.01 ? @image-url("bareed-light-100.jpg")
-            : scale < 1.26 ? @image-url("bareed-light-125.jpg")
-            : scale < 1.51 ? @image-url("bareed-light-150.jpg")
-            : scale < 1.76 ? @image-url("bareed-light-175.jpg")
-            : @image-url("bareed-light-200.jpg"),
+        picture: @image-url("bareed-light-100.jpg"),
+        picture-125: @image-url("bareed-light-125.jpg"),
+        picture-150: @image-url("bareed-light-150.jpg"),
+        picture-175: @image-url("bareed-light-175.jpg"),
+        picture-200: @image-url("bareed-light-200.jpg"),
     };
     out property <BarGraphic> dark: {
         cover: true,
         tile-width: 2000px,
-        picture: scale < 1.01 ? @image-url("bareed-dark-100.jpg")
-            : scale < 1.26 ? @image-url("bareed-dark-125.jpg")
-            : scale < 1.51 ? @image-url("bareed-dark-150.jpg")
-            : scale < 1.76 ? @image-url("bareed-dark-175.jpg")
-            : @image-url("bareed-dark-200.jpg"),
+        picture: @image-url("bareed-dark-100.jpg"),
+        picture-125: @image-url("bareed-dark-125.jpg"),
+        picture-150: @image-url("bareed-dark-150.jpg"),
+        picture-175: @image-url("bareed-dark-175.jpg"),
+        picture-200: @image-url("bareed-dark-200.jpg"),
     };
-    // Screen pixels to a logical one. Each scale has its own picture; one in
-    // between takes the next larger.
-    private property <float> scale: 1px / 1phx;
 }

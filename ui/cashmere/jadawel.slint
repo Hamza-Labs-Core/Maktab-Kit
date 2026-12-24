@@ -15,22 +15,19 @@ export global JadawelCashmere {
     out property <BarGraphic> light: {
         cover: true,
         tile-width: 2000px,
-        picture: scale < 1.01 ? @image-url("jadawel-light-100.jpg")
-            : scale < 1.26 ? @image-url("jadawel-light-125.jpg")
-            : scale < 1.51 ? @image-url("jadawel-light-150.jpg")
-            : scale < 1.76 ? @image-url("jadawel-light-175.jpg")
-            : @image-url("jadawel-light-200.jpg"),
+        picture: @image-url("jadawel-light-100.jpg"),
+        picture-125: @image-url("jadawel-light-125.jpg"),
+        picture-150: @image-url("jadawel-light-150.jpg"),
+        picture-175: @image-url("jadawel-light-175.jpg"),
+        picture-200: @image-url("jadawel-light-200.jpg"),
     };
     out property <BarGraphic> dark: {
         cover: true,
         tile-width: 2000px,
-        picture: scale < 1.01 ? @image-url("jadawel-dark-100.jpg")
-            : scale < 1.26 ? @image-url("jadawel-dark-125.jpg")
-            : scale < 1.51 ? @image-url("jadawel-dark-150.jpg")
-            : scale < 1.76 ? @image-url("jadawel-dark-175.jpg")
-            : @image-url("jadawel-dark-200.jpg"),
+        picture: @image-url("jadawel-dark-100.jpg"),
+        picture-125: @image-url("jadawel-dark-125.jpg"),
+        picture-150: @image-url("jadawel-dark-150.jpg"),
+        picture-175: @image-url("jadawel-dark-175.jpg"),
+        picture-200: @image-url("jadawel-dark-200.jpg"),
     };
-    // Screen pixels to a logical one. Each scale has its own picture; one in
-    // between takes the next larger.
-    private property <float> scale: 1px / 1phx;
 }

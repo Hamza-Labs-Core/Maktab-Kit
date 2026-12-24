@@ -27,6 +27,10 @@ pub struct Printout {
     pub partial: bool,
     /// The only sides this job makes sense with, such as those of a booklet.
     pub sides: Option<Sides>,
+    /// What the user should know before printing or saving, a sentence each,
+    /// in English and Arabic, such as what is not part of these pages. The
+    /// window shows it next to its buttons.
+    pub notes: Vec<(String, String)>,
 }
 
 /// Draws the chosen pages on the chosen paper.
@@ -90,5 +94,6 @@ pub fn compose(info: &Info, pages: &dyn Pages, setup: &Setup, cancel: &Cancel) -
         sheets,
         partial,
         sides: None,
+        notes: Vec::new(),
     })
 }

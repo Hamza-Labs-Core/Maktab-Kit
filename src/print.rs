@@ -94,9 +94,13 @@ macro_rules! print_window {
                 closed: Cell<bool>,
             }
 
-            /// Opens the print window over the document.
+            /// Opens the print window over the document. Nothing happens while
+            /// it is open already: its choices and its job go on.
             pub fn open(ui: &$window, config: Config, source: Arc<dyn Source>, hooks: Hooks) {
                 use ::slint::ComponentHandle as _;
+                if ui.global::<PrintState>().get_open() {
+                    return;
+                }
                 let arabic = config.arabic;
                 let weak = ui.as_weak();
                 let session = Session::open(config, source, hooks.printers.clone(), move || {
@@ -202,6 +206,29 @@ macro_rules! print_window {
                     state.set_asking(true);
                 }
                 hold
+            }
+
+            /// Whether the print window does something that must not be cut
+            /// off: a job on its way, a PDF being written, or the system's
+            /// window that asks where to save it. An update that another
+            /// window started waits for this, without a question.
+            #[allow(dead_code)]
+            pub fn busy(ui: &$window) -> bool {
+                use ::slint::ComponentHandle as _;
+                let state = ui.global::<PrintState>();
+                state.get_open()
+                    && (state.get_printing() || state.get_saving() || $crate::files::asking())
+            }
+
+            /// Closes the print window to make room for a question of the
+            /// app, unless it is [`busy`].
+            #[allow(dead_code)]
+            pub fn dismiss(ui: &$window) {
+                use ::slint::ComponentHandle as _;
+                let state = ui.global::<PrintState>();
+                if state.get_open() && !busy(ui) {
+                    state.invoke_close();
+                }
             }
 
             /// At once, for whoever closes the window right now.

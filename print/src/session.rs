@@ -77,6 +77,10 @@ pub struct Config {
     /// Whether the app lays its pages out for other margins.
     pub margins: bool,
     pub extras: Vec<Extra>,
+    /// The choice of `extras` that fits the document to a number of sheets.
+    /// It and the scale are one decision: all but its first option put the
+    /// scale to "Fit to page", and another scale brings back its first option.
+    pub fits: Option<&'static str>,
 }
 
 impl Config {
@@ -88,6 +92,7 @@ impl Config {
             scales: vec![Scale::Fit, Scale::Actual, Scale::Percent(100)],
             margins: true,
             extras: Vec::new(),
+            fits: None,
         }
     }
 }
@@ -328,12 +333,18 @@ impl Session {
                         Scale::Percent(_) => Scale::Percent(percent(&s.percent).unwrap_or(100)),
                         scale => scale,
                     };
+                    if let Some(fits) = s.config.fits.filter(|_| scale != Scale::Fit) {
+                        s.setup.options.insert(fits, 0);
+                    }
                 }
             }
             _ => {
                 let extra = s.config.extras.iter().find(|e| e.id == id);
                 if let Some(id) = extra.filter(|e| index < e.choices.len()).map(|e| e.id) {
                     s.setup.options.insert(id, index);
+                    if index > 0 && s.config.fits == Some(id) {
+                        s.setup.scale = Scale::Fit;
+                    }
                 }
             }
         });
@@ -949,12 +960,36 @@ impl State {
         if drawing {
             return (self.say(("Preparing pages…", "جارٍ تجهيز الصفحات…")), false);
         }
-        if self.job.as_ref().is_some_and(|j| j.partial) {
-            let words = (
-                "Some parts of this document could not be drawn.",
-                "تعذّر رسم بعض أجزاء هذا المستند.",
-            );
-            return (self.say(words), true);
+        let mixed = || {
+            self.outcome == Outcome::None
+                && self.one_paper
+                && self.chosen_printer().is_some()
+                && self.mixed()
+        };
+        let one_paper = (
+            "The printer uses one paper size for all pages. Larger pages become smaller.",
+            "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+        );
+        if let Some(job) = self
+            .job
+            .as_ref()
+            .filter(|j| j.partial || !j.notes.is_empty())
+        {
+            let mut words = Vec::new();
+            if job.partial {
+                words.push(self.say((
+                    "Some parts of this document could not be drawn.",
+                    "تعذّر رسم بعض أجزاء هذا المستند.",
+                )));
+            }
+            for (english, arabic) in &job.notes {
+                let arabic_window = self.config.arabic;
+                words.push(if arabic_window { arabic } else { english }.clone());
+            }
+            if mixed() {
+                words.push(self.say(one_paper));
+            }
+            return (words.join(" "), job.partial);
         }
         match &self.outcome {
             Outcome::Saved(_) => (self.say(("PDF saved.", "حُفظ ملف PDF.")), false),
@@ -962,13 +997,7 @@ impl State {
                 self.say(("Sent to the printer.", "أُرسل إلى الطابعة.")),
                 false,
             ),
-            Outcome::None if self.one_paper && self.chosen_printer().is_some() && self.mixed() => (
-                self.say((
-                    "The printer uses one paper size for all pages. Larger pages become smaller.",
-                    "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
-                )),
-                false,
-            ),
+            Outcome::None if mixed() => (self.say(one_paper), false),
             Outcome::None | Outcome::Stopped => (String::new(), false),
         }
     }

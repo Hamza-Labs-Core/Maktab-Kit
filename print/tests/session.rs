@@ -428,3 +428,73 @@ fn turns_the_pages_of_the_preview() {
         "done only when the page of the new job is shown"
     );
 }
+
+#[test]
+fn a_number_of_sheets_and_a_scale_take_each_other_back() {
+    let mut config = Config::new(false, "Poster");
+    config.extras.push(Extra {
+        id: "sheets",
+        label: ("Fit to", "ملاءمة على"),
+        choices: vec![("One sheet", "ورقة واحدة"), ("2 sheets", "ورقتان")],
+    });
+    config.fits = Some("sheets");
+    let bed = bed(config, Report, Fake::default());
+    let chosen = || {
+        let view = bed.session.view();
+        (row(&view, "scale").index, row(&view, "sheets").index)
+    };
+    bed.session.choose("scale", 1);
+    assert_eq!(chosen(), (1, 0));
+    bed.session.choose("sheets", 1);
+    assert_eq!(chosen(), (0, 1), "the sheets decide the scale");
+    bed.session.choose("scale", 0);
+    assert_eq!(chosen(), (0, 1), "that is their scale already");
+    bed.session.choose("scale", 2);
+    assert_eq!(chosen(), (2, 0), "a percentage decides the sheets");
+    bed.session.choose("sheets", 0);
+    assert_eq!(chosen(), (2, 0), "one sheet goes with every scale");
+}
+
+/// Leaves something out, and says so.
+struct Noted(bool);
+impl Source for Noted {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        let mut job = Report.build(setup, cancel)?;
+        job.partial = self.0;
+        job.notes = vec![
+            (
+                "2 comments are not printed.".into(),
+                "لا يُطبع تعليقان.".into(),
+            ),
+            ("One field is empty.".into(), "حقل واحد فارغ.".into()),
+        ];
+        Ok(job)
+    }
+}
+
+#[test]
+fn what_is_left_out_is_told_in_the_language_of_the_window() {
+    for (arabic, partial, message) in [
+        (
+            false,
+            false,
+            "2 comments are not printed. One field is empty.",
+        ),
+        (true, false, "لا يُطبع تعليقان. حقل واحد فارغ."),
+        (
+            false,
+            true,
+            "Some parts of this document could not be drawn. \
+             2 comments are not printed. One field is empty.",
+        ),
+    ] {
+        let printers = Fake {
+            printers: office(),
+            ..Fake::default()
+        };
+        let bed = bed(Config::new(arabic, "Report"), Noted(partial), printers);
+        let view = bed.ready();
+        assert_eq!((view.message.as_str(), view.failed), (message, partial));
+        assert!(view.can_print && view.can_save);
+    }
+}

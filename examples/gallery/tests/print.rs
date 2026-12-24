@@ -662,3 +662,47 @@ fn a_running_job_is_asked_about_before_the_changes() {
     turn();
     assert!(asks_about_changes(&bed));
 }
+
+#[test]
+fn opened_twice_it_goes_on_with_its_job() {
+    let bed = bed(false, None);
+    let again = || {
+        print_window::open(
+            &bed.ui,
+            Config::new(false, "Again"),
+            Arc::new(sample::Report),
+            print_window::Hooks {
+                printers: bed.notes.clone(),
+                ..Default::default()
+            },
+        );
+    };
+    bed.click(&bed.element("Next page"));
+    bed.settle();
+    again();
+    bed.settle();
+    assert_eq!(bed.state().get_position(), "2 of 3", "a new window");
+    assert!(!print_window::busy(&bed.ui));
+
+    bed.notes.stuck.store(true, Ordering::Relaxed);
+    bed.state().invoke_print();
+    assert!(print_window::busy(&bed.ui), "at once");
+    bed.wait(|s| s.get_printing());
+    again();
+    print_window::dismiss(&bed.ui);
+    assert!(bed.state().get_open() && !bed.state().get_asking());
+    bed.notes.stuck.store(false, Ordering::Relaxed);
+    bed.wait(|s| !s.get_open());
+    assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
+    assert_eq!(bed.notes.jobs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_idle_window_makes_room() {
+    let bed = bed(false, None);
+    print_window::dismiss(&bed.ui);
+    assert!(!bed.state().get_open());
+    assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+    print_window::dismiss(&bed.ui);
+    assert_eq!(bed.closed.borrow().len(), 1);
+}

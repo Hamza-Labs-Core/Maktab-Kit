@@ -871,6 +871,14 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.
+- **A choice that fits the document to a number of sheets** is named in `Config::fits`. It and the
+  scale are one decision: picking one takes back the other.
+- **What the user should know** before printing, such as what is not on these pages, goes in
+  `Printout::notes`, in English and Arabic. The window shows it next to its buttons.
+- **The document rests** while the window is open: give the title bar an empty list of commands,
+  and do nothing in the app's own save, print and focus functions while `PrintState.open`.
+  `print_window::open` does nothing while it is open. An update started from another window waits
+  while `print_window::busy(&ui)`, and calls `print_window::dismiss(&ui)` before its own question.
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.

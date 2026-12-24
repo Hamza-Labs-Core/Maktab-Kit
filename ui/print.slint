@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: MPL-2.0
+// The print window of the document apps: what to print on one side, the live
+// preview of the finished pages on the other. It fills the window under the
+// title bar, as in Office.
+//
+// The rows, their words and the preview come from `maktab_print::session`,
+// joined to this file by `maktab_kit::print_window!` (see the README). An app
+// exports `PrintState`, `PrintRow` and `PrintRowKind`, and puts
+// `if PrintState.open: PrintPanel { … }` last in its window, before the
+// `TooltipLayer`.
+import { ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+import { KitText } from "strings.slint";
+import { AppIcons } from "icons/app.slint";
+import { NavIcons } from "icons/navigation.slint";
+import { MailIcons } from "icons/mail.slint";
+import { Field, Icon, IconButton, IconLabelButton } from "controls.slint";
+import { Choice } from "save.slint";
+import { SharedKeys } from "titlebar.slint";
+
+export enum PrintRowKind { choice, number, text, switch }
+
+/// One line of choices. See `maktab_print::session::Row`.
+export struct PrintRow {
+    id: string,
+    kind: PrintRowKind,
+    /// The heading above this row; empty when it continues a group.
+    heading: string,
+    label: string,
+    options: [string],
+    index: int,
+    text: string,
+    hint: string,
+    checked: bool,
+    enabled: bool,
+    shown: bool,
+    error: string,
+}
+
+export global PrintState {
+    in-out property <bool> open;
+    in property <[PrintRow]> rows;
+    /// The sheet shown, counted from 0, and how many there are.
+    in property <int> page;
+    in property <int> pages;
+    in property <string> position;
+    in property <image> preview;
+    in property <bool> busy;
+    in property <string> message;
+    in property <bool> failed;
+    in property <bool> can-print;
+    in property <bool> can-save;
+    /// A job is on its way to the printer: `close` asks before it stops it.
+    in property <bool> printing;
+    /// A PDF is on its way to its file: `close` asks here too.
+    in property <bool> saving;
+    /// That question is open.
+    in-out property <bool> asking;
+    /// Raised to bring the keyboard back to that question.
+    in-out property <int> called;
+
+    callback choose(id: string, index: int);
+    callback switch(id: string, on: bool);
+    callback write(id: string, text: string);
+    callback step(id: string, up: bool);
+    callback go-to(page: int);
+    /// The room for the preview in physical pixels.
+    callback resize(width: int, height: int);
+    /// The last room told. A window opened again in the same frame keeps its
+    /// panel, which then has no news to tell.
+    in-out property <int> room-width;
+    in-out property <int> room-height;
+    callback print();
+    callback save();
+    callback close();
+    /// The answer to the question: stop printing or saving, and close.
+    callback stop();
+    /// Something changed on another thread: read it again.
+    callback refresh();
+}
+
+component Ring inherits Rectangle {
+    border-width: 2px;
+    border-color: Tokens.focus;
+    border-radius: Tokens.radius;
+}
+
+/// Picks one of a list. The arrows change it in place; Space, Return and
+/// F4 open the list.
+component Chooser inherits Rectangle {
+    in property <string> label;
+    in property <[string]> options;
+    in property <int> index;
+    in property <bool> enabled: true;
+    /// The height of the window, to open upwards near its lower edge.
+    in property <length> window-height;
+    callback chosen(int);
+
+    property <length> list-height: min(root.options.length, 9) * 30px + 8px;
+    property <bool> upwards: root.absolute-position.y + root.height + 4px + root.list-height > root.window-height;
+    property <int> current;
+
+    function pick(i: int) {
+        menu.close();
+        if i >= 0 && i < root.options.length && i != root.index { root.chosen(i); }
+        focus.focus();
+    }
+    function show-list() {
+        if root.enabled {
+            root.current = root.index;
+            menu.show();
+        }
+    }
+
+    height: 30px;
+    border-radius: Tokens.radius;
+    border-width: 1px;
+    border-color: area.has-hover && root.enabled ? Tokens.border-strong : Tokens.border-control;
+    background: Tokens.surface;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.options[root.index];
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-action-default => { root.show-list(); }
+    accessible-action-expand => { root.show-list(); }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.pick(max(0, root.index - 1)); return accept; }
+            if e.text == Key.DownArrow { root.pick(min(root.options.length - 1, root.index + 1)); return accept; }
+            if e.text == Key.Home { root.pick(0); return accept; }
+            if e.text == Key.End { root.pick(root.options.length - 1); return accept; }
+            if e.text == " " || e.text == Key.Return || e.text == Key.F4 { root.show-list(); return accept; }
+            return reject;
+        }
+    }
+    Text {
+        x: Tokens.rtl ? 28px : 10px;
+        width: parent.width - 38px;
+        height: 100%;
+        text: root.options[root.index];
+        color: Tokens.ink;
+        font-size: 12.5px;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        accessible-role: none;
+    }
+    Icon {
+        x: Tokens.rtl ? 8px : parent.width - self.width - 8px;
+        width: 14px;
+        height: 14px;
+        icon: NavIcons.expand;
+    }
+    area := TouchArea { clicked => { root.show-list(); } }
+    if focus.has-focus: Ring { }
+
+    menu := PopupWindow {
+        y: root.upwards ? -root.list-height - 4px : root.height + 4px;
+        width: root.width;
+        height: root.list-height;
+        close-policy: close-on-click-outside;
+        sheet := Rectangle {
+            function reveal() {
+                scroll.content-y = clamp(scroll.content-y, scroll.height - (root.current + 1) * 30px, -root.current * 30px);
+            }
+            background: Tokens.popover;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Tokens.border-strong;
+            accessible-role: list;
+            accessible-label: root.label;
+            accessible-item-count: root.options.length;
+            keys := FocusScope {
+                init => { self.focus(); sheet.reveal(); }
+                key-pressed(e) => {
+                    // This popup has its own keys: none reach the panel.
+                    if SharedKeys.has(e) { root.pick(-1); return SharedKeys.run(e); }
+                    if e.text == Key.Escape || e.text == Key.Tab || e.text == Key.Backtab { root.pick(-1); return accept; }
+                    if e.text == Key.Return || e.text == " " { root.pick(root.current); return accept; }
+                    if e.text == Key.UpArrow { root.current = max(0, root.current - 1); }
+                    else if e.text == Key.DownArrow { root.current = min(root.options.length - 1, root.current + 1); }
+                    else if e.text == Key.Home { root.current = 0; }
+                    else if e.text == Key.End { root.current = root.options.length - 1; }
+                    else { return reject; }
+                    sheet.reveal();
+                    return accept;
+                }
+            }
+            scroll := Flickable {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                content-height: root.options.length * 30px;
+                for option[i] in root.options: Rectangle {
+                    y: i * 30px;
+                    width: 100%;
+                    height: 30px;
+                    border-radius: 5px;
+                    background: i == root.current ? Tokens.accent-soft : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option;
+                    accessible-item-index: i;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.index;
+                    accessible-action-default => { root.pick(i); }
+                    if i == root.index: Icon {
+                        x: Tokens.rtl ? parent.width - self.width - 8px : 8px;
+                        width: 14px;
+                        height: 14px;
+                        icon: AppIcons.check;
+                        color: Tokens.accent-ink;
+                    }
+                    Text {
+                        x: Tokens.rtl ? 8px : 28px;
+                        width: parent.width - 36px;
+                        height: 100%;
+                        text: option;
+                        color: Tokens.ink;
+                        font-size: 12.5px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                        accessible-role: none;
+                    }
+                    TouchArea {
+                        changed has-hover => { if self.has-hover { root.current = i; } }
+                        clicked => { root.pick(i); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A line to type in, with an arrow up and down beside a number.
+component PrintField inherits Rectangle {
+    in property <string> label;
+    /// The value the session holds.
+    in property <string> value;
+    in property <string> hint;
+    in property <string> error;
+    in property <bool> number;
+    in property <bool> enabled: true;
+    callback written(string);
+    callback stepped(bool);
+
+    // What the session changed itself (a step) replaces what is typed.
+    changed value => { if input.text != root.value { input.text = root.value; } }
+    init => { input.text = root.value; }
+
+    height: 30px;
+    border-radius: Tokens.radius;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: root.error != "" ? Tokens.err-ink : input.has-focus ? Tokens.focus : Tokens.border-control;
+    background: Tokens.surface;
+    opacity: root.enabled ? 1 : 0.5;
+
+    if input.text == "" && root.hint != "": Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 100%;
+        text: root.hint;
+        color: Tokens.ink-body;
+        font-size: 12.5px;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-alignment: Tokens.rtl ? right : left;
+        accessible-role: none;
+    }
+    TouchArea {
+        mouse-cursor: text;
+        clicked => { input.focus(); }
+    }
+    input := Field {
+        x: root.number && Tokens.rtl ? 56px : 10px;
+        width: parent.width - (root.number ? 66px : 20px);
+        height: 100%;
+        enabled: root.enabled;
+        font-size: 12.5px;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accessible-value: self.text;
+        accessible-description: root.error;
+        accessible-placeholder-text: root.hint;
+        edited => { root.written(self.text); }
+        changed has-focus => { if self.has-focus { self.select-all(); } }
+        pressed(e) => {
+            if root.number && e.text == Key.UpArrow { root.stepped(true); return accept; }
+            if root.number && e.text == Key.DownArrow { root.stepped(false); return accept; }
+            return reject;
+        }
+    }
+    if root.number: IconButton {
+        x: Tokens.rtl ? 4px : parent.width - 52px;
+        y: 3px;
+        size: 24px;
+        enabled: root.enabled;
+        icon: NavIcons.collapse;
+        text: KitText.print-more + " " + root.label;
+        clicked => { root.stepped(true); }
+    }
+    if root.number: IconButton {
+        x: Tokens.rtl ? 28px : parent.width - 28px;
+        y: 3px;
+        size: 24px;
+        enabled: root.enabled;
+        icon: NavIcons.expand;
+        text: KitText.print-less + " " + root.label;
+        clicked => { root.stepped(false); }
+    }
+}
+
+component Switch inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback switched(bool);
+    function flip() { if root.enabled { root.switched(!root.on); } }
+    height: 30px;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.flip(); }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.flip(); return accept; }
+            return reject;
+        }
+    }
+    track := Rectangle {
+        x: Tokens.rtl ? parent.width - self.width : 0px;
+        width: 36px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.on ? Tokens.accent : Tokens.control;
+        border-width: root.on ? 0px : 1px;
+        border-color: Tokens.border-strong;
+        opacity: root.enabled ? 1 : 0.5;
+        Rectangle {
+            x: root.on == Tokens.rtl ? 3px : parent.width - self.width - 3px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: root.on ? Tokens.primary-ink : Tokens.ink-body;
+        }
+        if focus.has-focus: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: 13px;
+            border-width: 2px;
+            border-color: Tokens.focus;
+        }
+    }
+    TouchArea { clicked => { root.flip(); } }
+}
+
+component Row inherits VerticalLayout {
+    in property <PrintRow> entry;
+    in property <length> window-height;
+    if root.entry.heading != "": Rectangle {
+        height: 38px;
+        Text {
+            y: 12px;
+            width: 100%;
+            height: 20px;
+            text: root.entry.heading;
+            color: Tokens.ink-body;
+            font-size: 11.5px;
+            font-weight: 600;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            vertical-alignment: center;
+            accessible-role: text;
+        }
+    }
+    if root.entry.shown: Rectangle {
+        height: root.entry.error != "" ? 56px : 38px;
+        property <length> name-width: 104px;
+        property <length> value-x: Tokens.rtl ? 0px : self.name-width;
+        property <length> value-width: self.width - self.name-width;
+        // A switch is small, so its name has the rest of the line.
+        property <bool> switches: root.entry.kind == PrintRowKind.switch;
+        Text {
+            x: Tokens.rtl ? parent.width - self.width : 0px;
+            y: 4px;
+            width: parent.switches ? parent.width - 44px : parent.name-width - 8px;
+            height: 30px;
+            text: root.entry.label;
+            color: Tokens.ink-secondary;
+            font-size: 12.5px;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            // The control says it.
+            accessible-role: none;
+        }
+        if root.entry.kind == PrintRowKind.choice: Chooser {
+            x: parent.value-x;
+            y: 4px;
+            width: parent.value-width;
+            label: root.entry.label;
+            options: root.entry.options;
+            index: root.entry.index;
+            enabled: root.entry.enabled;
+            window-height: root.window-height;
+            chosen(i) => { PrintState.choose(root.entry.id, i); }
+        }
+        if root.entry.kind == PrintRowKind.text || root.entry.kind == PrintRowKind.number: PrintField {
+            x: parent.value-x;
+            y: 4px;
+            width: parent.value-width;
+            label: root.entry.label;
+            value: root.entry.text;
+            hint: root.entry.hint;
+            error: root.entry.error;
+            number: root.entry.kind == PrintRowKind.number;
+            enabled: root.entry.enabled;
+            written(text) => { PrintState.write(root.entry.id, text); }
+            stepped(up) => { PrintState.step(root.entry.id, up); }
+        }
+        if root.entry.kind == PrintRowKind.switch: Switch {
+            x: Tokens.rtl ? 0px : parent.width - self.width;
+            y: 4px;
+            width: 36px;
+            label: root.entry.label;
+            on: root.entry.checked;
+            enabled: root.entry.enabled;
+            switched(on) => { PrintState.switch(root.entry.id, on); }
+        }
+        if root.entry.error != "": Text {
+            x: parent.value-x;
+            y: 36px;
+            width: parent.value-width;
+            height: 18px;
+            text: root.entry.error;
+            color: Tokens.err-ink;
+            font-size: 11.5px;
+            overflow: elide;
+            horizontal-alignment: Tokens.rtl ? right : left;
+            accessible-role: none;
+        }
+    }
+}
+
+/// Asks before a job on its way to the printer is stopped.
+component StopQuestion inherits FocusScope {
+    callback stopped();
+    callback kept();
+    property <int> called: PrintState.called;
+    changed called => { keep.take-focus(); }
+    init => { keep.take-focus(); }
+    // Nothing below sees a key while the question is open.
+    capture-key-pressed(e) => {
+        if SharedKeys.has(e) { return SharedKeys.run(e); }
+        if e.text == Key.Escape { root.kept(); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+            if keep.has-focus { stop.take-focus(); } else { keep.take-focus(); }
+            return accept;
+        }
+        if e.text == Key.Return || e.text == " " { return reject; }
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { scroll-event(e) => { accept } }
+    }
+    Rectangle {
+        width: min(440px, root.width - 32px);
+        height: words.preferred-height + 98px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: words.text;
+        words := Text {
+            x: 22px;
+            y: 20px;
+            width: parent.width - 44px;
+            height: self.preferred-height;
+            text: PrintState.saving ? KitText.print-unsaved-question : KitText.print-stop-question;
+            wrap: word-wrap;
+            color: Tokens.ink;
+            font-size: 14px;
+            horizontal-alignment: Tokens.rtl ? right : left;
+        }
+        keep := Choice {
+            primary: true;
+            x: Tokens.rtl ? parent.width - self.width - 22px : 22px;
+            y: parent.height - 54px;
+            text: PrintState.saving ? KitText.print-keep-saving : KitText.print-keep;
+            description: words.text;
+            clicked => { root.kept(); }
+        }
+        stop := Choice {
+            x: Tokens.rtl ? keep.x - self.width - 10px : keep.x + keep.width + 10px;
+            y: parent.height - 54px;
+            text: PrintState.saving ? KitText.print-stop-saving : KitText.print-stop;
+            clicked => { root.stopped(); }
+        }
+    }
+}
+
+export component PrintPanel inherits Rectangle {
+    property <length> side: 332px;
+    property <length> pad: 18px;
+    property <length> foot: 52px;
+
+    background: Tokens.canvas;
+    accessible-role: groupbox;
+    accessible-label: KitText.print;
+
+    // The keyboard comes back from the question, however it ended.
+    property <bool> asking: PrintState.asking;
+    changed asking => { if !root.asking { keys.focus(); } }
+
+    // Nothing under the panel gets the pointer or the wheel.
+    TouchArea { scroll-event(e) => { accept } }
+
+    // Tab goes round inside the panel, and not into the document under it.
+    FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-gained => { print-button.focus-button(); }
+    }
+
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            // Help and Settings are windows of their own: the panel stays.
+            if SharedKeys.has(e) { return SharedKeys.run(e); }
+            if e.text == Key.Escape { PrintState.close(); return accept; }
+            if e.text == Key.PageUp { PrintState.go-to(max(0, PrintState.page - 1)); return accept; }
+            if e.text == Key.PageDown { PrintState.go-to(PrintState.page + 1); return accept; }
+            if e.text == Key.Return { PrintState.print(); return accept; }
+            // The shortcuts of the document do not reach it from here.
+            if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
+            return accept;
+        }
+
+        pane := Rectangle {
+            x: Tokens.rtl ? parent.width - self.width : 0px;
+            width: root.side;
+            background: Tokens.card;
+            Rectangle {
+                x: Tokens.rtl ? 0px : parent.width - 1px;
+                width: 1px;
+                background: Tokens.border-card;
+            }
+            close-button := IconButton {
+                x: Tokens.rtl ? root.pad - 6px : parent.width - self.width - root.pad + 6px;
+                y: 10px;
+                icon: AppIcons.close;
+                text: KitText.close;
+                clicked => { PrintState.close(); }
+            }
+            Text {
+                x: Tokens.rtl ? 48px : root.pad;
+                y: 10px;
+                width: parent.width - 48px - root.pad;
+                height: 28px;
+                text: KitText.print;
+                color: Tokens.ink;
+                font-size: 15px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            ScrollView {
+                y: 44px;
+                width: 100%;
+                height: parent.height - 44px - footer.height;
+                content-width: self.visible-width;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    x: root.pad;
+                    width: pane.width - 2 * root.pad;
+                    alignment: start;
+                    padding-bottom: 12px;
+                    for entry in PrintState.rows: Row {
+                        entry: entry;
+                        window-height: root.absolute-position.y + root.height;
+                    }
+                }
+            }
+            footer := Rectangle {
+                property <length> note: PrintState.message != "" ? 40px : 0px;
+                y: parent.height - self.height;
+                width: 100%;
+                height: 60px + self.note;
+                Rectangle { y: 0px; height: 1px; background: Tokens.border-card; }
+                if PrintState.message != "": Text {
+                    x: root.pad;
+                    y: 8px;
+                    width: parent.width - 2 * root.pad;
+                    height: 36px;
+                    text: PrintState.message;
+                    color: PrintState.failed ? Tokens.err-ink : Tokens.ink-body;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+                save-button := IconLabelButton {
+                    x: Tokens.rtl ? print-button.x - self.width - 8px : print-button.x + print-button.width + 8px;
+                    y: parent.height - 46px;
+                    size: 32px;
+                    icon: AppIcons.export;
+                    label: KitText.save-pdf;
+                    enabled: PrintState.can-save;
+                    clicked => { PrintState.save(); }
+                }
+                print-button := IconLabelButton {
+                    x: Tokens.rtl ? parent.width - self.width - root.pad : root.pad;
+                    y: parent.height - 46px;
+                    size: 32px;
+                    primary: true;
+                    icon: MailIcons.print;
+                    label: KitText.print;
+                    enabled: PrintState.can-print;
+                    clicked => { PrintState.print(); }
+                }
+            }
+        }
+
+        stage := Rectangle {
+            x: Tokens.rtl ? 0px : root.side;
+            width: parent.width - root.side;
+            clip: true;
+            property <length> room-width: max(0px, self.width - 56px);
+            property <length> room-height: max(0px, self.height - root.foot - 44px);
+            function tell() {
+                PrintState.room-width = self.room-width / 1phx;
+                PrintState.room-height = self.room-height / 1phx;
+                PrintState.resize(PrintState.room-width, PrintState.room-height);
+            }
+            init => { self.tell(); }
+            changed room-width => { self.tell(); }
+            changed room-height => { self.tell(); }
+
+            TouchArea {
+                property <length> turned;
+                scroll-event(e) => {
+                    // A touchpad sends many small steps for one page.
+                    self.turned += e.delta-y;
+                    if self.turned >= 60px { self.turned = 0px; PrintState.go-to(max(0, PrintState.page - 1)); }
+                    if self.turned <= -60px { self.turned = 0px; PrintState.go-to(PrintState.page + 1); }
+                    accept
+                }
+            }
+            if PrintState.preview.width > 0: Rectangle {
+                // While a new size is drawn the old picture is stretched.
+                property <float> scale: min(stage.room-width / (PrintState.preview.width * 1phx), stage.room-height / (PrintState.preview.height * 1phx));
+                x: (parent.width - self.width) / 2;
+                y: 28px + (stage.room-height - self.height) / 2;
+                width: PrintState.preview.width * 1phx * self.scale;
+                height: PrintState.preview.height * 1phx * self.scale;
+                background: white;
+                drop-shadow-blur: 14px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: #00000052;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: PrintState.preview;
+                    image-fit: fill;
+                    accessible-role: image;
+                    accessible-label: KitText.print-preview + ", " + PrintState.position;
+                }
+            }
+            FlexboxLayout {
+                x: 0px;
+                y: parent.height - root.foot;
+                width: parent.width;
+                height: root.foot;
+                flex-direction: Tokens.rtl ? row-reverse : row;
+                flex-wrap: no-wrap;
+                alignment: center;
+                cross-axis-alignment: center;
+                spacing: 8px;
+                IconButton {
+                    icon: NavIcons.previous;
+                    directional: true;
+                    text: KitText.previous-page;
+                    enabled: PrintState.page > 0;
+                    clicked => { PrintState.go-to(PrintState.page - 1); }
+                }
+                Text {
+                    min-width: 72px;
+                    height: 28px;
+                    text: PrintState.position;
+                    color: Tokens.ink-secondary;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    icon: NavIcons.next;
+                    directional: true;
+                    text: KitText.next-page;
+                    enabled: PrintState.page + 1 < PrintState.pages;
+                    clicked => { PrintState.go-to(PrintState.page + 1); }
+                }
+            }
+        }
+    }
+    FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-gained => { close-button.focus-button(); }
+    }
+    if PrintState.asking: StopQuestion {
+        width: 100%;
+        height: 100%;
+        kept => { PrintState.asking = false; }
+        stopped => { PrintState.stop(); }
+    }
+}

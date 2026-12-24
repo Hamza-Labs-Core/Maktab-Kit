@@ -4,6 +4,7 @@
 // answer says; nothing here saves or closes.
 import { Tokens } from "tokens.slint";
 import { SharedKeys } from "titlebar.slint";
+import { PrintState } from "print.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export enum UnsavedAnswer {
@@ -386,9 +387,26 @@ export component UnsavedDialog inherits Rectangle {
     /// Ask, also when the question may be open already, for something else: the
     /// focus is on Save in both cases, and the pointer waits again.
     public function ask() { root.open = true; root.asked += 1; }
+    // Never over the print window, nor under it, whichever came first. The print
+    // window closes for the question. When a job is running it asks about that
+    // instead, and here the answer is `keep`: nothing else closes meanwhile.
+    private property <bool> beside-print: root.open && PrintState.open;
+    changed beside-print => {
+        if root.beside-print {
+            PrintState.close();
+            if PrintState.open {
+                root.open = false;
+                root.answered(UnsavedAnswer.keep);
+                PrintState.called += 1;
+            } else {
+                // The app gave the focus to the document.
+                root.asked += 1;
+            }
+        }
+    }
     width: 100%;
     height: 100%;
-    if root.open: Question {
+    if root.open && !PrintState.open: Question {
         open <=> root.open;
         updating: root.occasion == UnsavedOccasion.update;
         title: root.title;

@@ -6,8 +6,15 @@
 //! Works on Windows, macOS and Linux with X11. A window on Wayland is not told
 //! about dragged files: keep a button that opens [`files`](crate::files) or
 //! another dialog beside every place to drop on.
-use slint::{ComponentHandle, LogicalPosition};
+//!
+//! Nothing is installed here. Slint keeps one filter for the native events of a
+//! window, and a second one replaces the first without a word. So the app has
+//! that filter, and passes every event on to its [`Listener`].
+use slint::LogicalPosition;
 use std::path::PathBuf;
+
+#[cfg(feature = "winit")]
+pub use native::Listener;
 
 /// What happens to the dragged files.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,26 +22,19 @@ pub enum Drag {
     /// They are over the window, at this place in it. Told again and again
     /// while they are, also when the pointer rests.
     Over(Option<LogicalPosition>),
-    /// They left the window, or the person gave up.
+    /// They left the window, or the person gave up. Files let go just before can
+    /// have been told already.
     Left,
     /// They were let go: all of them at once, in the order the system gives
     /// them, and the place. Folders can be among them.
     Dropped(Vec<PathBuf>, Option<LogicalPosition>),
 }
 
-/// Calls `tell` for files dragged onto the window of `ui`, never from within
-/// another callback of the window. Call it once for a window: a second call
-/// replaces the first, and any other filter for the events of the native
-/// window.
-pub fn install<C: ComponentHandle + 'static>(ui: &C, tell: impl FnMut(&C, Drag) + 'static) {
-    native::install(ui, tell);
-}
-
 #[cfg(feature = "winit")]
 mod native {
     use super::Drag;
+    use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::event::WindowEvent;
-    use slint::winit_030::{EventResult, WinitWindowAccessor};
     use slint::{ComponentHandle, LogicalPosition, Timer, TimerMode};
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
@@ -43,8 +43,6 @@ mod native {
 
     /// How often the place of the pointer is told.
     const LOOK: Duration = Duration::from_millis(40);
-    /// Every file is an event of its own. They come right after one another.
-    const REST: Duration = Duration::from_millis(60);
 
     struct State {
         tell: RefCell<Box<dyn FnMut(Drag)>>,
@@ -53,7 +51,9 @@ mod native {
         files: RefCell<Vec<PathBuf>>,
         at: Cell<Option<LogicalPosition>>,
         over: Timer,
-        soon: Timer,
+        /// One for each, so that neither takes the place of the other.
+        left: Timer,
+        dropped: Timer,
     }
 
     impl State {
@@ -67,7 +67,8 @@ mod native {
                 files: RefCell::default(),
                 at: Cell::default(),
                 over: Timer::default(),
-                soon: Timer::default(),
+                left: Timer::default(),
+                dropped: Timer::default(),
             })
         }
 
@@ -87,9 +88,9 @@ mod native {
             }
         }
 
-        fn later(self: &Rc<Self>, wait: Duration, then: fn(&Self)) {
-            let then = self.run(then);
-            self.soon.start(TimerMode::SingleShot, wait, then);
+        /// Once the events that wait now are through.
+        fn soon(self: &Rc<Self>, timer: &Timer, then: fn(&Self)) {
+            timer.start(TimerMode::SingleShot, Duration::ZERO, self.run(then));
         }
 
         fn event(self: &Rc<Self>, event: &WindowEvent) {
@@ -99,9 +100,13 @@ mod native {
                     let look = self.run(|state| state.tell(Drag::Over((state.pointer)())));
                     self.over.start(TimerMode::Repeated, LOOK, look);
                 }
-                WindowEvent::HoveredFileCancelled => {
+                // The pointer moves here only when nothing is dragged: a system
+                // can keep the end of a drag to itself.
+                WindowEvent::HoveredFileCancelled | WindowEvent::CursorMoved { .. }
+                    if self.over.running() =>
+                {
                     self.over.stop();
-                    self.later(Duration::ZERO, |state| state.tell(Drag::Left));
+                    self.soon(&self.left, |state| state.tell(Drag::Left));
                 }
                 WindowEvent::DroppedFile(path) => {
                     self.over.stop();
@@ -109,7 +114,10 @@ mod native {
                         self.at.set((self.pointer)());
                     }
                     self.files.borrow_mut().push(path.clone());
-                    self.later(REST, |state| {
+                    // Every file is an event of its own, right after one
+                    // another. No longer wait than that: some programs delete
+                    // the file as soon as they have handed it over.
+                    self.soon(&self.dropped, |state| {
                         let files = state.files.take();
                         state.tell(Drag::Dropped(files, state.at.take()));
                     });
@@ -119,20 +127,35 @@ mod native {
         }
     }
 
-    pub fn install<C: ComponentHandle + 'static>(ui: &C, mut tell: impl FnMut(&C, Drag) + 'static) {
-        let (weak, there) = (ui.as_weak(), ui.as_weak());
-        let state = State::new(
-            move |drag| {
-                if let Some(ui) = weak.upgrade() {
-                    tell(&ui, drag);
-                }
-            },
-            move || pointer(there.upgrade()?.window()),
-        );
-        ui.window().on_winit_window_event(move |_, event| {
-            state.event(event);
-            EventResult::Propagate
-        });
+    /// Hears about dragged files in the events of a native window.
+    ///
+    /// It does nothing by itself: give it every event in the app's own filter,
+    /// `on_winit_window_event`, beside whatever else the app wants to know.
+    #[must_use = "it hears nothing until the filter of the window calls `hear`"]
+    pub struct Listener(Rc<State>);
+
+    impl Listener {
+        /// Calls `tell` for files dragged onto the window of `ui`, never from
+        /// within another callback of the window.
+        pub fn new<C: ComponentHandle + 'static>(
+            ui: &C,
+            mut tell: impl FnMut(&C, Drag) + 'static,
+        ) -> Self {
+            let (weak, there) = (ui.as_weak(), ui.as_weak());
+            Self(State::new(
+                move |drag| {
+                    if let Some(ui) = weak.upgrade() {
+                        tell(&ui, drag);
+                    }
+                },
+                move || pointer(there.upgrade()?.window()),
+            ))
+        }
+
+        /// An event of the window. It is still the app's, and Slint's, as well.
+        pub fn hear(&self, event: &WindowEvent) {
+            self.0.event(event);
+        }
     }
 
     /// Where the pointer is in the window. While files are dragged the window
@@ -225,22 +248,33 @@ mod native {
     mod tests {
         use super::*;
         use i_slint_backend_testing::mock_elapsed_time;
+        use slint::winit_030::winit::event::DeviceId;
 
-        #[test]
-        fn files_let_go_together_come_together_with_their_place() {
-            i_slint_backend_testing::init_no_event_loop();
-            let told = Rc::new(RefCell::new(Vec::new()));
-            let at = Rc::new(Cell::new(None));
+        type Told = Rc<RefCell<Vec<Drag>>>;
+        type Place = Rc<Cell<Option<LogicalPosition>>>;
+
+        fn listen() -> (Listener, Told, Place) {
+            let (told, at) = (Told::default(), Place::default());
             let (sink, place) = (told.clone(), at.clone());
             let state = State::new(
                 move |drag| sink.borrow_mut().push(drag),
                 move || place.get(),
             );
-            let here = |x| Some(LogicalPosition::new(x, 5.));
+            (Listener(state), told, at)
+        }
+
+        fn here(x: f32) -> Option<LogicalPosition> {
+            Some(LogicalPosition::new(x, 5.))
+        }
+
+        #[test]
+        fn files_let_go_together_come_together_with_their_place() {
+            i_slint_backend_testing::init_no_event_loop();
+            let (drops, told, at) = listen();
             let (one, two) = (PathBuf::from("one.pdf"), PathBuf::from("two.pdf"));
 
             for file in [&one, &two] {
-                state.event(&WindowEvent::HoveredFile(file.clone()));
+                drops.hear(&WindowEvent::HoveredFile(file.clone()));
             }
             assert!(told.borrow().is_empty(), "told from inside an event");
             for x in [1., 2.] {
@@ -250,26 +284,68 @@ mod native {
             let over = [Drag::Over(here(1.)), Drag::Over(here(2.))];
             assert_eq!(told.take(), over);
 
-            state.event(&WindowEvent::DroppedFile(one.clone()));
+            drops.hear(&WindowEvent::DroppedFile(one.clone()));
             at.set(here(9.));
-            state.event(&WindowEvent::DroppedFile(two.clone()));
-            mock_elapsed_time(REST * 3);
+            drops.hear(&WindowEvent::DroppedFile(two.clone()));
+            assert!(told.borrow().is_empty(), "told from inside an event");
+            mock_elapsed_time(LOOK * 3);
             assert_eq!(told.take(), [Drag::Dropped(vec![one, two], here(2.))]);
 
-            state.event(&WindowEvent::HoveredFile("three.pdf".into()));
-            state.event(&WindowEvent::HoveredFileCancelled);
+            drops.hear(&WindowEvent::HoveredFile("three.pdf".into()));
+            drops.hear(&WindowEvent::HoveredFileCancelled);
             mock_elapsed_time(LOOK * 3);
             assert_eq!(told.take(), [Drag::Left]);
         }
-    }
-}
 
-#[cfg(not(feature = "winit"))]
-mod native {
-    /// Without the native window nobody tells about dragged files.
-    pub fn install<C: slint::ComponentHandle + 'static>(
-        _ui: &C,
-        _tell: impl FnMut(&C, super::Drag) + 'static,
-    ) {
+        #[test]
+        fn a_drag_that_leaves_does_not_take_the_files_let_go_before() {
+            i_slint_backend_testing::init_no_event_loop();
+            for again in [false, true] {
+                let (drops, told, at) = listen();
+                let one = PathBuf::from("one.pdf");
+                at.set(here(1.));
+                drops.hear(&WindowEvent::HoveredFile(one.clone()));
+                drops.hear(&WindowEvent::DroppedFile(one.clone()));
+                if again {
+                    drops.hear(&WindowEvent::HoveredFile("two.pdf".into()));
+                }
+                drops.hear(&WindowEvent::HoveredFileCancelled);
+                mock_elapsed_time(LOOK * 5);
+                let dropped = Drag::Dropped(vec![one], here(1.));
+                assert!(told.borrow().contains(&dropped), "{told:?}");
+                assert_eq!(told.borrow().contains(&Drag::Left), again, "{told:?}");
+            }
+        }
+
+        #[test]
+        fn the_pointer_moving_in_the_window_ends_a_drag() {
+            i_slint_backend_testing::init_no_event_loop();
+            let (drops, told, _) = listen();
+            let moved = WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: (3., 4.).into(),
+            };
+            drops.hear(&moved);
+            mock_elapsed_time(LOOK * 3);
+            assert!(told.borrow().is_empty(), "nothing was dragged");
+            drops.hear(&WindowEvent::HoveredFile("one.pdf".into()));
+            mock_elapsed_time(LOOK);
+            assert_eq!(told.take(), [Drag::Over(None)]);
+            drops.hear(&moved);
+            drops.hear(&moved);
+            mock_elapsed_time(LOOK * 5);
+            assert_eq!(told.take(), [Drag::Left]);
+        }
+
+        #[test]
+        fn other_events_say_nothing_and_stop_nothing() {
+            i_slint_backend_testing::init_no_event_loop();
+            let (drops, told, _) = listen();
+            drops.hear(&WindowEvent::HoveredFile("one.pdf".into()));
+            drops.hear(&WindowEvent::Focused(false));
+            drops.hear(&WindowEvent::RedrawRequested);
+            mock_elapsed_time(LOOK);
+            assert_eq!(told.take(), [Drag::Over(None)]);
+        }
     }
 }

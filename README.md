@@ -533,19 +533,34 @@ keep their own tooltip bubble. An app uses one tooltip family in a window: `TipB
 
 ## Files dropped on the window
 
+Slint keeps **one** filter for the native events of a window, and a second `on_winit_window_event`
+replaces the first without a word. So the kit installs none. The app passes the events on to a
+`Listener`, in the filter it has already, or in one like this when it has none:
+
 ```rust
-use maktab_kit::drops::{self, Drag};
-drops::install(&ui, |ui, drag| match drag {
+use maktab_kit::drops::{Drag, Listener};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+
+let drops = Listener::new(&ui, |ui, drag| match drag {
     Drag::Over(at) => { /* show what happens when the files are let go here */ }
     Drag::Left => { /* hide it again */ }
     Drag::Dropped(paths, at) => { /* open them, or put them where `at` is */ }
 });
+ui.window().on_winit_window_event(move |_, event| {
+    if let WindowEvent::Focused(active) = event { /* what the app did here before */ }
+    drops.hear(event);
+    EventResult::Propagate
+});
 ```
 
-`at` is the place in the window, from its left and top edge. It is `None` when the system does not
-say. This works on Windows, macOS and Linux with X11. A window on Wayland is not told about dragged
-files, so keep a button for choosing files as well. The kit uses the one filter that Slint has for
-the events of the native window: an app with a filter of its own cannot use both.
+- Look for `on_winit_window_event` in the app first. There may be only one for each window.
+- A drop opens a file like Open does: ask the same question about unsaved changes first, and ignore
+  the drop while a dialog or a question is open.
+- Read the files right away. Some programs delete theirs as soon as they have handed them over.
+- `at` is the place in the window, from its left and top edge. It is `None` when the system does not
+  say.
+- This works on Windows, macOS and Linux with X11. A window on Wayland is not told about dragged
+  files, so keep a button for choosing files as well.
 
 ## Recent files and the File menu
 

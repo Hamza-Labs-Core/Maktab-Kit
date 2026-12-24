@@ -6,7 +6,8 @@ use maktab_kit::help::{Kind, Reader};
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, Language, Theme};
 use maktab_kit_gallery::{
-    GUIDE, Gallery, HelpWindow, KitText, MaktabHelp, Tokens, adopt_help, adopt_settings, wire,
+    BareBar, GUIDE, Gallery, HelpWindow, KitText, MaktabHelp, MaktabSettings, Tokens, adopt_help,
+    adopt_settings, wire,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
@@ -148,6 +149,89 @@ fn the_button_and_f1_open_help_in_the_apps_language() {
         key(&bed.ui, Key::F1);
         assert!(open.window().is_visible(), "F1 opens it again");
         key(&open, Key::Escape);
+    }
+}
+
+const HELD: [Key; 4] = [Key::Control, Key::Shift, Key::Alt, Key::Meta];
+
+/// The text field of the open command field.
+fn command_input<T: ComponentHandle>(ui: &T, label: &str) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, label)
+        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+}
+
+#[test]
+fn f1_with_another_key_held_is_not_help() {
+    let bed = bed(true);
+    let label = bed.ui.global::<KitText>().get_type_command();
+    for palette in [false, true] {
+        if palette {
+            with(&bed.ui, Key::Control, "k");
+            assert!(command_input(&bed.ui, &label).is_some());
+        }
+        for held in HELD {
+            let name = format!("{held:?}");
+            with(&bed.ui, held, Key::F1);
+            assert!(settings::window::<HelpWindow>().is_none(), "{name}");
+        }
+    }
+    // F1 alone opens help from the command field, which closes.
+    key(&bed.ui, Key::F1);
+    assert!(window().window().is_visible());
+    assert!(command_input(&bed.ui, &label).is_none());
+}
+
+#[test]
+fn the_title_bar_and_the_command_field_take_the_keys_without_chrome_keys() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = BareBar::new().unwrap();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let note = |what: &'static str| {
+        let log = log.clone();
+        move || log.borrow_mut().push(what)
+    };
+    ui.on_app_key(note("app"));
+    ui.global::<MaktabSettings>().on_open(note("settings"));
+    let help = note("help");
+    ui.global::<MaktabHelp>().on_open(move |_| help());
+    ui.show().unwrap();
+    ui.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    // The first control of the bar.
+    key(&ui, Key::Tab);
+    // Without the shared windows the bar takes nothing.
+    key(&ui, Key::F1);
+    with(&ui, Key::Control, ",");
+    assert_eq!(log.take(), ["app"]);
+    ui.global::<MaktabSettings>().set_ready(true);
+    ui.global::<MaktabHelp>().set_ready(true);
+    key(&ui, Key::F1);
+    for comma in [",", "،", "و"] {
+        with(&ui, Key::Control, comma);
+    }
+    assert_eq!(log.take(), ["help", "settings", "settings", "settings"]);
+    for held in HELD {
+        with(&ui, held, Key::F1);
+        assert_eq!(log.take(), ["app"], "the app's own key");
+    }
+    // The same in the open command field, which closes.
+    let label = ui.global::<KitText>().get_type_command();
+    for (held, text, opened) in [
+        (None, SharedString::from(Key::F1), "help"),
+        (Some(Key::Control), ",".into(), "settings"),
+    ] {
+        ui.invoke_open_palette();
+        assert!(command_input(&ui, &label).is_some());
+        for held in HELD {
+            with(&ui, held, Key::F1);
+        }
+        assert!(log.borrow().is_empty());
+        match held {
+            Some(held) => with(&ui, held, text),
+            None => key(&ui, text),
+        }
+        assert_eq!(log.take(), [opened]);
+        assert!(command_input(&ui, &label).is_none(), "it closed");
     }
 }
 

@@ -102,6 +102,27 @@ export global RecentFiles {
     }
 }
 
+/// The keys of the shared windows: Settings on Ctrl+, and help on F1, in apps
+/// that have them. `ChromeKeys`, the title bar and what opens from it ask here.
+global SharedKeys {
+    pure function settings(e: KeyEvent) -> bool {
+        // The comma, and what the same key gives in the Arabic layout.
+        return MaktabSettings.ready && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
+            && (e.text == "," || e.text == "،" || e.text == "و");
+    }
+    // F1 alone: with Ctrl, Shift, Alt or Meta it is the app's.
+    pure function help(e: KeyEvent) -> bool {
+        return MaktabHelp.ready && e.text == Key.F1
+            && !e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && !e.modifiers.meta;
+    }
+    public pure function has(e: KeyEvent) -> bool { return self.settings(e) || self.help(e); }
+    public function run(e: KeyEvent) -> EventResult {
+        if self.settings(e) { MaktabSettings.open(); return accept; }
+        if self.help(e) { MaktabHelp.open(""); return accept; }
+        return reject;
+    }
+}
+
 component PaperMenu inherits Rectangle {
     in property <bool> compact;
     width: compact ? 60px : toggle.width + 32px;
@@ -175,6 +196,7 @@ component PaperMenu inherits Rectangle {
                 keys := FocusScope {
                     init => { if i == 0 { self.focus(); } }
                     key-pressed(e) => {
+                        if SharedKeys.has(e) { root.dismiss-menu(); return SharedKeys.run(e); }
                         if e.text == Key.Escape { root.dismiss-menu(); return accept; }
                         if e.text == Key.Return || e.text == " " { root.apply-choice(i); return accept; }
                         return reject;
@@ -405,211 +427,219 @@ export component TitleBar inherits Rectangle {
         background: Tokens.border-card;
     }
 
-    // Start zone.
-    start := Row {
-        x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
-        width: root.zone-width;
-        height: parent.height;
-        gap: 8px;
-        switcher := Button {
-            label: (Tokens.rtl ? root.me.ar : root.me.en) + " · " + KitText.switch-apps;
-            width: name.preferred-width + 55px;
-            trigger => { root.open-switcher(); }
-            Row {
-                x: 6px;
-                width: parent.width - 14px;
-                gap: 7px;
-                Image { width: 20px; height: 20px; source: root.me.icon; }
-                name := Text {
-                    text: Tokens.rtl ? root.me.ar : root.me.en;
+    // Help and Settings open by key from the bar's own controls too, in an app
+    // whose bar is outside `ChromeKeys`.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => { return SharedKeys.run(e); }
+
+        // Start zone.
+        start := Row {
+            x: Tokens.rtl ? parent.width - self.width - 10px : 10px;
+            width: root.zone-width;
+            height: parent.height;
+            gap: 8px;
+            switcher := Button {
+                label: (Tokens.rtl ? root.me.ar : root.me.en) + " · " + KitText.switch-apps;
+                width: name.preferred-width + 55px;
+                trigger => { root.open-switcher(); }
+                Row {
+                    x: 6px;
+                    width: parent.width - 14px;
+                    gap: 7px;
+                    Image { width: 20px; height: 20px; source: root.me.icon; }
+                    name := Text {
+                        text: Tokens.rtl ? root.me.ar : root.me.en;
+                        color: Tokens.ink;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Glyph { width: 10px; height: 10px; stroke-width: 2px; commands: IconPaths.chevron-down; }
+                }
+            }
+            Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
+            if root.show-save: IconButton {
+                icon: AppIcons.save;
+                text: KitText.save;
+                shortcut: "Ctrl+S";
+                clicked => { root.save(); }
+            }
+            title := Rectangle {
+                visible: root.document != "" || root.editing;
+                width: self.visible ? min(title-text.preferred-width + 12px,
+                    max(40px, start.width - switcher.width - (root.show-save ? 66px : 30px) - badge.width)) : 0px;
+                height: 24px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: root.editing ? Tokens.accent : title-area.has-hover && root.can-rename ? Tokens.border-card : transparent;
+                background: root.editing ? Tokens.surface : transparent;
+                accessible-role: text;
+                accessible-label: KitText.document-title + ": " + root.document;
+                accessible-action-default => { if root.can-rename { root.start-rename(); } }
+                // Isolate the name so its own direction cannot reorder the bar.
+                title-text := Text {
+                    visible: !root.editing;
+                    x: 6px;
+                    width: parent.width - 12px;
+                    text: "\u{2068}" + root.document + "\u{2069}";
                     color: Tokens.ink;
-                    font-size: 12.5px;
-                    font-weight: 600;
+                    font-size: 12px;
+                    font-weight: 500;
+                    overflow: elide;
                     vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
                 }
-                Glyph { width: 10px; height: 10px; stroke-width: 2px; commands: IconPaths.chevron-down; }
+                title-area := TouchArea {
+                    enabled: root.can-rename && !root.editing;
+                    mouse-cursor: root.can-rename ? text : default;
+                    clicked => { root.start-rename(); }
+                }
+                if root.editing: title-input := Field {
+                    x: 6px;
+                    width: parent.width - 12px;
+                    init => { self.text = root.document; self.select-all(); self.focus(); }
+                    color: Tokens.ink;
+                    font-size: 12px;
+                    font-weight: 500;
+                    single-line: true;
+                    vertical-alignment: center;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                    accessible-label: KitText.document-title;
+                    accepted => {
+                        root.editing = false;
+                        if self.text != "" && self.text != root.document { root.rename(self.text); }
+                    }
+                    key-pressed(e) => {
+                        if e.text == Key.Escape { root.editing = false; return accept; }
+                        return reject;
+                    }
+                    changed has-focus => { if !self.has-focus { root.editing = false; } }
+                }
+            }
+            // Only claim "saved" when the file holds every change. The state is
+            // an icon; its tooltip and accessible name give the full text.
+            badge := StateIcon {
+                visible: root.saved || root.unsaved;
+                width: self.visible ? 16px : 0px;
+                state: root.saved ? StateKind.saved : StateKind.unsaved;
+                text: root.saved ? KitText.saved : KitText.unsaved;
+                focusable: self.visible;
             }
         }
-        Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
-        if root.show-save: IconButton {
-            icon: AppIcons.save;
-            text: KitText.save;
-            shortcut: "Ctrl+S";
-            clicked => { root.save(); }
-        }
-        title := Rectangle {
-            visible: root.document != "" || root.editing;
-            width: self.visible ? min(title-text.preferred-width + 12px,
-                max(40px, start.width - switcher.width - (root.show-save ? 66px : 30px) - badge.width)) : 0px;
-            height: 24px;
-            border-radius: 4px;
+
+        // Center zone: the command field.
+        if root.show-field: field := Rectangle {
+            x: (parent.width - root.center-width) / 2;
+            y: 7px;
+            width: root.center-width;
+            height: 26px;
+            border-radius: Tokens.radius;
             border-width: 1px;
-            border-color: root.editing ? Tokens.accent : title-area.has-hover && root.can-rename ? Tokens.border-card : transparent;
-            background: root.editing ? Tokens.surface : transparent;
-            accessible-role: text;
-            accessible-label: KitText.document-title + ": " + root.document;
-            accessible-action-default => { if root.can-rename { root.start-rename(); } }
-            // Isolate the name so its own direction cannot reorder the bar.
-            title-text := Text {
-                visible: !root.editing;
-                x: 6px;
-                width: parent.width - 12px;
-                text: "\u{2068}" + root.document + "\u{2069}";
-                color: Tokens.ink;
-                font-size: 12px;
-                font-weight: 500;
-                overflow: elide;
-                vertical-alignment: center;
-                horizontal-alignment: Tokens.rtl ? right : left;
-            }
-            title-area := TouchArea {
-                enabled: root.can-rename && !root.editing;
-                mouse-cursor: root.can-rename ? text : default;
-                clicked => { root.start-rename(); }
-            }
-            if root.editing: title-input := Field {
-                x: 6px;
-                width: parent.width - 12px;
-                init => { self.text = root.document; self.select-all(); self.focus(); }
-                color: Tokens.ink;
-                font-size: 12px;
-                font-weight: 500;
-                single-line: true;
-                vertical-alignment: center;
-                horizontal-alignment: Tokens.rtl ? right : left;
-                accessible-label: KitText.document-title;
-                accepted => {
-                    root.editing = false;
-                    if self.text != "" && self.text != root.document { root.rename(self.text); }
-                }
+            background: Tokens.glass;
+            border-color: field-area.has-hover || field-focus.has-focus ? Tokens.border-strong : Tokens.border-control;
+            accessible-role: button;
+            accessible-label: KitText.command-field-label;
+            accessible-action-default => { root.open-palette(); }
+            field-focus := FocusScope {
+                focus-on-click: false;
                 key-pressed(e) => {
-                    if e.text == Key.Escape { root.editing = false; return accept; }
+                    if e.text == Key.Return || e.text == " " { root.open-palette(); return accept; }
                     return reject;
                 }
-                changed has-focus => { if !self.has-focus { root.editing = false; } }
             }
-        }
-        // Only claim "saved" when the file holds every change. The state is
-        // an icon; its tooltip and accessible name give the full text.
-        badge := StateIcon {
-            visible: root.saved || root.unsaved;
-            width: self.visible ? 16px : 0px;
-            state: root.saved ? StateKind.saved : StateKind.unsaved;
-            text: root.saved ? KitText.saved : KitText.unsaved;
-            focusable: self.visible;
-        }
-    }
-
-    // Center zone: the command field.
-    if root.show-field: field := Rectangle {
-        x: (parent.width - root.center-width) / 2;
-        y: 7px;
-        width: root.center-width;
-        height: 26px;
-        border-radius: Tokens.radius;
-        border-width: 1px;
-        background: Tokens.glass;
-        border-color: field-area.has-hover || field-focus.has-focus ? Tokens.border-strong : Tokens.border-control;
-        accessible-role: button;
-        accessible-label: KitText.command-field-label;
-        accessible-action-default => { root.open-palette(); }
-        field-focus := FocusScope {
-            focus-on-click: false;
-            key-pressed(e) => {
-                if e.text == Key.Return || e.text == " " { root.open-palette(); return accept; }
-                return reject;
-            }
-        }
-        Row {
-            x: 10px;
-            width: parent.width - 16px;
-            gap: 7px;
-            pack: space-between;
             Row {
-                width: parent.width - shortcut.width - 8px;
-                height: 26px;
+                x: 10px;
+                width: parent.width - 16px;
                 gap: 7px;
-                Glyph { width: 13px; height: 13px; stroke: Tokens.ink-muted; commands: IconPaths.search; }
-                Text {
-                    text: KitText.command-field;
-                    color: field-area.has-hover ? Tokens.ink-secondary : Tokens.ink-muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    overflow: elide;
+                pack: space-between;
+                Row {
+                    width: parent.width - shortcut.width - 8px;
+                    height: 26px;
+                    gap: 7px;
+                    Glyph { width: 13px; height: 13px; stroke: Tokens.ink-muted; commands: IconPaths.search; }
+                    Text {
+                        text: KitText.command-field;
+                        color: field-area.has-hover ? Tokens.ink-secondary : Tokens.ink-muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
+                shortcut := Chip { text: "Ctrl+K"; }
             }
-            shortcut := Chip { text: "Ctrl+K"; }
+            field-area := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-palette(); }
+            }
+            if field-focus.has-focus: Rectangle {
+                border-radius: Tokens.radius;
+                border-width: 2px;
+                border-color: Tokens.focus;
+            }
         }
-        field-area := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.open-palette(); }
-        }
-        if field-focus.has-focus: Rectangle {
-            border-radius: Tokens.radius;
-            border-width: 2px;
-            border-color: Tokens.focus;
-        }
-    }
 
-    // End zone, packed against the window edge.
-    end-zone := Row {
-        x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
-        width: root.zone-width + 4px;
-        height: parent.height;
-        gap: 6px;
-        pack: end;
-        if PageView.available: PaperMenu { compact: root.zone-width < 370px; }
-        if MaktabHelp.ready: HelpButton { }
-        // Language and theme are in Settings, in every app that has it
-        // (`maktab_kit::install_settings!`). Until then the bar keeps its two
-        // buttons, so no app is ever without a way to change them.
-        if MaktabSettings.ready: SettingsButton { }
-        // The icon shows the appearance a click switches to.
-        if !MaktabSettings.ready: IconButton {
-            icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
-            text: KitText.theme-hint;
-            clicked => { root.toggle-theme(); }
-        }
-        if root.show-language && !MaktabSettings.ready: IconButton {
-            icon: AppIcons.language;
-            text: KitText.language-hint;
-            clicked => { root.toggle-language(); }
-        }
-        // The window buttons, 32×28 with 2px between them.
-        Row {
-            width: 4px + 3 * 32px + 2 * 2px;
-            height: 28px;
-            gap: 2px;
+        // End zone, packed against the window edge.
+        end-zone := Row {
+            x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+            width: root.zone-width + 4px;
+            height: parent.height;
+            gap: 6px;
             pack: end;
-            accessible-role: groupbox;
-            accessible-label: KitText.window-controls;
-            Button {
-                label: KitText.minimize;
-                width: 32px;
-                trigger => { root.chrome("minimize"); }
-                Glyph { x: 10px; y: 8px; stroke-width: 2px; commands: IconPaths.minimize; }
+            if PageView.available: PaperMenu { compact: root.zone-width < 370px; }
+            if MaktabHelp.ready: HelpButton { }
+            // Language and theme are in Settings, in every app that has it
+            // (`maktab_kit::install_settings!`). Until then the bar keeps its two
+            // buttons, so no app is ever without a way to change them.
+            if MaktabSettings.ready: SettingsButton { }
+            // The icon shows the appearance a click switches to.
+            if !MaktabSettings.ready: IconButton {
+                icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
+                text: KitText.theme-hint;
+                clicked => { root.toggle-theme(); }
             }
-            max-button := Button {
-                label: root.maximized ? KitText.restore : KitText.maximize;
-                width: 32px;
-                outside-hover: root.maximize-hovered;
-                outside-press: root.maximize-pressed;
-                trigger => { root.chrome("maximize"); }
-                Glyph {
-                    x: 10.5px;
-                    y: 8.5px;
-                    width: 11px;
-                    height: 11px;
-                    stroke-width: 2px;
-                    commands: root.maximized ? IconPaths.restore : IconPaths.maximize;
+            if root.show-language && !MaktabSettings.ready: IconButton {
+                icon: AppIcons.language;
+                text: KitText.language-hint;
+                clicked => { root.toggle-language(); }
+            }
+            // The window buttons, 32×28 with 2px between them.
+            Row {
+                width: 4px + 3 * 32px + 2 * 2px;
+                height: 28px;
+                gap: 2px;
+                pack: end;
+                accessible-role: groupbox;
+                accessible-label: KitText.window-controls;
+                Button {
+                    label: KitText.minimize;
+                    width: 32px;
+                    trigger => { root.chrome("minimize"); }
+                    Glyph { x: 10px; y: 8px; stroke-width: 2px; commands: IconPaths.minimize; }
                 }
-            }
-            close := Button {
-                label: KitText.close;
-                width: 32px;
-                danger: true;
-                trigger => { root.chrome("close"); }
-                Glyph { x: 10px; y: 8px; stroke: close.hovered ? #ffffff : Tokens.ink-body; stroke-width: 2px; commands: IconPaths.close; }
+                max-button := Button {
+                    label: root.maximized ? KitText.restore : KitText.maximize;
+                    width: 32px;
+                    outside-hover: root.maximize-hovered;
+                    outside-press: root.maximize-pressed;
+                    trigger => { root.chrome("maximize"); }
+                    Glyph {
+                        x: 10.5px;
+                        y: 8.5px;
+                        width: 11px;
+                        height: 11px;
+                        stroke-width: 2px;
+                        commands: root.maximized ? IconPaths.restore : IconPaths.maximize;
+                    }
+                }
+                close := Button {
+                    label: KitText.close;
+                    width: 32px;
+                    danger: true;
+                    trigger => { root.chrome("close"); }
+                    Glyph { x: 10px; y: 8px; stroke: close.hovered ? #ffffff : Tokens.ink-body; stroke-width: 2px; commands: IconPaths.close; }
+                }
             }
         }
     }
@@ -716,6 +746,11 @@ export component TitleBar inherits Rectangle {
                 }
             }
             capture-key-pressed(e) => {
+                // This popup has its own keys: none reach `ChromeKeys`.
+                if SharedKeys.has(e) {
+                    palette.close();
+                    return SharedKeys.run(e);
+                }
                 if e.text == Key.Escape {
                     palette.close();
                     return accept;
@@ -841,8 +876,9 @@ export component TitleBar inherits Rectangle {
 }
 
 /// Wraps the app's window content and opens the command field on Ctrl+K, and
-/// Settings on Ctrl+, and help on F1 in apps that have them (Cmd on a Mac),
-/// wherever keyboard focus is inside it. Give it focus at startup
+/// Settings on Ctrl+, and help on F1 alone in apps that have them (Cmd on a
+/// Mac), wherever keyboard focus is inside it. The title bar and its command
+/// field take the last two by themselves. Give it focus at startup
 /// (`forward-focus` on the window) so the shortcut works from the start.
 export component ChromeKeys inherits FocusScope {
     callback open-palette();
@@ -857,17 +893,7 @@ export component ChromeKeys inherits FocusScope {
             root.open-palette();
             return accept;
         }
-        // The comma, and what the same key gives in the Arabic layout.
-        if MaktabSettings.ready && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift
-            && (e.text == "," || e.text == "،" || e.text == "و") {
-            MaktabSettings.open();
-            return accept;
-        }
-        if MaktabHelp.ready && e.text == Key.F1 {
-            MaktabHelp.open("");
-            return accept;
-        }
-        return reject;
+        return SharedKeys.run(e);
     }
     capture-key-pressed(e) => { return root.handle(e); }
     key-pressed(e) => {

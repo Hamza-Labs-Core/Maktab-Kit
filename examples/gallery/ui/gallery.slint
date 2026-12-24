@@ -642,3 +642,26 @@ export component FileMenuPreview inherits Window {
         answered => { root.answered(); }
     }
 }
+
+/// A title bar that is not inside `ChromeKeys`, as in an app that handles its
+/// other keys by itself.
+export component BareBar inherits Window {
+    width: 1200px;
+    height: 200px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    callback app-key();
+    public function open-palette() { bar.open-palette(); }
+    // What the bar leaves goes on to the app.
+    FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.text == Key.F1 { root.app-key(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            alignment: start;
+            bar := TitleBar { app: 5; }
+        }
+    }
+}

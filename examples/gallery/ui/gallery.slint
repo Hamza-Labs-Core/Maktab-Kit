@@ -646,8 +646,24 @@ export component FileMenuPreview inherits Window {
     }
 }
 
-/// A title bar that is not inside `ChromeKeys`, as in an app that handles its
-/// other keys by itself.
+/// An app with a shortcut of its own inside `ChromeKeys`, and nothing to click.
+export component AppKeysPreview inherits Window {
+    width: 300px;
+    height: 200px;
+    callback app-key();
+    callback open-palette();
+    forward-focus: page;
+    ChromeKeys {
+        open-palette => { root.open-palette(); }
+        page := FocusScope {
+            key-pressed(e) => {
+                if e.modifiers.control && e.text == "s" { root.app-key(); return accept; }
+                return reject;
+            }
+        }
+    }
+}
+
 /// A field for a password alone in its window.
 export component PasswordPreview inherits Window {
     in-out property <string> typed <=> field.text;
@@ -658,6 +674,8 @@ export component PasswordPreview inherits Window {
     field := Field { input-type: password; width: 100%; height: 100%; }
 }
 
+/// A title bar that is not inside `ChromeKeys`, as in an app that handles its
+/// other keys by itself.
 export component BareBar inherits Window {
     width: 1200px;
     height: 200px;

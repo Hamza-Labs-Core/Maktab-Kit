@@ -326,7 +326,9 @@ fn each_occasion_says_what_happens_next() {
                 let save = button(&ui, words(rtl, occasion)[0]);
                 let read = save.accessible_description().unwrap();
                 assert_eq!(read, format!("{title} {lost}"));
-                words(rtl, occasion).map(|word| button(&ui, word));
+                for word in words(rtl, occasion) {
+                    button(&ui, word);
+                }
             }
         }
     }

@@ -3,11 +3,11 @@
 //! keyboard to itself. A menu closes; a question stays until it is answered.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit_gallery::{
-    BareBar, FileMenuPreview, KitText, MaktabHelp, MaktabSettings, PageSample, PageView,
-    RecentFiles, SaveDialogPreview, SaveQuestion, Tokens, UnsavedPreview,
+    AppKeysPreview, BareBar, FileMenuPreview, KitText, MaktabHelp, MaktabSettings, PageSample,
+    PageView, RecentFiles, SaveDialogPreview, SaveQuestion, Tokens, UnsavedPreview,
 };
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, Global, ModelRc, SharedString};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, SharedString};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -88,6 +88,35 @@ fn takes_the_keys<T: ComponentHandle>(
         key(ui, None, Key::Escape);
         assert!(!shown(ui, label), "{name} after Escape");
         assert!(log.borrow().is_empty(), "{name} after Escape");
+    }
+}
+
+#[test]
+fn clicks_on_an_empty_place_leave_the_keys_to_the_app() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppKeysPreview::new().unwrap();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = log.clone();
+    ui.on_app_key(move || sink.borrow_mut().push("app"));
+    let sink = log.clone();
+    ui.on_open_palette(move || sink.borrow_mut().push("palette"));
+    ui.show().unwrap();
+    ui.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let position = LogicalPosition::new(150., 100.);
+    let button = PointerEventButton::Left;
+    // The focus could go to and fro, so once is not enough.
+    for click in 0..4 {
+        for event in [
+            WindowEvent::PointerMoved { position },
+            WindowEvent::PointerPressed { position, button },
+            WindowEvent::PointerReleased { position, button },
+        ] {
+            ui.window().dispatch_event(event);
+        }
+        key(&ui, Some(Key::Control), "s");
+        key(&ui, Some(Key::Control), "k");
+        assert_eq!(log.take(), ["app", "palette"], "click {click}");
     }
 }
 

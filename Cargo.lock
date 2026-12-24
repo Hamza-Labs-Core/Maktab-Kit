@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-install"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "flate2",
  "maktab-kit",
@@ -2693,13 +2693,14 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "ed25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "i-slint-backend-testing",
  "libc",
+ "objc2-app-kit 0.3.2",
  "rfd",
  "roxmltree",
  "semver",
@@ -2713,12 +2714,13 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
  "zip",
 ]
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "i-slint-backend-testing",
  "maktab-kit",
@@ -2730,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -2750,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-suite-setup"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -2774,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-uninstall"
-version = "0.9.26"
+version = "0.9.29"
 dependencies = [
  "embed-resource",
  "maktab-kit",

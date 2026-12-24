@@ -59,11 +59,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.26
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.29
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.26                 # the same ref as in `uses:`
+      kit-ref: v0.9.29                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -108,7 +108,7 @@ Check it on every pull request, so a release cannot first fail on the tag. Add
 a step to a CI job that has Rust, with the Kit version of `release.yml`:
 
 ```yaml
-- uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.26
+- uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.29
   with:
     package: jadawel
 ```
@@ -185,7 +185,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.26
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.29
   with:
     files: |
       dist/app/App.exe
@@ -311,7 +311,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.26", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.29", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**

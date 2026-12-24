@@ -110,6 +110,8 @@ component Question inherits FocusScope {
     in property <string> title;
     in property <string> text;
     in property <string> note;
+    in property <int> asked;
+    changed asked => { root.take-focus(); }
     callback answered(UnsavedAnswer);
 
     function take-focus() { list.content-y = 0px; save.take-focus(); }
@@ -271,7 +273,7 @@ component Question inherits FocusScope {
     }
 }
 
-/// Fills the window; put it last there. The app sets `open` to ask. An answer
+/// Fills the window; put it last there. `ask()` or `open` shows it. An answer
 /// closes the question first and then calls `answered`, where the app gives
 /// the focus back to where it was. Escape and a click beside the box are
 /// `keep`.
@@ -296,6 +298,10 @@ export component UnsavedDialog inherits Rectangle {
             : root.occasion == UnsavedOccasion.update ? " before updating?" : " before closing?");
     in property <string> text: Tokens.rtl ? "إن تجاهلتها فستفقدها." : "If you discard them, they are lost.";
     callback answered(UnsavedAnswer);
+    private property <int> asked;
+    /// Ask, also when the question may be open already, for something else: the
+    /// focus is on Save in both cases.
+    public function ask() { root.open = true; root.asked += 1; }
     width: 100%;
     height: 100%;
     if root.open: Question {
@@ -304,6 +310,7 @@ export component UnsavedDialog inherits Rectangle {
         title: root.title;
         text: root.text;
         note: root.note;
+        asked: root.asked;
         answered(chosen) => { root.answered(chosen); }
     }
 }

@@ -14,6 +14,7 @@ export component UnsavedPreview inherits Window {
     out property <bool> document-has-focus: page.has-focus;
     callback answered(UnsavedAnswer);
     public function edit() { page.focus(); }
+    public function ask() { unsaved.ask(); }
     title: "Maktab";
     min-width: 200px;
     min-height: 200px;
@@ -48,7 +49,7 @@ export component UnsavedPreview inherits Window {
             }
         }
     }
-    UnsavedDialog {
+    unsaved := UnsavedDialog {
         open <=> root.asking;
         occasion: root.occasion;
         name: root.document;

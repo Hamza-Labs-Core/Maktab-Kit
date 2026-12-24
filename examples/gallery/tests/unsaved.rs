@@ -257,6 +257,21 @@ fn the_next_document_starts_on_save() {
 }
 
 #[test]
+fn asking_again_brings_the_focus_back_to_save() {
+    let (ui, log) = preview();
+    ui.invoke_ask();
+    press(&ui, Key::Tab);
+    // As an update that ends and a window that closes, in one turn.
+    ui.set_asking(false);
+    ui.invoke_edit();
+    ui.set_occasion(UnsavedOccasion::Update);
+    ui.invoke_ask();
+    press(&ui, Key::Return);
+    assert_eq!(log.take(), [UnsavedAnswer::Save]);
+    assert!(!ui.get_asking() && ui.get_document_has_focus());
+}
+
+#[test]
 fn each_occasion_says_what_happens_next() {
     let (ui, _) = preview();
     ui.set_asking(true);

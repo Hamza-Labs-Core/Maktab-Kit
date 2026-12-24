@@ -560,6 +560,8 @@ ui.global::<FileNames>().on_short(|name| maktab_kit::names::short(&name).into())
 
 - `save`: save, and close only after that really worked. A file without a name opens "Save as". When
   the user cancels that, or the save fails or would lose something, the document stays as it is.
+- `open` shows the question. Where it may be open already, for something else, call `ask()` on it: the
+  focus is on Save again.
 - `keep`: back to the document. Escape and a click beside the box answer this too. For an update the
   button says "Cancel update".
 - `discard`: go on without saving.

@@ -85,6 +85,10 @@ jobs:
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
           }
+      - name: Test how the signing action chooses and checks its installer
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./.github/scripts/test-installer-cache.ps1
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
       - if: ${{ !cancelled() }}

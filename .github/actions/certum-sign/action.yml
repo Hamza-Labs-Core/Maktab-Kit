@@ -7,15 +7,26 @@ description: >
   Windows runners only; refuses to run for pull requests. Calling it again in
   the same job reuses the SimplySign session, so no new one-time code is used.
 inputs:
+  prepare:
+    description: >
+      Only get the installer of SimplySign, from the cache or from Certum, and
+      sign nothing. For the start of a long job, without the other inputs: by the
+      time of signing, GitHub may have deleted the cache entry. When it fails,
+      the job goes on, and the call that signs tries again.
+    required: false
+    default: 'false'
   files:
-    description: Files to sign, one per line (paths relative to the workspace or absolute)
-    required: true
+    description: Files to sign, one per line (paths relative to the workspace or absolute). Needed to sign
+    required: false
+    default: ''
   username:
-    description: The SimplySign account (pass secrets.CERTUM_USERNAME)
-    required: true
+    description: The SimplySign account (pass secrets.CERTUM_USERNAME). Needed to sign
+    required: false
+    default: ''
   totp-secret:
-    description: The SimplySign TOTP seed or otpauth:// URI (pass secrets.CERTUM_TOTP_SECRET)
-    required: true
+    description: The SimplySign TOTP seed or otpauth:// URI (pass secrets.CERTUM_TOTP_SECRET). Needed to sign
+    required: false
+    default: ''
   description:
     description: Program name shown in the Windows signature prompt (signtool /d)
     required: false
@@ -38,16 +49,61 @@ runs:
       run: |
         if ($env:EVENT -in 'pull_request', 'pull_request_target') { throw 'Signing never runs for pull requests' }
         if (-not $IsWindows) { throw 'certum-sign runs on Windows runners only' }
+    - name: Find the place of the SimplySign installer
+      id: place
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate
+        $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+    # Kept by certum-cache.yml on the default branch. Only read here: what a tag
+    # saves, no other tag can read. The installer itself is checked before it is
+    # installed. But a cache is unpacked with full paths, so an altered entry
+    # could write other files of this runner too. Hence the step after this one,
+    # which sees a change to the scripts of this action and to nothing else.
+    - name: Take the installer from the cache
+      if: steps.place.outputs.needed == 'true'
+      continue-on-error: true
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.place.outputs.folder }}
+        key: ${{ steps.place.outputs.key }}
+        restore-keys: ${{ steps.place.outputs.key }}-
+    - name: Check that the cache did not change this action
+      if: steps.place.outputs.needed == 'true'
+      shell: pwsh
+      env:
+        SCRIPTS: ${{ steps.place.outputs.scripts }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The scripts of the signing action are not what they were before the cache was restored' }
+    - name: Have the installer ready
+      if: inputs.prepare == 'true'
+      shell: pwsh
+      run: |
+        try {
+          & "$env:GITHUB_ACTION_PATH/simplysign.ps1" fetch -Minutes 3
+          if ($env:MAKTAB_INSTALLER_FROM -eq 'download') { Write-Host '::warning::The SimplySign installer was not in the cache of this repository, so Certum had to answer. See "Keep the installer in the cache" in docs/RELEASING.md of Maktab-Kit' }
+        } catch { Write-Host "::warning::The SimplySign installer is neither in the cache nor to be had from Certum now. Signing tries again. $($_.Exception.Message)" }
+        # Or the step would fail with what curl ended with.
+        $global:LASTEXITCODE = 0
     - name: Install SimplySign Desktop
+      if: inputs.prepare != 'true'
       shell: pwsh
       run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" install'
     - name: Log in to SimplySign and find the Certum certificate
+      if: inputs.prepare != 'true'
       shell: pwsh
       env:
         CERTUM_USERNAME: ${{ inputs.username }}
         CERTUM_TOTP_SECRET: ${{ inputs.totp-secret }}
       run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" connect'
     - name: Sign and verify
+      if: inputs.prepare != 'true'
       shell: pwsh
       env:
         FILES: ${{ inputs.files }}

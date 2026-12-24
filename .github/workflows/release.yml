@@ -305,6 +305,13 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .maktab-kit
           persist-credentials: false
+      # Before the long build, and before other caches are restored: by the time
+      # of signing, GitHub may have deleted the entry.
+      - name: Have the SimplySign installer ready
+        if: runner.os == 'Windows'
+        uses: ./.maktab-kit/.github/actions/certum-sign
+        with:
+          prepare: true
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable

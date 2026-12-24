@@ -692,3 +692,128 @@ fn what_is_for_paper_only_is_not_saved() {
     bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
     std::fs::remove_file(to).unwrap();
 }
+
+/// Looks closely only when it may, and finds something on the pages from the
+/// second one on.
+struct Closer {
+    may: Arc<AtomicBool>,
+    asked: Arc<Mutex<Vec<usize>>>,
+}
+impl Source for Closer {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        Report.build(setup, cancel)
+    }
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+        self.asked.lock().unwrap().push(sheet);
+        while !self.may.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::yield_now();
+        }
+        let found = ("Page 2 has a broken picture.", "في الصفحة 2 صورة تالفة.");
+        let found = (setup.pages != "1").then(|| (found.0.into(), found.1.into()));
+        Ok(found.into_iter().collect())
+    }
+}
+
+fn closer(arabic: bool) -> (Bed, Arc<AtomicBool>, Arc<Mutex<Vec<usize>>>) {
+    let (may, asked) = (Arc::new(AtomicBool::new(false)), Arc::default());
+    let source = Closer {
+        may: may.clone(),
+        asked: Arc::clone(&asked),
+    };
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let bed = bed(Config::new(arabic, "Report"), source, printers);
+    (bed, may, asked)
+}
+
+const BROKEN: &str = "Page 2 has a broken picture.";
+
+/// The preview does not wait for it, and the note comes by itself.
+#[test]
+fn a_closer_look_comes_after_the_preview() {
+    let (bed, may, asked) = closer(false);
+    bed.session.resize(400, 400);
+    let view = bed.until("drawn", |v| v.preview.is_some() && !v.busy);
+    assert!(view.can_save && !view.failed && view.notes.is_empty());
+    may.store(true, Ordering::Relaxed);
+    let view = bed.until("told", |v| !v.notes.is_empty());
+    assert_eq!((view.notes.as_str(), view.failed), (BROKEN, true));
+    assert!(view.message.starts_with("Some parts") && !view.message.contains("again"));
+    // It is known now, so nothing is held back.
+    bed.until("ready", |v| v.can_print);
+    bed.session.print();
+    bed.until("printed", |v| v.outcome == Outcome::Printed);
+    // Other pages have nothing to tell, and it begins at the sheet on screen.
+    bed.session.go_to(2);
+    bed.session.write("copies", "2");
+    bed.session.choose("paper", 3);
+    bed.until("told again", |_| asked.lock().unwrap().last() == Some(&2));
+    bed.session.write("pages", "1");
+    let view = bed.until("fine", |v| !v.busy && v.notes.is_empty());
+    assert!(!view.failed);
+}
+
+/// What was asked for before that is done only after the user could read it.
+#[test]
+fn a_closer_look_is_told_before_printing_and_saving() {
+    let to = std::env::temp_dir().join(format!("maktab-closer-{}.pdf", std::process::id()));
+    for in_arabic in [false, true] {
+        // Printing.
+        let (bed, may, _) = closer(in_arabic);
+        bed.ready();
+        bed.session.print();
+        let view = bed.until("checking", |v| v.printing && !v.message.contains("Sending"));
+        assert_eq!(arabic(&view.message), in_arabic);
+        assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        may.store(true, Ordering::Relaxed);
+        let view = bed.until("held", |v| !v.printing);
+        assert!(view.failed && view.can_print && view.outcome == Outcome::None);
+        assert!(!view.notes.is_empty() && arabic(&view.message) == in_arabic);
+        assert!(in_arabic || view.message.ends_with("Print again if that is fine."));
+        assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        bed.session.print();
+        bed.until("printed", |v| v.outcome == Outcome::Printed);
+        assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
+
+        // Saving, with the end of the look before or after the place is known.
+        for early in [false, true] {
+            let (bed, may, _) = closer(in_arabic);
+            bed.ready();
+            bed.session.choosing();
+            if early {
+                may.store(true, Ordering::Relaxed);
+                bed.until("told", |v| !v.notes.is_empty());
+            }
+            bed.session.save(to.clone());
+            may.store(true, Ordering::Relaxed);
+            let view = bed.until("held", |v| !v.saving);
+            assert!(view.failed && view.can_save && !view.notes.is_empty());
+            assert!(in_arabic || view.message.ends_with("Save it again if that is fine."));
+            assert!(!to.exists());
+            bed.session.choosing();
+            bed.session.save(to.clone());
+            bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+            std::fs::remove_file(&to).unwrap();
+        }
+    }
+}
+
+/// Stopping while it still looks prints nothing, and pages without anything to
+/// tell are printed without another question.
+#[test]
+fn a_closer_look_can_be_stopped() {
+    let (bed, may, _) = closer(false);
+    bed.ready();
+    bed.session.print();
+    assert_eq!(bed.session.stop(), Some(Outcome::None));
+    let view = bed.until("stopped", |v| !v.printing);
+    assert!(view.can_print);
+    bed.session.write("pages", "1");
+    bed.session.print();
+    may.store(true, Ordering::Relaxed);
+    bed.until("printed", |v| v.outcome == Outcome::Printed);
+    assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
+}

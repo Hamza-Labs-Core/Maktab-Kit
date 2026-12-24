@@ -150,6 +150,7 @@ macro_rules! print_window {
                         &(o.hooks.suggest)(&ui),
                         ui.global::<PrintState>().get_arabic(),
                     );
+                    o.session.choosing();
                     let (o, weak) = (Rc::downgrade(&o), weak.clone());
                     $crate::files::save(ui.window(), place, move |answer| {
                         let Some(o) = o.upgrade().filter(|o| !o.closed.get()) else {

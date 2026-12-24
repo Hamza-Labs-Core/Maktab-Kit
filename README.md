@@ -880,6 +880,11 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **What the user should know** before printing, such as what is not on these pages, goes in
   `Printout::notes`, in English and Arabic. The window shows it above its buttons, and long notes
   scroll. Only `Printout::partial`, for what could not be drawn, is shown as an error.
+- **What only a closer look tells**, such as a picture that cannot be decoded, comes from
+  `Source::look`, so that it does not delay the preview. It runs in the background once the preview
+  is shown, from the sheet on screen on, and what it returns is added to the notes. Print and Save
+  as PDF wait for it. When it finds something new then, nothing is printed or saved yet: the window
+  shows it, and the user prints or saves again.
 - **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
   then, and the window shows the reason. It is made anew with every choice, so an app can offer a
   switch that allows it. This only turns off Save as PDF; it is no protection. On Windows, printers

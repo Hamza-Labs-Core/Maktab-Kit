@@ -143,4 +143,17 @@ pub trait Source: Send + Sync {
     /// The whole job as one PDF, with the real colours of the document.
     /// Called on a worker thread; check `cancel` between pages.
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout>;
+
+    /// What only a closer look at the pages of `build` tells: a sentence each,
+    /// in English and Arabic, for what cannot be drawn, such as a damaged
+    /// picture. The window adds them to its notes.
+    ///
+    /// Called on another thread once the preview is shown, or once the user
+    /// prints or saves. Neither waits for the preview, but both wait for this.
+    /// `sheet` is on screen, counted from 0: its pages come first. Check
+    /// `cancel` between pages, and keep what is known for the next choices.
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+        let _ = (setup, sheet, cancel);
+        Ok(Vec::new())
+    }
 }

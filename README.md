@@ -50,7 +50,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.33" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.34" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -758,6 +758,75 @@ a `{ name: "name", icon: name }` row to the group's `all` (the gallery lists `al
 directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks that it is the
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
+
+## Printing and "Save as PDF"
+
+`print/` is the crate `maktab-print`: a PDF writer that keeps text as text, the printers of
+Windows, macOS and Linux, and the state behind the print window. The kit's `print` feature joins
+it to `ui/print.slint`. It lives here, and not in one of the apps, because all five document
+apps need the same three parts; it is a crate of its own, without Slint, so that the wasm32 crates
+of the apps can use the writer (`default-features = false`).
+
+One PDF is what is saved, previewed and printed, so the three cannot differ. An app draws its
+pages on a `Canvas`, with the glyphs it already shaped and the letters each stands for:
+
+```rust
+use maktab_kit::print::{Cancel, Pages, Printout, Result, Setup, Source, compose, pdf::Canvas};
+
+maktab_kit::print_window!(EditorWindow); // beside slint::include_modules!()
+
+struct Paper(Document); // the document as it was when the window opened
+impl Source for Paper {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        // Lay out for setup.margins and setup.options, then:
+        compose(&info, &pages, setup, cancel)
+    }
+}
+
+// Ctrl+P
+print_window::open(&ui, Config::new(arabic, title), Arc::new(Paper(document)), print_window::Hooks {
+    suggest: Box::new(|ui| folder.join("Report.pdf")),
+    closed: Box::new(|ui, outcome| { /* focus the document, tell what was done */ }),
+    ..Default::default()
+});
+
+// In on_close_requested, before the question about unsaved changes:
+if print_window::hold_close(&ui) { return CloseRequestResponse::KeepWindowShown; }
+```
+
+```slint
+export { PrintState, PrintRow, PrintRowKind }
+// Over the document, before the TooltipLayer:
+if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.height - 40px; }
+```
+
+- **Text** is written in reading order for search and copy, Arabic too: each glyph has its letters
+  (ToUnicode, or ActualText), and right-to-left runs are marked. Fonts are embedded as subsets; one
+  whose license forbids it is drawn as shapes.
+- **Links** are only `http`, `https` and `mailto`.
+- **Windows** gets each page as pictures of its ink at up to 600 dots to the inch, since its
+  printers take no PDF. Each sheet is printed on paper of its own size where the printer has it.
+- **macOS and Linux** get the PDF itself, through CUPS. A job has one paper there, that of its
+  first sheet, or the usual one of the printer if it does not have that. A larger sheet, such as
+  one of A3 in a document of A4, becomes smaller to fit; the others keep their size, and the print
+  window says so.
+- **A running job** shows the page it is at on Windows. Closing the print window asks before it
+  stops the job, or a PDF that is not saved yet, and `print_window::hold_close` asks the same when
+  the app is to close. After `Outcome::Stopped`, tell the user that some pages may already have
+  been printed.
+- **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
+- **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
+  `Setup::options`.
+- **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
+  `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
+- PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.34
+
+- Nothing has to change. Printing is the new feature `print`: see
+  [Printing and "Save as PDF"](#printing-and-save-as-pdf).
+- An app that turns it on uses `library-notices` of this version or later. Older ones do not have
+  the license of the PDF library.
 
 ## Upgrading to 0.9.33
 

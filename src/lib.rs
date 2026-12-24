@@ -31,6 +31,8 @@
 //!   self-update support matching Bareed's `release.json` format, with
 //!   Ed25519 verification, HTTPS-only downloads, SHA-256 verification,
 //!   bilingual Arabic/English status formatting, and safe install handoff.
+//! - `print` (behind the `print` feature, off by default): the print window
+//!   and "Save as PDF" of the document apps, on the `maktab-print` crate.
 //!
 //! - `recent` and `files` (behind the `files` feature, off by default): the
 //!   files this app opened last, and the system's own windows for opening
@@ -56,6 +58,8 @@ pub mod motion;
 pub mod ooxml;
 pub mod paper;
 pub mod plural;
+#[cfg(feature = "print")]
+pub mod print;
 #[cfg(feature = "files")]
 pub mod recent;
 #[cfg(feature = "settings")]

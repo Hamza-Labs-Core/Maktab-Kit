@@ -3,18 +3,22 @@
 //! screen reader, held keys, the focus before and after it, both directions
 //! and narrow windows.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use maktab_kit_gallery::{FileNames, Tokens, UnsavedAnswer, UnsavedOccasion, UnsavedPreview};
+use maktab_kit_gallery::{Tokens, UnsavedAnswer, UnsavedOccasion, UnsavedPreview};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, LogicalSize, SharedString};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 type Log = Rc<RefCell<Vec<UnsavedAnswer>>>;
 
 fn preview() -> (UnsavedPreview, Log) {
     i_slint_backend_testing::init_no_event_loop();
     let ui = UnsavedPreview::new().unwrap();
-    ui.global::<FileNames>()
-        .on_short(|name| maktab_kit::names::short(&name).into());
+    maktab_kit::install_unsaved! { ui: ui, types: maktab_kit_gallery }
+    let log = shown(&ui);
+    (ui, log)
+}
+
+fn shown(ui: &UnsavedPreview) -> Log {
     ui.window().set_size(LogicalSize::new(900., 600.));
     ui.show().unwrap();
     ui.window()
@@ -23,7 +27,18 @@ fn preview() -> (UnsavedPreview, Log) {
     let log = Log::default();
     let sink = log.clone();
     ui.on_answered(move |answer| sink.borrow_mut().push(answer));
-    (ui, log)
+    log
+}
+
+fn wait(milliseconds: u64) {
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(milliseconds));
+}
+
+/// As long as a click on a question that just appeared says nothing.
+fn read_it() {
+    // First the question appears.
+    wait(0);
+    wait(600);
 }
 
 fn down(ui: &UnsavedPreview, key: impl Into<SharedString>) {
@@ -48,14 +63,30 @@ fn press(ui: &UnsavedPreview, key: impl Into<SharedString>) {
 }
 
 fn click(ui: &UnsavedPreview, position: LogicalPosition) {
-    let button = PointerEventButton::Left;
-    for event in [
-        WindowEvent::PointerPressed { position, button },
-        WindowEvent::PointerReleased { position, button },
-    ] {
-        ui.window().dispatch_event(event);
-    }
+    pointer_down(ui, position);
+    pointer_up(ui, position);
 }
+
+fn pointer_down(ui: &UnsavedPreview, position: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+}
+
+fn pointer_up(ui: &UnsavedPreview, position: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn middle(ui: &UnsavedPreview, label: &str) -> LogicalPosition {
+    let b = button(ui, label);
+    let (p, s) = (b.absolute_position(), b.size());
+    LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.)
+}
+
+/// Beside the box, at the bottom of the window.
+const BESIDE: LogicalPosition = LogicalPosition { x: 4., y: 590. };
 
 /// The words of the three buttons, in reading order.
 fn words(rtl: bool, occasion: UnsavedOccasion) -> [&'static str; 3] {
@@ -126,12 +157,8 @@ fn every_answer_by_keyboard_and_pointer() {
 
         for (label, answer) in words(rtl, UnsavedOccasion::Close).into_iter().zip(ANSWERS) {
             ui.set_asking(true);
-            let b = button(&ui, label);
-            let (p, s) = (b.absolute_position(), b.size());
-            click(
-                &ui,
-                LogicalPosition::new(p.x + s.width / 2., p.y + s.height / 2.),
-            );
+            read_it();
+            click(&ui, middle(&ui, label));
             assert_eq!(log.take(), [answer], "a click on {label}");
             // What a screen reader does.
             ui.set_asking(true);
@@ -140,12 +167,120 @@ fn every_answer_by_keyboard_and_pointer() {
         }
         // On the box: nothing. Beside it: keep.
         ui.set_asking(true);
+        read_it();
         let b = button(&ui, words(rtl, UnsavedOccasion::Close)[0]).absolute_position();
         click(&ui, LogicalPosition::new(width / 2., b.y - 10.));
         assert!(log.borrow().is_empty() && ui.get_asking());
-        click(&ui, LogicalPosition::new(4., 590.));
+        click(&ui, BESIDE);
         assert_eq!(log.take(), [UnsavedAnswer::Keep]);
     }
+}
+
+#[test]
+fn a_click_waits_until_the_question_can_be_read() {
+    let (ui, log) = preview();
+    for (at, answer) in [
+        (None, UnsavedAnswer::Discard),
+        (Some(BESIDE), UnsavedAnswer::Keep),
+    ] {
+        // The second click of a double-click, and an impatient third.
+        ui.set_asking(true);
+        let at = at.unwrap_or_else(|| middle(&ui, "Discard changes"));
+        click(&ui, at);
+        click(&ui, at);
+        wait(400);
+        click(&ui, at);
+        assert!(log.borrow().is_empty() && ui.get_asking(), "{answer:?}");
+        wait(200);
+        click(&ui, at);
+        assert_eq!(log.take(), [answer]);
+
+        // Down before that time and up after it.
+        ui.set_asking(true);
+        wait(0);
+        wait(300);
+        pointer_down(&ui, at);
+        wait(400);
+        pointer_up(&ui, at);
+        assert!(log.borrow().is_empty() && ui.get_asking(), "{answer:?}");
+        click(&ui, at);
+        assert_eq!(log.take(), [answer]);
+
+        // Asking for something else begins the time again.
+        ui.set_asking(true);
+        read_it();
+        ui.invoke_ask();
+        click(&ui, at);
+        assert!(log.borrow().is_empty() && ui.get_asking(), "{answer:?}");
+        wait(600);
+        click(&ui, at);
+        assert_eq!(log.take(), [answer]);
+    }
+    // The keyboard and a screen reader have nothing to wait for.
+    ui.set_asking(true);
+    press(&ui, Key::Return);
+    ui.set_asking(true);
+    button(&ui, "Discard changes").invoke_accessible_default_action();
+    assert_eq!(log.take(), [UnsavedAnswer::Save, UnsavedAnswer::Discard]);
+}
+
+#[test]
+fn a_double_click_answers_for_one_document() {
+    let (ui, log) = preview();
+    let weak = ui.as_weak();
+    let sink = log.clone();
+    ui.on_answered(move |answer| {
+        sink.borrow_mut().push(answer);
+        if sink.borrow().len() < 2 {
+            weak.unwrap().set_asking(true);
+        }
+    });
+    ui.set_asking(true);
+    read_it();
+    let at = middle(&ui, "Discard changes");
+    click(&ui, at);
+    click(&ui, at);
+    assert_eq!(*log.borrow(), [UnsavedAnswer::Discard]);
+    assert!(ui.get_asking(), "the next document is still asked about");
+    wait(600);
+    click(&ui, at);
+    assert_eq!(log.take().len(), 2);
+    assert!(!ui.get_asking());
+}
+
+#[test]
+fn a_name_cannot_turn_the_question_of_an_app_that_connected_nothing() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = UnsavedPreview::new().unwrap();
+    shown(&ui);
+    ui.set_document(
+        "a\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}b\nc.drawio"
+            .into(),
+    );
+    ui.set_asking(true);
+    dialog(
+        &ui,
+        "Save changes to “\u{2068}ab c.drawio\u{2069}” before closing?",
+    );
+}
+
+#[test]
+fn one_of_several_says_which() {
+    let (ui, _) = preview();
+    ui.set_asking(true);
+    let there = |text: &str| ElementHandle::find_by_accessible_label(&ui, text).count() == 1;
+    let read = |rtl| {
+        let save = button(&ui, words(rtl, UnsavedOccasion::Close)[0]);
+        save.accessible_description().unwrap()
+    };
+    ui.set_number(1);
+    ui.set_count(1);
+    assert!(!there("1 of 1") && !read(false).contains("1 of 1"));
+    ui.set_number(2);
+    ui.set_count(5);
+    assert!(there("2 of 5") && read(false).contains("2 of 5"));
+    ui.global::<Tokens>().set_rtl(true);
+    assert!(there("2 من 5") && read(true).contains("2 من 5"));
 }
 
 #[test]
@@ -286,6 +421,11 @@ fn each_occasion_says_what_happens_next() {
             UnsavedOccasion::OpenFile,
             "opening another file",
             "فتح ملف آخر",
+        ),
+        (
+            UnsavedOccasion::NewFile,
+            "creating a new file",
+            "إنشاء ملف جديد",
         ),
         (
             UnsavedOccasion::Template,

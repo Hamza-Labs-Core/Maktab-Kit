@@ -4,10 +4,10 @@
 //! `cargo run -p maktab-kit-gallery --bin unsaved_shots -- <folder>`.
 //!
 //! - `unsaved-<occasion>-<language>-<theme>@2x.png`: one for each occasion.
-//! - `-long-name`, `-narrow`, `-note` and `-discard-focus`: a long name
-//!   shortened in the middle, the buttons one below another, what saving does
-//!   to the file, and the keyboard on the last button.
-use maktab_kit_gallery::{Accents, FileNames, Tokens, UnsavedOccasion, UnsavedPreview};
+//! - `-long-name`, `-narrow`, `-note`, `-several` and `-discard-focus`: a long
+//!   name shortened in the middle, the buttons one below another, what saving
+//!   does to the file, one of several files, and the keyboard on the last button.
+use maktab_kit_gallery::{Accents, Tokens, UnsavedOccasion, UnsavedPreview};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
 use slint::{ComponentHandle, LogicalSize, Rgb8Pixel, SharedString};
@@ -50,8 +50,7 @@ fn main() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Headless(window.clone()))).expect("platform");
     let ui = UnsavedPreview::new().expect("preview");
-    ui.global::<FileNames>()
-        .on_short(|name| maktab_kit::names::short(&name).into());
+    maktab_kit::install_unsaved! { ui: ui, types: maktab_kit_gallery }
     let tokens = ui.global::<Tokens>();
     tokens.set_reduced_motion(true);
     tokens.set_accent(ui.global::<Accents>().get_rosoom());
@@ -81,6 +80,7 @@ fn main() {
             for (occasion, what) in [
                 (UnsavedOccasion::CloseTab, "close-tab"),
                 (UnsavedOccasion::OpenFile, "open-file"),
+                (UnsavedOccasion::NewFile, "new-file"),
                 (UnsavedOccasion::Template, "template"),
                 (UnsavedOccasion::Update, "update"),
                 (UnsavedOccasion::Close, "close"),
@@ -90,6 +90,10 @@ fn main() {
             }
             shot("discard-focus", 860., 2);
             shot("narrow", 340., 0);
+            ui.set_number(2);
+            ui.set_count(5);
+            shot("several", 860., 0);
+            ui.set_count(0);
             ui.set_note(pick(
                 "سيُزيل الحفظ التوقيع من هذا الملف.",
                 "Saving removes the signature from this file.",

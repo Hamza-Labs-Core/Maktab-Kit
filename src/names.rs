@@ -8,11 +8,8 @@ const MOST: usize = 44;
 const END: usize = 16;
 
 /// The name in one line, and a long one shortened in the middle, so that its
-/// start and its ending stay. Connect it to the kit's sentences about a file:
-///
-/// ```ignore
-/// ui.global::<FileNames>().on_short(|name| maktab_kit::names::short(&name).into());
-/// ```
+/// start and its ending stay. [`install_unsaved!`](crate::install_unsaved)
+/// connects it to the kit's sentences about a file.
 ///
 /// Marks that change the direction of the text around them are left out: a
 /// name with one could turn the rest of the sentence.
@@ -37,6 +34,24 @@ pub fn short(name: &str) -> String {
     found.push('…');
     found.extend(&letters[last..]);
     found
+}
+
+/// Connect the question about unsaved changes (`UnsavedDialog`) of a window:
+/// its long file names are shortened in the middle. Call it once for each
+/// window that has the question. The app's `.slint` exports `FileNames`.
+///
+/// ```ignore
+/// maktab_kit::install_unsaved! { ui: ui, types: crate }
+/// ```
+#[macro_export]
+macro_rules! install_unsaved {
+    (ui: $ui:expr, types: $types:path $(,)?) => {{
+        #[allow(unused_imports)]
+        use slint::ComponentHandle as _;
+        use $types as unsaved_types;
+        $ui.global::<unsaved_types::FileNames>()
+            .on_short(|name| $crate::names::short(&name).into());
+    }};
 }
 
 /// Embeddings, overrides, isolates and the marks for one direction.

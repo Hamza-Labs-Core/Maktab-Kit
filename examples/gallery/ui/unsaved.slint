@@ -8,6 +8,8 @@ export component UnsavedPreview inherits Window {
     in-out property <string> document: Tokens.rtl ? "مخطط الشبكة.drawio" : "Network plan.drawio";
     in property <UnsavedOccasion> occasion;
     in property <string> note;
+    in property <int> number;
+    in property <int> count;
     in-out property <bool> asking;
     /// What the document was given to write.
     in-out property <string> typed;
@@ -54,6 +56,8 @@ export component UnsavedPreview inherits Window {
         occasion: root.occasion;
         name: root.document;
         note: root.note;
+        number: root.number;
+        count: root.count;
         answered(answer) => {
             page.focus();
             root.answered(answer);

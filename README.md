@@ -545,7 +545,7 @@ export { FileNames, UnsavedAnswer, UnsavedOccasion }
 // Last in the window, over everything else:
 UnsavedDialog {
     open <=> root.asking;
-    occasion: UnsavedOccasion.close;   // or close-tab, open-file, template, update
+    occasion: UnsavedOccasion.close;   // or close-tab, open-file, new-file, template, update
     name: root.document;               // empty for a file that has no name yet
     answered(answer) => {
         root.focus-document();         // the focus goes back to where it was
@@ -555,7 +555,8 @@ UnsavedDialog {
 ```
 
 ```rust
-ui.global::<FileNames>().on_short(|name| maktab_kit::names::short(&name).into());
+// Once for each window with the question: long names are shortened in the middle.
+maktab_kit::install_unsaved! { ui: ui, types: crate }
 ```
 
 - `save`: save, and close only after that really worked. A file without a name opens "Save as". When
@@ -568,9 +569,16 @@ ui.global::<FileNames>().on_short(|name| maktab_kit::names::short(&name).into())
 - It takes the focus itself, on Save. Enter or Space answers when the key goes up, so a key that was
   already down when the question opened does nothing, and one that stays down does not reach the
   next window.
+- The pointer answers only 500 ms after the question appeared, after `ask()`, and after a next
+  question set inside `answered`; the press itself must begin after that. So the second click of a
+  double-click answers nothing. The buttons look the same meanwhile, and the keyboard and a screen
+  reader do not wait. A test that clicks a button waits 600 ms first.
 - An answer closes the question before `answered` runs. With several documents the app sets the next
   `name` and `open` there, and the focus is on Save again. `keep` for one of them keeps all of them
-  open.
+  open. `number` and `count` show which one it is, as "2 of 5"; leave them out for a single one.
+- **Remember the document's id, not the place of its tab**, while the question is open and while its
+  save runs. Tabs can move, open or close meanwhile, and the answer must reach the document it was
+  given for.
 - `note` adds a line about what saving does to this file, for example to its signature. `title` and
   `text` can be set for something that is not a file, such as a draft of a message.
 
@@ -804,8 +812,11 @@ file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 ## Upgrading to 0.9.35
 
 - `UnsavedDialog` replaces the app's own question about unsaved changes: see
-  [Unsaved changes](#unsaved-changes). The app exports `FileNames` from its `.slint` and connects
-  `on_short`. Nothing changes for an app that does not use it.
+  [Unsaved changes](#unsaved-changes). The app exports `FileNames` from its `.slint` and calls
+  `install_unsaved!`. Nothing changes for an app that does not use it.
+- For an app that already tried it from the branch: `install_unsaved!` replaces connecting
+  `on_short`; `UnsavedOccasion.new-file`, `number` and `count` are new and optional; clicks wait
+  500 ms, so tests that click have to wait too.
 
 ## Upgrading to 0.9.33
 

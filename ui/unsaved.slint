@@ -23,6 +23,8 @@ export enum UnsavedOccasion {
     close-tab,
     /// Another file opens in place of this one.
     open-file,
+    /// A new, empty file takes its place.
+    new-file,
     /// A template takes its place.
     template,
     /// The app updates, and closes for that. The middle button cancels it.
@@ -31,16 +33,38 @@ export enum UnsavedOccasion {
 
 /// File names in the sentences of the kit.
 export global FileNames {
-    /// Shortens a long name in the middle. Connect it to
-    /// `maktab_kit::names::short`; without that, a name is shown whole.
+    /// Shortens a long name in the middle. `maktab_kit::install_unsaved!`
+    /// connects it; without that, a long name is shown whole.
     pure callback short(string) -> string;
     /// The name set apart from the direction of the sentence around it.
     public pure function shown(name: string) -> string {
-        return "\u{2068}" + (self.short(name) == "" ? name : self.short(name)) + "\u{2069}";
+        return "\u{2068}" + (self.short(name) == "" ? self.plain(name) : self.short(name)) + "\u{2069}";
+    }
+    // Without the marks that could turn the sentence, and in one line: what
+    // `names::short` leaves out, also where nobody connected it.
+    pure function plain(name: string) -> string {
+        return name.replace-all("\u{61c}", "").replace-all("\u{200e}", "").replace-all("\u{200f}", "")
+            .replace-all("\u{202a}", "").replace-all("\u{202b}", "").replace-all("\u{202c}", "")
+            .replace-all("\u{202d}", "").replace-all("\u{202e}", "")
+            .replace-all("\u{2066}", "").replace-all("\u{2067}", "").replace-all("\u{2068}", "")
+            .replace-all("\u{2069}", "").replace-all("\n", " ").replace-all("\u{d}", " ");
     }
 }
 
+// Takes a click only when its press began while `awake`: a second click that
+// was meant for what was here before the question is no answer to it.
+component AwakeArea inherits TouchArea {
+    in property <bool> awake;
+    private property <bool> meant;
+    callback chosen();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.meant = root.awake; }
+    }
+    clicked => { if root.meant { root.chosen(); } }
+}
+
 component AnswerButton inherits Rectangle {
+    in property <bool> awake;
     in property <string> text;
     in property <string> description;
     in property <bool> primary;
@@ -94,7 +118,10 @@ component AnswerButton inherits Rectangle {
         vertical-alignment: center;
         accessible-role: none;
     }
-    area := TouchArea { clicked => { root.clicked(); } }
+    area := AwakeArea {
+        awake: root.awake;
+        chosen => { root.clicked(); }
+    }
     if focus.has-focus: Rectangle {
         x: -3px; y: -3px;
         width: parent.width + 6px; height: parent.height + 6px;
@@ -110,17 +137,35 @@ component Question inherits FocusScope {
     in property <string> title;
     in property <string> text;
     in property <string> note;
+    /// "2 of 5", or nothing.
+    in property <string> place;
     in property <int> asked;
-    changed asked => { root.take-focus(); }
+    changed asked => { root.start(); }
     callback answered(UnsavedAnswer);
 
-    function take-focus() { list.content-y = 0px; save.take-focus(); }
+    // Nobody has read the question yet: the pointer waits, the keys and a
+    // screen reader do not. Asking again counts from that moment.
+    private property <int> read-for: -1;
+    private property <bool> awake: root.read-for == root.asked;
+    timer := Timer {
+        interval: 500ms;
+        running: !root.awake;
+        triggered => { root.read-for = root.asked; }
+    }
+    function start() {
+        root.read-for = -1;
+        timer.restart();
+        list.content-y = 0px;
+        save.take-focus();
+    }
+    private property <string> read: (root.place == "" ? "" : root.place + ". ") + root.text + (root.note == "" ? "" : " " + root.note);
 
     private property <bool> escaping;
     private property <length> room: box.width - 44px;
     private property <length> widest: max(save.needed, keep.needed, discard.needed);
     private property <bool> stacked: 3 * root.widest + 20px > root.room;
-    private property <length> content: heading.height + 8px + message.height + (root.note == "" ? 0px : warning.height + 8px);
+    private property <length> above: root.place == "" ? 0px : counter.height + 4px;
+    private property <length> content: root.above + heading.height + 8px + message.height + (root.note == "" ? 0px : warning.height + 8px);
     private property <length> each: root.stacked ? root.room : root.widest;
 
     function answer(chosen: UnsavedAnswer) {
@@ -128,7 +173,7 @@ component Question inherits FocusScope {
         root.open = false;
         root.answered(chosen);
         // The app asked again at once, about the next document.
-        if root.open { root.take-focus(); }
+        if root.open { root.start(); }
     }
     function step(back: bool) {
         if save.has-focus { if back { discard.take-focus(); } else { keep.take-focus(); } }
@@ -139,7 +184,7 @@ component Question inherits FocusScope {
     width: 100%;
     height: 100%;
     focus-on-click: false;
-    init => { root.take-focus(); }
+    init => { root.start(); }
     // Nothing below may see a key while the question is open. Help and Settings
     // are windows of their own, so they open and the question stays.
     capture-key-pressed(e) => {
@@ -176,7 +221,10 @@ component Question inherits FocusScope {
     }
     Rectangle {
         background: Tokens.scrim;
-        TouchArea { clicked => { root.answer(UnsavedAnswer.keep); } }
+        AwakeArea {
+            awake: root.awake;
+            chosen => { root.answer(UnsavedAnswer.keep); }
+        }
     }
     box := Rectangle {
         width: min(520px, root.width - 32px);
@@ -192,7 +240,7 @@ component Question inherits FocusScope {
         drop-shadow-color: #0006;
         accessible-role: groupbox;
         accessible-label: root.title;
-        accessible-description: root.text + (root.note == "" ? "" : " " + root.note);
+        accessible-description: root.read;
         // A click on the box is not one beside it.
         TouchArea {}
         list := ScrollView {
@@ -201,8 +249,18 @@ component Question inherits FocusScope {
             height: parent.height - row.height - 60px;
             content-width: self.width;
             content-height: root.content;
-            heading := Text {
+            counter := Text {
+                visible: root.place != "";
                 x: 0px; y: 0px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.place;
+                color: Tokens.ink-secondary;
+                font-size: 12px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            heading := Text {
+                x: 0px; y: root.above;
                 width: root.room;
                 height: self.preferred-height;
                 text: root.title;
@@ -213,7 +271,7 @@ component Question inherits FocusScope {
                 horizontal-alignment: Tokens.rtl ? right : left;
             }
             message := Text {
-                x: 0px; y: heading.height + 8px;
+                x: 0px; y: heading.y + heading.height + 8px;
                 width: root.room;
                 height: self.preferred-height;
                 text: root.text;
@@ -246,7 +304,8 @@ component Question inherits FocusScope {
                 x: Tokens.rtl ? row.width - self.width : 0px;
                 y: 0px;
                 text: Tokens.rtl ? "حفظ" : "Save";
-                description: root.title + " " + root.text + (root.note == "" ? "" : " " + root.note);
+                description: root.title + " " + root.read;
+                awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.save); }
                 focus-moved => { root.escaping = false; }
             }
@@ -257,6 +316,7 @@ component Question inherits FocusScope {
                 text: root.updating
                     ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
                     : Tokens.rtl ? "متابعة التحرير" : "Keep editing";
+                awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.keep); }
                 focus-moved => { root.escaping = false; }
             }
@@ -266,6 +326,7 @@ component Question inherits FocusScope {
                 x: root.stacked ? 0px : Tokens.rtl ? row.width - 3 * root.each - 20px : 2 * root.each + 20px;
                 y: root.stacked ? 84px : 0px;
                 text: Tokens.rtl ? "تجاهل التغييرات" : "Discard changes";
+                awake: root.awake;
                 clicked => { root.answer(UnsavedAnswer.discard); }
                 focus-moved => { root.escaping = false; }
             }
@@ -276,7 +337,8 @@ component Question inherits FocusScope {
 /// Fills the window; put it last there. `ask()` or `open` shows it. An answer
 /// closes the question first and then calls `answered`, where the app gives
 /// the focus back to where it was. Escape and a click beside the box are
-/// `keep`.
+/// `keep`. The pointer answers only half a second after the question appeared,
+/// so that no double-click runs on into it.
 export component UnsavedDialog inherits Rectangle {
     in-out property <bool> open;
     in property <UnsavedOccasion> occasion;
@@ -284,23 +346,29 @@ export component UnsavedDialog inherits Rectangle {
     in property <string> name;
     /// What saving itself does to this file, when the user should know first.
     in property <string> note;
+    /// Which of several documents this is, as "2 of 5". It shows when there is
+    /// more than one.
+    in property <int> number;
+    in property <int> count;
     /// For something that is not a file, such as a draft of a message.
     in property <string> title: Tokens.rtl
         ? (root.name == "" ? "أتريد حفظ التغييرات" : "أتريد حفظ التغييرات في «" + FileNames.shown(root.name) + "»") + (
             root.occasion == UnsavedOccasion.close-tab ? " قبل إغلاق علامة التبويب؟"
             : root.occasion == UnsavedOccasion.open-file ? " قبل فتح ملف آخر؟"
+            : root.occasion == UnsavedOccasion.new-file ? " قبل إنشاء ملف جديد؟"
             : root.occasion == UnsavedOccasion.template ? " قبل استخدام القالب؟"
             : root.occasion == UnsavedOccasion.update ? " قبل التحديث؟" : " قبل الإغلاق؟")
         : (root.name == "" ? "Save your changes" : "Save changes to “" + FileNames.shown(root.name) + "”") + (
             root.occasion == UnsavedOccasion.close-tab ? " before closing the tab?"
             : root.occasion == UnsavedOccasion.open-file ? " before opening another file?"
+            : root.occasion == UnsavedOccasion.new-file ? " before creating a new file?"
             : root.occasion == UnsavedOccasion.template ? " before using the template?"
             : root.occasion == UnsavedOccasion.update ? " before updating?" : " before closing?");
     in property <string> text: Tokens.rtl ? "إن تجاهلتها فستفقدها." : "If you discard them, they are lost.";
     callback answered(UnsavedAnswer);
     private property <int> asked;
     /// Ask, also when the question may be open already, for something else: the
-    /// focus is on Save in both cases.
+    /// focus is on Save in both cases, and the pointer waits again.
     public function ask() { root.open = true; root.asked += 1; }
     width: 100%;
     height: 100%;
@@ -310,6 +378,7 @@ export component UnsavedDialog inherits Rectangle {
         title: root.title;
         text: root.text;
         note: root.note;
+        place: root.count < 2 ? "" : "" + root.number + (Tokens.rtl ? " من " : " of ") + root.count;
         asked: root.asked;
         answered(chosen) => { root.answered(chosen); }
     }

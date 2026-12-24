@@ -34,10 +34,14 @@ fn wait(milliseconds: u64) {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(milliseconds));
 }
 
+/// Ask, and let the question appear: Slint makes it a moment later.
+fn open(ui: &UnsavedPreview) {
+    ui.set_asking(true);
+    wait(0);
+}
+
 /// As long as a click on a question that just appeared says nothing.
 fn read_it() {
-    // First the question appears.
-    wait(0);
     wait(600);
 }
 
@@ -138,35 +142,35 @@ fn every_answer_by_keyboard_and_pointer() {
         ] {
             for answer in [SharedString::from(Key::Return), " ".into()] {
                 for steps in 0..4 {
-                    ui.set_asking(true);
+                    open(&ui);
                     (0..steps).for_each(|_| press(&ui, next));
                     press(&ui, answer.clone());
                     assert_eq!(log.take(), [ANSWERS[steps % 3]], "{next:?} {steps}");
-                    ui.set_asking(true);
+                    open(&ui);
                     (0..steps).for_each(|_| press(&ui, last));
                     press(&ui, answer.clone());
                     assert_eq!(log.take(), [ANSWERS[(3 - steps % 3) % 3]], "{last:?}");
                 }
             }
         }
-        ui.set_asking(true);
+        open(&ui);
         press(&ui, Key::Tab);
         press(&ui, Key::Escape);
         assert_eq!(log.take(), [UnsavedAnswer::Keep]);
         assert!(!ui.get_asking());
 
         for (label, answer) in words(rtl, UnsavedOccasion::Close).into_iter().zip(ANSWERS) {
-            ui.set_asking(true);
+            open(&ui);
             read_it();
             click(&ui, middle(&ui, label));
             assert_eq!(log.take(), [answer], "a click on {label}");
             // What a screen reader does.
-            ui.set_asking(true);
+            open(&ui);
             button(&ui, label).invoke_accessible_default_action();
             assert_eq!(log.take(), [answer], "the action of {label}");
         }
         // On the box: nothing. Beside it: keep.
-        ui.set_asking(true);
+        open(&ui);
         read_it();
         let b = button(&ui, words(rtl, UnsavedOccasion::Close)[0]).absolute_position();
         click(&ui, LogicalPosition::new(width / 2., b.y - 10.));
@@ -184,7 +188,7 @@ fn a_click_waits_until_the_question_can_be_read() {
         (Some(BESIDE), UnsavedAnswer::Keep),
     ] {
         // The second click of a double-click, and an impatient third.
-        ui.set_asking(true);
+        open(&ui);
         let at = at.unwrap_or_else(|| middle(&ui, "Discard changes"));
         click(&ui, at);
         click(&ui, at);
@@ -196,8 +200,7 @@ fn a_click_waits_until_the_question_can_be_read() {
         assert_eq!(log.take(), [answer]);
 
         // Down before that time and up after it.
-        ui.set_asking(true);
-        wait(0);
+        open(&ui);
         wait(300);
         pointer_down(&ui, at);
         wait(400);
@@ -207,7 +210,7 @@ fn a_click_waits_until_the_question_can_be_read() {
         assert_eq!(log.take(), [answer]);
 
         // Asking for something else begins the time again.
-        ui.set_asking(true);
+        open(&ui);
         read_it();
         ui.invoke_ask();
         click(&ui, at);
@@ -217,9 +220,9 @@ fn a_click_waits_until_the_question_can_be_read() {
         assert_eq!(log.take(), [answer]);
     }
     // The keyboard and a screen reader have nothing to wait for.
-    ui.set_asking(true);
+    open(&ui);
     press(&ui, Key::Return);
-    ui.set_asking(true);
+    open(&ui);
     button(&ui, "Discard changes").invoke_accessible_default_action();
     assert_eq!(log.take(), [UnsavedAnswer::Save, UnsavedAnswer::Discard]);
 }
@@ -235,7 +238,7 @@ fn a_double_click_answers_for_one_document() {
             weak.unwrap().set_asking(true);
         }
     });
-    ui.set_asking(true);
+    open(&ui);
     read_it();
     let at = middle(&ui, "Discard changes");
     click(&ui, at);
@@ -249,25 +252,41 @@ fn a_double_click_answers_for_one_document() {
 }
 
 #[test]
+fn a_question_opened_again_at_once_is_a_new_one() {
+    let (ui, log) = preview();
+    open(&ui);
+    read_it();
+    let at = middle(&ui, "Discard changes");
+    click(&ui, at);
+    // The save was over before the old question had left the window.
+    ui.set_asking(true);
+    click(&ui, at);
+    assert_eq!(log.take(), [UnsavedAnswer::Discard]);
+    assert!(ui.get_asking() && !ui.get_document_has_focus());
+    press(&ui, Key::Return);
+    assert_eq!(log.take(), [UnsavedAnswer::Save]);
+}
+
+#[test]
 fn a_name_cannot_turn_the_question_of_an_app_that_connected_nothing() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = UnsavedPreview::new().unwrap();
     shown(&ui);
     ui.set_document(
-        "a\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}b\nc.drawio"
+        "a\u{61c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}b\nc\t\u{85}d.drawio"
             .into(),
     );
-    ui.set_asking(true);
+    open(&ui);
     dialog(
         &ui,
-        "Save changes to “\u{2068}ab c.drawio\u{2069}” before closing?",
+        "Save changes to “\u{2068}ab c  d.drawio\u{2069}” before closing?",
     );
 }
 
 #[test]
 fn one_of_several_says_which() {
     let (ui, _) = preview();
-    ui.set_asking(true);
+    open(&ui);
     let there = |text: &str| ElementHandle::find_by_accessible_label(&ui, text).count() == 1;
     let read = |rtl| {
         let save = button(&ui, words(rtl, UnsavedOccasion::Close)[0]);
@@ -303,7 +322,7 @@ fn a_held_key_never_answers() {
 
     // The same for Space and Escape.
     for key in [SharedString::from(" "), Key::Escape.into()] {
-        ui.set_asking(true);
+        open(&ui);
         again(&ui, key.clone());
         up(&ui, key.clone());
         assert!(log.borrow().is_empty() && ui.get_asking(), "{key:?}");
@@ -312,7 +331,7 @@ fn a_held_key_never_answers() {
     }
 
     // A key that goes down on one button and up on another is no answer.
-    ui.set_asking(true);
+    open(&ui);
     down(&ui, Key::Return);
     press(&ui, Key::Tab);
     up(&ui, Key::Return);
@@ -374,7 +393,7 @@ fn the_next_document_starts_on_save() {
             weak.unwrap().set_asking(true);
         }
     });
-    ui.set_asking(true);
+    open(&ui);
     press(&ui, Key::Backtab);
     press(&ui, Key::Return);
     press(&ui, Key::Return);
@@ -409,7 +428,7 @@ fn asking_again_brings_the_focus_back_to_save() {
 #[test]
 fn each_occasion_says_what_happens_next() {
     let (ui, _) = preview();
-    ui.set_asking(true);
+    open(&ui);
     let cases = [
         (UnsavedOccasion::Close, "closing", "الإغلاق"),
         (
@@ -487,7 +506,7 @@ fn nothing_is_cut_at_any_width() {
             for name in ["Plan.drawio", long] {
                 ui.set_document(name.into());
                 ui.window().set_size(LogicalSize::new(width, 480.));
-                ui.set_asking(true);
+                open(&ui);
                 let at = words(rtl, UnsavedOccasion::Close).map(|word| {
                     let b = button(&ui, word);
                     let (p, s) = (b.absolute_position(), b.size());

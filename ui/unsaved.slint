@@ -43,11 +43,20 @@ export global FileNames {
     // Without the marks that could turn the sentence, and in one line: what
     // `names::short` leaves out, also where nobody connected it.
     pure function plain(name: string) -> string {
-        return name.replace-all("\u{61c}", "").replace-all("\u{200e}", "").replace-all("\u{200f}", "")
-            .replace-all("\u{202a}", "").replace-all("\u{202b}", "").replace-all("\u{202c}", "")
-            .replace-all("\u{202d}", "").replace-all("\u{202e}", "")
-            .replace-all("\u{2066}", "").replace-all("\u{2067}", "").replace-all("\u{2068}", "")
-            .replace-all("\u{2069}", "").replace-all("\n", " ").replace-all("\u{d}", " ");
+        // A few at a time, so that no expression gets too deep.
+        let s0 = name.replace-all("\u{61c}", "").replace-all("\u{200e}", "").replace-all("\u{200f}", "").replace-all("\u{202a}", "").replace-all("\u{202b}", "").replace-all("\u{202c}", "");
+        let s1 = s0.replace-all("\u{202d}", "").replace-all("\u{202e}", "").replace-all("\u{2066}", "").replace-all("\u{2067}", "").replace-all("\u{2068}", "").replace-all("\u{2069}", "");
+        let s2 = s1.replace-all("\u{0}", " ").replace-all("\u{1}", " ").replace-all("\u{2}", " ").replace-all("\u{3}", " ").replace-all("\u{4}", " ").replace-all("\u{5}", " ");
+        let s3 = s2.replace-all("\u{6}", " ").replace-all("\u{7}", " ").replace-all("\u{8}", " ").replace-all("\u{9}", " ").replace-all("\u{a}", " ").replace-all("\u{b}", " ");
+        let s4 = s3.replace-all("\u{c}", " ").replace-all("\u{d}", " ").replace-all("\u{e}", " ").replace-all("\u{f}", " ").replace-all("\u{10}", " ").replace-all("\u{11}", " ");
+        let s5 = s4.replace-all("\u{12}", " ").replace-all("\u{13}", " ").replace-all("\u{14}", " ").replace-all("\u{15}", " ").replace-all("\u{16}", " ").replace-all("\u{17}", " ");
+        let s6 = s5.replace-all("\u{18}", " ").replace-all("\u{19}", " ").replace-all("\u{1a}", " ").replace-all("\u{1b}", " ").replace-all("\u{1c}", " ").replace-all("\u{1d}", " ");
+        let s7 = s6.replace-all("\u{1e}", " ").replace-all("\u{1f}", " ").replace-all("\u{7f}", " ").replace-all("\u{80}", " ").replace-all("\u{81}", " ").replace-all("\u{82}", " ");
+        let s8 = s7.replace-all("\u{83}", " ").replace-all("\u{84}", " ").replace-all("\u{85}", " ").replace-all("\u{86}", " ").replace-all("\u{87}", " ").replace-all("\u{88}", " ");
+        let s9 = s8.replace-all("\u{89}", " ").replace-all("\u{8a}", " ").replace-all("\u{8b}", " ").replace-all("\u{8c}", " ").replace-all("\u{8d}", " ").replace-all("\u{8e}", " ");
+        let s10 = s9.replace-all("\u{8f}", " ").replace-all("\u{90}", " ").replace-all("\u{91}", " ").replace-all("\u{92}", " ").replace-all("\u{93}", " ").replace-all("\u{94}", " ");
+        let s11 = s10.replace-all("\u{95}", " ").replace-all("\u{96}", " ").replace-all("\u{97}", " ").replace-all("\u{98}", " ").replace-all("\u{99}", " ").replace-all("\u{9a}", " ");
+        return s11.replace-all("\u{9b}", " ").replace-all("\u{9c}", " ").replace-all("\u{9d}", " ").replace-all("\u{9e}", " ").replace-all("\u{9f}", " ");
     }
 }
 
@@ -141,6 +150,11 @@ component Question inherits FocusScope {
     in property <string> place;
     in property <int> asked;
     changed asked => { root.start(); }
+    // Counts the answers. The app may open the question again before Slint has
+    // taken this one away, and then it is a new one all the same.
+    private property <int> answers;
+    private property <int> turn: root.open ? root.answers : -1;
+    changed turn => { if root.open { root.start(); } }
     callback answered(UnsavedAnswer);
 
     // Nobody has read the question yet: the pointer waits, the keys and a
@@ -170,6 +184,8 @@ component Question inherits FocusScope {
 
     function answer(chosen: UnsavedAnswer) {
         root.escaping = false;
+        root.read-for = -1;
+        root.answers += 1;
         root.open = false;
         root.answered(chosen);
         // The app asked again at once, about the next document.

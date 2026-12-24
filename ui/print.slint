@@ -39,6 +39,8 @@ export struct PrintRow {
 
 export global PrintState {
     in-out property <bool> open;
+    /// The language of the window, which can change while it is open.
+    out property <bool> arabic: Tokens.rtl;
     in property <[PrintRow]> rows;
     /// The sheet shown, counted from 0, and how many there are.
     in property <int> page;
@@ -528,6 +530,10 @@ export component PrintPanel inherits Rectangle {
     // The keyboard comes back from the question, however it ended.
     property <bool> asking: PrintState.asking;
     changed asking => { if !root.asking { keys.focus(); } }
+
+    // The words of the rows come from Rust.
+    property <bool> arabic: PrintState.arabic;
+    changed arabic => { PrintState.refresh(); }
 
     // Nothing under the panel gets the pointer or the wheel.
     TouchArea { scroll-event(e) => { accept } }

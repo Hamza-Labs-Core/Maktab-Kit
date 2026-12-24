@@ -14,7 +14,7 @@ use maktab_kit_gallery::{
     MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, SharedString};
+use slint::{ComponentHandle, LogicalPosition, Model, SharedString};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -254,6 +254,45 @@ fn every_choice_has_a_name_and_a_role() {
             assert_eq!(role, Some(wanted), "{name}");
         }
     }
+}
+
+/// The language is chosen in Settings, which opens over the print window. All
+/// of the window changes with it, and nothing that was chosen in it.
+#[test]
+fn the_language_changes_while_it_is_open() {
+    let bed = bed(false, None);
+    bed.state().invoke_choose("paper".into(), 5);
+    bed.settle();
+    let words = || {
+        let mut out: Vec<SharedString> = vec![bed.state().get_position()];
+        for row in bed.state().get_rows().iter() {
+            out.extend([row.heading, row.label, row.hint]);
+            // The names of printers and papers are the same in both.
+            if !matches!(row.id.as_str(), "printer" | "paper") {
+                out.extend(row.options.iter());
+            }
+        }
+        out.retain(|text| text.contains(char::is_alphabetic));
+        out
+    };
+    let arabic = |text: &str| text.contains(|c| matches!(c, '\u{620}'..='\u{64a}'));
+    let english = words();
+    assert!(!english.iter().any(|text| arabic(text)), "{english:?}");
+    let left = bed.element("Print").absolute_position().x;
+    bed.ui.set_rtl(true);
+    // The window does this by itself, without news from the printer.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let other = words();
+    assert!(other.iter().all(|text| arabic(text)), "{other:?}");
+    assert_eq!(english.len(), other.len());
+    assert_eq!(bed.value("الورق"), "Letter");
+    assert!(bed.element("طباعة").absolute_position().x > left + 400.);
+    bed.click(&bed.element("حفظ بصيغة PDF"));
+    assert_eq!(bed.asked.borrow()[0].title, "حفظ بصيغة PDF");
+    bed.ui.set_rtl(false);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(words(), english);
+    assert_eq!(bed.value("Paper"), "Letter");
 }
 
 #[test]

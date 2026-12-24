@@ -934,6 +934,8 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   stops the job, or a PDF that is not saved yet, and `print_window::hold_close` asks the same when
   the app is to close. After `Outcome::Stopped`, tell the user that some pages may already have
   been printed.
+- **The language** is that of the window, `Tokens.rtl`. When it changes in Settings while the print
+  window is open, all of its words change too, and the choices and a running job go on.
 - **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.

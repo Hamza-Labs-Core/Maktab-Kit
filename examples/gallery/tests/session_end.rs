@@ -10,8 +10,7 @@ mod sample;
 
 use maktab_kit::print::session::Config;
 use maktab_kit_gallery::{
-    GUIDE, GallerySettings, MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer,
-    print_window,
+    GUIDE, MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
 };
 use slint::{CloseRequestResponse, ComponentHandle, Timer};
 use std::cell::Cell;
@@ -94,6 +93,13 @@ fn child(case: &str) {
     later(1000, move || {
         let ui = weak.unwrap();
         let has = |word: &str| over.split(' ').any(|w| w == word);
+        if cfg!(target_os = "macos") {
+            // Started by a program and not by a person, it is not the active
+            // app, and only an active window sets its menu.
+            use slint::winit_030::WinitWindowAccessor;
+            ui.window()
+                .with_winit_window(|window| window.focus_window());
+        }
         if has("settings") {
             ui.global::<MaktabSettings>().invoke_open();
         }
@@ -189,7 +195,7 @@ fn signal(name: &str) {
 #[cfg(target_os = "macos")]
 mod system {
     use maktab_kit_gallery::PrintSample;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyObject, Sel};
     use objc2::{class, msg_send};
     use std::ffi::{CStr, c_char};
     use std::ptr::null_mut;
@@ -213,7 +219,14 @@ mod system {
                 let key: *mut AnyObject = msg_send![item, keyEquivalent];
                 let key: *const c_char = msg_send![key, UTF8String];
                 if CStr::from_ptr(key) == c"q" {
-                    let _: () = msg_send![menu, performActionForItemAtIndex: index];
+                    // In the next turn of the loop, as a click comes. The
+                    // window toolkit does not let the app end inside a timer.
+                    let action: Sel = msg_send![item, action];
+                    let target: *mut AnyObject = msg_send![item, target];
+                    let to = if target.is_null() { app } else { target };
+                    let _: () = msg_send![
+                        to, performSelector: action, withObject: item, afterDelay: 0_f64
+                    ];
                     return;
                 }
             }

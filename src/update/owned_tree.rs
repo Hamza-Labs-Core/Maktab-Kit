@@ -3409,6 +3409,15 @@ mod tests {
             (("src/store.rs", "take_recovery"), ["remove_file"].into()),
             // The person asked, and the file is still the one offered.
             (("src/store.rs", "discard"), ["remove_file"].into()),
+            // Copies of unsaved work: only files named after one window, whose
+            // lock is held, in the folder that the app gives. `remove` runs
+            // when the work is saved or not wanted, `drop` takes the lock file
+            // away when no copy is there, and `sweep` clears what was being
+            // written by a window that is gone.
+            (("src/recovery.rs", "remove"), ["remove_file"].into()),
+            (("src/recovery.rs", "write"), ["replace"].into()),
+            (("src/recovery.rs", "drop"), ["remove_file"].into()),
+            (("src/recovery.rs", "sweep"), ["remove_file"].into()),
             (
                 ("suite-setup/src/platform.rs", "cleanup_app_stage_dir"),
                 ["remove_dir"].into(),

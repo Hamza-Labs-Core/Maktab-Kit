@@ -89,6 +89,9 @@ export component FileMenu inherits Rectangle {
         root.on-pin = false;
         popup.show();
     }
+    /// Close it from outside, without `closed`: the app has another menu to
+    /// show, or the window closes.
+    public function hide() { popup.close(); }
 
     /// The row's distance from the top.
     pure function top(row: int) -> length {
@@ -296,7 +299,8 @@ export component MissingFile inherits FocusScope {
             if first.has-focus { second.take-focus(); } else { first.take-focus(); }
             return accept;
         }
-        return reject;
+        // Help and Settings are windows of their own: the question stays.
+        return SharedKeys.run(e);
     }
     Rectangle {
         background: #00000066;

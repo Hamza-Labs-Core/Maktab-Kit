@@ -377,7 +377,11 @@ maktab_kit::install_help! {
 
 An app with a title bar of its own shows `if MaktabHelp.ready: HelpButton { }` beside the gear, and
 opens help on F1 alone, without Ctrl, Shift, Alt or Meta, with `MaktabHelp.open("")`. The kit's
-`TitleBar`, its open command field and `ChromeKeys` do that by themselves, and take `Ctrl+,` too. `MaktabHelp.open("find")` opens it at a page.
+`TitleBar` and `ChromeKeys` do that by themselves, and take `Ctrl+,` too. So do the menus of the
+kit, which close first (the command field, the app switcher, the page menu and `FileMenu`), and its
+questions, which stay open (`SaveDialog` and `MissingFile`). A popup of the app's own gets no keys
+from the window around it: import `SharedKeys` and ask it there, as `FileMenu` does.
+`MaktabHelp.open("find")` opens it at a page.
 
 In the window: `Ctrl+F` goes to the search, which finds Arabic with or without marks and in any
 form of alef, ya and ta marbuta; `Alt+Left` and `Alt+Right` go back and forward; the arrow keys,

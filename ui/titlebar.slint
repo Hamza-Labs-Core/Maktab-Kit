@@ -648,6 +648,7 @@ export component TitleBar inherits Rectangle {
         if root.can-rename { root.editing = true; }
     }
 
+    function dismiss-switcher() { suite.close(); }
     suite := PopupWindow {
         x: Tokens.rtl ? start.x + start.width - self.width : start.x;
         y: 38px;
@@ -662,6 +663,15 @@ export component TitleBar inherits Rectangle {
             drop-shadow-blur: 24px;
             drop-shadow-offset-y: 10px;
             drop-shadow-color: #0000004d;
+        }
+        FocusScope {
+            init => { self.focus(); }
+            // This popup has its own keys: none reach `ChromeKeys`.
+            key-pressed(e) => {
+                if SharedKeys.has(e) { root.dismiss-switcher(); return SharedKeys.run(e); }
+                if e.text == Key.Escape { root.dismiss-switcher(); return accept; }
+                return reject;
+            }
         }
         VerticalLayout {
             padding: 6px;

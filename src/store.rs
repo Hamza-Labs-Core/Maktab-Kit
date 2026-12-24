@@ -825,6 +825,10 @@ fn publish_in(
             e.error
         })
     })?);
+    // After a crash between two moves, the new file proves what happened. This
+    // can be slow, so it is done before the last look at the document.
+    #[cfg(unix)]
+    flush_folder(folder);
     // The new file as it goes under the name of the document. Its time is
     // certain only now that it is closed.
     let mut ours = fs::File::open(&staged).and_then(|f| mark(&f)).ok();
@@ -1387,10 +1391,6 @@ fn exchange_by_moves(path: &Path, staged: &Path) -> io::Result<PathBuf> {
     let mut name = staged.as_os_str().to_owned();
     name.push(".previous");
     let backup = PathBuf::from(name);
-    // After a crash between the moves, the new file proves what happened.
-    if let Some(folder) = staged.parent() {
-        flush_folder(folder);
-    }
     move_new(path, &backup)?;
     if let Err(failure) = move_new(staged, path) {
         let _ = move_new(&backup, path);
@@ -2106,6 +2106,14 @@ mod tests {
         fs::write(&staged, b"new").unwrap();
         move_new(&path, &staged.with_extension("previous")).unwrap();
         fs::write(&path, b"").unwrap();
+        // A save that still runs holds the new file, and it counts here too.
+        #[cfg(unix)]
+        {
+            let busy = lock(fs::File::open(&staged).unwrap()).unwrap();
+            assert!(busy.exclusive() && active(&staged));
+            assert!(!restore_missing(&path));
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        }
         assert!(restore_missing(&path));
         assert_eq!(fs::read(&path).unwrap(), b"other");
         let doc = Document::from_input(&path, b"other".to_vec());

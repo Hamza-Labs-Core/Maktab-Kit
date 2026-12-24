@@ -3,6 +3,7 @@
 mod sample;
 
 use maktab_print::session::{Config, Extra, Outcome, Printers, Row, Session, View, save};
+use maktab_print::setup::Scale;
 use maktab_print::system::{JobOptions, Printer, Sides};
 use maktab_print::{Cancel, Error, Printout, Result, Setup, Source};
 use sample::Report;
@@ -15,11 +16,16 @@ struct Fake {
     printers: Vec<Printer>,
     jobs: Mutex<Vec<(usize, JobOptions)>>,
     refuse: Option<&'static str>,
+    /// The printer that makes files.
+    files: &'static str,
 }
 
 impl Printers for Fake {
     fn list(&self) -> Result<Vec<Printer>> {
         Ok(self.printers.clone())
+    }
+    fn makes_files(&self, printer: &Printer) -> bool {
+        printer.name == self.files
     }
     fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
         if let Some(why) = self.refuse {
@@ -94,6 +100,49 @@ impl Bed {
 
 fn row<'a>(view: &'a View, id: &str) -> &'a Row {
     view.rows.iter().find(|r| r.id == id).unwrap()
+}
+
+/// Whether a text has Arabic letters.
+fn arabic(text: &str) -> bool {
+    text.contains(|c| matches!(c, '\u{620}'..='\u{64a}'))
+}
+
+/// Everything that is said follows the language, and the choices stay.
+#[test]
+fn speaks_the_language_of_the_window() {
+    let mut config = Config::new(false, "Report");
+    config.extras.push(Extra {
+        id: "comments",
+        label: ("Comments", "التعليقات"),
+        choices: vec![("None", "بلا"), ("At the end", "في النهاية")],
+    });
+    let bed = bed(
+        config,
+        Report,
+        Fake {
+            printers: office(),
+            ..Fake::default()
+        },
+    );
+    bed.ready();
+    bed.session.choose("paper", 5);
+    bed.session.choose("comments", 1);
+    bed.session.write("copies", "3");
+    let english = bed.ready();
+    bed.session.speak(true);
+    let other = bed.session.view();
+    assert!(!other.busy, "nothing is drawn again");
+    assert_eq!(english.position, "1 of 3");
+    assert_eq!(other.position, "1 من 3");
+    assert_eq!(english.rows.len(), other.rows.len());
+    for (a, b) in english.rows.iter().zip(&other.rows) {
+        assert!(!arabic(&a.label) && arabic(&b.label), "{a:?} {b:?}");
+        assert!(!a.options.iter().any(|o| arabic(o)), "{a:?}");
+        assert_eq!((a.id, a.index, &a.text), (b.id, b.index, &b.text));
+    }
+    assert_eq!(row(&other, "comments").options, ["بلا", "في النهاية"]);
+    bed.session.speak(false);
+    assert_eq!(bed.session.view().rows, english.rows);
 }
 
 #[test]
@@ -427,4 +476,219 @@ fn turns_the_pages_of_the_preview() {
         ),
         "done only when the page of the new job is shown"
     );
+}
+
+#[test]
+fn a_number_of_sheets_and_a_scale_take_each_other_back() {
+    let mut config = Config::new(false, "Poster");
+    config.extras.push(Extra {
+        id: "sheets",
+        label: ("Fit to", "ملاءمة على"),
+        choices: vec![("One sheet", "ورقة واحدة"), ("2 sheets", "ورقتان")],
+    });
+    config.fits = Some("sheets");
+    let bed = bed(config, Report, Fake::default());
+    let chosen = || {
+        let view = bed.session.view();
+        (row(&view, "scale").index, row(&view, "sheets").index)
+    };
+    bed.session.choose("scale", 1);
+    assert_eq!(chosen(), (1, 0));
+    bed.session.choose("sheets", 1);
+    assert_eq!(chosen(), (0, 1), "the sheets decide the scale");
+    bed.session.choose("scale", 0);
+    assert_eq!(chosen(), (0, 1), "that is their scale already");
+    bed.session.choose("scale", 2);
+    assert_eq!(chosen(), (2, 0), "a percentage decides the sheets");
+    bed.session.choose("sheets", 0);
+    assert_eq!(chosen(), (2, 0), "one sheet goes with every scale");
+    bed.session.write("percent", "140");
+    bed.session.choose("sheets", 1);
+    assert_eq!(chosen(), (0, 1));
+    bed.session.choose("sheets", 0);
+    assert_eq!(chosen(), (2, 0), "the scale from before is back");
+    assert_eq!(row(&bed.session.view(), "percent").text, "140");
+    bed.session.choose("sheets", 1);
+    bed.session.choose("scale", 1);
+    bed.session.choose("sheets", 0);
+    assert_eq!(chosen(), (1, 0), "a scale chosen since then stays");
+}
+
+/// What the app starts with cannot be against itself, and "Fit to page" is
+/// there when the sheets need it.
+#[test]
+fn a_number_of_sheets_at_the_start_decides_the_scale() {
+    let mut config = Config::new(false, "Poster");
+    config.extras.push(Extra {
+        id: "sheets",
+        label: ("Fit to", "ملاءمة على"),
+        choices: vec![("One sheet", "ورقة واحدة"), ("2 sheets", "ورقتان")],
+    });
+    config.fits = Some("sheets");
+    config.scales = vec![Scale::Actual, Scale::Percent(100)];
+    config.setup.scale = Scale::Actual;
+    config.setup.options.insert("sheets", 1);
+    let bed = bed(config, Report, Fake::default());
+    let chosen = || {
+        let view = bed.session.view();
+        let scale = row(&view, "scale");
+        (
+            scale.options[scale.index].clone(),
+            row(&view, "sheets").index,
+        )
+    };
+    assert_eq!(chosen(), ("Fit to page".into(), 1));
+    bed.session.choose("sheets", 0);
+    assert_eq!(chosen(), ("Actual size".into(), 0));
+}
+
+/// Leaves something out, and says so.
+struct Noted(bool);
+impl Source for Noted {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        let mut job = Report.build(setup, cancel)?;
+        job.partial = self.0;
+        job.notes = vec![
+            (
+                "2 comments are not printed.".into(),
+                "لا يُطبع تعليقان.".into(),
+            ),
+            ("One field is empty.".into(), "حقل واحد فارغ.".into()),
+        ];
+        Ok(job)
+    }
+}
+
+#[test]
+fn what_is_left_out_is_told_in_the_language_of_the_window() {
+    for (arabic, partial, message, notes) in [
+        (
+            false,
+            false,
+            "",
+            "2 comments are not printed. One field is empty.",
+        ),
+        (true, false, "", "لا يُطبع تعليقان. حقل واحد فارغ."),
+        (
+            false,
+            true,
+            "Some parts of this document could not be drawn.",
+            "2 comments are not printed. One field is empty.",
+        ),
+    ] {
+        let printers = Fake {
+            printers: office(),
+            ..Fake::default()
+        };
+        let bed = bed(Config::new(arabic, "Report"), Noted(partial), printers);
+        let view = bed.ready();
+        assert_eq!((view.message.as_str(), view.failed), (message, partial));
+        assert_eq!((view.notes.as_str(), view.paper_only.as_str()), (notes, ""));
+        assert!(view.can_print && view.can_save);
+    }
+}
+
+/// A printer that makes a file would be a way around it.
+#[test]
+fn what_is_for_paper_only_does_not_go_to_a_printer_that_makes_files() {
+    for arabic_window in [false, true] {
+        let mut config = Config::new(arabic_window, "Report");
+        config.extras.push(Extra {
+            id: "open",
+            label: ("Without the password", "دون كلمة المرور"),
+            choices: Vec::new(),
+        });
+        let printers = Fake {
+            printers: office(),
+            files: "Studio",
+            ..Fake::default()
+        };
+        let bed = bed(config, Locked, printers);
+        bed.ready();
+        bed.session.print();
+        let view = bed.until("refused", |v| v.failed && !v.printing);
+        assert_eq!(arabic(&view.message), arabic_window);
+        assert!(arabic_window || view.message.starts_with("This printer makes a file"));
+        assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        // Another printer takes them, and that one takes other pages.
+        bed.session.choose("printer", 0);
+        assert!(!bed.session.view().failed);
+        bed.session.print();
+        bed.until("printed", |v| v.outcome == Outcome::Printed);
+        bed.session.choose("printer", 1);
+        bed.session.switch("open", true);
+        bed.until("open", |v| v.can_save);
+        bed.session.print();
+        bed.until("printed too", |v| v.outcome == Outcome::Printed);
+        assert_eq!(bed.printers.jobs.lock().unwrap().len(), 2);
+    }
+}
+
+/// A locked file, unless its switch is on.
+struct Locked;
+impl Source for Locked {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        let mut job = Report.build(setup, cancel)?;
+        let why = || {
+            (
+                "The PDF would be open.".into(),
+                "سيكون الملف مفتوحًا.".into(),
+            )
+        };
+        job.paper_only = (setup.option("open") == 0).then(why);
+        Ok(job)
+    }
+}
+
+#[test]
+fn what_is_for_paper_only_is_not_saved() {
+    let mut config = Config::new(false, "Report");
+    config.extras.push(Extra {
+        id: "open",
+        label: ("Without the password", "دون كلمة المرور"),
+        choices: Vec::new(),
+    });
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let bed = bed(config, Locked, printers);
+    let to = std::env::temp_dir().join(format!("maktab-locked-{}.pdf", std::process::id()));
+    let view = bed.ready();
+    assert!(view.can_print && !view.can_save && !view.failed);
+    let why = "The PDF would be open.";
+    assert_eq!((view.notes.as_str(), view.paper_only.as_str()), (why, why));
+    assert_eq!(view.message, "");
+    bed.session.save(to.clone());
+    let view = bed.until("told", |v| v.failed);
+    assert_eq!(
+        view.message, "The PDF was not saved.",
+        "again would not help"
+    );
+
+    // Nothing changes until the other pages are there.
+    bed.session.choose("paper", 3);
+    let view = bed.session.view();
+    if view.busy {
+        assert_eq!((view.notes.as_str(), view.can_save), (why, false));
+        assert_eq!(
+            (view.message.as_str(), view.failed),
+            ("Preparing pages…", false)
+        );
+    }
+    bed.ready();
+    bed.session.switch("open", true);
+    let view = bed.until("open", |v| !v.busy && v.can_save);
+    assert_eq!((view.notes, view.paper_only), Default::default());
+    // Asked for at once after the choice was taken back.
+    bed.session.switch("open", false);
+    bed.session.save(to.clone());
+    bed.until("told again", |v| v.failed && !v.busy);
+    assert!(!to.exists());
+
+    bed.session.switch("open", true);
+    bed.until("open again", |v| v.can_save);
+    bed.session.save(to.clone());
+    bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+    std::fs::remove_file(to).unwrap();
 }

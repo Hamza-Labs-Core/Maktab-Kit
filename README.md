@@ -52,7 +52,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.35" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.36" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -869,12 +869,38 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   stops the job, or a PDF that is not saved yet, and `print_window::hold_close` asks the same when
   the app is to close. After `Outcome::Stopped`, tell the user that some pages may already have
   been printed.
+- **The language** is that of the window, `Tokens.rtl`. When it changes in Settings while the print
+  window is open, all of its words change too, and the choices and a running job go on.
 - **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.
+- **A choice that fits the document to a number of sheets** is named in `Config::fits`. It and the
+  scale are one decision: picking one takes back the other, and going back to its first option
+  brings back the scale from before.
+- **What the user should know** before printing, such as what is not on these pages, goes in
+  `Printout::notes`, in English and Arabic. The window shows it above its buttons, and long notes
+  scroll. Only `Printout::partial`, for what could not be drawn, is shown as an error.
+- **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
+  then, and the window shows the reason. It is made anew with every choice, so an app can offer a
+  switch that allows it. This only turns off Save as PDF; it is no protection. On Windows, printers
+  known to make a file (those on the ports `PORTPROMPT:`, `FILE:`, `XPSPORT:` and `NUL:`, on a path
+  such as `C:\out.prn`, or on a local port that starts with PDF or ends in `.pdf`) refuse these pages with a message. Other printers of that
+  kind, and all of them on macOS and Linux, still take them.
+- **The document rests** while the window is open: give the title bar an empty list of commands,
+  and do nothing in the app's own save, print and focus functions while `PrintState.open`.
+  `print_window::open` does nothing while it is open. An update started from another window waits
+  while `print_window::busy(&ui)`, and calls `print_window::dismiss(&ui)` before its own question.
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.36
+
+- `print::Printout` has two new fields, `notes` and `paper_only`, and `print::Config` has `fits`. An
+  app that writes out all fields of a `Printout` adds `..Printout::default()`, or `notes: Vec::new()`
+  and `paper_only: None`.
+- See [Printing and "Save as PDF"](#printing-and-save-as-pdf) for what the document does while the
+  print window is open, and for updates that are started from another window.
 
 ## Upgrading to 0.9.35
 

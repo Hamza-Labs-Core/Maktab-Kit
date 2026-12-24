@@ -76,6 +76,38 @@ pub fn one_paper() -> bool {
     cfg!(unix)
 }
 
+/// Whether a printer writes a file, or hands the pages to an app, where
+/// paper would come out of another. Only Windows can say. This can take as
+/// long as [`ask`].
+pub fn makes_files(printer: &Printer) -> bool {
+    #[cfg(windows)]
+    return gdi::port(&printer.name).is_ok_and(|ports| is_file_port(&ports));
+    #[cfg(not(windows))]
+    {
+        let _ = printer;
+        false
+    }
+}
+
+/// Whether one of these ports of Windows, with commas between them, is known
+/// to end in a file.
+#[cfg(any(windows, test))]
+fn is_file_port(ports: &str) -> bool {
+    ports.split(',').any(|port| {
+        let port = port.trim().to_ascii_uppercase();
+        if matches!(port.as_str(), "PORTPROMPT:" | "FILE:" | "XPSPORT:" | "NUL:")
+            || matches!(port.as_bytes(), [b'A'..=b'Z', b':', b'\\', ..])
+        {
+            return true;
+        }
+        // An address can have PDF in it: a real printer in the PDF room.
+        let name = port.strip_prefix(r"\\.\PIPE\").unwrap_or(&port);
+        let address = [r"\\", "HTTP://", "HTTPS://", "IP_"];
+        !address.iter().any(|start| name.starts_with(start))
+            && (name.starts_with("PDF") || name.ends_with(".PDF"))
+    })
+}
+
 /// Asks a printer what it can do. A network printer that is switched off can
 /// take a minute over it.
 pub fn ask(printer: &Printer) -> Printer {
@@ -99,5 +131,43 @@ pub fn print(job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()
     {
         let _ = (job, options, cancel);
         Err(crate::Error::Printer("no printers here".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ports_that_end_in_a_file_are_known() {
+        for port in [
+            "PORTPROMPT:",
+            "FILE:",
+            "file:",
+            "XPSPort:",
+            "nul:",
+            "Documents\\*.pdf",
+            "C:\\Users\\Public\\out.prn",
+            "USB001, PORTPROMPT:",
+            "PDF24",
+            r"\\.\pipe\PDFPrint",
+        ] {
+            assert!(super::is_file_port(port), "{port}");
+        }
+        for port in [
+            "",
+            "USB001",
+            "LPT1:",
+            "COM1:",
+            "192.168.1.20",
+            "IP_192.168.1.20",
+            "WSD-9f0e",
+            r"\\server\PDF-Office",
+            "https://host/printers/pdf-room/.printer",
+            "http://host/office.pdf",
+            "IP_PDF",
+            "HP_PDF_Floor3",
+            "\\\\server\\office",
+        ] {
+            assert!(!super::is_file_port(port), "{port}");
+        }
     }
 }

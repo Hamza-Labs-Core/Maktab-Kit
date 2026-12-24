@@ -5,7 +5,7 @@
 mod sample;
 
 use maktab_print::pdf::{Paint, Writer};
-use maktab_print::system::{self, JobOptions, Sides};
+use maktab_print::system::{self, JobOptions, Printer, Sides};
 use maktab_print::{Cancel, Info, Printout, Setup, Source};
 
 #[test]
@@ -19,6 +19,15 @@ fn prints_on_the_test_printer() {
         printers.iter().any(|p| p.name == printer),
         "{printer} in {printers:?}"
     );
+    // "Microsoft Print to PDF" asks for a file. CUPS does not say.
+    let makes_files = |name: &str| {
+        system::makes_files(&Printer {
+            name: name.into(),
+            ..Printer::default()
+        })
+    };
+    assert_eq!(makes_files(&printer), cfg!(windows));
+    assert!(!makes_files("Maktab no such printer"));
     let job = sample::Report
         .build(&Setup::default(), &Cancel::default())
         .unwrap();

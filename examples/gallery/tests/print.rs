@@ -14,7 +14,7 @@ use maktab_kit_gallery::{
     MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, SharedString};
+use slint::{ComponentHandle, LogicalPosition, Model, SharedString};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -254,6 +254,45 @@ fn every_choice_has_a_name_and_a_role() {
             assert_eq!(role, Some(wanted), "{name}");
         }
     }
+}
+
+/// The language is chosen in Settings, which opens over the print window. All
+/// of the window changes with it, and nothing that was chosen in it.
+#[test]
+fn the_language_changes_while_it_is_open() {
+    let bed = bed(false, None);
+    bed.state().invoke_choose("paper".into(), 5);
+    bed.settle();
+    let words = || {
+        let mut out: Vec<SharedString> = vec![bed.state().get_position()];
+        for row in bed.state().get_rows().iter() {
+            out.extend([row.heading, row.label, row.hint]);
+            // The names of printers and papers are the same in both.
+            if !matches!(row.id.as_str(), "printer" | "paper") {
+                out.extend(row.options.iter());
+            }
+        }
+        out.retain(|text| text.contains(char::is_alphabetic));
+        out
+    };
+    let arabic = |text: &str| text.contains(|c| matches!(c, '\u{620}'..='\u{64a}'));
+    let english = words();
+    assert!(!english.iter().any(|text| arabic(text)), "{english:?}");
+    let left = bed.element("Print").absolute_position().x;
+    bed.ui.set_rtl(true);
+    // The window does this by itself, without news from the printer.
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    let other = words();
+    assert!(other.iter().all(|text| arabic(text)), "{other:?}");
+    assert_eq!(english.len(), other.len());
+    assert_eq!(bed.value("الورق"), "Letter");
+    assert!(bed.element("طباعة").absolute_position().x > left + 400.);
+    bed.click(&bed.element("حفظ بصيغة PDF"));
+    assert_eq!(bed.asked.borrow()[0].title, "حفظ بصيغة PDF");
+    bed.ui.set_rtl(false);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    assert_eq!(words(), english);
+    assert_eq!(bed.value("Paper"), "Letter");
 }
 
 #[test]
@@ -661,4 +700,142 @@ fn a_running_job_is_asked_about_before_the_changes() {
     bed.ui.set_asks_unsaved(true);
     turn();
     assert!(asks_about_changes(&bed));
+}
+
+#[test]
+fn opened_twice_it_goes_on_with_its_job() {
+    let bed = bed(false, None);
+    let again = || {
+        print_window::open(
+            &bed.ui,
+            Config::new(false, "Again"),
+            Arc::new(sample::Report),
+            print_window::Hooks {
+                printers: bed.notes.clone(),
+                ..Default::default()
+            },
+        );
+    };
+    bed.click(&bed.element("Next page"));
+    bed.settle();
+    again();
+    bed.settle();
+    assert_eq!(bed.state().get_position(), "2 of 3", "a new window");
+    assert!(!print_window::busy(&bed.ui));
+
+    bed.notes.stuck.store(true, Ordering::Relaxed);
+    bed.state().invoke_print();
+    assert!(print_window::busy(&bed.ui), "at once");
+    bed.wait(|s| s.get_printing());
+    again();
+    print_window::dismiss(&bed.ui);
+    assert!(bed.state().get_open() && !bed.state().get_asking());
+    bed.notes.stuck.store(false, Ordering::Relaxed);
+    bed.wait(|s| !s.get_open());
+    assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
+    assert_eq!(bed.notes.jobs.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_idle_window_makes_room() {
+    let bed = bed(false, None);
+    print_window::dismiss(&bed.ui);
+    assert!(!bed.state().get_open());
+    assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+    print_window::dismiss(&bed.ui);
+    assert_eq!(bed.closed.borrow().len(), 1);
+}
+
+/// In a low window the notes scroll, and nothing pushes the buttons out.
+#[test]
+fn long_notes_scroll_in_a_low_window() {
+    thread_local!(static BACKEND: () = i_slint_backend_testing::init_no_event_loop());
+    BACKEND.with(|()| ());
+    let turn = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    let why = "الملف محمي بكلمة مرور، ولا تُحفظ نسخة بلا حماية.";
+    let notes = [
+        why,
+        "لا يُطبع تعليقان على هذا المستند.",
+        "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+        "تعذّر تجهيز ثلاث صفحات، وتُطبع بيضاء.",
+    ]
+    .join(" ")
+    .repeat(3);
+    for news in ["", "تعذّر رسم بعض أجزاء هذا المستند."] {
+        let ui = PrintSample::new().unwrap();
+        ui.set_rtl(true);
+        ui.set_tall(420.);
+        let state = ui.global::<PrintState>();
+        state.set_can_print(true);
+        state.set_message(news.into());
+        state.set_failed(!news.is_empty());
+        state.set_notes(notes.as_str().into());
+        state.set_why_not_saved(why.into());
+        state.set_open(true);
+        ui.show().unwrap();
+        turn();
+        let button = |label| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .last()
+                .unwrap()
+        };
+        let (save, print) = (button("حفظ بصيغة PDF"), button("طباعة"));
+        for one in [&save, &print] {
+            assert!(one.absolute_position().y + one.size().height <= 420.);
+        }
+        assert_eq!(save.accessible_enabled(), Some(false));
+        assert_eq!(save.accessible_description().unwrap(), why);
+        let text = || {
+            let text = ElementHandle::find_by_accessible_label(&ui, &notes)
+                .next()
+                .expect("the notes");
+            let top = text.absolute_position().y;
+            (top, top + text.size().height)
+        };
+        let (first, end) = text();
+        assert!(first > 40. && end > print.absolute_position().y, "{end}");
+        let key = |key: Key| {
+            let text = SharedString::from(key);
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+            turn();
+        };
+        let reached = (0..6).any(|_| {
+            key(Key::Tab);
+            key(Key::DownArrow);
+            text().0 < first
+        });
+        assert!(reached, "the keyboard reaches the notes");
+        for _ in 0..60 {
+            key(Key::DownArrow);
+        }
+        assert!(text().1 <= print.absolute_position().y, "to the last line");
+        for _ in 0..60 {
+            key(Key::UpArrow);
+        }
+        assert_eq!(text().0, first);
+        let region = ElementHandle::find_by_accessible_label(&ui, "ملاحظات")
+            .next()
+            .expect("the notes have a name");
+        assert_eq!(region.accessible_role(), Some(AccessibleRole::Groupbox));
+        assert_eq!(region.accessible_description().unwrap(), notes);
+        // And so does the wheel.
+        let at = print.absolute_position();
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(at.x + 5., first + 10.),
+            delta_x: 0.,
+            delta_y: -60.,
+        });
+        turn();
+        assert!(text().0 < first);
+        // Other notes are read from their start.
+        state.set_notes(format!("{notes} ").as_str().into());
+        turn();
+        let other = ElementHandle::find_by_accessible_label(&ui, &format!("{notes} "))
+            .next()
+            .unwrap();
+        assert_eq!(other.absolute_position().y, first);
+    }
 }

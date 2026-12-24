@@ -385,7 +385,7 @@ pub struct BackgroundCleanup {
 }
 
 impl BackgroundCleanup {
-    pub fn start(temp_root: PathBuf) -> Self {
+    pub fn start(roots: Vec<PathBuf>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
         let stopped = Arc::clone(&stop);
@@ -399,8 +399,10 @@ impl BackgroundCleanup {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                cleanup_stale_staging_dirs(&temp_root, &stopped);
-                if stopped.load(Ordering::Acquire) || !has_stage_dir(&temp_root) {
+                for root in &roots {
+                    cleanup_stale_staging_dirs(root, &stopped);
+                }
+                if stopped.load(Ordering::Acquire) || !roots.iter().any(|r| has_stage_dir(r)) {
                     break;
                 }
             }

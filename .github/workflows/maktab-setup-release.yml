@@ -41,7 +41,7 @@ jobs:
     name: Build & sign MaktabSetup-windows-x64.exe
     if: github.event_name != 'release' && !inputs.unix_only
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 140
     outputs:
       is-stable-tag: ${{ steps.guard.outputs.is-stable-tag }}
     steps:
@@ -117,6 +117,9 @@ jobs:
           if ($env:MAKTAB_SETUP_TEST_UI) {
             throw "MAKTAB_SETUP_TEST_UI must never be set when building release binaries."
           }
+          if ($env:MAKTAB_SETUP_TEST_FEED) {
+            throw "MAKTAB_SETUP_TEST_FEED must never be set when building release binaries."
+          }
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
             Where-Object { $_.name -eq 'maktab-suite-setup' } |
             Select-Object -First 1 -ExpandProperty version
@@ -189,19 +192,42 @@ jobs:
           if (Test-Path "$env:LOCALAPPDATA\Programs\Maktab") { throw 'A quiet run installed Maktab Setup' }
           # A second run finds everything current.
           Run-Setup (Resolve-Path dist/out/MaktabSetup-windows-x64.exe).Path @('--quiet', '--lang=en') 0
+      # Installed copies take updates only from the publisher they know. See
+      # "The publisher's name" in docs/RELEASING.md before changing it.
+      - name: The signer is the one of the published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download -R $env:GITHUB_REPOSITORY -p MaktabSetup-windows-x64.exe -D dist/published
+          if ($LASTEXITCODE) { throw 'The published release could not be downloaded' }
+          $name = { param($file) (Get-AuthenticodeSignature $file).SignerCertificate.GetNameInfo('SimpleName', $false) }
+          $published = & $name dist/published/MaktabSetup-windows-x64.exe
+          $new = & $name dist/out/MaktabSetup-windows-x64.exe
+          if (!$new -or $new -cne $published) { throw "Signed by '$new', but installed copies expect '$published'" }
+          Write-Output "Both are signed by $new"
       - name: Installed copies accept this release as their update
         shell: pwsh
         env:
           MAKTAB_SIGNED_SETUP: ${{ github.workspace }}/dist/out/MaktabSetup-windows-x64.exe
         run: |
-          cargo test --locked --target-dir "target/${{ github.sha }}" -p maktab-suite-setup -- --ignored --exact self_update::tests::windows::a_signed_release_is_accepted
+          cargo test --locked --target-dir "target/${{ github.sha }}" -p maktab-suite-setup -- --ignored --exact self_update::tests::windows::a_signed_release_is_accepted | Tee-Object -Variable result
           if ($LASTEXITCODE) { throw 'Installed copies would refuse this release' }
-      # This release is not public yet, so an older build of this code updates
-      # itself to the one published before.
-      - name: An installed Maktab updates itself to the published release
+          if (!($result -match '\b1 passed')) { throw 'The check did not run' }
+      # From a build of this code to the file that was just signed, which then
+      # is the one that cleans up and goes on: one new version to the next.
+      - name: An installed Maktab updates itself to this release
         shell: pwsh
         timeout-minutes: 20
-        run: ./.github/scripts/test-self-update.ps1 -Uninstaller dist/uninstaller/uninstall.exe -TargetDir "target/${{ github.sha }}" -Release
+        run: ./.github/scripts/test-self-update.ps1 Signed -Setup dist/out/MaktabSetup-windows-x64.exe -Uninstaller dist/uninstaller/uninstall.exe -TargetDir "target/${{ github.sha }}" -Release
+      # May wait up to an hour for GitHub's limit. It never skips that.
+      - name: The PUBLISHED release can be installed by the self-update
+        shell: pwsh
+        timeout-minutes: 85
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/test-self-update.ps1 Published -Uninstaller dist/uninstaller/uninstall.exe -TargetDir "target/${{ github.sha }}" -Release -MustRun
       - name: Write MaktabSetup-SHA256SUMS.txt
         shell: pwsh
         run: |

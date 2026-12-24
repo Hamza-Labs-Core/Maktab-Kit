@@ -2000,6 +2000,19 @@ fn create_private_dir_once(path: &Path) -> std::io::Result<()> {
 
 impl PrivateStagingDir {
     pub(crate) fn create_in(parent: &Path) -> std::io::Result<Self> {
+        Self::create_with(parent, create_private_dir_once)
+    }
+
+    /// Only this user can use the folder, whatever `parent` allows.
+    #[cfg(windows)]
+    pub(crate) fn create_for_user(parent: &Path) -> std::io::Result<Self> {
+        Self::create_with(parent, maktab_kit::update::reopen::create_private_dir)
+    }
+
+    fn create_with(
+        parent: &Path,
+        make: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         #[cfg(unix)]
         let parent = &maktab_kit::update::fs_ops::resolve_user_path(parent);
         #[cfg(unix)]
@@ -2008,7 +2021,7 @@ impl PrivateStagingDir {
         for _ in 0..16 {
             let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir_path = parent.join(generate_stage_dir_name(n));
-            match create_private_dir_once(&dir_path) {
+            match make(&dir_path) {
                 Ok(()) => {
                     // Acquire exclusive OS lock FIRST, then write our ownership marker.
                     let lock_file = fs::OpenOptions::new()

@@ -17,8 +17,8 @@
 //! - release workflow policy verification (S1, S10)
 
 use crate::{
-    ActiveBanner, AppRowData, DEFAULT_WIN_H, DEFAULT_WIN_W, OverallActivity, PromptCoordinator,
-    SuitePhase, SuiteSetup, UiSnapshot, apply_cancel_or_close,
+    ActiveBanner, AppRowData, DEFAULT_WIN_H, DEFAULT_WIN_W, OverallActivity, OwnUpdate,
+    PromptCoordinator, SuitePhase, SuiteSetup, UiSnapshot, apply_cancel_or_close,
     catalog::{
         AppId, AppSpec, InstallInspector, InstalledState, InstallerCliStyle, OFFICIAL_PUBLISHER,
         inspect_dir, inspect_dir_for, official_catalog,
@@ -3625,7 +3625,7 @@ fn screenshots() {
             false,
             false,
             "updating",
-            SuitePhase::Checking,
+            SuitePhase::Ready,
             w,
             h,
         ),
@@ -3634,7 +3634,7 @@ fn screenshots() {
             false,
             true,
             "updating",
-            SuitePhase::Checking,
+            SuitePhase::Ready,
             w,
             h,
         ),
@@ -3643,7 +3643,7 @@ fn screenshots() {
             true,
             false,
             "updating",
-            SuitePhase::Checking,
+            SuitePhase::Ready,
             w,
             h,
         ),
@@ -3652,7 +3652,7 @@ fn screenshots() {
             true,
             true,
             "updating",
-            SuitePhase::Checking,
+            SuitePhase::Ready,
             w,
             h,
         ),
@@ -3700,7 +3700,7 @@ fn screenshots() {
         ui.set_phase(phase);
         ui.set_is_cancelling(false);
         ui.set_show_download_latest(false);
-        ui.set_updating(false);
+        ui.set_update_text("".into());
         ui.set_all_checked(true);
         ui.set_some_checked(true);
         ui.set_selected_count(5);
@@ -4239,7 +4239,8 @@ fn updating_snapshot() -> UiSnapshot {
         entry
     });
     let mut snap = UiSnapshot::new(entries.collect());
-    snap.banner = ActiveBanner::Updating {
+    snap.mode = SessionMode::AfterCheck { cancelled: false };
+    snap.own_update = OwnUpdate::Downloading {
         received: 9 * 1024 * 1024,
         total: 21 * 1024 * 1024,
     };
@@ -4248,47 +4249,96 @@ fn updating_snapshot() -> UiSnapshot {
 
 fn update_failed_snapshot() -> UiSnapshot {
     let mut snap = updating_snapshot();
-    snap.mode = SessionMode::AfterCheck { cancelled: false };
-    snap.banner = ActiveBanner::UpdateFailed {
+    snap.own_update = OwnUpdate::None;
+    snap.newer = ActiveBanner::UpdateFailed {
         version: Version::new(0, 9, 37),
     };
     snap
 }
 
 #[test]
-fn maktab_shows_its_own_update_and_goes_on_when_that_fails() {
+fn maktab_shows_its_own_update_beside_a_usable_window() {
     let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
-    for (lang, status, amount, failed) in [
+    for (lang, status, failed) in [
         (
             Lang::En,
-            "Updating Maktab…",
-            "42% downloaded · 9 / 21 MB",
+            "Updating Maktab… 42%",
             "Maktab could not update itself",
         ),
-        (
-            Lang::Ar,
-            "جارٍ تحديث مكتب…",
-            "تم تنزيل 42% · 9 / 21 م.ب",
-            "تعذّر على مكتب تحديث نفسه",
-        ),
+        (Lang::Ar, "جارٍ تحديث مكتب… 42%", "تعذّر على مكتب تحديث نفسه"),
     ] {
         ui.set_rtl(lang.is_rtl());
-        let updating = updating_snapshot();
-        render_snapshot(&ui, &updating, lang);
-        assert!(ui.get_updating() && !ui.get_show_download_latest());
-        assert_eq!(ui.get_overall_status(), status);
-        assert_eq!(ui.get_overall_pct_text(), amount);
-        assert!(ui.get_selection_locked());
-        // The window can close, so the new version can take its place.
-        #[cfg(windows)]
-        assert!(crate::home::is_idle(&updating));
+        let mut snap = updating_snapshot();
+        snap.entries[1].availability = AppAvailability::NotInstalled {
+            latest: Version::new(0, 2, 0),
+        };
+        snap.entries[1].selected = true;
+        render_snapshot(&ui, &snap, lang);
+        assert_eq!(ui.get_update_text(), status);
+        assert!(ui.get_layout_update_height() > 0.0);
+        assert!(ui.get_primary_enabled() && !ui.get_selection_locked());
+        assert_eq!(ui.get_phase(), SuitePhase::Ready);
+
+        // It shows beside a running install too, and waits for its end.
+        let mut running = running_snapshot();
+        running.own_update = OwnUpdate::Waiting;
+        render_snapshot(&ui, &running, lang);
+        assert!(!ui.get_update_text().is_empty());
+        assert_eq!(ui.get_phase(), SuitePhase::Running);
+
+        // Nothing new starts once the new version opens.
+        snap.own_update = OwnUpdate::Opening;
+        render_snapshot(&ui, &snap, lang);
+        assert!(!ui.get_primary_enabled() && ui.get_selection_locked());
 
         render_snapshot(&ui, &update_failed_snapshot(), lang);
-        assert!(!ui.get_updating() && ui.get_show_download_latest());
+        assert_eq!(ui.get_update_text(), "");
+        assert_eq!(ui.get_layout_update_height(), 0.0);
+        assert!(ui.get_show_download_latest());
         assert_eq!(ui.get_banner_title(), failed);
         assert!(ui.get_banner_desc().contains("0.9.37"));
-        assert_eq!(ui.get_phase(), SuitePhase::Ready);
     }
+}
+
+#[test]
+fn a_new_maktab_never_interrupts_an_install_or_a_question() {
+    let mut snap = updating_snapshot();
+    assert!(snap.may_make_way());
+    for mode in [
+        SessionMode::Running,
+        SessionMode::PromptOpenApp,
+        SessionMode::PromptUnknownVersion,
+        SessionMode::AfterBatch { cancelled: true },
+    ] {
+        snap.mode = mode;
+        assert!(!snap.may_make_way(), "{mode:?}");
+    }
+}
+
+/// The person starts an install while Maktab still downloads.
+#[cfg(windows)]
+#[test]
+fn an_update_waits_for_the_install_and_then_goes_on() {
+    let mut snap = updating_snapshot();
+    snap.mode = SessionMode::Running;
+    let snapshot = Mutex::new(snap);
+    let cancel = SuiteCancel::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let update =
+            scope.spawn(|| crate::wait_for_way(&snapshot, &cancel, || tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert!(!update.is_finished());
+        assert_ne!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+        snapshot.lock().unwrap().mode = SessionMode::AfterCheck { cancelled: false };
+        assert_eq!(update.join().unwrap(), Ok(()));
+    });
+    assert_eq!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+    cancel.request_cancel();
+    assert_eq!(
+        crate::wait_for_way(&snapshot, &cancel, || ()),
+        Err(UpdateError::Cancelled)
+    );
 }
 
 /// A batch midway: one app done, one installing, one ready, two downloading and

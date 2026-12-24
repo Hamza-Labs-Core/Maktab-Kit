@@ -1,0 +1,2 @@
+# Published versions that the self-update cannot install, one per line.
+# See "A published version is broken" in docs/RELEASING.md.

@@ -214,11 +214,19 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: ./.github/scripts/test-self-install.ps1
-      - name: An installed Maktab updates itself to the published release
+      - name: An installed Maktab updates itself, and survives a broken release
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         timeout-minutes: 20
-        run: ./.github/scripts/test-self-update.ps1
+        run: ./.github/scripts/test-self-update.ps1 Local
+      # A failure here is about the release that is out, not about this change.
+      - name: The PUBLISHED release can be installed by the self-update
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/test-self-update.ps1 Published
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

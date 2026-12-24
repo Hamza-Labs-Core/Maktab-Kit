@@ -3,18 +3,27 @@
 //! newer release, it downloads the new Maktab Setup, checks it and starts it.
 //! That file then does what a download always does (`home.rs`): it asks this
 //! window to close, takes its place and opens the installed copy again.
+//! Everything until then runs beside the window, which stays usable.
 //!
 //! Only on Windows so far, where the system itself vouches for the publisher.
-use crate::engine::parse_newer_suite_version;
+use crate::{
+    catalog::{SUITE_LATEST_RELEASE_API_URL, SUITE_VERSION},
+    engine::{SuiteCancel, parse_newer_suite_version},
+};
 use maktab_kit::update::{
+    net::fetch_feed_bytes,
     status::UpdateError,
     verify::{ReleaseAsset, decode_hex},
 };
 use semver::Version;
 use serde_json::Value;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 const SETUP_FILE: &str = "MaktabSetup-windows-x64.exe";
@@ -24,6 +33,22 @@ const MAX_SIZE: u64 = 100 * 1024 * 1024;
 /// Tells the copy that opens next which version this update was for, so that
 /// it does not try the same one again if it is still the old version.
 const UPDATED_TO: &str = "MAKTAB_UPDATED_TO";
+
+/// Builds for `test-self-update.ps1` look on this computer instead of GitHub.
+/// The release workflow refuses to build a release with it.
+fn test_feed() -> Option<&'static str> {
+    option_env!("MAKTAB_SETUP_TEST_FEED").filter(|feed| feed.starts_with("http://127.0.0.1:"))
+}
+
+/// Where downloads and what they leave behind are, for this user only. The
+/// temp folder can be one that others may change.
+pub fn folder() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    data.is_absolute().then(|| data.join("MaktabSetup"))
+}
 
 /// A release that is newer than this program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,11 +84,34 @@ pub fn newer_release(answer: &[u8], current: &str) -> Result<Option<Release>, Up
             (1..=MAX_SIZE).contains(&size).then(|| ReleaseAsset {
                 size,
                 sha256: sha256.to_ascii_lowercase(),
-                url: Some(format!("{DOWNLOADS}/{tag}/{SETUP_FILE}")),
+                url: Some(format!(
+                    "{}/{tag}/{SETUP_FILE}",
+                    test_feed().unwrap_or(DOWNLOADS)
+                )),
                 filename: Some(SETUP_FILE.into()),
             })
         });
     Ok(Some(Release { version, setup }))
+}
+
+fn latest_release() -> Result<Option<Release>, UpdateError> {
+    let feed = test_feed().map(|feed| format!("{feed}/latest"));
+    let hosts = [if feed.is_some() {
+        "127.0.0.1".to_owned()
+    } else {
+        "api.github.com".to_owned()
+    }];
+    let answer = fetch_feed_bytes(
+        feed.as_deref().unwrap_or(SUITE_LATEST_RELEASE_API_URL),
+        Some(&hosts),
+        256 * 1024,
+        Duration::from_secs(6),
+        concat!("MaktabSetup/", env!("CARGO_PKG_VERSION")),
+        feed.is_some(),
+        None,
+    )
+    .map_err(|e| e.error)?;
+    newer_release(&answer, SUITE_VERSION)
 }
 
 /// What to do about a newer release.
@@ -84,7 +132,11 @@ pub struct Updates {
     #[cfg_attr(not(windows), allow(dead_code))]
     asked_lang: bool,
     tried: Mutex<Option<Version>>,
-    answered: AtomicBool,
+    /// The person does not want the update now, or the window is closed.
+    pub cancel: SuiteCancel,
+    /// This window has been asked to make way for another version.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    replaced: AtomicBool,
 }
 
 impl Updates {
@@ -94,17 +146,31 @@ impl Updates {
             installed,
             asked_lang,
             tried: Mutex::new(tried.and_then(|version| version.parse().ok())),
-            answered: AtomicBool::new(false),
+            cancel: SuiteCancel::new(),
+            replaced: AtomicBool::new(false),
         }
     }
 
-    /// Whether GitHub has said in this run which release is the latest.
-    pub fn answered(&self) -> bool {
-        self.answered.load(Ordering::Acquire)
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_replaced(&self) {
+        self.replaced.store(true, Ordering::Release);
     }
 
-    pub fn set_answered(&self) {
-        self.answered.store(true, Ordering::Release);
+    /// Asks which release is the latest, a few times if there is no answer.
+    pub fn look(&self) -> Option<Release> {
+        for wait in [0, 60, 300] {
+            for _ in 0..wait * 10 {
+                if self.cancel.is_cancelled() {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            match latest_release() {
+                Ok(newer) => return newer,
+                Err(e) => crate::log_self_update("looking for a newer version", &e),
+            }
+        }
+        None
     }
 
     /// Hands out each version once.
@@ -122,24 +188,21 @@ impl Updates {
 }
 
 #[cfg(windows)]
-pub use windows::run;
+pub use windows::download;
 
 #[cfg(windows)]
 mod windows {
     use super::*;
     use crate::{
         catalog::{GITHUB_ALLOWED_HOSTS, OFFICIAL_PUBLISHER},
-        engine::{LiveTransfer, PrivateStagingDir, SuiteCancel},
+        engine::{LiveTransfer, PrivateStagingDir},
         platform,
         source::SUITE_TARGET,
         stage::Note,
     };
     use maktab_kit::update::{
         command_without_console,
-        handoff::{
-            AuthenticodePolicy, StagedUpdate, require_authenticode_timestamp,
-            verify_authenticode_with_publisher,
-        },
+        handoff::{StagedUpdate, require_authenticode_timestamp, verify_authenticode_not_revoked},
         install_paths::read_pe_file_version,
         net::{DOWNLOAD_IDLE, DownloadRequest, download_verified_asset_with_progress},
         status::Lang,
@@ -149,45 +212,95 @@ mod windows {
         ffi::OsString,
         path::Path,
         process::{Child, Stdio},
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     const APP: &str = "Maktab";
     /// How long the new version gets to ask this window to close.
     const TAKE_OVER: Duration = Duration::from_secs(90);
 
-    /// Downloads, checks and starts the new version. `Ok` once this window has
-    /// been asked to close for it. Whatever goes wrong before, the download is
-    /// deleted and this copy goes on as it is.
-    pub fn run(
+    /// A checked new version in a folder of its own, which is deleted with it.
+    pub struct Download {
+        version: Version,
+        staged: StagedUpdate,
+        stage: PrivateStagingDir,
+    }
+
+    /// Downloads and checks the new version. Whatever goes wrong here or in
+    /// [`Download::open`], the download is deleted and this copy goes on.
+    pub fn download(
         version: &Version,
         asset: &ReleaseAsset,
-        updates: &Updates,
-        language: impl FnOnce() -> Lang,
         cancel: &SuiteCancel,
         progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<(), UpdateError> {
-        let hosts: Vec<String> = GITHUB_ALLOWED_HOSTS
+    ) -> Result<Download, UpdateError> {
+        let folder = folder().ok_or_else(|| UpdateError::Io("no folder for updates".into()))?;
+        std::fs::create_dir_all(&folder)?;
+        let loopback = test_feed().is_some();
+        let mut hosts: Vec<String> = GITHUB_ALLOWED_HOSTS
             .iter()
             .map(|h| (*h).to_owned())
             .collect();
-        let temp = env::temp_dir();
-        let (stage, staged) = fetch(&temp, version, asset, &hosts, false, cancel, progress)?;
-        let child = staged.with_verified_image(|exe| {
-            check(exe, version)?;
-            if cancel.is_cancelled() {
-                return Err(UpdateError::Cancelled);
+        if loopback {
+            hosts = vec!["127.0.0.1".into()];
+        }
+        let (stage, staged) = fetch(&folder, version, asset, &hosts, loopback, cancel, progress)?;
+        staged.with_verified_image(|exe| check(exe, version))?;
+        Ok(Download {
+            version: version.clone(),
+            staged,
+            stage,
+        })
+    }
+
+    impl Download {
+        /// Starts the new version. `Ok` once it has this window closed.
+        pub fn open(self, updates: &Updates, lang: Lang) -> Result<(), UpdateError> {
+            let lang = updates.asked_lang.then_some(lang);
+            let args = arguments(env::args_os().skip(1), lang);
+            self.open_with(updates, TAKE_OVER, check, |exe, version| {
+                start(exe, version, args)
+            })
+        }
+
+        pub(super) fn open_with(
+            self,
+            updates: &Updates,
+            limit: Duration,
+            check: impl FnOnce(&Path, &Version) -> Result<(), UpdateError>,
+            start: impl FnOnce(&Path, &Version) -> Result<Child, UpdateError>,
+        ) -> Result<(), UpdateError> {
+            // The file cannot be changed, moved or replaced until this window
+            // closes. By then the new version has read what it installs.
+            self.staged.with_verified_image(|exe| {
+                check(exe, &self.version)?;
+                if updates.cancel.is_cancelled() {
+                    return Err(UpdateError::Cancelled);
+                }
+                hand_over(start(exe, &self.version)?, updates, limit)
+            })?;
+            // It still runs and cannot be deleted: the next copy does that.
+            self.stage.leave();
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub(super) fn new(
+            version: Version,
+            (stage, staged): (PrivateStagingDir, StagedUpdate),
+        ) -> Self {
+            Self {
+                version,
+                staged,
+                stage,
             }
-            let lang = updates.asked_lang.then(language);
-            start(exe, version, arguments(env::args_os().skip(1), lang))
-        })?;
-        hand_over(child, stage, cancel, TAKE_OVER)
+        }
     }
 
     /// Fetches the file into a private new folder, which is emptied and
     /// removed again when the returned guard is dropped.
     pub(super) fn fetch(
-        temp: &Path,
+        folder: &Path,
         version: &Version,
         asset: &ReleaseAsset,
         hosts: &[String],
@@ -197,7 +310,7 @@ mod windows {
     ) -> Result<(PrivateStagingDir, StagedUpdate), UpdateError> {
         // The download, its copy in the making, and the installed one.
         let needed = asset.size.saturating_mul(4);
-        if platform::available_space(temp).is_some_and(|free| free < needed) {
+        if platform::available_space(folder).is_some_and(|free| free < needed) {
             return Err(UpdateError::Io("no space left for the update".into()));
         }
         let url = asset
@@ -205,7 +318,7 @@ mod windows {
             .as_deref()
             .ok_or(UpdateError::MissingDownloadUrl)?;
         let version = version.to_string();
-        let stage = PrivateStagingDir::create_in(temp)?;
+        let stage = PrivateStagingDir::create_for_user(folder)?;
         let dir = stage.path().join(APP.to_ascii_lowercase());
         let note = Note::start(
             stage.path(),
@@ -255,15 +368,16 @@ mod windows {
         }
     }
 
-    /// The system must trust the signature, it must be ours and carry a
-    /// timestamp, and the file itself must be the version of the release.
+    /// The system must trust the signature and know that it is not revoked. It
+    /// must be ours and carry a timestamp, and the file itself must be the
+    /// version of the release.
     pub(super) fn check(exe: &Path, version: &Version) -> Result<(), UpdateError> {
-        verify_authenticode_with_publisher(
-            exe,
-            AuthenticodePolicy::RequireValid,
-            Some(OFFICIAL_PUBLISHER),
-        )?;
-        require_authenticode_timestamp(exe)?;
+        // Only a debug build that was made for the test server takes a file
+        // without a signature. Every release build checks it.
+        if !(cfg!(debug_assertions) && test_feed().is_some()) {
+            verify_authenticode_not_revoked(exe, OFFICIAL_PUBLISHER)?;
+            require_authenticode_timestamp(exe)?;
+        }
         match read_pe_file_version(exe) {
             Some(found) if found == *version => Ok(()),
             Some(found) => Err(UpdateError::InvalidVersion(format!(
@@ -306,43 +420,38 @@ mod windows {
         Ok(child)
     }
 
-    /// Waits until the new version has this window closed, which cancels this
-    /// run. A running file cannot be deleted, so its folder is left for the
-    /// copy that opens next.
+    /// Waits until the new version has this window closed. If it does not, or
+    /// the person cancels or closes the window, it is ended. That is safe: it
+    /// changes nothing while this copy runs and holds the install lock.
     pub(super) fn hand_over(
         mut child: Child,
-        stage: PrivateStagingDir,
-        cancel: &SuiteCancel,
+        updates: &Updates,
         limit: Duration,
     ) -> Result<(), UpdateError> {
         let started = Instant::now();
-        loop {
+        let failed = loop {
+            if updates.replaced.load(Ordering::Acquire) {
+                return Ok(());
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    drop(stage);
                     return Err(UpdateError::LaunchFailed(format!(
                         "the new version ended with {status}"
                     )));
                 }
-                Ok(None) if cancel.is_cancelled() => {
-                    stage.leave();
-                    return Ok(());
-                }
+                Ok(None) if updates.cancel.is_cancelled() => break UpdateError::Cancelled,
                 Ok(None) if started.elapsed() < limit => {
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 Ok(None) => {
-                    stage.leave();
-                    return Err(UpdateError::LaunchFailed(
-                        "the new version did not take over".into(),
-                    ));
+                    break UpdateError::LaunchFailed("the new version did not take over".into());
                 }
-                Err(e) => {
-                    stage.leave();
-                    return Err(UpdateError::LaunchFailed(e.to_string()));
-                }
+                Err(e) => break UpdateError::LaunchFailed(e.to_string()),
             }
-        }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(failed)
     }
 }
 
@@ -444,23 +553,28 @@ mod tests {
 
     #[cfg(windows)]
     mod windows {
-        use super::super::windows::{arguments, check, fetch, hand_over};
+        use super::super::windows::{Download, arguments, check, fetch, hand_over};
         use super::*;
-        use crate::engine::{PrivateStagingDir, SuiteCancel};
-        use maktab_kit::update::{command_without_console, owned_tree::sha256_bytes};
-        use maktab_kit::update::{status::Lang, verify::encode_hex};
+        use crate::engine::PrivateStagingDir;
+        use maktab_kit::update::{
+            command_without_console, handoff::StagedUpdate, owned_tree::sha256_bytes, status::Lang,
+            verify::encode_hex,
+        };
         use std::{
             fs,
             io::{Read, Write},
             net::TcpListener,
             path::Path,
-            time::Duration,
+            process::{Child, Stdio},
+            sync::atomic::AtomicU64,
+            time::Instant,
         };
 
         const BODY: &[u8] = b"a new version";
+        const LONG: Duration = Duration::from_secs(60);
 
-        /// Serves `BODY` once and says where.
-        fn serve() -> String {
+        /// Serves `BODY` once, with a pause before each byte, and says where.
+        fn serve(pause: Duration) -> String {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             std::thread::spawn(move || {
@@ -474,7 +588,13 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     BODY.len()
                 );
-                let _ = socket.write_all(&[head.as_bytes(), BODY].concat());
+                let _ = socket.write_all(head.as_bytes());
+                for byte in BODY {
+                    std::thread::sleep(pause);
+                    if socket.write_all(&[*byte]).is_err() {
+                        break;
+                    }
+                }
             });
             format!("http://{address}/{SETUP_FILE}")
         }
@@ -492,8 +612,7 @@ mod tests {
             temp: &Path,
             asset: &ReleaseAsset,
             host: &str,
-        ) -> Result<(PrivateStagingDir, maktab_kit::update::handoff::StagedUpdate), UpdateError>
-        {
+        ) -> Result<(PrivateStagingDir, StagedUpdate), UpdateError> {
             let version = Version::new(0, 9, 37);
             let hosts = [host.to_owned()];
             let cancel = SuiteCancel::new();
@@ -507,7 +626,7 @@ mod tests {
         #[test]
         fn an_unsigned_download_is_refused_and_leaves_nothing_behind() {
             let temp = tempfile::tempdir().unwrap();
-            let asset = asset(serve(), sha256_bytes(BODY));
+            let asset = asset(serve(Duration::ZERO), sha256_bytes(BODY));
             let (stage, staged) = get(temp.path(), &asset, "127.0.0.1").unwrap();
             assert_eq!(fs::read(&staged.path).unwrap(), BODY);
             let refused = staged.with_verified_image(|exe| check(exe, &Version::new(0, 9, 37)));
@@ -522,38 +641,189 @@ mod tests {
         #[test]
         fn a_changed_file_or_another_server_leaves_nothing_behind() {
             let temp = tempfile::tempdir().unwrap();
-            let changed = asset(serve(), sha256_bytes(b"something else"));
+            let changed = asset(serve(Duration::ZERO), sha256_bytes(b"something else"));
             assert!(get(temp.path(), &changed, "127.0.0.1").is_err());
             assert!(is_empty(temp.path()));
-            let elsewhere = asset(serve(), sha256_bytes(BODY));
+            let elsewhere = asset(serve(Duration::ZERO), sha256_bytes(BODY));
             assert!(get(temp.path(), &elsewhere, "github.com").is_err());
             assert!(is_empty(temp.path()));
         }
 
+        /// Runs for about a minute if nobody ends it.
+        fn slow_program() -> Child {
+            command_without_console("ping.exe")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+
+        /// Whether the process with this ID still runs.
+        fn runs(pid: u32) -> bool {
+            let list = command_without_console("tasklist.exe")
+                .args(["/nh", "/fi", &format!("PID eq {pid}")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&list.stdout).contains(&pid.to_string())
+        }
+
         #[test]
-        fn a_new_version_that_ends_or_hangs_leaves_this_window_open() {
-            let temp = tempfile::tempdir().unwrap();
-            let stage = || PrivateStagingDir::create_in(temp.path()).unwrap();
-            let cancel = SuiteCancel::new();
+        fn a_new_version_that_ends_or_hangs_is_gone_before_the_update_fails() {
+            let updates = Updates::new(true, false);
             let ended = command_without_console("cmd.exe")
                 .args(["/d", "/c", "exit 3"])
                 .spawn()
                 .unwrap();
-            assert!(hand_over(ended, stage(), &cancel, Duration::from_secs(60)).is_err());
-            assert!(is_empty(temp.path()));
+            assert!(hand_over(ended, &updates, LONG).is_err());
 
-            let waits = || {
-                command_without_console("ping.exe")
-                    .args(["-n", "4", "127.0.0.1"])
-                    .stdout(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap()
-            };
-            assert!(hand_over(waits(), stage(), &cancel, Duration::ZERO).is_err());
-            // Asked to close: the folder stays for the next copy to clean.
-            cancel.request_cancel();
-            assert!(hand_over(waits(), stage(), &cancel, Duration::from_secs(60)).is_ok());
+            let hangs = slow_program();
+            let pid = hangs.id();
+            assert!(runs(pid));
+            let failed = hand_over(hangs, &updates, Duration::from_millis(100));
+            assert!(matches!(failed, Err(UpdateError::LaunchFailed(_))));
+            assert!(!runs(pid));
+        }
+
+        #[test]
+        fn a_window_the_person_closes_does_not_open_again() {
+            let updates = Updates::new(true, false);
+            let child = slow_program();
+            let pid = child.id();
+            std::thread::scope(|scope| {
+                let waits = scope.spawn(|| hand_over(child, &updates, LONG));
+                std::thread::sleep(Duration::from_millis(200));
+                updates.cancel.request_cancel();
+                assert_eq!(waits.join().unwrap(), Err(UpdateError::Cancelled));
+            });
+            assert!(!runs(pid));
+
+            // Asked to make way: the new version goes on.
+            let updates = Updates::new(true, false);
+            let child = slow_program();
+            let pid = child.id();
+            updates.set_replaced();
+            updates.cancel.request_cancel();
+            assert_eq!(hand_over(child, &updates, LONG), Ok(()));
+            assert!(runs(pid));
+            let ended = command_without_console("taskkill.exe")
+                .args(["/f", "/pid", &pid.to_string()])
+                .output();
+            assert!(ended.unwrap().status.success());
+        }
+
+        #[test]
+        fn a_revoked_or_unanswered_signature_starts_nothing_and_leaves_nothing() {
+            for reason in ["a certificate is revoked", "no answer"] {
+                let temp = tempfile::tempdir().unwrap();
+                let asset = asset(serve(Duration::ZERO), sha256_bytes(BODY));
+                let got = get(temp.path(), &asset, "127.0.0.1").unwrap();
+                let refused = UpdateError::AuthenticodeFailed(reason.into());
+                let result = Download::new(Version::new(0, 9, 37), got).open_with(
+                    &Updates::new(true, false),
+                    LONG,
+                    |_, _| Err(refused.clone()),
+                    |_, _| panic!("started"),
+                );
+                assert_eq!(result, Err(refused));
+                assert!(is_empty(temp.path()));
+            }
+        }
+
+        #[test]
+        fn the_download_cannot_be_changed_or_moved_while_it_opens() {
+            let temp = tempfile::tempdir().unwrap();
+            let asset = asset(serve(Duration::ZERO), sha256_bytes(BODY));
+            let got = get(temp.path(), &asset, "127.0.0.1").unwrap();
+            let updates = Updates::new(true, false);
+            let result = Download::new(Version::new(0, 9, 37), got).open_with(
+                &updates,
+                LONG,
+                |_, _| Ok(()),
+                |exe, _| {
+                    assert!(fs::write(exe, "another").is_err());
+                    assert!(fs::rename(exe, exe.with_extension("old")).is_err());
+                    assert!(fs::remove_file(exe).is_err());
+                    updates.set_replaced();
+                    Ok(command_without_console("cmd.exe")
+                        .args(["/d", "/c", "exit 0"])
+                        .spawn()
+                        .unwrap())
+                },
+            );
+            assert_eq!(result, Ok(()));
+            // The next copy finds the folder and deletes it.
             assert!(!is_empty(temp.path()));
+            let stop = AtomicBool::new(false);
+            assert_eq!(
+                crate::platform::cleanup_stale_staging_dirs(temp.path(), &stop),
+                1
+            );
+            assert!(is_empty(temp.path()));
+        }
+
+        #[test]
+        fn others_cannot_use_the_download_folder_even_below_an_open_one() {
+            let temp = tempfile::tempdir().unwrap();
+            let rights = |path: &Path| {
+                let out = command_without_console("icacls.exe")
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let opened = command_without_console("icacls.exe")
+                .arg(temp.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+                .output()
+                .unwrap();
+            assert!(opened.status.success());
+            let open_file = temp.path().join("file");
+            fs::write(&open_file, "").unwrap();
+            let everyone = rights(&open_file);
+            fs::remove_file(open_file).unwrap();
+
+            let asset = asset(serve(Duration::ZERO), sha256_bytes(BODY));
+            let (stage, staged) = get(temp.path(), &asset, "127.0.0.1").unwrap();
+            for path in [stage.path(), staged.path.as_path()] {
+                let own = rights(path);
+                // One entry for the owner and one for Windows.
+                assert_eq!(own.matches(":(").count(), 2, "{own}");
+            }
+            assert!(everyone.matches(":(").count() > 2, "{everyone}");
+            drop(staged);
+            drop(stage);
+            assert!(is_empty(temp.path()));
+        }
+
+        #[test]
+        fn a_slow_download_can_be_cancelled_and_is_deleted() {
+            let temp = tempfile::tempdir().unwrap();
+            let asset = asset(serve(Duration::from_secs(1)), sha256_bytes(BODY));
+            let (cancel, got) = (SuiteCancel::new(), AtomicU64::new(0));
+            std::thread::scope(|scope| {
+                let download = scope.spawn(|| {
+                    fetch(
+                        temp.path(),
+                        &Version::new(0, 9, 37),
+                        &asset,
+                        &["127.0.0.1".to_owned()],
+                        true,
+                        &cancel,
+                        &mut |received, _| got.store(received, Ordering::Release),
+                    )
+                    .map(|_| ())
+                });
+                let started = Instant::now();
+                while got.load(Ordering::Acquire) == 0 {
+                    assert!(started.elapsed() < LONG);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.request_cancel();
+                assert_eq!(download.join().unwrap(), Err(UpdateError::Cancelled));
+            });
+            assert!(got.load(Ordering::Acquire) < BODY.len() as u64);
+            assert!(is_empty(temp.path()));
         }
 
         #[test]

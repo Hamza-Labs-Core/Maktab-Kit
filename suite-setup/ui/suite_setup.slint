@@ -247,8 +247,10 @@ export component SuiteSetup inherits Window {
     // What Cancel does in the current state, in the window's language.
     in-out property <string> cancel-note: "";
     in-out property <bool> show-download-latest: false;
-    // Maktab is replacing itself: the header shows its progress.
-    in-out property <bool> updating: false;
+    // Maktab's own update, beside everything else. Empty when there is none.
+    in-out property <string> update-text: "";
+    in-out property <float> update-progress: 0.0;
+    callback cancel-update();
 
     in-out property <bool> can-cancel: true;
     in-out property <bool> has-retryable: false;
@@ -353,7 +355,7 @@ export component SuiteSetup inherits Window {
     property <bool> is-busy: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.Checking;
     property <bool> is-finished: root.phase == SuitePhase.Done || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled;
     property <bool> is-selection-frozen: root.selection-locked || root.is-busy || root.is-finished || root.phase == SuitePhase.Offline;
-    property <bool> show-overall: root.updating || root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Done;
+    property <bool> show-overall: root.phase == SuitePhase.Running || root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Done;
     property <bool> show-banner: root.phase == SuitePhase.OpenApp || root.phase == SuitePhase.UnknownVersion || root.phase == SuitePhase.PartialFail || root.phase == SuitePhase.Cancelled || root.phase == SuitePhase.Offline || root.is-cancelling || root.show-download-latest;
 
     out property <string> window-heading: root.rtl ? "إعداد مكتب" : "Maktab Setup";
@@ -408,6 +410,7 @@ export component SuiteSetup inherits Window {
     out property <length> layout-banner-y: banner-section.y;
     out property <length> layout-banner-height: banner-section.height;
     out property <length> layout-list-y: list-section.y;
+    out property <length> layout-update-height: update-strip.height;
     out property <length> layout-text-x: header-text.x;
     out property <length> layout-text-width: header-text.width;
     out property <length> layout-controls-x: header-controls.x;
@@ -1015,6 +1018,67 @@ export component SuiteSetup inherits Window {
                     height: 0px;
                     read-only: true;
                     text: root.all-errors-text;
+                }
+            }
+
+            // Maktab's own update. The rest of the window stays usable.
+            update-strip := Rectangle {
+                visible: root.update-text != "";
+                height: root.update-text != "" ? 38px : 0px;
+                background: root.win-chrome;
+                clip: true;
+
+                Row {
+                    rtl: root.rtl;
+                    padding-left: 25px;
+                    padding-right: 25px;
+                    padding-top: 5px;
+                    padding-bottom: 7px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.update-text;
+                        color: root.win-text;
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        horizontal-alignment: root.rtl ? right : left;
+                    }
+
+                    SuiteButton {
+                        visible: update-strip.visible;
+                        disabled: !self.visible;
+                        compact: true;
+                        dark: root.dark;
+                        min-width: self.natural-width;
+                        max-width: self.natural-width;
+                        label: root.rtl ? "إلغاء التحديث" : "Cancel update";
+                        bg: root.win-bg;
+                        bg-hover: root.win-surface-hover;
+                        border-col: root.win-border;
+                        fg: root.win-text;
+                        clicked => { root.cancel-update(); }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 2px;
+                    height: 2px;
+                    background: root.win-track;
+                    accessible-role: progress-indicator;
+                    accessible-label: root.update-text;
+                    accessible-value-minimum: 0;
+                    accessible-value-maximum: 100;
+                    accessible-value: Math.round(root.update-progress * 100);
+
+                    Rectangle {
+                        x: root.rtl ? parent.width - self.width : 0px;
+                        width: parent.width * Math.max(0.0, Math.min(1.0, root.update-progress));
+                        background: root.dark ? #ffa34d : #9a4500;
+                    }
                 }
             }
 

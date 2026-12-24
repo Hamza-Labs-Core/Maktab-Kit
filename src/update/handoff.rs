@@ -1526,6 +1526,46 @@ pub fn verify_authenticode_with_publisher(
     policy: AuthenticodePolicy,
     expected_publisher: Option<&str>,
 ) -> Result<(), UpdateError> {
+    verify_trust(path, policy, expected_publisher, false)
+}
+
+/// Like [`verify_authenticode_with_publisher`] with a required signature, and
+/// Windows must also learn from the issuers that no certificate of the chain
+/// is revoked. No answer is an error too. This may use the network.
+pub fn verify_authenticode_not_revoked(path: &Path, publisher: &str) -> Result<(), UpdateError> {
+    verify_trust(
+        path,
+        AuthenticodePolicy::RequireValid,
+        Some(publisher),
+        true,
+    )?;
+    #[cfg(windows)]
+    require_not_revoked(path)?;
+    Ok(())
+}
+
+/// What `WinVerifyTrust` is told about revocation: the checks and the flags.
+#[cfg(windows)]
+fn revocation_checks(ask: bool) -> (u32, u32) {
+    use windows_sys::Win32::Security::WinTrust::{
+        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOKE_NONE, WTD_REVOKE_WHOLECHAIN,
+    };
+    if ask {
+        (
+            WTD_REVOKE_WHOLECHAIN,
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+        )
+    } else {
+        (WTD_REVOKE_NONE, 0)
+    }
+}
+
+fn verify_trust(
+    path: &Path,
+    policy: AuthenticodePolicy,
+    expected_publisher: Option<&str>,
+    ask_revocation: bool,
+) -> Result<(), UpdateError> {
     if policy == AuthenticodePolicy::Skip {
         return Ok(());
     }
@@ -1535,8 +1575,8 @@ pub fn verify_authenticode_with_publisher(
         use std::ptr;
         use windows_sys::Win32::Security::WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
-            WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY,
-            WTD_UI_NONE, WinVerifyTrust,
+            WTD_CHOICE_FILE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+            WinVerifyTrust,
         };
 
         // TRUST_E_NOSIGNATURE (0x800B0100) as i32.
@@ -1549,12 +1589,13 @@ pub fn verify_authenticode_with_publisher(
             hFile: ptr::null_mut(),
             pgKnownSubject: ptr::null_mut(),
         };
+        let (revocation, flags) = revocation_checks(ask_revocation);
         let mut data = WINTRUST_DATA {
             cbStruct: size_of::<WINTRUST_DATA>() as u32,
             pPolicyCallbackData: ptr::null_mut(),
             pSIPClientData: ptr::null_mut(),
             dwUIChoice: WTD_UI_NONE,
-            fdwRevocationChecks: WTD_REVOKE_NONE,
+            fdwRevocationChecks: revocation,
             dwUnionChoice: WTD_CHOICE_FILE,
             Anonymous: WINTRUST_DATA_0 {
                 pFile: &mut file_info,
@@ -1562,7 +1603,7 @@ pub fn verify_authenticode_with_publisher(
             dwStateAction: WTD_STATEACTION_VERIFY,
             hWVTStateData: ptr::null_mut(),
             pwszURLReference: ptr::null_mut(),
-            dwProvFlags: 0,
+            dwProvFlags: flags,
             dwUIContext: 0,
             pSignatureSettings: ptr::null_mut(),
         };
@@ -1597,7 +1638,7 @@ pub fn verify_authenticode_with_publisher(
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, expected_publisher);
+        let _ = (path, expected_publisher, ask_revocation);
         if policy == AuthenticodePolicy::RequireValid {
             return Err(UpdateError::AuthenticodeFailed(
                 "Authenticode verification is only available on Windows".into(),
@@ -1737,8 +1778,113 @@ fn with_authenticode_signer<T>(
     result
 }
 
+/// Asks for the revocation state of every certificate but the root. The usual
+/// settings of Windows let `WinVerifyTrust` pass when nobody answers.
+#[cfg(windows)]
+fn require_not_revoked(path: &Path) -> Result<(), UpdateError> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_CHAIN_PARA, CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, CertFreeCertificateChain,
+        CertGetCertificateChain,
+    };
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    with_signer_certificate(&wide_path, |store, certificate| {
+        let wanted = CERT_CHAIN_PARA {
+            cbSize: size_of::<CERT_CHAIN_PARA>() as u32,
+            ..Default::default()
+        };
+        let mut chain = ptr::null_mut();
+        // SAFETY: the store and certificate live through the call, and the
+        // chain is read before it is freed once.
+        let status = unsafe {
+            if CertGetCertificateChain(
+                ptr::null_mut(),
+                certificate,
+                ptr::null(),
+                store,
+                &wanted,
+                CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+                ptr::null(),
+                &mut chain,
+            ) == 0
+            {
+                return Err(UpdateError::AuthenticodeFailed(
+                    "the certificate chain could not be checked".into(),
+                ));
+            }
+            let status = (*chain).TrustStatus.dwErrorStatus;
+            CertFreeCertificateChain(chain);
+            status
+        };
+        revocation_answer(status)
+    })
+}
+
+/// Reads the revocation part of a certificate chain's error status.
+#[cfg(windows)]
+fn revocation_answer(status: u32) -> Result<(), UpdateError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_TRUST_IS_OFFLINE_REVOCATION, CERT_TRUST_IS_REVOKED,
+        CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+    };
+    let problem = if status & CERT_TRUST_IS_REVOKED != 0 {
+        "a certificate is revoked"
+    } else if status & (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION)
+        != 0
+    {
+        "no answer whether a certificate is revoked"
+    } else {
+        return Ok(());
+    };
+    Err(UpdateError::AuthenticodeFailed(problem.into()))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_the_strict_check_asks_about_revocation_and_needs_an_answer() {
+    use windows_sys::Win32::Security::{Cryptography::*, WinTrust::*};
+    assert_eq!(revocation_checks(false), (WTD_REVOKE_NONE, 0));
+    assert_eq!(
+        revocation_checks(true),
+        (
+            WTD_REVOKE_WHOLECHAIN,
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+        )
+    );
+    assert!(revocation_answer(0).is_ok());
+    for status in [
+        CERT_TRUST_IS_REVOKED,
+        CERT_TRUST_REVOCATION_STATUS_UNKNOWN,
+        CERT_TRUST_IS_OFFLINE_REVOCATION,
+        CERT_TRUST_REVOCATION_STATUS_UNKNOWN | CERT_TRUST_IS_OFFLINE_REVOCATION,
+    ] {
+        assert!(revocation_answer(status).is_err(), "{status:#x}");
+    }
+}
+
 #[cfg(windows)]
 fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateError> {
+    with_signer_certificate(wide_path, |_, certificate| {
+        // SAFETY: the certificate is valid until this returns.
+        let subject = unsafe { super::install_paths::certificate_common_name(certificate) };
+        if subject.is_empty() {
+            return Err(UpdateError::AuthenticodeFailed(
+                "empty Authenticode signer name".into(),
+            ));
+        }
+        Ok(subject)
+    })
+}
+
+/// Hands the embedded certificates and the signer's own one to `read`.
+#[cfg(windows)]
+fn with_signer_certificate<T>(
+    wide_path: &[u16],
+    read: impl FnOnce(
+        *mut core::ffi::c_void,
+        *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+    ) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
     use std::ptr;
     use windows_sys::Win32::Security::Cryptography::{
         CERT_FIND_SUBJECT_CERT, CERT_INFO, CertFindCertificateInStore, CertFreeCertificateContext,
@@ -1763,15 +1909,10 @@ fn read_authenticode_signer_name(wide_path: &[u16]) -> Result<String, UpdateErro
                 "signer certificate not found in Authenticode store".into(),
             ));
         }
-        // SAFETY: `cert_ctx` is a valid certificate context until it is freed.
-        let subject = unsafe { super::install_paths::certificate_common_name(cert_ctx) };
+        let result = read(store, cert_ctx);
+        // SAFETY: `cert_ctx` is valid until it is freed here, once.
         unsafe { CertFreeCertificateContext(cert_ctx) };
-        if subject.is_empty() {
-            return Err(UpdateError::AuthenticodeFailed(
-                "empty Authenticode signer name".into(),
-            ));
-        }
-        Ok(subject)
+        result
     })
 }
 

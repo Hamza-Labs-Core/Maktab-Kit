@@ -324,10 +324,12 @@ jobs:
           mkdir release
           name=MaktabSetup-$PLATFORM
           exe=target/release/maktab-suite-setup
-          notices=suite-setup/THIRD-PARTY-NOTICES.txt
+          notices=release/MaktabSetup-NOTICES.txt
+          python3 .github/scripts/library_notices.py --title "Maktab Setup" \
+            --from .:maktab-suite-setup --from .:maktab-uninstall \
+            --first suite-setup/THIRD-PARTY-NOTICES.txt --output "$notices"
           if [[ "$RUNNER_OS" == Linux ]]; then
             install -m755 "$exe" "release/$name"
-            install -m644 "$notices" release/MaktabSetup-NOTICES.txt
             tar czf "release/$name.tar.gz" -C release "$name" MaktabSetup-NOTICES.txt
             mkdir extracted
             tar xzf "release/$name.tar.gz" -C extracted
@@ -339,7 +341,7 @@ jobs:
             install -m755 "$exe" "$app/Contents/MacOS/MaktabSetup"
             mkdir -p "$app/Contents/Resources"
             install -m644 suite-setup/icons/maktab.icns "$app/Contents/Resources/Maktab.icns"
-            install -m644 "$notices" "$app/Contents/Resources/NOTICES.txt"
+            mv "$notices" "$app/Contents/Resources/NOTICES.txt"
             version=$(awk -F'"' '/^version =/{print $2; exit}' suite-setup/Cargo.toml)
             cat > "$app/Contents/Info.plist" <<EOF
           <plist version="1.0"><dict>

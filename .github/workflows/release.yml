@@ -54,7 +54,7 @@ on:
         type: string
         default: ''
       extra-files:
-        description: Files shipped beside the app, one per line
+        description: Files shipped beside the app, one per line. LIBRARY-LICENSES.txt is written here and always ships.
         type: string
         default: LICENSE
       linux-packages:
@@ -164,7 +164,7 @@ on:
       kit-ref:
         description: The Maktab-Kit ref that builds the setup and signs; keep it equal to the ref in `uses:`
         type: string
-        default: v0.9.23
+        default: v0.9.24
     secrets:
       CERTUM_USERNAME:
         required: false
@@ -323,6 +323,19 @@ jobs:
             [[ "$p" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]] || { echo "::error::Not an apt package name: $p"; exit 1; }
           done
           sudo apt-get update -qq && sudo apt-get install -y -- "${packages[@]}"
+      # From this Cargo.lock, for all three systems. An app checks it in its CI
+      # with the action library-notices, so it cannot first fail on the tag.
+      - name: Write the licenses of the Rust libraries
+        env:
+          EXTRA: ${{ inputs.extra-files }}
+        run: |
+          python=python3; [[ "$RUNNER_OS" == Windows ]] && python=python
+          while IFS= read -r f; do
+            [[ "$(basename "$f" | tr A-Z a-z)" != library-licenses.txt ]] || { echo "::error::extra-files must not have $f: the release writes it"; exit 1; }
+          done <<< "$EXTRA"
+          "$python" .maktab-kit/.github/scripts/library_notices.py \
+            --from ".:$PACKAGE" --from .maktab-kit:maktab-setup \
+            --title "$APP" --output dist/notices/LIBRARY-LICENSES.txt
       - name: Build ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
         run: cargo build --release --locked -p "$PACKAGE" --bin "$BINARY"
 
@@ -335,6 +348,7 @@ jobs:
           mkdir -p "dist/$name" dist/out
           cp "target/release/$BINARY" "dist/$name/"
           while IFS= read -r f; do [ -n "$f" ] && cp "$f" "dist/$name/"; done <<< "$EXTRA"
+          cp dist/notices/LIBRARY-LICENSES.txt "dist/$name/"
           tar -czf "dist/out/$name.tar.gz" -C dist "$name"
           tar -tzvf "dist/out/$name.tar.gz"
 
@@ -389,6 +403,7 @@ jobs:
           python .maktab-kit/.github/scripts/embed_icon.py (Join-Path $app "$env:APP.exe") $env:MAKTAB_SETUP_ICON
           if ($LASTEXITCODE) { throw 'Adding the icon failed' }
           $env:EXTRA -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Copy-Item $_.Trim() $app }
+          Copy-Item dist/notices/LIBRARY-LICENSES.txt $app
           # Built without a payload, the setup program is the uninstaller.
           $kitTarget = "target/${{ job.workflow_sha }}"
           Push-Location .maktab-kit

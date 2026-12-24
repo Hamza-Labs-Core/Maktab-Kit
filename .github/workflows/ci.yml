@@ -51,8 +51,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.23(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.23'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.24(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.24'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -242,6 +242,36 @@ jobs:
           name: bareed-setup-parity
           path: bareed-parity/
           if-no-files-found: ignore
+
+  # What a release writes about the Rust libraries it contains. A library with
+  # no license text fails here, not on the tag.
+  licenses:
+    name: licenses of the libraries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: python3 .github/scripts/test_library_notices.py
+      - name: The setup of each app, through the action the apps use
+        uses: ./.github/actions/library-notices
+        with:
+          package: maktab-setup
+      - name: Maktab Setup
+        run: |
+          python3 .github/scripts/library_notices.py --title "Maktab Setup" \
+            --from .:maktab-suite-setup --from .:maktab-uninstall \
+            --first suite-setup/THIRD-PARTY-NOTICES.txt --output target/MaktabSetup-NOTICES.txt
+          for part in Alexandria Cantarell "Used by: aws-lc-sys" "Mozilla Public License"; do
+            grep -q "$part" target/MaktabSetup-NOTICES.txt || { echo "::error::$part is missing"; exit 1; }
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: library-licenses
+          path: target/*.txt
+          if-no-files-found: error
 
   # The apps that use the kit's defaults must not change: the gallery, which
   # is built from the parts every app had in v0.3.0 (`Tokens`, `TitleBar`,

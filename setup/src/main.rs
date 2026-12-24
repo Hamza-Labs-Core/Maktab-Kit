@@ -82,6 +82,9 @@ fn payload() -> &'static [u8] {
     platform::payload()
 }
 
+/// A setup that did not get its app.
+const NO_APP: &str = "The app is missing from this setup. Download it again.";
+
 /// Compile-time verification that `Setup` (whether the shared `ui/setup.slint`
 /// or a custom `MAKTAB_SETUP_WINDOW` replacement) exposes every required
 /// property and callback with the exact expected types. Any mismatch fails
@@ -538,6 +541,9 @@ fn localize_runtime_message(raw: &str, app: &str, app_ar: &str, rtl: bool) -> St
             .map(|line| localize_runtime_message(line, app, app_ar, rtl))
             .collect();
         return lines.join("\n");
+    }
+    if raw == NO_APP {
+        return "التطبيق غير موجود في برنامج الإعداد هذا. نزّل البرنامج من جديد.".into();
     }
     if raw == "Preparing application files..." || raw == "Preparing application files…" {
         return "جارٍ تجهيز ملفات التطبيق…".into();
@@ -1250,11 +1256,16 @@ fn main() -> ExitCode {
         return forward_uninstall(&dir, extra);
     }
 
-    if payload().is_empty() {
-        // Never the uninstaller: this is a setup that did not get its app.
-        if cfg!(maktab_payload_later) {
-            return fail("The app is missing from this setup program.");
+    // Never the uninstaller: this is a setup that did not get its app. An update
+    // that is supervised goes on, so that the app starts again when it fails.
+    if cfg!(maktab_payload_later) && payload().is_empty() && !args.supervised_update {
+        if args.quiet || args.apply_update {
+            return fail(NO_APP);
         }
+        let error = Error::Other(NO_APP.into());
+        return window(&args, dir, false, InitialWindow::Failed(error));
+    }
+    if cfg!(not(maktab_payload_later)) && payload().is_empty() {
         let layout = match flat_layout() {
             Ok(layout) => layout,
             Err(e) => return fail(&e),

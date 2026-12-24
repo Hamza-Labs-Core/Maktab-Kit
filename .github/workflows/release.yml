@@ -175,6 +175,8 @@ on:
         required: false
 permissions:
   contents: read
+# A release only reads caches. certum-cache.yml, on main, fills the one it reads.
+cache-mode: read
 concurrency:
   # Per ref, so a dry-run branch push never replaces a queued tag release.
   group: release-${{ github.repository }}-${{ github.ref }}
@@ -269,8 +271,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2025
-            platform: windows-x64
           - os: macos-15
             platform: macos-arm64
           - os: ubuntu-24.04
@@ -284,17 +284,20 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - &app
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       # The commit this workflow runs from (the check job matched kit-ref to
       # it), not kit-ref again: a branch or tag can move between the jobs.
-      - name: Check out Maktab-Kit at ${{ job.workflow_sha }} (setup program)
+      - &kit
+        name: Check out Maktab-Kit at ${{ job.workflow_sha }} (setup program)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: Hamza-Labs-Core/Maktab-Kit
           ref: ${{ job.workflow_sha }}
           path: .maktab-kit
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - &rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
       # No Rust cache: only the same tag could read it, and it took about 1.9 GB
@@ -310,7 +313,8 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -- "${packages[@]}"
       # From this Cargo.lock, for all three systems. An app checks it in its CI
       # with the action library-notices, so it cannot first fail on the tag.
-      - name: Write the licenses of the Rust libraries
+      - &licenses
+        name: Write the licenses of the Rust libraries
         env:
           EXTRA: ${{ inputs.extra-files }}
         run: |
@@ -321,11 +325,11 @@ jobs:
           "$python" .maktab-kit/.github/scripts/library_notices.py \
             --from ".:$PACKAGE" --from .maktab-kit:maktab-setup \
             --title "$APP" --output dist/notices/LIBRARY-LICENSES.txt
-      - name: Build ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
+      - &build
+        name: Build ${{ inputs.app-name }} ${{ needs.check.outputs.version }}
         run: cargo build --release --locked -p "$PACKAGE" --bin "$BINARY"
 
       - name: Package the macOS or Linux archive
-        if: runner.os != 'Windows'
         env:
           EXTRA: ${{ inputs.extra-files }}
         run: |
@@ -337,8 +341,30 @@ jobs:
           tar -czf "dist/out/$name.tar.gz" -C dist "$name"
           tar -tzvf "dist/out/$name.tar.gz"
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/out/*
+          if-no-files-found: error
+
+  # Apart from the others, so that signing waits only for this one.
+  build-windows:
+    name: Build (windows-x64)
+    needs: check
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *app
+      - *kit
+      - *rust
+      - *licenses
+      - *build
       - name: Lay out the Windows app folder, build the uninstaller and the setup program
-        if: runner.os == 'Windows'
         shell: pwsh
         env:
           EXTRA: ${{ inputs.extra-files }}
@@ -408,15 +434,8 @@ jobs:
             if ($LASTEXITCODE) { throw "$exe has no proper icon" }
           }
 
+      # Not a release file: the release job takes three others by name.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: runner.os != 'Windows'
-        with:
-          name: ${{ matrix.platform }}
-          path: dist/out/*
-          if-no-files-found: error
-      # Not a release file: the release job takes only names that end in 64.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: runner.os == 'Windows'
         with:
           name: unsigned-windows
           path: dist/unsigned
@@ -429,7 +448,7 @@ jobs:
   # nothing that the build made.
   sign:
     name: Sign (windows-x64)
-    needs: [check, build]
+    needs: [check, build-windows]
     runs-on: windows-2025
     timeout-minutes: 45
     concurrency:
@@ -443,6 +462,7 @@ jobs:
     outputs:
       # Not a secret: it is in each signature.
       thumbprint: ${{ steps.signed.outputs.thumbprint }}
+      sha256: ${{ steps.signed.outputs.sha256 }}
     env:
       VERSION: ${{ needs.check.outputs.version }}
     steps:
@@ -495,7 +515,10 @@ jobs:
         run: if (Test-Path .maktab-kit/.github/actions/certum-sign/simplysign.ps1) { ./.maktab-kit/.github/actions/certum-sign/simplysign.ps1 disconnect }
       - id: signed
         shell: pwsh
-        run: '"thumbprint=$env:MAKTAB_SIGN_THUMBPRINT" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash -LiteralPath "dist/out/$($env:APP)Setup-$($env:VERSION)-windows-x64.exe" -Algorithm SHA256).Hash
+          "sha256=$($hash.ToLowerInvariant())", "thumbprint=$env:MAKTAB_SIGN_THUMBPRINT" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x64
@@ -550,14 +573,31 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          name: linux-x64
           path: dist
-          pattern: '*-*64'
-          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: macos-arm64
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-x64
+          path: dist
+      # Any job of this run can upload artifacts.
+      - name: Check that these are the three files, and the setup is the signed one
+        env:
+          SIGNED: ${{ needs.sign.outputs.sha256 }}
+        run: |
+          cd dist
+          setup="$APP""Setup-$VERSION-windows-x64.exe"
+          expected=$(printf '%s\n' "$setup" "$APP-$VERSION-linux-x64.tar.gz" "$APP-$VERSION-macos-arm64.tar.gz" | LC_ALL=C sort)
+          found=$(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+          [[ "$found" == "$expected" ]] || { echo "::error::Not the three release files: $found"; exit 1; }
+          [[ "$SIGNED" =~ ^[0-9a-f]{64}$ && "$(sha256sum < "$setup")" == "$SIGNED  -" ]] || { echo "::error::$setup is not the file that was signed"; exit 1; }
       - name: Write SHA256SUMS.txt
         run: |
           cd dist
           ls -l
-          test "$(ls | wc -l)" -eq 3 || { echo "::error::Expected the Windows setup and two archives"; exit 1; }
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           { echo '### Release files'; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

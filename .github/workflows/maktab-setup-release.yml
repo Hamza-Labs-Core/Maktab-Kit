@@ -32,6 +32,8 @@ on:
         default: false
 permissions:
   contents: read
+# A release only reads caches.
+cache-mode: read
 
 jobs:
   build-and-sign:
@@ -298,13 +300,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           toolchain: stable
-      # Only for test runs: a release builds everything, and no other tag could
-      # read what it saves.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: github.ref_type != 'tag'
-        with:
-          key: suite-${{ matrix.platform }}
-          cache-on-failure: true
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libdbus-1-dev libgtk-3-0t64 libayatana-appindicator3-1 libxkbcommon-x11-0 xvfb
       - if: matrix.platform == 'linux-x64'

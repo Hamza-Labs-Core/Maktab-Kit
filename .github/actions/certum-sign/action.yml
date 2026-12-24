@@ -61,30 +61,32 @@ runs:
         "MAKTAB_SIGN_SCRIPTS=$scripts" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
         "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         & "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate
-    # Kept by certum-cache.yml on the default branch. Only read here: what a tag
-    # saves, no other tag can read. The installer itself is checked before it is
-    # installed. But a cache is unpacked with full paths, so an altered entry
-    # could write other files of this runner too. Hence the step after this one,
-    # which sees a change to the scripts of this action and to nothing else.
+    # Kept by certum-cache.yml on the default branch, and only read here. The entry
+    # is unpacked into a folder of its own, and only the installer is taken from
+    # there. That is checked again before it is installed.
     - name: Take the installer from the cache
       if: steps.place.outputs.needed == 'true'
       continue-on-error: true
       env:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
+        TAR_OPTIONS: ${{ steps.place.outputs.tar-options }}
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.place.outputs.folder }}
         key: ${{ steps.place.outputs.key }}
         restore-keys: ${{ steps.place.outputs.key }}-
-    - name: Check that the cache did not change this action
+    - name: Take only the installer, and check that this action is unchanged
       if: steps.place.outputs.needed == 'true'
       shell: pwsh
       env:
         SCRIPTS: ${{ steps.place.outputs.scripts }}
+        UNPACKED: ${{ steps.place.outputs.unpacked }}
       run: |
         $ErrorActionPreference = 'Stop'
         $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
         if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The scripts of the signing action are not what they were before the cache was restored' }
+        try { & "$env:GITHUB_ACTION_PATH/simplysign.ps1" take (Join-Path $env:GITHUB_WORKSPACE $env:UNPACKED) }
+        catch { Write-Host "::warning::The SimplySign installer could not be taken from the cache: $($_.Exception.Message)" }
     - name: Have the installer ready
       if: inputs.prepare == 'true'
       shell: pwsh

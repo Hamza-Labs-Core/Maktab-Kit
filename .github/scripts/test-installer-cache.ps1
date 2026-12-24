@@ -119,6 +119,38 @@ try {
         & (Join-Path $action 'simplysign.ps1') locate
         Assert ([bool]((Get-Content -LiteralPath $env:GITHUB_OUTPUT) -cmatch '^needed=true$')) True 'a damaged copy does not count'
         Assert (Test-Path -LiteralPath $copy) False 'and is deleted'
+
+        # An entry is unpacked as the action for caches does it, with the options
+        # from locate. Names with other folders in them stay in the one folder.
+        $tar = "$env:ProgramFiles\Git\usr\bin\tar.exe"
+        $entry = Join-Path $dir 'entry.tar'
+        $names = "SimplySignDesktop-$version.msi"
+        python (Join-Path $PSScriptRoot 'make_test_entry.py') $entry (Join-Path $dir 'outside') $names
+        if ($LASTEXITCODE) { throw 'No test entry' }
+        $output = Get-Content -LiteralPath $env:GITHUB_OUTPUT
+        $options = ($output -cmatch '^tar-options=')[0].Substring('tar-options='.Length)
+        $unpacked = ($output -cmatch '^unpacked=')[0].Substring('unpacked='.Length)
+        $seen = @{}
+        foreach ($with in '', $options) {
+            $work = Join-Path $dir "work/a/b$($with.Length)"
+            New-Item -ItemType Directory -Path $work, (Join-Path $dir 'outside') -Force | Out-Null
+            $env:TAR_OPTIONS = $with
+            $env:MSYS = 'winsymlinks:nativestrict'
+            # Its messages are no errors here: some entries cannot be made.
+            & $tar -xf $entry.Replace('\', '/') -P -C $work.Replace('\', '/') --force-local *> (Join-Path $dir 'tar.txt')
+            $env:TAR_OPTIONS = $env:MSYS = $null
+            $outside = @(Get-ChildItem -LiteralPath (Join-Path $dir 'outside') -Recurse -File) + @(Get-ChildItem -LiteralPath (Join-Path $dir 'work') -Recurse -File |
+                Where-Object { -not $_.FullName.Contains($unpacked) })
+            $seen[[bool]$with] = $outside.Count
+            if ($with) { $last = $work }
+            foreach ($file in $outside) { Remove-Item -LiteralPath $file.FullName -Force }
+        }
+        Assert ($seen[$false] -ge 3) True 'without the options, the test entry writes in other folders'
+        Assert $seen[$true] 0 'with them, it does not'
+        & (Join-Path $action 'simplysign.ps1') take (Join-Path $last $unpacked)
+        Assert ((Get-ChildItem -LiteralPath $copy -Force).Name -join ',') $names 'only the installer is taken from it'
+        Assert (Test-Path -LiteralPath (Join-Path $last $unpacked)) False 'and the rest is deleted'
+        $global:LASTEXITCODE = 0
     } finally { $env:RUNNER_TEMP = $temp }
 } finally {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }

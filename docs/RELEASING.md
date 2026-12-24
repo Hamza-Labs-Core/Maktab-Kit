@@ -192,7 +192,9 @@ The Windows files go through three jobs:
    into the setup program and signs that.
 3. **Test** installs, updates and uninstalls on a clean runner without secrets.
 
-The release waits for all of them. No job restores a build cache.
+Signing waits only for the Windows build, and the release for all builds and the
+test. The release takes its three files by name, and only the setup that was
+signed. It only reads caches (`cache-mode: read`), and no build restores one.
 
 `.github/actions/certum-sign` signs files on a Windows runner:
 

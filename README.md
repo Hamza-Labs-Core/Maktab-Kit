@@ -54,7 +54,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.39" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.41" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -683,8 +683,9 @@ maktab_kit::session::install(
 
 - Shutdown, restart and signing out write the copy at once and ask nothing. Call `copy_now`, also
   when the last copy is only seconds old: it writes only what changed since.
-- **All windows and all messages of the system share three seconds** (`session::TIME`). `left` is what
-  remains of them; give it to `copy_now`. A window that finds nothing left has its last regular copy.
+- **All windows share three seconds** (`session::TIME`) for each message of the system. Windows sends
+  two, and each has its own. A signal on macOS or Linux leaves 14 seconds (`session::SIGNAL`). `left`
+  is what remains; give it to `copy_now`. A window that finds nothing left has its last regular copy.
 - The message can come in the middle of a command of the app. Reach the document with `try_borrow`:
   when it is borrowed, return `false`, and the last regular copy is what is left.
 - **The session ends even when a copy failed**, on every system: a program that holds up a shutdown is
@@ -1006,6 +1007,12 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.41
+
+- Nothing has to change. `keep` of `session::install` can now get more time than `session::TIME`: up to
+  `session::SIGNAL` when a signal ends the app.
+- The note beside a copy says which copy it is for. Older versions of an app still read it.
 
 ## Upgrading to 0.9.39
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The end of the session and Quit, each in a program of its own: the system
-//! ends this one for real. Windows gets its two messages, macOS and Linux the
-//! signal, and macOS also Quit from the menu, with Settings, help or the print
-//! window in front, and the message of a shutdown.
+//! ends this one for real. Windows gets its two messages, for one window and for
+//! three, macOS and Linux the signal, and macOS also Quit from the menu, with
+//! Settings, help or the print window in front, and the message of a shutdown.
 //!
 //! What a program did stands in a file, since it may not get to say it.
 #[path = "../../../print/tests/sample/mod.rs"]
@@ -35,11 +35,23 @@ fn later(milliseconds: u64, then: impl FnOnce() + 'static) {
     Timer::single_shot(Duration::from_millis(milliseconds), then);
 }
 
+/// The most that the windows may take together for one message.
+fn limit(case: &str) -> Duration {
+    if case.starts_with("term") || case.starts_with("hangup") {
+        maktab_kit::session::SIGNAL
+    } else {
+        maktab_kit::session::TIME
+    }
+}
+
 /// Three windows with unsaved work in one program.
 fn three(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
     let (stays, panics, fails) = (has("stays"), has("panics"), has("fails"));
-    let before = Rc::new(Cell::new(maktab_kit::session::TIME));
+    let limit = limit(case);
+    let before = Rc::new(Cell::new(limit));
+    // The first window needs long, once.
+    let slow = Rc::new(Cell::new(has("slow")));
     let windows: Vec<_> = (1..=3)
         .map(|number| {
             let ui = PrintSample::new().unwrap();
@@ -62,13 +74,26 @@ fn three(case: &str) {
                 });
                 CloseRequestResponse::KeepWindowShown
             });
-            let before = before.clone();
+            let (before, slow) = (before.clone(), slow.clone());
             maktab_kit::session::install(
                 &ui,
                 move |_, left| {
-                    // Each one takes some of the time from those after it.
-                    assert!(left <= before.replace(left));
-                    assert!(number == 1 || left < maktab_kit::session::TIME);
+                    if number == 1 {
+                        // Every message has its own time.
+                        assert!(left <= limit && left > limit / 2);
+                    } else {
+                        // Each one takes some of it from those after it.
+                        assert!(left < limit && left <= before.get());
+                    }
+                    before.set(left);
+                    if left.is_zero() {
+                        log(&format!("no time {number}"));
+                        return false;
+                    }
+                    if slow.take() {
+                        // All of it on Windows, and there is more after a signal.
+                        std::thread::sleep(left.min(Duration::from_secs(4)));
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                     assert!(!panics || number != 1, "this window has a mistake");
                     if fails && number == 1 {
@@ -83,10 +108,12 @@ fn three(case: &str) {
             ui
         })
         .collect();
-    let (weak, what) = (windows[0].as_weak(), case.to_owned());
+    let all: Vec<_> = windows.iter().map(|ui| ui.as_weak()).collect();
+    let what = case.to_owned();
     later(1500, move || {
         log("ready");
-        system::end(&weak.unwrap(), &what);
+        let all: Vec<_> = all.iter().map(|ui| ui.unwrap()).collect();
+        system::end(&all, &what);
     });
     later(8000, || {
         log("goes on");
@@ -144,10 +171,11 @@ fn child(case: &str) {
     });
     if !has("unprotected") {
         let unsaved = dirty.clone();
+        let limit = limit(case);
         maktab_kit::session::install(
             &ui,
             move |_, left| {
-                assert!(left <= maktab_kit::session::TIME && !left.is_zero());
+                assert!(left <= limit && !left.is_zero());
                 if unsaved.get() {
                     log("kept");
                 }
@@ -190,7 +218,7 @@ fn child(case: &str) {
     let what = case.to_owned();
     later(2500, move || {
         log("ready");
-        system::end(&weak.unwrap(), &what);
+        system::end(&[weak.unwrap()], &what);
     });
     // Still here: the person is being asked, or goes on.
     let weak = ui.as_weak();
@@ -224,7 +252,7 @@ mod system {
         SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
 
-    pub fn end(ui: &PrintSample, case: &str) {
+    fn native(ui: &PrintSample) -> HWND {
         let window = ui.window().with_winit_window(|window| {
             let handle = window.window_handle().unwrap().as_raw();
             let RawWindowHandle::Win32(handle) = handle else {
@@ -232,13 +260,31 @@ mod system {
             };
             handle.hwnd.get() as HWND
         });
-        let send = |message, w| {
-            // SAFETY: a window of this thread, and messages without pointers.
-            unsafe { SendMessageW(window.unwrap(), message, w, 0) }
-        };
-        assert_eq!(send(WM_QUERYENDSESSION, 0), 1, "the shutdown goes on");
+        window.unwrap()
+    }
+
+    /// Every window hears the question before the first one hears the end.
+    pub fn end(all: &[PrintSample], case: &str) {
+        let windows: Vec<HWND> = all.iter().map(native).collect();
+        // SAFETY: windows of this thread, and messages without pointers.
+        let send = |window, message, w| unsafe { SendMessageW(window, message, w, 0) };
+        for window in &windows {
+            let answer = send(*window, WM_QUERYENDSESSION, 0);
+            assert_eq!(answer, 1, "the shutdown goes on");
+        }
         // Another program stopped it, or it really comes.
-        send(WM_ENDSESSION, usize::from(!case.contains("called-off")));
+        let comes = usize::from(!case.contains("called-off"));
+        let tell = move || {
+            for window in windows {
+                send(window, WM_ENDSESSION, comes);
+            }
+        };
+        if case.contains("late") {
+            // Longer than all of them together may take for one message.
+            super::later(3300, tell);
+        } else {
+            tell();
+        }
     }
 }
 
@@ -246,7 +292,7 @@ mod system {
 mod system {
     use maktab_kit_gallery::PrintSample;
 
-    pub fn end(_: &PrintSample, case: &str) {
+    pub fn end(_: &[PrintSample], case: &str) {
         super::signal(if case.contains("hangup") {
             "HUP"
         } else {
@@ -332,7 +378,7 @@ mod system {
         }
     }
 
-    pub fn end(_: &PrintSample, case: &str) {
+    pub fn end(_: &[PrintSample], case: &str) {
         match case.split(' ').next().unwrap() {
             "quit" => choose_quit(),
             "dock" => send_quit(None),
@@ -392,6 +438,12 @@ fn main() {
     let nothing: &[&str] = &["ready"];
     #[cfg_attr(windows, allow(unused))]
     let three_kept: &[&str] = &["ready", "kept 1", "kept 2", "kept 3"];
+    let three_twice: &[&str] = &[
+        "ready", "kept 1", "kept 2", "kept 3", "kept 1", "kept 2", "kept 3", "goes on", "left",
+    ];
+    let others_twice: &[&str] = &[
+        "ready", "kept 2", "kept 3", "kept 2", "kept 3", "goes on", "left",
+    ];
     let own: &[&str] = &[
         "ready",
         "own quit",
@@ -408,6 +460,24 @@ fn main() {
             ),
             ("called-off dirty", &["ready", "kept", "goes on", "left"]),
             ("shutdown", &["ready", "goes on", "left"]),
+            ("shutdown three", three_twice),
+            ("shutdown three late", three_twice),
+            ("shutdown three panics", others_twice),
+            ("shutdown three fails unheard", others_twice),
+            (
+                "shutdown three slow",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
         ]
     } else if cfg!(target_os = "linux") {
         &[
@@ -415,6 +485,7 @@ fn main() {
             ("hangup dirty", kept),
             ("term", nothing),
             ("term three", three_kept),
+            ("term three slow", three_kept),
             ("term three panics", &["ready", "kept 2", "kept 3"]),
             ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
         ]

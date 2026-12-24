@@ -334,6 +334,32 @@ fn read_note(kind: Kind, text: &str) -> (About, Option<Vec<String>>, bool) {
     (about, lost, newer)
 }
 
+/// The rest of the line of a note that starts with `word`.
+fn line_of<'a>(note: &'a str, word: &str) -> Option<&'a str> {
+    let mut lines = note.starts_with(HEAD).then(|| note.lines().skip(1))?;
+    lines.find_map(|line| line.strip_prefix(word)?.strip_prefix(' '))
+}
+
+/// The note that belongs to the copy which is there. The computer can stop
+/// between writing the note and the copy: the copy is the one before then, and
+/// what was said about it stands in the new note.
+fn note_of(note: String, copy: &Path) -> String {
+    let (Some(new), Some(before)) = (line_of(&note, "copy"), line_of(&note, "before")) else {
+        return note;
+    };
+    let before = unpacked(before);
+    let there = fs::metadata(copy).map(|m| m.len()).ok();
+    let fits = |stamp: &str| {
+        let length = stamp.split('-').next();
+        there.is_some() && length.and_then(|n| n.parse().ok()) == there
+    };
+    // The length tells nearly always, without reading the whole copy.
+    let is_new = fits(new)
+        && (line_of(&before, "copy").is_some_and(|old| !fits(old))
+            || fs::read(copy).is_ok_and(|bytes| stamp(&bytes) == new));
+    if is_new { note } else { before }
+}
+
 /// Where one window keeps its copy.
 struct Place {
     folder: PathBuf,
@@ -358,6 +384,27 @@ impl Place {
         });
         let _ = fs::remove_file(self.file("txt"));
     }
+    /// What is said about the copy that is there now, if there is one.
+    fn before(&self) -> Option<String> {
+        let copy = self.copy();
+        if !copy.is_file() {
+            return None;
+        }
+        let note = fs::read(self.file("txt")).ok()?;
+        let note = note_of(String::from_utf8_lossy(&note).into_owned(), &copy);
+        let lines = note.lines().filter(|line| !line.starts_with("before "));
+        Some(lines.flat_map(|line| [line, "\n"]).collect())
+    }
+    /// The note first: a copy is never without one. It says which copy it is
+    /// for, and what the one before said, so that they are never mixed up.
+    fn keep(&self, mut note: String, bytes: &[u8]) -> io::Result<()> {
+        note += &format!("copy {}\n", stamp(bytes));
+        if let Some(before) = self.before() {
+            note += &format!("before {}\n", packed(&before));
+        }
+        self.write(note.as_bytes(), &self.file("txt"))?;
+        self.write(bytes, &self.copy())
+    }
     /// A file that is whole, or not there at all.
     fn write(&self, bytes: &[u8], target: &Path) -> io::Result<()> {
         let mut file = tempfile::Builder::new()
@@ -376,7 +423,11 @@ impl Place {
                 part = Some(failed.path);
                 failed.error
             })
-        })
+        })?;
+        // The new name is on the disk too, and before that of the next file.
+        #[cfg(unix)]
+        crate::store::flush_folder(&self.folder);
+        Ok(())
     }
 }
 
@@ -644,10 +695,7 @@ impl Recovery {
                 Ok(made) => {
                     size = made.bytes.len() as u64;
                     let note = note(place.kind, &about, made.lost.as_deref());
-                    // The note first: a copy is never without one.
-                    let written = place
-                        .write(note.as_bytes(), &place.file("txt"))
-                        .and_then(|()| place.write(&made.bytes, &place.copy()));
+                    let written = place.keep(note, &made.bytes);
                     // Saved or discarded while this was written. The copy goes,
                     // as the save took it away before it came.
                     if !current() {
@@ -947,6 +995,7 @@ pub fn found(folder: &Path, kind: Kind) -> Found {
             // It cannot be told whose copy this is. The next start asks again.
             Err(_) => continue,
         };
+        let note = note_of(note, &place.copy());
         let (about, lost, newer) = read_note(kind, &note);
         if newer {
             found.newer.push(name_of(&about, ""));
@@ -1223,6 +1272,33 @@ mod tests {
         assert_eq!(window.failed(), Some(Failure::Folder));
         fs::remove_dir(window.place.copy()).unwrap();
         assert!(window.copy_now((4, 0), of("/a.xlsx"), LONG, || made("again")));
+    }
+
+    /// The computer stops after the note was written and before the copy was.
+    #[test]
+    fn a_note_is_never_taken_for_that_of_another_copy() {
+        for (old, new) in [("old", "a longer one"), ("old", "new")] {
+            let folder = home();
+            let mut window = start(folder.path());
+            assert!(window.copy_now((1, 0), of("/old.xlsx"), LONG, || made(old)));
+            assert!(window.copy_now((2, 0), of("/new.xlsx"), LONG, || made(new)));
+            let copy = window.place.copy();
+            drop(window);
+            let offer = after_close(folder.path(), 1).remove(0);
+            assert_eq!(offer.about, of("/new.xlsx"));
+            drop(offer);
+
+            fs::write(&copy, old).unwrap();
+            let offer = after_close(folder.path(), 1).remove(0);
+            assert_eq!(offer.about, of("/old.xlsx"), "{new}");
+            // And once more, for the window that goes on with it.
+            let mut window = offer.adopt();
+            assert!(window.copy_now((3, 0), of("/third.xlsx"), LONG, || made("the third")));
+            drop(window);
+            fs::write(&copy, old).unwrap();
+            let offer = after_close(folder.path(), 1).remove(0);
+            assert_eq!(offer.about, of("/old.xlsx"), "{new}");
+        }
     }
 
     #[test]

@@ -25,27 +25,61 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the end of the session may take, for all windows of the app and all
-/// messages of the system together. Windows calls a program hung after five
-/// seconds.
+/// How long one message about the end of the session may take, for all windows
+/// of the app together. Windows calls a program hung after five seconds. It
+/// sends two messages, and each has this time: between them the person may
+/// answer the question of another program, and type.
+///
+/// A signal leaves more, since the program ends itself after it: up to
+/// [`SIGNAL`].
 pub const TIME: Duration = Duration::from_secs(3);
+
+/// How long an app may take that `SIGTERM` or `SIGHUP` ends. Systems wait 20
+/// seconds or more before they end it by force.
+pub const SIGNAL: Duration = Duration::from_secs(14);
 
 /// The end of the session comes again when another program has stopped it. After
 /// this long it is a new one.
 const ANOTHER: Duration = Duration::from_secs(30);
 
-thread_local! {
-    /// When the time for the end of this session is over.
-    static OVER: Cell<Option<Instant>> = const { Cell::new(None) };
+/// What the system says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Message {
+    /// The session may end. Only Windows says that.
+    Question,
+    /// It ends.
+    End,
 }
 
-/// What is left of the time. The first one who asks starts it.
-fn time_left() -> Duration {
+type Clock = Cell<Option<Instant>>;
+
+thread_local! {
+    /// When the time for each message about the end of this session is over.
+    static OVER: [Clock; 2] = const { [Cell::new(None), Cell::new(None)] };
+}
+
+/// What is left of the time for this message. The first window that asks
+/// starts it.
+fn time_left(message: Message) -> Duration {
     let now = Instant::now();
-    let over = OVER.get().filter(|over| now < *over + ANOTHER);
-    let over = over.unwrap_or(now + TIME);
-    OVER.set(Some(over));
-    over.saturating_duration_since(now)
+    OVER.with(|clocks| {
+        let clock = &clocks[message as usize];
+        let over = clock.get().filter(|over| now < *over + ANOTHER);
+        if over.is_none() && message == Message::Question {
+            // The end that follows is a new one too.
+            clocks[Message::End as usize].set(None);
+        }
+        let over = over.unwrap_or(now + TIME);
+        clock.set(Some(over));
+        over.saturating_duration_since(now)
+    })
+}
+
+/// The next message is about another end of the session, or none.
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+fn start_anew() {
+    OVER.with(|clocks| clocks.iter().for_each(|clock| clock.set(None)));
 }
 
 /// Say it on standard error, if anyone listens. That may be closed when the
@@ -71,7 +105,7 @@ enum Way {
 trait Window {
     #[cfg(not(windows))]
     fn is_there(&self) -> bool;
-    fn keep(&self);
+    fn keep(&self, message: Message);
     #[cfg(target_os = "macos")]
     fn close(&self);
     #[cfg(target_os = "macos")]
@@ -95,10 +129,11 @@ where
     fn is_there(&self) -> bool {
         self.ui.upgrade().is_some()
     }
-    fn keep(&self) {
+    fn keep(&self, message: Message) {
         let Some(ui) = self.ui.upgrade() else { return };
+        let left = time_left(message);
         // A mistake in one window must not take the copies of the others.
-        let kept = catch_unwind(AssertUnwindSafe(|| (self.keep)(&ui, time_left())));
+        let kept = catch_unwind(AssertUnwindSafe(|| (self.keep)(&ui, left)));
         if !matches!(kept, Ok(true)) {
             // The end of the session goes on: a program that holds it up is
             // ended by force, or stops a shutdown nobody is there to answer.
@@ -132,8 +167,8 @@ where
 ///
 /// `keep` has a copy of all unsaved work when it returns, also when the last
 /// one was made a moment ago (`recovery::Recovery::copy_now`). It gets the time
-/// that it may take, which is what the other windows have left of [`TIME`], and
-/// says whether nothing is missing. If something is, the session ends all the
+/// that it may take, which is what the other windows have left of [`TIME`], or
+/// of [`SIGNAL`] when a signal ends the app, and says whether nothing is missing. If something is, the session ends all the
 /// same, on every system: nobody may be there to answer. It asks nothing. It
 /// can run in the middle of a command of the app, so it borrows with
 /// `try_borrow`: when that fails, the last regular copy is what is left. It can
@@ -176,7 +211,7 @@ fn front(window: &slint::Window) {
 
 #[cfg(windows)]
 mod windows {
-    use super::{OVER, Window};
+    use super::{Message, Window, start_anew};
     use slint::ComponentHandle;
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -239,9 +274,9 @@ mod windows {
                 // Windows asks every window first and then says that it is so.
                 // Another program can still stop it in between, and the app
                 // goes on. So the second one copies what was typed since.
-                WM_QUERYENDSESSION => Rc::clone(&*data).keep(),
-                WM_ENDSESSION if w != 0 => Rc::clone(&*data).keep(),
-                WM_ENDSESSION => OVER.set(None),
+                WM_QUERYENDSESSION => Rc::clone(&*data).keep(Message::Question),
+                WM_ENDSESSION if w != 0 => Rc::clone(&*data).keep(Message::End),
+                WM_ENDSESSION => start_anew(),
                 _ => {}
             }
             // The usual answer to the question is yes.
@@ -255,7 +290,7 @@ mod windows {
 mod app {
     #[cfg(target_os = "macos")]
     use super::Way;
-    use super::Window;
+    use super::{Message, Window};
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -309,7 +344,7 @@ mod app {
 
     pub(super) fn keep() {
         for window in windows() {
-            window.keep();
+            window.keep(Message::End);
         }
     }
 
@@ -325,7 +360,7 @@ mod app {
             for window in windows.by_ref() {
                 if window.way() == Way::Closed {
                     // It can neither ask nor close.
-                    window.keep();
+                    window.keep(Message::End);
                     continue;
                 }
                 window.close();
@@ -350,7 +385,7 @@ mod app {
             });
         }
         QUIT.set(QUIT.get() + 1);
-        super::OVER.set(None);
+        super::start_anew();
         next(windows().into_iter(), QUIT.get())
     }
 
@@ -368,7 +403,7 @@ mod app {
             fn is_there(&self) -> bool {
                 self.there.get()
             }
-            fn keep(&self) {}
+            fn keep(&self, _: Message) {}
             #[cfg(target_os = "macos")]
             fn close(&self) {}
             #[cfg(target_os = "macos")]
@@ -407,7 +442,7 @@ mod app {
 
 #[cfg(unix)]
 mod signals {
-    use super::app;
+    use super::{Message, OVER, SIGNAL, app};
     use std::{
         io::Read,
         os::{fd::IntoRawFd, unix::net::UnixStream},
@@ -416,7 +451,11 @@ mod signals {
             atomic::{AtomicI32, Ordering},
             mpsc,
         },
+        time::{Duration, Instant},
     };
+
+    /// For the last window to come back after its time is over.
+    const AFTER: Duration = Duration::from_secs(1);
 
     static TELL: AtomicI32 = AtomicI32::new(-1);
 
@@ -480,14 +519,18 @@ mod signals {
     /// Let the windows write their copies, and then end as the signal says.
     fn end(signal: libc::c_int) {
         let (done, wait) = mpsc::channel();
+        // From the signal on, also when the windows hear of it later.
+        let over = Instant::now() + SIGNAL;
         let told = slint::invoke_from_event_loop(move || {
+            OVER.with(|clocks| clocks[Message::End as usize].set(Some(over)));
             app::keep();
             let _ = done.send(());
         });
         if told.is_ok() {
-            // The windows may be in the middle of something, and take TIME after
-            // that. One that does not answer any more has its older copy.
-            let _ = wait.recv_timeout(std::time::Duration::from_secs(15));
+            // The windows may be in the middle of something, and have what is
+            // left after that. One that does not answer any more has its older
+            // copy.
+            let _ = wait.recv_timeout(SIGNAL + AFTER);
         }
         // SAFETY: plain calls. Whoever sent the signal learns that it worked.
         unsafe {
@@ -570,7 +613,7 @@ mod macos {
             // The system does not wait long, and a question would stop it. So
             // does a copy that could not be made: the last one is what is left.
             // One message for the whole app, so its time starts here.
-            super::OVER.set(None);
+            super::start_anew();
             app::keep();
             return NOW;
         }
@@ -643,18 +686,47 @@ mod macos {
 mod tests {
     use super::*;
 
-    /// Two messages and any number of windows share one time.
+    /// Any number of windows share the time of one message.
     #[test]
-    fn all_windows_and_messages_share_the_time() {
-        let first = time_left();
-        assert!(first <= TIME && first > TIME / 2);
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(time_left() <= first - Duration::from_millis(20));
+    fn all_windows_share_the_time_of_a_message() {
+        for message in [Message::Question, Message::End] {
+            let first = time_left(message);
+            assert!(first <= TIME && first > TIME / 2);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(time_left(message) <= first - Duration::from_millis(20));
+        }
         // All of it is used up, and it does not start again.
-        OVER.set(Some(Instant::now()));
-        assert_eq!(time_left(), Duration::ZERO);
+        OVER.with(|clocks| clocks[Message::Question as usize].set(Some(Instant::now())));
+        assert_eq!(time_left(Message::Question), Duration::ZERO);
+        assert!(time_left(Message::End) > TIME / 2, "it has its own");
         // Another program stopped the end of the session.
-        OVER.set(None);
-        assert!(time_left() > TIME / 2);
+        start_anew();
+        assert!(time_left(Message::Question) > TIME / 2);
+    }
+
+    /// Windows waits for the other programs, and for the person, before it says
+    /// that the session ends.
+    #[test]
+    fn a_pause_between_the_messages_takes_no_time_from_the_second() {
+        assert!(time_left(Message::Question) > TIME / 2);
+        std::thread::sleep(TIME + Duration::from_millis(100));
+        assert_eq!(time_left(Message::Question), Duration::ZERO);
+        assert!(time_left(Message::End) > TIME / 2);
+    }
+
+    /// The end of a session that was stopped long ago says nothing about the next.
+    #[test]
+    fn a_new_question_starts_both_times() {
+        let Some(old) = Instant::now().checked_sub(ANOTHER + TIME) else {
+            // This computer runs for less than a minute.
+            return;
+        };
+        OVER.with(|clocks| {
+            clocks[Message::Question as usize].set(Some(old));
+            clocks[Message::End as usize].set(Some(Instant::now()));
+        });
+        assert_eq!(time_left(Message::End), Duration::ZERO);
+        assert!(time_left(Message::Question) > TIME / 2);
+        assert!(time_left(Message::End) > TIME / 2);
     }
 }

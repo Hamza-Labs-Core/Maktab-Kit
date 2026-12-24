@@ -727,6 +727,12 @@ directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks th
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 
+## Upgrading to 0.9.33
+
+- A click on an empty place no longer brings the focus to `ChromeKeys`, so the app's own shortcuts
+  go on. An app where such a click is to end typing calls `focus()` in a `TouchArea`, as the gallery
+  does.
+
 ## Upgrading to 0.9.30
 
 - Ctrl and an arrow stop where a word starts on Windows and Linux, in every `Field` and in text

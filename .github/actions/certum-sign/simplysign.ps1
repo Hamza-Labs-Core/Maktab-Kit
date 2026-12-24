@@ -5,6 +5,9 @@
 # disposable GitHub-hosted Windows runners: never on a maintainer's machine.
 # Taken from Bareed's packaging/simplysign.ps1.
 #
+#   simplysign.ps1 locate      say where the installer is kept and its cache key
+#   simplysign.ps1 fetch       have the checked installer there, from the cache or
+#                              from Certum, without installing it
 #   simplysign.ps1 install     install the pinned SimplySign Desktop, find signtool
 #   simplysign.ps1 connect     log in with CERTUM_USERNAME + CERTUM_TOTP_SECRET and
 #                              export MAKTAB_SIGN_THUMBPRINT (skipped when the
@@ -20,7 +23,7 @@
 # that this script computes from the TOTP seed of the SimplySign mobile app.
 # Neither secret nor any code is ever printed; each is masked before use.
 param(
-    [Parameter(Mandatory, Position = 0)][ValidateSet('install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
+    [Parameter(Mandatory, Position = 0)][ValidateSet('locate', 'fetch', 'install', 'connect', 'sign', 'verify', 'disconnect')][string]$Action,
     [Parameter(ValueFromRemainingArguments)][string[]]$Files
 )
 $ErrorActionPreference = 'Stop'
@@ -29,13 +32,43 @@ Set-StrictMode -Version Latest
 $Version = '9.4.3.90'
 $Msi = "https://files.certum.eu/software/SimplySignDesktop/Windows/$Version/SimplySignDesktop-$Version-64-bit-en.msi"
 $MsiSha256 = 'CE2B38EF0124A574BC08E5558726099CAAC79A7C58B8D3D712F629371FE1BCB7'
+$MsiSigner = 'Asseco|Certum'
+$MsiFolder = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) 'simplysign-installer'
+# 6 tries. With the time that a silent host takes, 4 to 7 minutes.
+$MsiPauses = 15, 30, 45, 60, 90
 $Exe = Join-Path $env:ProgramFiles 'Certum\SimplySign Desktop\SimplySignDesktop.exe'
 $CodeSigning = '1.3.6.1.5.5.7.3.3'
 $TimestampUrl = 'http://time.certum.pl'
 
+. (Join-Path $PSScriptRoot 'installer.ps1')
+
+function Set-Output([string]$Name, [string]$Value) {
+    if ($env:GITHUB_OUTPUT) { "$Name=$Value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8 }
+}
+
 function Set-Env([string]$Name, [string]$Value) {
     if ($env:GITHUB_ENV) { "$Name=$Value" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
     Set-Item "env:$Name" $Value
+}
+
+function Get-MsiPlace {
+    Set-Output folder $MsiFolder
+    Set-Output key "simplysign-$Version-$($MsiSha256.ToLowerInvariant())"
+    # Not in a later call in the same job.
+    Set-Output needed $(if (Test-Path -LiteralPath $Exe) { 'false' } else { 'true' })
+}
+
+# The installer, checked just now, wherever it came from.
+function Get-Msi {
+    $file = Join-Path $MsiFolder "SimplySignDesktop-$Version.msi"
+    $source = Get-Installer $file $MsiSha256 $MsiSigner {
+        param($to)
+        # Neither a host that is silent nor one that stops halfway holds the job.
+        Invoke-WebRequest -Uri $Msi -OutFile $to -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+    } $MsiPauses
+    Write-Host "SimplySign Desktop $Version installer: $source, hash and signature checked"
+    Set-Output source $source
+    $file
 }
 
 function Install-SimplySign {
@@ -46,17 +79,7 @@ function Install-SimplySign {
         return
     }
     if (-not (Test-Path -LiteralPath $Exe)) {
-        $file = Join-Path ([IO.Path]::GetTempPath()) "SimplySignDesktop-$Version.msi"
-        for ($i = 1; ; $i++) {
-            try { Invoke-WebRequest -Uri $Msi -OutFile $file -TimeoutSec 300 -UseBasicParsing; break }
-            catch { if ($i -ge 3) { throw }; Write-Host "Download attempt $i failed: $($_.Exception.Message)"; Start-Sleep -Seconds (10 * $i) }
-        }
-        $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-        if ($hash -ne $MsiSha256) { throw "SimplySign Desktop $Version installer hash $hash is not the pinned $MsiSha256" }
-        $sig = Get-AuthenticodeSignature -LiteralPath $file
-        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Asseco|Certum') {
-            throw "SimplySign Desktop installer is not validly signed by Asseco/Certum ($($sig.Status))"
-        }
+        $file = Get-Msi
         $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$file`"", '/qn', '/norestart', 'ALLUSERS=1', 'REBOOT=ReallySuppress') -PassThru -Wait
         if ($p.ExitCode -notin 0, 3010) { throw "SimplySign Desktop installation failed (msiexec exit code $($p.ExitCode))" }
         Remove-Item -LiteralPath $file -Force
@@ -292,6 +315,8 @@ function Test-Signed([string[]]$Paths) {
 }
 
 switch ($Action) {
+    'locate' { Get-MsiPlace }
+    'fetch' { Get-Msi | Out-Null }
     'install' { Install-SimplySign }
     'connect' { Connect-SimplySign }
     'sign' { Invoke-Sign $Files }

@@ -38,6 +38,20 @@ runs:
       run: |
         if ($env:EVENT -in 'pull_request', 'pull_request_target') { throw 'Signing never runs for pull requests' }
         if (-not $IsWindows) { throw 'certum-sign runs on Windows runners only' }
+    - name: Find the place of the SimplySign installer
+      id: place
+      shell: pwsh
+      run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate'
+    # Kept by certum-cache.yml on the default branch. Only read here: what a tag
+    # saves, no other tag can read. The next step checks what comes from it.
+    - name: Take the installer from the cache
+      if: steps.place.outputs.needed == 'true'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.place.outputs.folder }}
+        key: ${{ steps.place.outputs.key }}
+        restore-keys: ${{ steps.place.outputs.key }}-
     - name: Install SimplySign Desktop
       shell: pwsh
       run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" install'

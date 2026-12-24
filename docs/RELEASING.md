@@ -210,6 +210,37 @@ each derived value is masked. The action refuses `pull_request` events, and the
 release workflow runs only for `v*` tags, manual runs and `dry-run/*` pushes.
 Any failure fails the run, so nothing unsigned is published for Windows.
 
+### Keep the installer in the cache
+
+The action takes the installer (273 MB) from the Actions cache of the app, and
+downloads it from `files.certum.eu` only when it is not there, in 6 tries over
+about 5 minutes. From either place, its hash and signature are checked before
+every installation. A file that fails is deleted and downloaded again.
+
+A tag can read only its own caches and those of the default branch. So add
+`.github/workflows/certum-cache.yml` to the app, with the Kit version of
+`release.yml`:
+
+```yaml
+name: Certum cache
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  keep:
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v<Kit version>
+```
+
+It gets no secrets and installs nothing. GitHub deletes the entries used longest
+ago once a repository has more than 10 GB of caches. That can take less than a
+day, so it runs on each push to main too, shortly before a tag. When it fails,
+Certum did not answer: run it again before you tag.
+
 ## The setup program
 
 `setup/` (the `maktab-setup` crate) is built twice per release from the app's

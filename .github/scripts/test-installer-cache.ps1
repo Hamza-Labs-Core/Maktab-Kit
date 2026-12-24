@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MPL-2.0
+# Tests how the signing action chooses, checks and throws away an installer. It
+# needs no secret and no network, and installs nothing: a signed program of the
+# system stands for the installer.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$action = Join-Path $PSScriptRoot '../actions/certum-sign'
+. (Join-Path $action 'installer.ps1')
+
+$dir = Join-Path ([IO.Path]::GetTempPath()) "installer-cache-$PID"
+$source = (Get-Process -Id $PID).Path
+$sha = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+$file = Join-Path $dir 'cached/installer.exe'
+$script:calls = 0
+
+function Assert($Is, $Expected, [string]$What) {
+    if ("$Is" -cne "$Expected") { throw "${What}: '$Is' and not '$Expected'" }
+    Write-Host "ok: $What"
+}
+# An empty cache, or one with this in it.
+function Reset([scriptblock]$Put = {}) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Path (Split-Path $file) -Force | Out-Null
+    $script:calls = 0
+    & $Put
+}
+function Get-It([scriptblock]$Download, [string]$Hash = $sha, [string]$Signer = 'Microsoft') {
+    try { Get-Installer $file $Hash $Signer $Download @(0, 0, 0, 0, 0) } catch { "refused: $($_.Exception.Message)" }
+}
+$good = { param($to) $script:calls++; Copy-Item -LiteralPath $source -Destination $to }
+$altered = { param($to) $script:calls++; Copy-Item -LiteralPath $source -Destination $to; Add-Content -LiteralPath $to -Value 'x' }
+$silent = { param($to) $script:calls++; Set-Content -LiteralPath $to -Value 'a part'; throw 'no answer' }
+
+try {
+    Reset { & $good $file; $script:calls = 0 }
+    Assert (Get-It $silent) 'cache' 'a good file in the cache is taken'
+    Assert $calls 0 'and nothing is downloaded'
+
+    Reset
+    Assert (Get-It $good) 'download' 'with an empty cache it is downloaded'
+    Assert $calls 1 'once'
+    Assert (Get-InstallerFault $file $sha 'Microsoft') '' 'and is there, checked'
+
+    Reset { & $altered $file; $script:calls = 0 }
+    Assert (Get-It $good) 'download' 'an altered file in the cache is replaced'
+    Assert $calls 1 'by one download'
+    Assert (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash $sha 'with the right file'
+
+    Reset { & $altered $file; $script:calls = 0 }
+    Assert ((Get-It $silent) -like 'refused: *no answer') True 'an altered file is not used when the site is silent'
+    Assert $calls 6 'after 6 tries'
+    Assert (Test-Path -LiteralPath $file) False 'and no file is left'
+
+    Reset
+    Assert ((Get-It $altered) -like 'refused: *is not the pinned*') True 'an altered download is refused'
+    Assert $calls 6 'each time'
+    Assert (Test-Path -LiteralPath $file) False 'and no file is left'
+
+    Reset
+    $late = { param($to) if ($script:calls -lt 5) { & $silent $to } else { & $good $to } }
+    Assert (Get-It $late) 'download' 'the sixth try can succeed'
+    Assert $calls 6 'and is the last'
+
+    # The hash alone is not enough.
+    Reset { & $good $file; $script:calls = 0 }
+    Assert ((Get-It $good -Signer 'Asseco|Certum') -like 'refused: *it is signed by *Microsoft*') True 'another signer is refused'
+    Assert (Test-Path -LiteralPath $file) False 'and no file is left'
+    $unsigned = { param($to) Set-Content -LiteralPath $to -Value 'no signature' }
+    Reset { & $unsigned $file }
+    $plain = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    Assert ((Get-It $unsigned -Hash $plain) -like 'refused: *signature is not valid*') True 'a file without a signature is refused'
+    Assert (Test-Path -LiteralPath $file) False 'and no file is left'
+
+    # What the workflow steps get to find the cache.
+    Reset
+    $env:GITHUB_OUTPUT = Join-Path $dir 'output'
+    & (Join-Path $action 'simplysign.ps1') locate
+    $output = Get-Content -LiteralPath $env:GITHUB_OUTPUT
+    Assert ([bool]($output -cmatch '^key=simplysign-[0-9.]+-[0-9a-f]{64}$')) True 'the key has the version and the hash'
+    Assert ([bool]($output -cmatch '^folder=.+')) True 'there is a folder'
+    Assert ([bool]($output -cmatch '^needed=(true|false)$')) True 'it says whether the installer is needed'
+} finally {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+}

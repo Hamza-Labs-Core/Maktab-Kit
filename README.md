@@ -877,6 +877,9 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   scale are one decision: picking one takes back the other.
 - **What the user should know** before printing, such as what is not on these pages, goes in
   `Printout::notes`, in English and Arabic. The window shows it next to its buttons.
+- **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
+  then, and the window shows the reason. It is made anew with every choice, so an app can offer a
+  switch that allows it.
 - **The document rests** while the window is open: give the title bar an empty list of commands,
   and do nothing in the app's own save, print and focus functions while `PrintState.open`.
   `print_window::open` does nothing while it is open. An update started from another window waits

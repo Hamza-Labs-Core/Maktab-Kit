@@ -541,3 +541,55 @@ fn what_is_left_out_is_told_in_the_language_of_the_window() {
         assert!(view.can_print && view.can_save);
     }
 }
+
+/// A locked file, unless its switch is on.
+struct Locked;
+impl Source for Locked {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        let mut job = Report.build(setup, cancel)?;
+        let why = || {
+            (
+                "The PDF would be open.".into(),
+                "سيكون الملف مفتوحًا.".into(),
+            )
+        };
+        job.paper_only = (setup.option("open") == 0).then(why);
+        Ok(job)
+    }
+}
+
+#[test]
+fn what_is_for_paper_only_is_not_saved() {
+    let mut config = Config::new(false, "Report");
+    config.extras.push(Extra {
+        id: "open",
+        label: ("Without the password", "دون كلمة المرور"),
+        choices: Vec::new(),
+    });
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let bed = bed(config, Locked, printers);
+    let to = std::env::temp_dir().join(format!("maktab-locked-{}.pdf", std::process::id()));
+    let view = bed.ready();
+    assert!(view.can_print && !view.can_save && !view.failed);
+    assert_eq!(view.message, "The PDF would be open.");
+    bed.session.save(to.clone());
+    let view = bed.until("told", |v| v.failed);
+    assert!(view.message.contains("was not saved"));
+
+    bed.session.switch("open", true);
+    let view = bed.until("open", |v| !v.busy && v.message.is_empty());
+    assert!(view.can_save);
+    // Asked for at once after the choice was taken back.
+    bed.session.switch("open", false);
+    bed.session.save(to.clone());
+    bed.until("told again", |v| v.failed && !v.busy);
+    assert!(!to.exists());
+
+    bed.session.switch("open", true);
+    bed.session.save(to.clone());
+    bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+    std::fs::remove_file(to).unwrap();
+}

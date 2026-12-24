@@ -634,6 +634,14 @@ fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
             }
         } else if let Some(action) = state.action.take() {
             let job = state.job.clone();
+            // It was asked for before the last choices were built.
+            if matches!(action, Action::Save(_)) && state.is_paper_only() {
+                state.missed = true;
+                drop(state);
+                (shared.notify)();
+                state = shared.lock();
+                continue;
+            }
             state.acting = true;
             let watched = Arc::downgrade(shared);
             let cancel = state.act.telling(move |at, all| {
@@ -792,12 +800,22 @@ impl State {
             && (!matches!(self.setup.scale, Scale::Percent(_)) || percent(&self.percent).is_some())
     }
 
-    fn can_save(&self) -> bool {
+    /// There are pages, or there will be.
+    fn has_pages(&self) -> bool {
         self.valid() && (self.job.is_some() || self.built != self.wanted)
     }
 
+    fn is_paper_only(&self) -> bool {
+        let job = self.job.as_ref();
+        self.built == self.wanted && job.is_some_and(|job| job.paper_only.is_some())
+    }
+
+    fn can_save(&self) -> bool {
+        self.has_pages() && !self.is_paper_only()
+    }
+
     fn can_print(&self) -> bool {
-        self.can_save() && self.chosen_printer().is_some() && copies(&self.copies).is_some()
+        self.has_pages() && self.chosen_printer().is_some() && copies(&self.copies).is_some()
     }
 
     fn job_options(&self) -> Option<JobOptions> {
@@ -980,7 +998,7 @@ impl State {
         if let Some(job) = self
             .job
             .as_ref()
-            .filter(|j| j.partial || !j.notes.is_empty())
+            .filter(|j| j.partial || !j.notes.is_empty() || j.paper_only.is_some())
         {
             let mut words = Vec::new();
             if job.partial {
@@ -989,7 +1007,7 @@ impl State {
                     "تعذّر رسم بعض أجزاء هذا المستند.",
                 )));
             }
-            for (english, arabic) in &job.notes {
+            for (english, arabic) in job.paper_only.iter().chain(&job.notes) {
                 let arabic_window = self.config.arabic;
                 words.push(if arabic_window { arabic } else { english }.clone());
             }

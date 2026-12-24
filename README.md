@@ -875,12 +875,17 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.
 - **A choice that fits the document to a number of sheets** is named in `Config::fits`. It and the
-  scale are one decision: picking one takes back the other.
+  scale are one decision: picking one takes back the other, and going back to its first option
+  brings back the scale from before.
 - **What the user should know** before printing, such as what is not on these pages, goes in
-  `Printout::notes`, in English and Arabic. The window shows it next to its buttons.
+  `Printout::notes`, in English and Arabic. The window shows it above its buttons, and long notes
+  scroll. Only `Printout::partial`, for what could not be drawn, is shown as an error.
 - **Pages that may be printed but not saved** say why in `Printout::paper_only`. Save as PDF is off
   then, and the window shows the reason. It is made anew with every choice, so an app can offer a
-  switch that allows it.
+  switch that allows it. This only turns off Save as PDF; it is no protection. On Windows, printers
+  known to make a file (those on the ports `PORTPROMPT:`, `FILE:`, `XPSPORT:` and `NUL:`, on a port
+  with PDF in its name, or on a path) refuse these pages with a message. Other printers of that
+  kind, and all of them on macOS and Linux, still take them.
 - **The document rests** while the window is open: give the title bar an empty list of commands,
   and do nothing in the app's own save, print and focus functions while `PrintState.open`.
   `print_window::open` does nothing while it is open. An update started from another window waits

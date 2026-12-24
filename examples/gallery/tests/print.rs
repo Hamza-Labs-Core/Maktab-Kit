@@ -745,3 +745,92 @@ fn an_idle_window_makes_room() {
     print_window::dismiss(&bed.ui);
     assert_eq!(bed.closed.borrow().len(), 1);
 }
+
+/// In a low window the notes scroll, and nothing pushes the buttons out.
+#[test]
+fn long_notes_scroll_in_a_low_window() {
+    thread_local!(static BACKEND: () = i_slint_backend_testing::init_no_event_loop());
+    BACKEND.with(|()| ());
+    let turn = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    let why = "الملف محمي بكلمة مرور، ولا تُحفظ نسخة بلا حماية.";
+    let notes = [
+        why,
+        "لا يُطبع تعليقان على هذا المستند.",
+        "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+        "تعذّر تجهيز ثلاث صفحات، وتُطبع بيضاء.",
+    ]
+    .join(" ")
+    .repeat(3);
+    for news in ["", "تعذّر رسم بعض أجزاء هذا المستند."] {
+        let ui = PrintSample::new().unwrap();
+        ui.set_rtl(true);
+        ui.set_tall(420.);
+        let state = ui.global::<PrintState>();
+        state.set_can_print(true);
+        state.set_message(news.into());
+        state.set_failed(!news.is_empty());
+        state.set_notes(notes.as_str().into());
+        state.set_why_not_saved(why.into());
+        state.set_open(true);
+        ui.show().unwrap();
+        turn();
+        let button = |label| {
+            ElementHandle::find_by_accessible_label(&ui, label)
+                .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+                .last()
+                .unwrap()
+        };
+        let (save, print) = (button("حفظ بصيغة PDF"), button("طباعة"));
+        for one in [&save, &print] {
+            assert!(one.absolute_position().y + one.size().height <= 420.);
+        }
+        assert_eq!(save.accessible_enabled(), Some(false));
+        assert_eq!(save.accessible_description().unwrap(), why);
+        let text = || {
+            let text = ElementHandle::find_by_accessible_label(&ui, &notes)
+                .next()
+                .expect("the notes");
+            let top = text.absolute_position().y;
+            (top, top + text.size().height)
+        };
+        let (first, end) = text();
+        assert!(first > 40. && end > print.absolute_position().y, "{end}");
+        let key = |key: Key| {
+            let text = SharedString::from(key);
+            let window = ui.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+            turn();
+        };
+        let reached = (0..6).any(|_| {
+            key(Key::Tab);
+            key(Key::DownArrow);
+            text().0 < first
+        });
+        assert!(reached, "the keyboard reaches the notes");
+        for _ in 0..60 {
+            key(Key::DownArrow);
+        }
+        assert!(text().1 <= print.absolute_position().y, "to the last line");
+        for _ in 0..60 {
+            key(Key::UpArrow);
+        }
+        assert_eq!(text().0, first);
+        // And so does the wheel.
+        let at = print.absolute_position();
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(at.x + 5., first + 10.),
+            delta_x: 0.,
+            delta_y: -60.,
+        });
+        turn();
+        assert!(text().0 < first);
+        // Other notes are read from their start.
+        state.set_notes(format!("{notes} ").as_str().into());
+        turn();
+        let other = ElementHandle::find_by_accessible_label(&ui, &format!("{notes} "))
+            .next()
+            .unwrap();
+        assert_eq!(other.absolute_position().y, first);
+    }
+}

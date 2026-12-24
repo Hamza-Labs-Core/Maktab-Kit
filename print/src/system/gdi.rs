@@ -20,8 +20,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     RGBQUAD, ResetDCW, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
 use windows_sys::Win32::Graphics::Printing::{
-    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, OpenPrinterW,
-    PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
+    ClosePrinter, DocumentPropertiesW, EnumPrintersW, GetDefaultPrinterW, GetPrinterW,
+    OpenPrinterW, PRINTER_ENUM_CONNECTIONS, PRINTER_ENUM_LOCAL, PRINTER_HANDLE, PRINTER_INFO_4W,
+    PRINTER_INFO_5W,
 };
 use windows_sys::Win32::Storage::Xps::{
     AbortDoc, DC_COLLATE, DC_COLORDEVICE, DC_COPIES, DC_DUPLEX, DOCINFOW, DeviceCapabilitiesW,
@@ -146,6 +147,17 @@ pub fn ask(printer: &Printer) -> Printer {
 
 /// A printer that is open for as long as this lives.
 struct Open(PRINTER_HANDLE);
+impl Open {
+    /// The name ends in a NUL.
+    fn printer(name: &[u16]) -> Result<Self> {
+        let mut handle = PRINTER_HANDLE::default();
+        // SAFETY: the name ends in a NUL and the handle is ours to write.
+        if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
+            return Err(failed("open printer"));
+        }
+        Ok(Self(handle))
+    }
+}
 impl Drop for Open {
     fn drop(&mut self) {
         // SAFETY: the handle came from OpenPrinterW and is closed once.
@@ -153,6 +165,29 @@ impl Drop for Open {
             ClosePrinter(self.0);
         }
     }
+}
+
+/// Where the printer sends its jobs: one port, or several with commas.
+pub fn port(printer: &str) -> Result<String> {
+    let printer = Open::printer(&wide(printer))?;
+    let mut bytes = 0;
+    // SAFETY: a null buffer of no length asks for the length.
+    unsafe {
+        GetPrinterW(printer.0, 5, null_mut(), 0, &mut bytes);
+    }
+    if (bytes as usize) < size_of::<PRINTER_INFO_5W>() {
+        return Err(failed("printer port"));
+    }
+    // In pointers, for the alignment of the entry.
+    let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: the buffer has at least `bytes` bytes.
+    let told = unsafe { GetPrinterW(printer.0, 5, buffer.as_mut_ptr().cast(), bytes, &mut bytes) };
+    if told == 0 {
+        return Err(failed("printer port"));
+    }
+    // SAFETY: the call filled the aligned buffer with one entry, whose strings
+    // lie in the same buffer.
+    Ok(unsafe { read((*buffer.as_ptr().cast::<PRINTER_INFO_5W>()).pPortName) })
 }
 
 /// The settings of a printer: `DEVMODEW`, and after it what its driver keeps.
@@ -165,12 +200,8 @@ struct Settings {
 impl Settings {
     fn of(printer: &str) -> Result<Self> {
         let name = wide(printer);
-        let mut handle = PRINTER_HANDLE::default();
-        // SAFETY: the name ends in a NUL and the handle is ours to write.
-        if unsafe { OpenPrinterW(name.as_ptr(), &mut handle, null()) } == 0 {
-            return Err(failed("open printer"));
-        }
-        let printer = Open(handle);
+        let printer = Open::printer(&name)?;
+        let handle = printer.0;
         // SAFETY: without a mode the call returns the size it needs.
         let size = unsafe {
             DocumentPropertiesW(null_mut(), handle, name.as_ptr(), null_mut(), null(), 0)

@@ -366,6 +366,8 @@ macro_rules! print_window {
                 }
                 state.set_message(view.message.into());
                 state.set_failed(view.failed);
+                state.set_notes(view.notes.into());
+                state.set_why_not_saved(view.paper_only.into());
                 state.set_can_print(view.can_print);
                 state.set_can_save(view.can_save);
             }

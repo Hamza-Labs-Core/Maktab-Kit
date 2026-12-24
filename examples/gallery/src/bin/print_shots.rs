@@ -157,6 +157,31 @@ fn main() {
             &window,
             &folder.join(format!("print-choices-{name}@2x.png")),
         );
+
+        // A low window with more notes than it has room for.
+        ui.set_tall(420.);
+        let why = [
+            "This file is protected by a password. A PDF would not be.",
+            "الملف محمي بكلمة مرور، ولن يكون ملف PDF كذلك.",
+        ][usize::from(rtl)];
+        let notes = [
+            "2 comments are not printed. 3 pages could not be prepared and are blank. The printer uses one paper size for all pages. Larger pages become smaller.",
+            "لا يُطبع تعليقان. تعذّر تجهيز 3 صفحات وتُطبع بيضاء. تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+        ][usize::from(rtl)];
+        state.set_notes(format!("{why} {notes} {notes}").into());
+        state.set_why_not_saved(why.into());
+        state.set_can_save(false);
+        state.set_failed(true);
+        state.set_message(
+            [
+                "Some parts of this document could not be drawn.",
+                "تعذّر رسم بعض أجزاء هذا المستند.",
+            ][usize::from(rtl)]
+            .into(),
+        );
+        draw(&window);
+        save(&window, &folder.join(format!("print-notes-{name}@2x.png")));
+        ui.set_tall(780.);
         state.invoke_close();
         slint::platform::update_timers_and_animations();
     }

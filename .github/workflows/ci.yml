@@ -332,6 +332,11 @@ jobs:
         uses: ./.github/actions/library-notices
         with:
           package: maktab-setup
+      - name: The print and PDF crate, which only the apps include
+        uses: ./.github/actions/library-notices
+        with:
+          package: maktab-print
+          output: target/maktab-print-LICENSES.txt
       - name: Maktab Setup
         run: |
           python3 .github/scripts/library_notices.py --title "Maktab Setup" \

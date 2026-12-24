@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MPL-2.0
+// The one question about unsaved changes, the same in every app: Save, Keep
+// editing, Discard changes. The app shows it over its window and does what the
+// answer says; nothing here saves or closes.
+import { Tokens } from "tokens.slint";
+import { SharedKeys } from "titlebar.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export enum UnsavedAnswer {
+    /// Save, and go on only if that really worked.
+    save,
+    /// Go back to the document. Nothing else happens.
+    keep,
+    /// Go on without saving.
+    discard,
+}
+
+/// What the changes stand in the way of.
+export enum UnsavedOccasion {
+    /// The window closes.
+    close,
+    /// One tab closes.
+    close-tab,
+    /// Another file opens in place of this one.
+    open-file,
+    /// A template takes its place.
+    template,
+    /// The app updates, and closes for that. The middle button cancels it.
+    update,
+}
+
+/// File names in the sentences of the kit.
+export global FileNames {
+    /// Shortens a long name in the middle. Connect it to
+    /// `maktab_kit::names::short`; without that, a name is shown whole.
+    pure callback short(string) -> string;
+    /// The name set apart from the direction of the sentence around it.
+    public pure function shown(name: string) -> string {
+        return "\u{2068}" + (self.short(name) == "" ? name : self.short(name)) + "\u{2069}";
+    }
+}
+
+component AnswerButton inherits Rectangle {
+    in property <string> text;
+    in property <string> description;
+    in property <bool> primary;
+    in property <bool> danger;
+    out property <bool> has-focus: focus.has-focus;
+    /// The width that shows the whole text.
+    out property <length> needed: max(96px, label.preferred-width + 28px);
+    // The key that went down on this button and has not come up yet.
+    private property <string> held;
+    private property <bool> lit: area.has-hover || root.held != "";
+    callback clicked();
+    callback focus-moved();
+    public function take-focus() { focus.focus(); }
+    height: 34px;
+    border-radius: Tokens.radius;
+    // `control` is too light behind the red text in dark.
+    background: root.primary ? (root.lit ? Tokens.accent-hover : Tokens.accent)
+        : !root.lit ? Tokens.surface : Tokens.dark ? Tokens.row-alt : Tokens.control;
+    border-width: 1px;
+    border-color: root.primary ? self.background : root.lit ? Tokens.border-strong : Tokens.border-control;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        focus-on-click: false;
+        focus-lost => { root.held = ""; root.focus-moved(); }
+        // The answer comes when the key goes up again. A key that was already
+        // down when the question opened says nothing, and one that stays down
+        // does not run on into what the answer opens.
+        key-pressed(e) => {
+            if e.text != Key.Return && e.text != " " { return reject; }
+            if !e.repeat {
+                root.held = e.modifiers.control || e.modifiers.alt || e.modifiers.meta ? "" : e.text;
+            }
+            return accept;
+        }
+        key-released(e) => {
+            if root.held == "" || e.text != root.held { return reject; }
+            root.held = "";
+            root.clicked();
+            return accept;
+        }
+    }
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.on-accent : root.danger ? Tokens.err-ink : Tokens.ink;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := TouchArea { clicked => { root.clicked(); } }
+    if focus.has-focus: Rectangle {
+        x: -3px; y: -3px;
+        width: parent.width + 6px; height: parent.height + 6px;
+        border-radius: Tokens.radius + 3px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+component Question inherits FocusScope {
+    in-out property <bool> open;
+    in property <bool> updating;
+    in property <string> title;
+    in property <string> text;
+    in property <string> note;
+    callback answered(UnsavedAnswer);
+
+    function take-focus() { list.content-y = 0px; save.take-focus(); }
+
+    private property <bool> escaping;
+    private property <length> room: box.width - 44px;
+    private property <length> widest: max(save.needed, keep.needed, discard.needed);
+    private property <bool> stacked: 3 * root.widest + 20px > root.room;
+    private property <length> content: heading.height + 8px + message.height + (root.note == "" ? 0px : warning.height + 8px);
+    private property <length> each: root.stacked ? root.room : root.widest;
+
+    function answer(chosen: UnsavedAnswer) {
+        root.escaping = false;
+        root.open = false;
+        root.answered(chosen);
+        // The app asked again at once, about the next document.
+        if root.open { root.take-focus(); }
+    }
+    function step(back: bool) {
+        if save.has-focus { if back { discard.take-focus(); } else { keep.take-focus(); } }
+        else if keep.has-focus { if back { save.take-focus(); } else { discard.take-focus(); } }
+        else if back { keep.take-focus(); } else { save.take-focus(); }
+    }
+
+    width: 100%;
+    height: 100%;
+    focus-on-click: false;
+    init => { root.take-focus(); }
+    // Nothing below may see a key while the question is open. Help and Settings
+    // are windows of their own, so they open and the question stays.
+    capture-key-pressed(e) => {
+        if SharedKeys.has(e) { return SharedKeys.run(e); }
+        if e.text == Key.Escape {
+            if !e.repeat { root.escaping = true; }
+            return accept;
+        }
+        root.escaping = false;
+        if e.text == Key.Tab || e.text == Key.Backtab {
+            root.step(e.text == Key.Backtab || e.modifiers.shift);
+            return accept;
+        }
+        if e.text == Key.RightArrow || e.text == Key.LeftArrow {
+            root.step((e.text == Key.LeftArrow) != Tokens.rtl);
+            return accept;
+        }
+        if e.text == Key.DownArrow || e.text == Key.UpArrow {
+            root.step(e.text == Key.UpArrow);
+            return accept;
+        }
+        if e.text == Key.PageDown || e.text == Key.PageUp {
+            list.content-y = max(min(0px, list.visible-height - root.content),
+                min(0px, list.content-y + (e.text == Key.PageUp ? 40px : -40px)));
+            return accept;
+        }
+        if e.text == Key.Return || e.text == " " { return reject; }
+        return accept;
+    }
+    capture-key-released(e) => {
+        if e.text != Key.Escape || !root.escaping { return reject; }
+        root.answer(UnsavedAnswer.keep);
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        TouchArea { clicked => { root.answer(UnsavedAnswer.keep); } }
+    }
+    box := Rectangle {
+        width: min(520px, root.width - 32px);
+        // A long note scrolls; the buttons always show.
+        height: min(root.content + row.height + 60px, root.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.text + (root.note == "" ? "" : " " + root.note);
+        // A click on the box is not one beside it.
+        TouchArea {}
+        list := ScrollView {
+            x: 22px; y: 20px;
+            width: root.room;
+            height: parent.height - row.height - 60px;
+            content-width: self.width;
+            content-height: root.content;
+            heading := Text {
+                x: 0px; y: 0px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.title;
+                wrap: word-wrap;
+                color: Tokens.ink;
+                font-size: 15px;
+                font-weight: 600;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            message := Text {
+                x: 0px; y: heading.height + 8px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.text;
+                wrap: word-wrap;
+                color: Tokens.ink-body;
+                font-size: 13px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            warning := Text {
+                visible: root.note != "";
+                x: 0px; y: message.y + message.height + 8px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.note;
+                wrap: word-wrap;
+                color: Tokens.warn-ink;
+                font-size: 13px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+        }
+        row := Rectangle {
+            x: 22px;
+            y: parent.height - self.height - 20px;
+            width: root.room;
+            height: root.stacked ? 118px : 34px;
+            // In reading order, or one below another when they do not fit.
+            save := AnswerButton {
+                primary: true;
+                width: root.each;
+                x: Tokens.rtl ? row.width - self.width : 0px;
+                y: 0px;
+                text: Tokens.rtl ? "حفظ" : "Save";
+                description: root.title + " " + root.text + (root.note == "" ? "" : " " + root.note);
+                clicked => { root.answer(UnsavedAnswer.save); }
+                focus-moved => { root.escaping = false; }
+            }
+            keep := AnswerButton {
+                width: root.each;
+                x: root.stacked ? 0px : Tokens.rtl ? row.width - 2 * root.each - 10px : root.each + 10px;
+                y: root.stacked ? 42px : 0px;
+                text: root.updating
+                    ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
+                    : Tokens.rtl ? "متابعة التحرير" : "Keep editing";
+                clicked => { root.answer(UnsavedAnswer.keep); }
+                focus-moved => { root.escaping = false; }
+            }
+            discard := AnswerButton {
+                danger: true;
+                width: root.each;
+                x: root.stacked ? 0px : Tokens.rtl ? row.width - 3 * root.each - 20px : 2 * root.each + 20px;
+                y: root.stacked ? 84px : 0px;
+                text: Tokens.rtl ? "تجاهل التغييرات" : "Discard changes";
+                clicked => { root.answer(UnsavedAnswer.discard); }
+                focus-moved => { root.escaping = false; }
+            }
+        }
+    }
+}
+
+/// Fills the window; put it last there. The app sets `open` to ask. An answer
+/// closes the question first and then calls `answered`, where the app gives
+/// the focus back to where it was. Escape and a click beside the box are
+/// `keep`.
+export component UnsavedDialog inherits Rectangle {
+    in-out property <bool> open;
+    in property <UnsavedOccasion> occasion;
+    /// The name of the file. Empty for one that has none yet.
+    in property <string> name;
+    /// What saving itself does to this file, when the user should know first.
+    in property <string> note;
+    /// For something that is not a file, such as a draft of a message.
+    in property <string> title: Tokens.rtl
+        ? (root.name == "" ? "أتريد حفظ التغييرات" : "أتريد حفظ التغييرات في «" + FileNames.shown(root.name) + "»") + (
+            root.occasion == UnsavedOccasion.close-tab ? " قبل إغلاق علامة التبويب؟"
+            : root.occasion == UnsavedOccasion.open-file ? " قبل فتح ملف آخر؟"
+            : root.occasion == UnsavedOccasion.template ? " قبل استخدام القالب؟"
+            : root.occasion == UnsavedOccasion.update ? " قبل التحديث؟" : " قبل الإغلاق؟")
+        : (root.name == "" ? "Save your changes" : "Save changes to “" + FileNames.shown(root.name) + "”") + (
+            root.occasion == UnsavedOccasion.close-tab ? " before closing the tab?"
+            : root.occasion == UnsavedOccasion.open-file ? " before opening another file?"
+            : root.occasion == UnsavedOccasion.template ? " before using the template?"
+            : root.occasion == UnsavedOccasion.update ? " before updating?" : " before closing?");
+    in property <string> text: Tokens.rtl ? "إن تجاهلتها فستفقدها." : "If you discard them, they are lost.";
+    callback answered(UnsavedAnswer);
+    width: 100%;
+    height: 100%;
+    if root.open: Question {
+        open <=> root.open;
+        updating: root.occasion == UnsavedOccasion.update;
+        title: root.title;
+        text: root.text;
+        note: root.note;
+        answered(chosen) => { root.answered(chosen); }
+    }
+}

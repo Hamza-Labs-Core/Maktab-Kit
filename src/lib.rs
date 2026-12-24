@@ -14,6 +14,8 @@
 //! - `drops`: files dragged from another program onto the window, with the
 //!   place where they are let go.
 //! - `motion`: the system's reduce-motion setting, for the spinners.
+//! - `names`: a long file name shortened in the middle, for the kit's
+//!   sentences about a file.
 //! - `console` (behind the `console` feature; pulls no external dependencies
 //!   and no Slint): attach a GUI-subsystem Windows binary to its parent
 //!   terminal, detach before showing the window, and fall back to a message
@@ -52,6 +54,7 @@ pub mod guide;
 #[cfg(feature = "help")]
 pub mod help;
 pub mod motion;
+pub mod names;
 #[cfg(feature = "ooxml")]
 pub mod ooxml;
 pub mod paper;

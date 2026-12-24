@@ -36,6 +36,7 @@ Everything that is the same in every app lives here once:
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
+| The question about unsaved changes, the same in every app (`UnsavedDialog`), and long file names shortened in the middle | `ui/unsaved.slint`, `src/names.rs` |
 | Files dragged from another program onto the window, with the place where they are let go | `src/drops.rs` |
 | The files an app opened last, the system's windows for opening and saving files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
@@ -380,7 +381,7 @@ An app with a title bar of its own shows `if MaktabHelp.ready: HelpButton { }` b
 opens help on F1 alone, without Ctrl, Shift, Alt or Meta, with `MaktabHelp.open("")`. The kit's
 `TitleBar` and `ChromeKeys` do that by themselves, and take `Ctrl+,` too. So do the menus of the
 kit, which close first (the command field, the app switcher, the page menu and `FileMenu`), and its
-questions, which stay open (`SaveDialog` and `MissingFile`). A popup of the app's own gets no keys
+questions, which stay open (`SaveDialog`, `UnsavedDialog` and `MissingFile`). A popup of the app's own gets no keys
 from the window around it: import `SharedKeys` and ask it there, as `FileMenu` does.
 `MaktabHelp.open("find")` opens it at a page.
 
@@ -531,6 +532,45 @@ below are the kit's parts from before 0.5, unchanged. They read `Tokens`, draw p
 keep their own tooltip bubble. An app uses one tooltip family in a window: `TipBubble` with
 `Action`, `StatusIcon` and `DropMenu`, or `TooltipLayer` with `IconButton`, `StateIcon` and
 `TitleBar`.
+
+## Unsaved changes
+
+One question in every app, with the same three answers in the same places: Save, Keep editing,
+Discard changes. The kit asks; the app saves and closes.
+
+```slint
+import { FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion } from "@maktab-kit/kit.slint";
+export { FileNames, UnsavedAnswer, UnsavedOccasion }
+
+// Last in the window, over everything else:
+UnsavedDialog {
+    open <=> root.asking;
+    occasion: UnsavedOccasion.close;   // or close-tab, open-file, template, update
+    name: root.document;               // empty for a file that has no name yet
+    answered(answer) => {
+        root.focus-document();         // the focus goes back to where it was
+        root.unsaved-answered(answer);
+    }
+}
+```
+
+```rust
+ui.global::<FileNames>().on_short(|name| maktab_kit::names::short(&name).into());
+```
+
+- `save`: save, and close only after that really worked. A file without a name opens "Save as". When
+  the user cancels that, or the save fails or would lose something, the document stays as it is.
+- `keep`: back to the document. Escape and a click beside the box answer this too. For an update the
+  button says "Cancel update".
+- `discard`: go on without saving.
+- It takes the focus itself, on Save. Enter or Space answers when the key goes up, so a key that was
+  already down when the question opened does nothing, and one that stays down does not reach the
+  next window.
+- An answer closes the question before `answered` runs. With several documents the app sets the next
+  `name` and `open` there, and the focus is on Save again. `keep` for one of them keeps all of them
+  open.
+- `note` adds a line about what saving does to this file, for example to its signature. `title` and
+  `text` can be set for something that is not a file, such as a draft of a message.
 
 ## Files dropped on the window
 
@@ -841,6 +881,7 @@ cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
 cargo run -p maktab-kit-gallery --bin file_menu_shots -- out  # the File menu and the recent files
+cargo run -p maktab-kit-gallery --bin unsaved_shots -- out  # the question about unsaved changes
 cargo run -p maktab-kit-gallery --bin settings_shots -- out  # Settings, and the title bar with the gear
 cargo run -p maktab-kit-gallery --bin help_shots -- out  # help with a sample guide
 cargo test --workspace

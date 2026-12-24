@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: MPL-2.0
+// The one question about unsaved changes, the same in every app: Save, Keep
+// editing, Discard changes. The app shows it over its window and does what the
+// answer says; nothing here saves or closes.
+import { Tokens } from "tokens.slint";
+import { SharedKeys } from "titlebar.slint";
+import { PrintState } from "print.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export enum UnsavedAnswer {
+    /// Save, and go on only if that really worked.
+    save,
+    /// Go back to the document. Nothing else happens.
+    keep,
+    /// Go on without saving.
+    discard,
+}
+
+/// What the changes stand in the way of.
+export enum UnsavedOccasion {
+    /// The window closes.
+    close,
+    /// One tab closes.
+    close-tab,
+    /// Another file opens in place of this one.
+    open-file,
+    /// A new, empty file takes its place.
+    new-file,
+    /// A template takes its place.
+    template,
+    /// The app updates, and closes for that. The middle button cancels it.
+    update,
+}
+
+/// File names in the sentences of the kit.
+export global FileNames {
+    /// Shortens a long name in the middle. `maktab_kit::install_unsaved!`
+    /// connects it; without that, a long name is shown whole.
+    pure callback short(string) -> string;
+    /// The name set apart from the direction of the sentence around it.
+    public pure function shown(name: string) -> string {
+        return "\u{2068}" + (self.short(name) == "" ? self.plain(name) : self.short(name)) + "\u{2069}";
+    }
+    // Without the marks that could turn the sentence, and in one line: what
+    // `names::short` leaves out, also where nobody connected it.
+    pure function plain(name: string) -> string {
+        // A few at a time, so that no expression gets too deep.
+        let s0 = name.replace-all("\u{61c}", "").replace-all("\u{200e}", "").replace-all("\u{200f}", "").replace-all("\u{202a}", "").replace-all("\u{202b}", "").replace-all("\u{202c}", "");
+        let s1 = s0.replace-all("\u{202d}", "").replace-all("\u{202e}", "").replace-all("\u{2066}", "").replace-all("\u{2067}", "").replace-all("\u{2068}", "").replace-all("\u{2069}", "");
+        let s2 = s1.replace-all("\u{0}", " ").replace-all("\u{1}", " ").replace-all("\u{2}", " ").replace-all("\u{3}", " ").replace-all("\u{4}", " ").replace-all("\u{5}", " ");
+        let s3 = s2.replace-all("\u{6}", " ").replace-all("\u{7}", " ").replace-all("\u{8}", " ").replace-all("\u{9}", " ").replace-all("\u{a}", " ").replace-all("\u{b}", " ");
+        let s4 = s3.replace-all("\u{c}", " ").replace-all("\u{d}", " ").replace-all("\u{e}", " ").replace-all("\u{f}", " ").replace-all("\u{10}", " ").replace-all("\u{11}", " ");
+        let s5 = s4.replace-all("\u{12}", " ").replace-all("\u{13}", " ").replace-all("\u{14}", " ").replace-all("\u{15}", " ").replace-all("\u{16}", " ").replace-all("\u{17}", " ");
+        let s6 = s5.replace-all("\u{18}", " ").replace-all("\u{19}", " ").replace-all("\u{1a}", " ").replace-all("\u{1b}", " ").replace-all("\u{1c}", " ").replace-all("\u{1d}", " ");
+        let s7 = s6.replace-all("\u{1e}", " ").replace-all("\u{1f}", " ").replace-all("\u{7f}", " ").replace-all("\u{80}", " ").replace-all("\u{81}", " ").replace-all("\u{82}", " ");
+        let s8 = s7.replace-all("\u{83}", " ").replace-all("\u{84}", " ").replace-all("\u{85}", " ").replace-all("\u{86}", " ").replace-all("\u{87}", " ").replace-all("\u{88}", " ");
+        let s9 = s8.replace-all("\u{89}", " ").replace-all("\u{8a}", " ").replace-all("\u{8b}", " ").replace-all("\u{8c}", " ").replace-all("\u{8d}", " ").replace-all("\u{8e}", " ");
+        let s10 = s9.replace-all("\u{8f}", " ").replace-all("\u{90}", " ").replace-all("\u{91}", " ").replace-all("\u{92}", " ").replace-all("\u{93}", " ").replace-all("\u{94}", " ");
+        let s11 = s10.replace-all("\u{95}", " ").replace-all("\u{96}", " ").replace-all("\u{97}", " ").replace-all("\u{98}", " ").replace-all("\u{99}", " ").replace-all("\u{9a}", " ");
+        return s11.replace-all("\u{9b}", " ").replace-all("\u{9c}", " ").replace-all("\u{9d}", " ").replace-all("\u{9e}", " ").replace-all("\u{9f}", " ");
+    }
+}
+
+// Takes a click only when its press began while `awake`: a second click that
+// was meant for what was here before the question is no answer to it.
+component AwakeArea inherits TouchArea {
+    in property <bool> awake;
+    private property <bool> meant;
+    callback chosen();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down { root.meant = root.awake; }
+    }
+    clicked => { if root.meant { root.chosen(); } }
+}
+
+component AnswerButton inherits Rectangle {
+    in property <bool> awake;
+    in property <string> text;
+    in property <string> description;
+    in property <bool> primary;
+    in property <bool> danger;
+    out property <bool> has-focus: focus.has-focus;
+    /// The width that shows the whole text.
+    out property <length> needed: max(96px, label.preferred-width + 28px);
+    // The key that went down on this button and has not come up yet.
+    private property <string> held;
+    private property <bool> lit: area.has-hover || root.held != "";
+    callback clicked();
+    callback focus-moved();
+    public function take-focus() { focus.focus(); }
+    height: 34px;
+    border-radius: Tokens.radius;
+    // `control` is too light behind the red text in dark.
+    background: root.primary ? (root.lit ? Tokens.accent-hover : Tokens.accent)
+        : !root.lit ? Tokens.surface : Tokens.dark ? Tokens.row-alt : Tokens.control;
+    border-width: 1px;
+    border-color: root.primary ? self.background : root.lit ? Tokens.border-strong : Tokens.border-control;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: root.description;
+    accessible-action-default => { root.clicked(); }
+    focus := FocusScope {
+        focus-on-click: false;
+        focus-lost => { root.held = ""; root.focus-moved(); }
+        // The answer comes when the key goes up again. A key that was already
+        // down when the question opened says nothing, and one that stays down
+        // does not run on into what the answer opens.
+        key-pressed(e) => {
+            if e.text != Key.Return && e.text != " " { return reject; }
+            if !e.repeat {
+                root.held = e.modifiers.control || e.modifiers.alt || e.modifiers.meta ? "" : e.text;
+            }
+            return accept;
+        }
+        key-released(e) => {
+            if root.held == "" || e.text != root.held { return reject; }
+            root.held = "";
+            root.clicked();
+            return accept;
+        }
+    }
+    label := Text {
+        text: root.text;
+        color: root.primary ? Tokens.on-accent : root.danger ? Tokens.err-ink : Tokens.ink;
+        font-size: 13px;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    area := AwakeArea {
+        awake: root.awake;
+        chosen => { root.clicked(); }
+    }
+    if focus.has-focus: Rectangle {
+        x: -3px; y: -3px;
+        width: parent.width + 6px; height: parent.height + 6px;
+        border-radius: Tokens.radius + 3px;
+        border-width: 2px;
+        border-color: Tokens.focus;
+    }
+}
+
+component Question inherits FocusScope {
+    in-out property <bool> open;
+    in property <bool> updating;
+    in property <string> title;
+    in property <string> text;
+    in property <string> note;
+    /// "2 of 5", or nothing.
+    in property <string> place;
+    in property <int> asked;
+    changed asked => { root.start(); }
+    // Counts the answers. The app may open the question again before Slint has
+    // taken this one away, and then it is a new one all the same.
+    private property <int> answers;
+    private property <int> turn: root.open ? root.answers : -1;
+    changed turn => { if root.open { root.start(); } }
+    callback answered(UnsavedAnswer);
+
+    // Nobody has read the question yet: the pointer waits, the keys and a
+    // screen reader do not. Asking again counts from that moment.
+    private property <int> read-for: -1;
+    private property <bool> awake: root.read-for == root.asked;
+    timer := Timer {
+        interval: 500ms;
+        running: !root.awake;
+        triggered => { root.read-for = root.asked; }
+    }
+    function start() {
+        root.read-for = -1;
+        timer.restart();
+        list.content-y = 0px;
+        save.take-focus();
+    }
+    private property <string> read: (root.place == "" ? "" : root.place + ". ") + root.text + (root.note == "" ? "" : " " + root.note);
+
+    private property <bool> escaping;
+    private property <length> room: box.width - 44px;
+    private property <length> widest: max(save.needed, keep.needed, discard.needed);
+    private property <bool> stacked: 3 * root.widest + 20px > root.room;
+    private property <length> above: root.place == "" ? 0px : counter.height + 4px;
+    private property <length> content: root.above + heading.height + 8px + message.height + (root.note == "" ? 0px : warning.height + 8px);
+    private property <length> each: root.stacked ? root.room : root.widest;
+
+    function answer(chosen: UnsavedAnswer) {
+        root.escaping = false;
+        root.read-for = -1;
+        root.answers += 1;
+        root.open = false;
+        root.answered(chosen);
+        // The app asked again at once, about the next document.
+        if root.open { root.start(); }
+    }
+    function step(back: bool) {
+        if save.has-focus { if back { discard.take-focus(); } else { keep.take-focus(); } }
+        else if keep.has-focus { if back { save.take-focus(); } else { discard.take-focus(); } }
+        else if back { keep.take-focus(); } else { save.take-focus(); }
+    }
+
+    width: 100%;
+    height: 100%;
+    focus-on-click: false;
+    init => { root.start(); }
+    // Nothing below may see a key while the question is open. Help and Settings
+    // are windows of their own, so they open and the question stays.
+    capture-key-pressed(e) => {
+        if SharedKeys.has(e) { return SharedKeys.run(e); }
+        if e.text == Key.Escape {
+            if !e.repeat { root.escaping = true; }
+            return accept;
+        }
+        root.escaping = false;
+        if e.text == Key.Tab || e.text == Key.Backtab {
+            root.step(e.text == Key.Backtab || e.modifiers.shift);
+            return accept;
+        }
+        if e.text == Key.RightArrow || e.text == Key.LeftArrow {
+            root.step((e.text == Key.LeftArrow) != Tokens.rtl);
+            return accept;
+        }
+        if e.text == Key.DownArrow || e.text == Key.UpArrow {
+            root.step(e.text == Key.UpArrow);
+            return accept;
+        }
+        if e.text == Key.PageDown || e.text == Key.PageUp {
+            list.content-y = max(min(0px, list.visible-height - root.content),
+                min(0px, list.content-y + (e.text == Key.PageUp ? 40px : -40px)));
+            return accept;
+        }
+        if e.text == Key.Return || e.text == " " { return reject; }
+        return accept;
+    }
+    capture-key-released(e) => {
+        if e.text != Key.Escape || !root.escaping { return reject; }
+        root.answer(UnsavedAnswer.keep);
+        return accept;
+    }
+    Rectangle {
+        background: Tokens.scrim;
+        AwakeArea {
+            awake: root.awake;
+            chosen => { root.answer(UnsavedAnswer.keep); }
+        }
+    }
+    box := Rectangle {
+        width: min(520px, root.width - 32px);
+        // A long note scrolls; the buttons always show.
+        height: min(root.content + row.height + 60px, root.height - 32px);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Tokens.popover;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Tokens.border-strong;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #0006;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        accessible-description: root.read;
+        // A click on the box is not one beside it.
+        TouchArea {}
+        list := ScrollView {
+            x: 22px; y: 20px;
+            width: root.room;
+            height: parent.height - row.height - 60px;
+            content-width: self.width;
+            content-height: root.content;
+            counter := Text {
+                visible: root.place != "";
+                x: 0px; y: 0px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.place;
+                color: Tokens.ink-secondary;
+                font-size: 12px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            heading := Text {
+                x: 0px; y: root.above;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.title;
+                wrap: word-wrap;
+                color: Tokens.ink;
+                font-size: 15px;
+                font-weight: 600;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            message := Text {
+                x: 0px; y: heading.y + heading.height + 8px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.text;
+                wrap: word-wrap;
+                color: Tokens.ink-body;
+                font-size: 13px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+            warning := Text {
+                visible: root.note != "";
+                x: 0px; y: message.y + message.height + 8px;
+                width: root.room;
+                height: self.preferred-height;
+                text: root.note;
+                wrap: word-wrap;
+                color: Tokens.warn-ink;
+                font-size: 13px;
+                horizontal-alignment: Tokens.rtl ? right : left;
+            }
+        }
+        row := Rectangle {
+            x: 22px;
+            y: parent.height - self.height - 20px;
+            width: root.room;
+            height: root.stacked ? 118px : 34px;
+            // In reading order, or one below another when they do not fit.
+            save := AnswerButton {
+                primary: true;
+                width: root.each;
+                x: Tokens.rtl ? row.width - self.width : 0px;
+                y: 0px;
+                text: Tokens.rtl ? "حفظ" : "Save";
+                description: root.title + " " + root.read;
+                awake: root.awake;
+                clicked => { root.answer(UnsavedAnswer.save); }
+                focus-moved => { root.escaping = false; }
+            }
+            keep := AnswerButton {
+                width: root.each;
+                x: root.stacked ? 0px : Tokens.rtl ? row.width - 2 * root.each - 10px : root.each + 10px;
+                y: root.stacked ? 42px : 0px;
+                text: root.updating
+                    ? (Tokens.rtl ? "إلغاء التحديث" : "Cancel update")
+                    : Tokens.rtl ? "متابعة التحرير" : "Keep editing";
+                awake: root.awake;
+                clicked => { root.answer(UnsavedAnswer.keep); }
+                focus-moved => { root.escaping = false; }
+            }
+            discard := AnswerButton {
+                danger: true;
+                width: root.each;
+                x: root.stacked ? 0px : Tokens.rtl ? row.width - 3 * root.each - 20px : 2 * root.each + 20px;
+                y: root.stacked ? 84px : 0px;
+                text: Tokens.rtl ? "تجاهل التغييرات" : "Discard changes";
+                awake: root.awake;
+                clicked => { root.answer(UnsavedAnswer.discard); }
+                focus-moved => { root.escaping = false; }
+            }
+        }
+    }
+}
+
+/// Fills the window; put it last there. `ask()` or `open` shows it. An answer
+/// closes the question first and then calls `answered`, where the app gives
+/// the focus back to where it was. Escape and a click beside the box are
+/// `keep`. The pointer answers only half a second after the question appeared,
+/// so that no double-click runs on into it.
+export component UnsavedDialog inherits Rectangle {
+    in-out property <bool> open;
+    in property <UnsavedOccasion> occasion;
+    /// The name of the file. Empty for one that has none yet.
+    in property <string> name;
+    /// What saving itself does to this file, when the user should know first.
+    in property <string> note;
+    /// Which of several documents this is, as "2 of 5". It shows when there is
+    /// more than one.
+    in property <int> number;
+    in property <int> count;
+    /// For something that is not a file, such as a draft of a message.
+    in property <string> title: Tokens.rtl
+        ? (root.name == "" ? "أتريد حفظ التغييرات" : "أتريد حفظ التغييرات في «" + FileNames.shown(root.name) + "»") + (
+            root.occasion == UnsavedOccasion.close-tab ? " قبل إغلاق علامة التبويب؟"
+            : root.occasion == UnsavedOccasion.open-file ? " قبل فتح ملف آخر؟"
+            : root.occasion == UnsavedOccasion.new-file ? " قبل إنشاء ملف جديد؟"
+            : root.occasion == UnsavedOccasion.template ? " قبل استخدام القالب؟"
+            : root.occasion == UnsavedOccasion.update ? " قبل التحديث؟" : " قبل الإغلاق؟")
+        : (root.name == "" ? "Save your changes" : "Save changes to “" + FileNames.shown(root.name) + "”") + (
+            root.occasion == UnsavedOccasion.close-tab ? " before closing the tab?"
+            : root.occasion == UnsavedOccasion.open-file ? " before opening another file?"
+            : root.occasion == UnsavedOccasion.new-file ? " before creating a new file?"
+            : root.occasion == UnsavedOccasion.template ? " before using the template?"
+            : root.occasion == UnsavedOccasion.update ? " before updating?" : " before closing?");
+    in property <string> text: Tokens.rtl ? "إن تجاهلتها فستفقدها." : "If you discard them, they are lost.";
+    callback answered(UnsavedAnswer);
+    private property <int> asked;
+    /// Ask, also when the question may be open already, for something else: the
+    /// focus is on Save in both cases, and the pointer waits again.
+    public function ask() { root.open = true; root.asked += 1; }
+    // Never over the print window, nor under it, whichever came first. The print
+    // window closes for the question. When a job is running it asks about that
+    // instead, and here the answer is `keep`: nothing else closes meanwhile.
+    private property <bool> beside-print: root.open && PrintState.open;
+    changed beside-print => {
+        if root.beside-print {
+            PrintState.close();
+            if PrintState.open {
+                root.open = false;
+                root.answered(UnsavedAnswer.keep);
+                PrintState.called += 1;
+            } else {
+                // The app gave the focus to the document.
+                root.asked += 1;
+            }
+        }
+    }
+    width: 100%;
+    height: 100%;
+    if root.open && !PrintState.open: Question {
+        open <=> root.open;
+        updating: root.occasion == UnsavedOccasion.update;
+        title: root.title;
+        text: root.text;
+        note: root.note;
+        place: root.count < 2 ? "" : "" + root.number + (Tokens.rtl ? " من " : " of ") + root.count;
+        asked: root.asked;
+        answered(chosen) => { root.answered(chosen); }
+    }
+}

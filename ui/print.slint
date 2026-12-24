@@ -56,6 +56,8 @@ export global PrintState {
     in property <bool> saving;
     /// That question is open.
     in-out property <bool> asking;
+    /// Raised to bring the keyboard back to that question.
+    in-out property <int> called;
 
     callback choose(id: string, index: int);
     callback switch(id: string, on: bool);
@@ -455,6 +457,8 @@ component Row inherits VerticalLayout {
 component StopQuestion inherits FocusScope {
     callback stopped();
     callback kept();
+    property <int> called: PrintState.called;
+    changed called => { keep.take-focus(); }
     init => { keep.take-focus(); }
     // Nothing below sees a key while the question is open.
     capture-key-pressed(e) => {

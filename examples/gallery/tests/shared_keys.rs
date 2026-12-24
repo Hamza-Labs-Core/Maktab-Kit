@@ -4,7 +4,7 @@
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit_gallery::{
     AppKeysPreview, BareBar, FileMenuPreview, KitText, MaktabHelp, MaktabSettings, PageSample,
-    PageView, RecentFiles, SaveDialogPreview, SaveQuestion, Tokens,
+    PageView, RecentFiles, SaveDialogPreview, SaveQuestion, Tokens, UnsavedPreview,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, SharedString};
@@ -187,4 +187,18 @@ fn every_menu_and_question_lets_help_and_settings_open() {
             ui.invoke_open()
         });
     }
+
+    let unsaved = UnsavedPreview::new().unwrap();
+    unsaved.global::<Tokens>().set_rtl(false);
+    unsaved.show().unwrap();
+    unsaved
+        .window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    takes_the_keys(
+        &unsaved,
+        "the question about unsaved changes",
+        "Discard changes",
+        true,
+        |ui| ui.set_asking(true),
+    );
 }

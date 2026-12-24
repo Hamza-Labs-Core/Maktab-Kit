@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // The print window as an app has it: over the document, under the title bar.
-import { Tokens, TitleBar, PrintState, PrintRow, PrintRowKind, PrintPanel, TooltipLayer, IconButton, MailIcons } from "@maktab-kit/kit.slint";
+import { Tokens, TitleBar, PrintState, PrintRow, PrintRowKind, PrintPanel, TooltipLayer, IconButton, MailIcons, UnsavedAnswer, UnsavedDialog } from "@maktab-kit/kit.slint";
 export { PrintState, PrintRow, PrintRowKind }
 
 export component PrintSample inherits Window {
     in-out property <int> under-clicks;
+    in-out property <bool> asks-unsaved;
+    callback answered(UnsavedAnswer);
     in-out property <bool> rtl <=> Tokens.rtl;
     in-out property <bool> dark <=> Tokens.dark;
     in-out property <color> accent <=> Tokens.accent;
@@ -25,6 +27,13 @@ export component PrintSample inherits Window {
         y: 40px;
         width: parent.width;
         height: parent.height - 40px;
+    }
+    UnsavedDialog {
+        open <=> root.asks-unsaved;
+        answered(answer) => {
+            under.focus-button();
+            root.answered(answer);
+        }
     }
     TooltipLayer { width: 100%; height: 100%; }
 }

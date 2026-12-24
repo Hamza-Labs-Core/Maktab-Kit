@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MPL-2.0
+// The question about unsaved changes as an app has it: over the document, last
+// in the window. Return in the document asks it, as a command of an app would.
+import { Tokens, TitleBar, FileNames, UnsavedAnswer, UnsavedOccasion, UnsavedDialog } from "@maktab-kit/kit.slint";
+export { FileNames, UnsavedAnswer, UnsavedOccasion }
+
+export component UnsavedPreview inherits Window {
+    in-out property <string> document: Tokens.rtl ? "مخطط الشبكة.drawio" : "Network plan.drawio";
+    in property <UnsavedOccasion> occasion;
+    in property <string> note;
+    in property <int> number;
+    in property <int> count;
+    in-out property <bool> asking;
+    /// What the document was given to write.
+    in-out property <string> typed;
+    out property <bool> document-has-focus: page.has-focus;
+    callback answered(UnsavedAnswer);
+    public function edit() { page.focus(); }
+    public function ask() { unsaved.ask(); }
+    title: "Maktab";
+    min-width: 200px;
+    min-height: 200px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    forward-focus: page;
+    TitleBar { x: 0px; y: 0px; width: 100%; app: 0; document: root.document; unsaved: true; }
+    page := FocusScope {
+        y: 40px;
+        height: parent.height - 40px;
+        key-pressed(e) => {
+            if e.text == Key.Return { root.asking = true; } else { root.typed += e.text; }
+            return accept;
+        }
+        Rectangle {
+            background: Tokens.canvas;
+            Rectangle {
+                width: min(480px, parent.width - 48px);
+                y: 40px;
+                height: parent.height;
+                background: Tokens.card;
+                border-width: 1px;
+                border-color: Tokens.border-card;
+                Text {
+                    x: 32px; y: 32px;
+                    width: parent.width - 64px;
+                    text: Tokens.rtl ? "ثلاثة مكاتب ومركز بيانات واحد." : "Three offices and one data center.";
+                    color: Tokens.ink;
+                    wrap: word-wrap;
+                    horizontal-alignment: Tokens.rtl ? right : left;
+                }
+            }
+        }
+    }
+    unsaved := UnsavedDialog {
+        open <=> root.asking;
+        occasion: root.occasion;
+        name: root.document;
+        note: root.note;
+        number: root.number;
+        count: root.count;
+        answered(answer) => {
+            page.focus();
+            root.answered(answer);
+        }
+    }
+}

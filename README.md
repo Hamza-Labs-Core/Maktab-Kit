@@ -36,6 +36,7 @@ Everything that is the same in every app lives here once:
 | Windows GUI-subsystem console attach/detach and message-box fallback (`console` feature; no Slint) | `src/console.rs` |
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
+| The question about unsaved changes, the same in every app (`UnsavedDialog`), and long file names shortened in the middle | `ui/unsaved.slint`, `src/names.rs` |
 | Files dragged from another program onto the window, with the place where they are let go | `src/drops.rs` |
 | The files an app opened last, the system's windows for opening and saving files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
@@ -50,7 +51,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.34" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.35" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -380,7 +381,7 @@ An app with a title bar of its own shows `if MaktabHelp.ready: HelpButton { }` b
 opens help on F1 alone, without Ctrl, Shift, Alt or Meta, with `MaktabHelp.open("")`. The kit's
 `TitleBar` and `ChromeKeys` do that by themselves, and take `Ctrl+,` too. So do the menus of the
 kit, which close first (the command field, the app switcher, the page menu and `FileMenu`), and its
-questions, which stay open (`SaveDialog` and `MissingFile`). A popup of the app's own gets no keys
+questions, which stay open (`SaveDialog`, `UnsavedDialog` and `MissingFile`). A popup of the app's own gets no keys
 from the window around it: import `SharedKeys` and ask it there, as `FileMenu` does.
 `MaktabHelp.open("find")` opens it at a page.
 
@@ -531,6 +532,59 @@ below are the kit's parts from before 0.5, unchanged. They read `Tokens`, draw p
 keep their own tooltip bubble. An app uses one tooltip family in a window: `TipBubble` with
 `Action`, `StatusIcon` and `DropMenu`, or `TooltipLayer` with `IconButton`, `StateIcon` and
 `TitleBar`.
+
+## Unsaved changes
+
+One question in every app, with the same three answers in the same places: Save, Keep editing,
+Discard changes. The kit asks; the app saves and closes.
+
+```slint
+import { FileNames, UnsavedAnswer, UnsavedDialog, UnsavedOccasion } from "@maktab-kit/kit.slint";
+export { FileNames, UnsavedAnswer, UnsavedOccasion }
+
+// Last in the window, over everything else:
+UnsavedDialog {
+    open <=> root.asking;
+    occasion: UnsavedOccasion.close;   // or close-tab, open-file, new-file, template, update
+    name: root.document;               // empty for a file that has no name yet
+    answered(answer) => {
+        root.focus-document();         // the focus goes back to where it was
+        root.unsaved-answered(answer);
+    }
+}
+```
+
+```rust
+// Once for each window with the question: long names are shortened in the middle.
+maktab_kit::install_unsaved! { ui: ui, types: crate }
+```
+
+- `save`: save, and close only after that really worked. A file without a name opens "Save as". When
+  the user cancels that, or the save fails or would lose something, the document stays as it is.
+- `open` shows the question. Where it may be open already, for something else, call `ask()` on it: the
+  focus is on Save again.
+- `keep`: back to the document. Escape and a click beside the box answer this too. For an update the
+  button says "Cancel update".
+- `discard`: go on without saving.
+- It takes the focus itself, on Save. Enter or Space answers when the key goes up, so a key that was
+  already down when the question opened does nothing, and one that stays down does not reach the
+  next window.
+- The pointer answers only 500 ms after the question appeared, after `ask()`, and after a next
+  question set inside `answered`; the press itself must begin after that. So the second click of a
+  double-click answers nothing. The buttons look the same meanwhile, and the keyboard and a screen
+  reader do not wait. A test that clicks a button waits 600 ms first.
+- An answer closes the question before `answered` runs. With several documents the app sets the next
+  `name` and `open` there, and the focus is on Save again. `keep` for one of them keeps all of them
+  open. `number` and `count` show which one it is, as "2 of 5"; leave them out for a single one.
+- **Remember the document's id, not the place of its tab**, while the question is open and while its
+  save runs. Tabs can move, open or close meanwhile, and the answer must reach the document it was
+  given for.
+- It is never open together with the print window. An idle print window closes and the question
+  appears. While a job is printing or a PDF is being saved, the print window asks its own question
+  and this one answers `keep`. `print_window::hold_close` still comes first in
+  `on_close_requested`: it also holds a window that has nothing unsaved.
+- `note` adds a line about what saving does to this file, for example to its signature. `title` and
+  `text` can be set for something that is not a file, such as a draft of a message.
 
 ## Files dropped on the window
 
@@ -821,6 +875,15 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
 
+## Upgrading to 0.9.35
+
+- `UnsavedDialog` replaces the app's own question about unsaved changes: see
+  [Unsaved changes](#unsaved-changes). The app exports `FileNames` from its `.slint` and calls
+  `install_unsaved!`. Nothing changes for an app that does not use it.
+- For an app that already tried it from the branch: `install_unsaved!` replaces connecting
+  `on_short`; `UnsavedOccasion.new-file`, `number` and `count` are new and optional; clicks wait
+  500 ms, so tests that click have to wait too.
+
 ## Upgrading to 0.9.34
 
 - Nothing has to change. Printing is the new feature `print`: see
@@ -917,6 +980,7 @@ cargo run -p maktab-kit-gallery                       # the window
 cargo run -p maktab-kit-gallery --bin screenshots -- out   # PNGs, no window opened
 cargo run -p maktab-kit-gallery --bin bareed_shots -- out  # the Bareed model, in BareedTheme
 cargo run -p maktab-kit-gallery --bin file_menu_shots -- out  # the File menu and the recent files
+cargo run -p maktab-kit-gallery --bin unsaved_shots -- out  # the question about unsaved changes
 cargo run -p maktab-kit-gallery --bin settings_shots -- out  # Settings, and the title bar with the gear
 cargo run -p maktab-kit-gallery --bin help_shots -- out  # help with a sample guide
 cargo test --workspace

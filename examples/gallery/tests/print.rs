@@ -10,7 +10,9 @@ use maktab_kit::print::session::{Config, Extra, Outcome, Printers};
 use maktab_kit::print::setup::Paper;
 use maktab_kit::print::system::{JobOptions, Printer, Sides};
 use maktab_kit::print::{Cancel, Printout, Result, Setup, Source};
-use maktab_kit_gallery::{MaktabHelp, MaktabSettings, PrintSample, PrintState, print_window};
+use maktab_kit_gallery::{
+    MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, SharedString};
 use std::cell::RefCell;
@@ -577,4 +579,86 @@ fn turns_pages_and_can_be_opened_again() {
     slint::platform::update_timers_and_animations();
     bed.settle();
     assert_eq!(bed.state().get_position(), "1 of 3");
+}
+
+/// What the question about unsaved changes was answered.
+fn answers(bed: &Bed) -> Rc<RefCell<Vec<UnsavedAnswer>>> {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = log.clone();
+    bed.ui
+        .on_answered(move |answer| sink.borrow_mut().push(answer));
+    log
+}
+
+fn turn() {
+    for _ in 0..3 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(5));
+    }
+}
+
+fn asks_about_changes(bed: &Bed) -> bool {
+    ElementHandle::find_by_accessible_label(&bed.ui, "Discard changes")
+        .next()
+        .is_some()
+}
+
+#[test]
+fn the_question_about_changes_takes_the_place_of_an_idle_print_window() {
+    let bed = bed(false, None);
+    let log = answers(&bed);
+    bed.ui.set_asks_unsaved(true);
+    turn();
+    assert!(!bed.state().get_open());
+    assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+    assert!(bed.ui.get_asks_unsaved() && asks_about_changes(&bed));
+
+    // Nor does a print window come up over it.
+    print_window::open(
+        &bed.ui,
+        Config::new(false, "Over the question"),
+        Arc::new(sample::Report),
+        print_window::Hooks {
+            printers: bed.notes.clone(),
+            ..Default::default()
+        },
+    );
+    turn();
+    assert!(!bed.state().get_open());
+    assert!(bed.ui.get_asks_unsaved() && asks_about_changes(&bed));
+    assert!(log.borrow().is_empty());
+    // The keyboard is on Save.
+    bed.key(Key::Return);
+    assert_eq!(log.take(), [UnsavedAnswer::Save]);
+}
+
+#[test]
+fn a_running_job_is_asked_about_before_the_changes() {
+    let bed = bed(false, None);
+    let log = answers(&bed);
+    bed.notes.stuck.store(true, Ordering::Relaxed);
+    bed.state().invoke_print();
+    bed.wait(|s| s.get_printing());
+    // The second time its question is open already.
+    for _ in 0..2 {
+        bed.ui.set_asks_unsaved(true);
+        turn();
+        assert_eq!(log.take(), [UnsavedAnswer::Keep]);
+        assert!(!bed.ui.get_asks_unsaved() && !asks_about_changes(&bed));
+        assert!(bed.state().get_open() && bed.state().get_asking());
+    }
+    // It has the keyboard, on the answer that loses nothing.
+    bed.key(Key::Return);
+    bed.wait(|s| !s.get_asking());
+    assert!(bed.state().get_open() && bed.state().get_printing());
+    assert!(bed.closed.borrow().is_empty());
+
+    // Stopped, there is nothing before the question any more.
+    bed.ui.set_asks_unsaved(true);
+    turn();
+    bed.click(&bed.element("Stop printing"));
+    assert_eq!(*bed.closed.borrow(), [Outcome::Stopped]);
+    log.take();
+    bed.ui.set_asks_unsaved(true);
+    turn();
+    assert!(asks_about_changes(&bed));
 }

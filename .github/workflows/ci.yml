@@ -66,8 +66,8 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.34(\ |$) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.34'"
+          if [[ -z "$tree" || "$lines" -ne 1 || ! "$tree" =~ ^maktab-kit\ v0\.9\.35(\ |$) ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v0.9.35'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -348,6 +348,9 @@ jobs:
       # The File menu with its recent files, and the question about a missing one.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin file_menu_shots --locked -- screenshots/file-menu
+      # The question about unsaved changes, for each occasion.
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin unsaved_shots --locked -- screenshots/unsaved
       # The shared Settings window, and the title bar with the gear in it.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings

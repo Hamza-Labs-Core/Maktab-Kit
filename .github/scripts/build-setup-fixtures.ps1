@@ -60,7 +60,11 @@ foreach ($layout in 'flat', 'versioned') {
     if (!$p.ExitCode -or (Get-Content "$env:RUNNER_TEMP/setup-empty.txt" -Raw) -notmatch 'The app is missing') { throw 'A setup without its app did not say so' }
     python "$PSScriptRoot/embed_payload.py" $empty "$stage.tgz" $full
     if ($LASTEXITCODE) { throw 'Putting the app into the setup failed' }
-    python "$PSScriptRoot/embed_payload.py" $full "$stage.tgz" "$env:RUNNER_TEMP/setup-twice.exe"
+    # It must refuse. What it says goes into a file: in the log it would look like an error.
+    $said = "$env:RUNNER_TEMP/setup-twice.txt"
+    python "$PSScriptRoot/embed_payload.py" $full "$stage.tgz" "$env:RUNNER_TEMP/setup-twice.exe" 2> $said
     if (!$LASTEXITCODE) { throw 'A setup took a second app' }
+    if ((Get-Content $said -Raw) -notmatch 'has an app already') { throw "A second app was refused for another reason: $((Get-Content $said -Raw) -replace '::')" }
+    Write-Host 'ok: a setup with an app takes no second one'
     & "$PSScriptRoot/test-setup.ps1" -Setup $full -UnsignedFixture
 }

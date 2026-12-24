@@ -143,7 +143,7 @@ try {
             $env:TAR_OPTIONS = $env:LC_ALL = $env:MSYS = $null
             $outside = @(Get-ChildItem -LiteralPath (Join-Path $dir 'outside') -Recurse -File) + @(Get-ChildItem -LiteralPath (Join-Path $dir 'work') -Recurse -File |
                 Where-Object { -not $_.FullName.Contains($unpacked) })
-            $seen[$case[0]] = $outside.Name -join ','
+            $seen[$case[0]] = @($outside | ForEach-Object Name) -join ','
             Write-Host "$($case[0]): $($seen[$case[0]])"
             foreach ($file in $outside) { Remove-Item -LiteralPath $file.FullName -Force }
         }
@@ -151,8 +151,12 @@ try {
         Assert ($seen['utf8'] -match 'byte.txt') True 'in another locale, one name still does'
         Assert $seen['action'] '' 'as the action does it, none does'
         $last = $work
+        # They did land, in the one folder: the test is not of an empty one.
+        $inside = @(Get-ChildItem -LiteralPath (Join-Path $last $unpacked) -File -Force | ForEach-Object Name)
+        Write-Host "inside: $($inside -join ',')"
+        foreach ($name in $names, 'above.txt', 'drive.txt', 'byte.txt') { Assert ($inside -ccontains $name) True "$name is in the one folder" }
         & (Join-Path $action 'simplysign.ps1') take (Join-Path $last $unpacked)
-        Assert ((Get-ChildItem -LiteralPath $copy -Force).Name -join ',') $names 'only the installer is taken from it'
+        Assert (@(Get-ChildItem -LiteralPath $copy -Force | ForEach-Object Name) -join ',') $names 'only the installer is taken from it'
         Assert (Test-Path -LiteralPath (Join-Path $last $unpacked)) False 'and the rest is deleted'
         $global:LASTEXITCODE = 0
     } finally { $env:RUNNER_TEMP = $temp }

@@ -608,6 +608,7 @@ export component FileMenuPreview inherits Window {
     callback answered();
     pure callback filter([PaletteItem], string) -> [PaletteItem];
     public function open-menu() { menu.show(); }
+    public function hide-menu() { menu.hide(); }
     public function open-palette() { bar.open-palette(); }
     title: "Nosos";
     background: Tokens.surface;

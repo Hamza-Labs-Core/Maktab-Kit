@@ -8,6 +8,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -36,6 +37,64 @@ impl Version {
         let bytes = fs::read(&path)?;
         Ok(Self { path, bytes })
     }
+}
+
+/// How long one save may wait, in all its steps together, for another program to
+/// let go of the file. A virus scanner or the search index needs a moment. The
+/// app stands still meanwhile, so it is short.
+struct Patience(Duration);
+
+impl Patience {
+    fn new() -> Self {
+        Self(Duration::from_millis(800))
+    }
+
+    /// Run `attempt` again while its error is one that `held` knows. Between two
+    /// attempts anything can happen to the file, so `attempt` has to look at it
+    /// each time.
+    fn run<T>(
+        &mut self,
+        held: fn(&io::Error) -> bool,
+        mut attempt: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut since = None;
+        let result = loop {
+            match attempt() {
+                Err(e)
+                    if held(&e)
+                        && since.map_or(Duration::ZERO, |s: Instant| s.elapsed()) < self.0 =>
+                {
+                    since.get_or_insert_with(Instant::now);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
+        if let Some(since) = since {
+            self.0 = self.0.saturating_sub(since.elapsed());
+        }
+        result
+    }
+}
+
+/// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION: another program has the
+/// file open. Other systems replace an open file.
+fn in_use(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+/// Windows may also answer a rename with ERROR_ACCESS_DENIED then.
+fn in_use_or_denied(error: &io::Error) -> bool {
+    in_use(error) || cfg!(windows) && error.raw_os_error() == Some(5)
+}
+
+/// Rename or replace a file, and try again for up to 0.8 s while another
+/// program holds it (only on Windows). For files that an app writes by itself,
+/// such as an export; [`Document::save`] and [`replace`] do it already.
+/// `attempt` runs again from its start: whatever has to be true of the file
+/// before it is replaced has to be checked in there, not before it.
+pub fn retry_while_in_use<T>(attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    Patience::new().run(in_use_or_denied, attempt)
 }
 
 /// The file a path leads to, through any links. Some memory and virtual drives
@@ -271,11 +330,14 @@ pub fn replace(
     verify: impl FnOnce(&[u8]) -> bool,
     rtl: bool,
 ) -> Result<(), Refused> {
-    let now = Version::read(path).map_err(|e| Refused::of(&e, path))?;
+    let mut patience = Patience::new();
+    let now = patience
+        .run(in_use, || Version::read(path))
+        .map_err(|e| Refused::of(&e, path))?;
     if !known(&now.bytes) {
         return Err(Refused::Changed);
     }
-    replace_version(&now, bytes, verify, rtl)
+    replace_version(&now, bytes, verify, rtl, &mut patience)
 }
 
 fn replace_version(
@@ -283,6 +345,7 @@ fn replace_version(
     bytes: &[u8],
     verify: impl FnOnce(&[u8]) -> bool,
     rtl: bool,
+    patience: &mut Patience,
 ) -> Result<(), Refused> {
     let refused = |e: io::Error| match Refused::of(&e, &now.path) {
         Refused::Kept(path) => Refused::Kept(give_plain_name(&now.path, &path, rtl)),
@@ -293,7 +356,7 @@ fn replace_version(
     if claim.exclusive() {
         sweep(&now.path);
     }
-    publish(now, bytes, verify, |_| Ok(())).map_err(refused)
+    publish_in(now, bytes, verify, |_| Ok(()), patience).map_err(refused)
 }
 
 /// Rename a kept version so that people can find it and open it with a double
@@ -518,8 +581,10 @@ impl Document {
         replace: bool,
         verify: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), Stop> {
-        let now =
-            Version::read(path).map_err(|e| Stop::Copy(Refused::of(&e, path).message(rtl)))?;
+        let mut patience = Patience::new();
+        let now = patience
+            .run(in_use, || Version::read(path))
+            .map_err(|e| Stop::Copy(Refused::of(&e, path).message(rtl)))?;
         let approved = replace && self.confirmed.as_ref() == Some(&now);
         self.confirmed = None;
         if !approved {
@@ -533,7 +598,7 @@ impl Document {
                 return Err(Stop::Ask(warning));
             }
         }
-        if let Err(refused) = replace_version(&now, &bytes, verify, rtl) {
+        if let Err(refused) = replace_version(&now, &bytes, verify, rtl, &mut patience) {
             let message = refused.message(rtl);
             return Err(match refused {
                 Refused::Changed | Refused::Busy => {
@@ -572,18 +637,29 @@ pub fn failure(rtl: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn publish(
     old: &Version,
     bytes: &[u8],
     verify: impl FnOnce(&[u8]) -> bool,
+    step: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    publish_in(old, bytes, verify, step, &mut Patience::new())
+}
+
+fn publish_in(
+    old: &Version,
+    bytes: &[u8],
+    verify: impl FnOnce(&[u8]) -> bool,
     mut step: impl FnMut(&str) -> io::Result<()>,
+    patience: &mut Patience,
 ) -> io::Result<()> {
     let path = &old.path;
     let permissions = fs::metadata(path)?.permissions();
     if permissions.readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    drop(fs::OpenOptions::new().write(true).open(path)?);
+    drop(patience.run(in_use, || fs::OpenOptions::new().write(true).open(path))?);
     let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let working = working_prefix(path);
     let mut tmp = tempfile::Builder::new()
@@ -614,8 +690,19 @@ fn publish(
         suffix.trim_start_matches(&working)
     ));
     let staged_id = identity(tmp.as_file())?;
-    drop(tmp.persist_noclobber(&staged).map_err(|e| e.error)?);
-    let (file, backup) = match (|| -> io::Result<_> {
+    // A scanner looks at new files first of all.
+    let mut tmp = Some(tmp);
+    drop(patience.run(in_use_or_denied, || {
+        let file = tmp.take().ok_or(io::ErrorKind::NotFound)?;
+        file.persist_noclobber(&staged).map_err(|e| {
+            tmp = Some(e.file);
+            e.error
+        })
+    })?);
+    // Every attempt looks again whether the file is still the one that was
+    // read. Nothing of ours is open between two attempts, so another program
+    // can finish its own save, and then this one is refused.
+    let (file, backup) = match patience.run(in_use_or_denied, || -> io::Result<_> {
         prepare(path, &fs::File::open(&staged)?)?;
         step("replace")?;
         #[cfg(windows)]
@@ -637,7 +724,7 @@ fn publish(
         step("staged")?;
         let backup = exchange(path, &staged)?;
         Ok((file, backup))
-    })() {
+    }) {
         Ok(pair) => pair,
         Err(e) => {
             if matches!(path.try_exists(), Ok(false)) && staged.exists() {
@@ -652,14 +739,15 @@ fn publish(
     step("exchanged")?;
     // The pathname can change even with a live handle. Check both identities.
     #[cfg(windows)]
-    let displaced_guard =
-        deny_writers(&backup).map_err(|_| io::Error::other("recovery copy retained"))?;
+    let displaced_guard = patience
+        .run(in_use, || deny_writers(&backup))
+        .map_err(|_| io::Error::other("recovery copy retained"))?;
     #[cfg(unix)]
     let displaced_guard =
         fs::File::open(&backup).map_err(|_| io::Error::other("recovery copy retained"))?;
     let linked = single_link(&displaced_guard).is_err();
     let displaced = fs::read(&backup);
-    let installed = fs::read(path);
+    let installed = patience.run(in_use, || fs::read(path));
     if installed
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -2012,5 +2100,209 @@ mod tests {
         doc.save(&path, b"new".to_vec(), "", false, false, |_| true)
             .unwrap();
         assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn waiting_is_short_and_only_for_a_held_file() {
+        let held: fn(&io::Error) -> bool = |e| e.kind() == io::ErrorKind::ResourceBusy;
+        let busy = || io::Error::from(io::ErrorKind::ResourceBusy);
+        let mut patience = Patience::new();
+        // Let go of after a moment.
+        let mut tries = 0;
+        let done = patience.run(held, || {
+            tries += 1;
+            if tries < 4 { Err(busy()) } else { Ok(tries) }
+        });
+        assert_eq!(done.unwrap(), 4);
+        // Any other error is final.
+        let mut tries = 0;
+        let error = patience.run(held, || -> io::Result<()> {
+            tries += 1;
+            Err(io::ErrorKind::AlreadyExists.into())
+        });
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tries, 1);
+        // Never let go of: the error comes back, and the rest of the same save
+        // does not wait again.
+        assert!(patience.run(held, || Err::<(), _>(busy())).is_err());
+        assert_eq!(patience.0, Duration::ZERO);
+        let mut tries = 0;
+        let error = patience.run(held, || {
+            tries += 1;
+            Err::<(), _>(busy())
+        });
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(tries, 1);
+    }
+
+    /// The file, open the way a program does that lets others read and write it
+    /// but not replace it, or that lets nobody in.
+    #[cfg(windows)]
+    fn hold(path: &Path, share: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let old = Version::read(&path).unwrap();
+        let (mut holder, mut tries) = (None, 0);
+        publish(
+            &old,
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "replace" {
+                    tries += 1;
+                    match tries {
+                        1 => holder = Some(hold(&path, 3)),
+                        3 => drop(holder.take()),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(tries, 3);
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_and_replace_wait_for_a_file_nobody_may_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let let_go_later = || {
+            let holder = hold(&path, 0);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(holder);
+            })
+        };
+        let mut doc = Document::from_input(&path, b"old".to_vec());
+        let other = let_go_later();
+        doc.save(&path, b"new".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        other.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        let other = let_go_later();
+        replace(&path, b"last", |now| now == b"new", |_| true, false).unwrap();
+        other.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"last");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_stays_held_is_refused_and_whole() {
+        for share in [3, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("file");
+            fs::write(&path, b"old").unwrap();
+            let holder = hold(&path, share);
+            let start = Instant::now();
+            let refused = replace(&path, b"new", |now| now == b"old", |_| true, false);
+            assert_eq!(refused, Err(Refused::InUse), "share {share}");
+            assert!(start.elapsed() < Duration::from_secs(4), "share {share}");
+            drop(holder);
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            // The work is not lost: the same save goes through now.
+            replace(&path, b"new", |now| now == b"old", |_| true, false).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_change_made_while_the_file_was_held_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let old = Version::read(&path).unwrap();
+        let (mut holder, mut tries) = (None, 0);
+        let error = publish(
+            &old,
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "replace" {
+                    tries += 1;
+                    if tries == 1 {
+                        holder = Some(hold(&path, 3));
+                    } else {
+                        drop(holder.take());
+                        fs::write(&path, b"theirs")?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(tries, 2);
+        assert_eq!(Refused::of(&error, &path), Refused::Changed);
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_held_for_a_moment_does_not_undo_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let doc = Document::from_input(&path, b"old".to_vec());
+        let mut other = None;
+        publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    let holder = hold(&doc.recovery_files().pop().unwrap(), 0);
+                    other = Some(std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        drop(holder);
+                    }));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        other.unwrap().join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_shared_retry_renames_over_a_held_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let mut holder = Some(hold(&to, 3));
+        let mut tries = 0;
+        retry_while_in_use(|| {
+            tries += 1;
+            if tries == 3 {
+                drop(holder.take());
+            }
+            fs::rename(&from, &to)
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+        assert_eq!(fs::read(&to).unwrap(), b"new");
     }
 }

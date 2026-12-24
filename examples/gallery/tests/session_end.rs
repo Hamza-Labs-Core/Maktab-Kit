@@ -268,15 +268,26 @@ mod system {
         let windows: Vec<HWND> = all.iter().map(native).collect();
         // SAFETY: windows of this thread, and messages without pointers.
         let send = |window, message, w| unsafe { SendMessageW(window, message, w, 0) };
-        for window in &windows {
-            let answer = send(*window, WM_QUERYENDSESSION, 0);
-            assert_eq!(answer, 1, "the shutdown goes on");
-        }
+        let ask = move |windows: &[HWND]| {
+            for window in windows {
+                let answer = send(*window, WM_QUERYENDSESSION, 0);
+                assert_eq!(answer, 1, "the shutdown goes on");
+            }
+        };
+        ask(&windows);
         // Another program stopped it, or it really comes.
         let comes = usize::from(!case.contains("called-off"));
+        let again = case.contains("again");
         let tell = move || {
-            for window in windows {
-                send(window, WM_ENDSESSION, comes);
+            for window in &windows {
+                send(*window, WM_ENDSESSION, comes);
+            }
+            if again {
+                // The app is still there, and the next end comes right after.
+                ask(&windows);
+                for window in &windows {
+                    send(*window, WM_ENDSESSION, 1);
+                }
             }
         };
         if case.contains("late") {
@@ -462,6 +473,48 @@ fn main() {
             ("shutdown", &["ready", "goes on", "left"]),
             ("shutdown three", three_twice),
             ("shutdown three late", three_twice),
+            (
+                "called-off three",
+                &["ready", "kept 1", "kept 2", "kept 3", "goes on", "left"],
+            ),
+            // The time that the first one took says nothing about the next.
+            (
+                "called-off three slow again",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
+            (
+                "shutdown three slow again",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
             ("shutdown three panics", others_twice),
             ("shutdown three fails unheard", others_twice),
             (
@@ -516,6 +569,7 @@ fn main() {
             ("term dirty", kept),
             ("term", nothing),
             ("shutdown three", three_kept),
+            ("term three slow", three_kept),
             ("shutdown three panics", &["ready", "kept 2", "kept 3"]),
             ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
             // One question after the other, and one that goes on stops Quit.

@@ -64,12 +64,14 @@ thread_local! {
 fn time_left(message: Message) -> Duration {
     let now = Instant::now();
     OVER.with(|clocks| {
+        // All windows are asked before the first one hears of the end. So this
+        // is about another end, and the app lived through the last one: an
+        // installer closes apps that way too.
+        if message == Message::Question && clocks[Message::End as usize].get().is_some() {
+            start_anew();
+        }
         let clock = &clocks[message as usize];
         let over = clock.get().filter(|over| now < *over + ANOTHER);
-        if over.is_none() && message == Message::Question {
-            // The end that follows is a new one too.
-            clocks[Message::End as usize].set(None);
-        }
         let over = over.unwrap_or(now + TIME);
         clock.set(Some(over));
         over.saturating_duration_since(now)
@@ -77,7 +79,6 @@ fn time_left(message: Message) -> Duration {
 }
 
 /// The next message is about another end of the session, or none.
-#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
 fn start_anew() {
     OVER.with(|clocks| clocks.iter().for_each(|clock| clock.set(None)));
 }
@@ -359,7 +360,9 @@ mod app {
         fn next(mut windows: std::vec::IntoIter<Rc<dyn Window>>, quit: u64) -> bool {
             for window in windows.by_ref() {
                 if window.way() == Way::Closed {
-                    // It can neither ask nor close.
+                    // It can neither ask nor close. Nobody hurries a Quit, and
+                    // the question of another window may have taken long.
+                    super::start_anew();
                     window.keep(Message::End);
                     continue;
                 }
@@ -385,7 +388,6 @@ mod app {
             });
         }
         QUIT.set(QUIT.get() + 1);
-        super::start_anew();
         next(windows().into_iter(), QUIT.get())
     }
 
@@ -410,6 +412,40 @@ mod app {
             fn way(&self) -> Way {
                 Way::Stays
             }
+        }
+
+        /// Each one gets all of the time, whatever was used before it.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn windows_out_of_sight_do_not_share_their_time_at_quit() {
+            use super::super::{OVER, TIME, time_left};
+            use std::time::Instant;
+
+            struct Hidden(Rc<Cell<u32>>);
+            impl Window for Hidden {
+                fn is_there(&self) -> bool {
+                    true
+                }
+                fn keep(&self, message: Message) {
+                    assert!(time_left(message) > TIME / 2);
+                    OVER.with(|clocks| clocks[message as usize].set(Some(Instant::now())));
+                    self.0.set(self.0.get() + 1);
+                }
+                fn close(&self) {
+                    unreachable!("it is not on screen")
+                }
+                fn way(&self) -> Way {
+                    Way::Closed
+                }
+            }
+            i_slint_backend_testing::init_no_event_loop();
+            let kept = Rc::new(Cell::new(0));
+            for _ in 0..3 {
+                add(Rc::new(Hidden(kept.clone())));
+            }
+            OVER.with(|clocks| clocks[Message::End as usize].set(Some(Instant::now())));
+            assert!(!quit(), "nothing to wait for");
+            assert_eq!(kept.get(), 3);
         }
 
         #[test]
@@ -696,6 +732,7 @@ mod tests {
             assert!(time_left(message) <= first - Duration::from_millis(20));
         }
         // All of it is used up, and it does not start again.
+        start_anew();
         OVER.with(|clocks| clocks[Message::Question as usize].set(Some(Instant::now())));
         assert_eq!(time_left(Message::Question), Duration::ZERO);
         assert!(time_left(Message::End) > TIME / 2, "it has its own");
@@ -711,6 +748,23 @@ mod tests {
         assert!(time_left(Message::Question) > TIME / 2);
         std::thread::sleep(TIME + Duration::from_millis(100));
         assert_eq!(time_left(Message::Question), Duration::ZERO);
+        assert!(time_left(Message::End) > TIME / 2);
+    }
+
+    /// The app was told that the session ends, and it did not: an installer does
+    /// that. The computer shuts down soon after.
+    #[test]
+    fn a_question_after_the_end_is_about_another_end() {
+        OVER.with(|clocks| {
+            for clock in clocks {
+                clock.set(Some(Instant::now()));
+            }
+        });
+        assert_eq!(time_left(Message::End), Duration::ZERO);
+        assert!(time_left(Message::Question) > TIME / 2);
+        // The other windows are asked too, and share that.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(time_left(Message::Question) <= TIME - Duration::from_millis(20));
         assert!(time_left(Message::End) > TIME / 2);
     }
 

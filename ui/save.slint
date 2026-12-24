@@ -3,6 +3,7 @@
 // The app shows it over its window with the text of `store::Stop` or
 // `store::Recovered`, and answers its callbacks.
 import { Tokens } from "tokens.slint";
+import { SharedKeys } from "titlebar.slint";
 import { ScrollView } from "std-widgets.slint";
 
 /// What the dialog asks.
@@ -87,8 +88,10 @@ export component SaveDialog inherits FocusScope {
 
     width: 100%;
     height: 100%;
-    // Nothing below may see a key while the question is open.
+    // Nothing below may see a key while the question is open. Help and Settings
+    // are windows of their own, so they open and the question stays.
     capture-key-pressed(e) => {
+        if SharedKeys.has(e) { return SharedKeys.run(e); }
         if e.text == Key.Escape { root.dismissed(); return accept; }
         if e.text == Key.Tab || e.text == Key.Backtab {
             root.step(e.text == Key.Backtab || e.modifiers.shift);

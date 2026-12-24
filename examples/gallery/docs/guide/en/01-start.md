@@ -20,4 +20,4 @@ Your last files are on the start page. To look for words in a file, see [Find an
 
 ### Change the look
 
-Language and theme are in Settings. Press <kbd>Ctrl+,</kbd> to open it. The choice applies to all Maktab apps.
+Language and theme are in Settings. Press <kbd>Ctrl+,</kbd> to open it. The choice applies to all Maktab apps. For the dark theme one time only, add `--dark` when you start the app.

@@ -266,7 +266,8 @@ export component IconLabelButton inherits Rectangle {
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " {
-                root.activate();
+                // Held down, it does its work once.
+                if !e.repeat { root.activate(); }
                 return accept;
             }
             if e.text == Key.Escape && tip.dismiss() { return accept; }

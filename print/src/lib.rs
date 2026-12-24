@@ -137,10 +137,34 @@ pub struct Info {
     pub app: String,
 }
 
+/// Takes what [`Source::look`] found so far, in English and Arabic. It can be
+/// called from any thread.
+pub type Tell<'a> = dyn Fn(Vec<(String, String)>) + Sync + 'a;
+
 /// A document that can be printed. Taken when the print window opens, so it
 /// holds the document as it was then.
 pub trait Source: Send + Sync {
     /// The whole job as one PDF, with the real colours of the document.
     /// Called on a worker thread; check `cancel` between pages.
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout>;
+
+    /// What only a closer look at the pages of `build` finds: what cannot be
+    /// drawn, such as a damaged picture. Give `tell` a sentence each, in
+    /// English and Arabic, as soon as something is found, and always all that
+    /// is found so far: each call takes the place of the one before. The
+    /// window adds them to its notes at once. Name the pages by their numbers
+    /// ("Page 7 has…"): nothing else says which pages are meant.
+    ///
+    /// Called on another thread once the preview is shown, or once the user
+    /// prints or saves. Both wait for it, but only for some seconds: then the
+    /// window says that not all pages are checked yet, and when it fails, that
+    /// not all could be checked.
+    /// `sheet` is on screen, counted from 0: its pages come first. Check
+    /// `cancel` between pages: it stops when the choices change or the window
+    /// closes, and the next look begins only after this one ended. Keep what
+    /// is known for the next choices.
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        let _ = (setup, sheet, cancel, tell);
+        Ok(())
+    }
 }

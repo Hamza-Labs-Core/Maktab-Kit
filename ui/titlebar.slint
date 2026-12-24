@@ -70,7 +70,9 @@ export global PageView {
 }
 
 /// One row of the recent files.
-export struct RecentFile { name: string, folder: string, pinned: bool }
+/// `gone`: its drive said it is not where it was. `opening`: it was chosen, and
+/// its drive has not answered yet.
+export struct RecentFile { name: string, folder: string, pinned: bool, gone: bool, opening: bool }
 
 /// The files this app opened last. Empty until the app joins it to its list
 /// with `maktab_kit::install_recent_files!`. `FileMenu` shows it, and the
@@ -80,9 +82,19 @@ export global RecentFiles {
     /// The name of a file that is not where it was; `MissingFile` asks about
     /// it while this is not empty.
     in-out property <string> missing;
+    /// The name of a file that was chosen and whose drive has not answered yet.
+    /// `OpeningFile` says so while this is not empty; an app with a status bar
+    /// shows `opening-text` there instead.
+    in property <string> opening;
+    out property <string> opening-text: root.opening == "" ? ""
+        : Tokens.rtl ? "يجري فتح \u{2068}" + root.opening + "\u{2069}. قد يحتاج القرص إلى بعض الوقت."
+        : "Opening \u{2068}" + root.opening + "\u{2069}. The drive can take a while.";
+    /// Do not wait for that file any longer.
+    callback stop();
     /// The command field gives the files the ids from here on, one each.
     in-out property <int> first-command: 9300;
-    /// Read the list again: another window may have changed it.
+    /// Read the list again, which another window may have changed, and ask
+    /// which files are still there.
     callback refresh();
     callback open(int);
     /// Pin the file, or let it go.
@@ -520,7 +532,7 @@ export component TitleBar inherits Rectangle {
                         root.editing = false;
                         if self.text != "" && self.text != root.document { root.rename(self.text); }
                     }
-                    key-pressed(e) => {
+                    pressed(e) => {
                         if e.text == Key.Escape { root.editing = false; return accept; }
                         return reject;
                     }

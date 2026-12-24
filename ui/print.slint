@@ -279,7 +279,7 @@ component PrintField inherits Rectangle {
         accessible-placeholder-text: root.hint;
         edited => { root.written(self.text); }
         changed has-focus => { if self.has-focus { self.select-all(); } }
-        key-pressed(e) => {
+        pressed(e) => {
             if root.number && e.text == Key.UpArrow { root.stepped(true); return accept; }
             if root.number && e.text == Key.DownArrow { root.stepped(false); return accept; }
             return reject;

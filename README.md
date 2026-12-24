@@ -49,7 +49,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.26" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.28" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -216,8 +216,8 @@ window that every document app shares. An app adopts it in one step:
 2. The app's `.slint`: export what the macro fills.
 
    ```slint
-   import { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem } from "@maktab-kit/kit.slint";
-   export { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem }
+   import { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem, CaretKeys } from "@maktab-kit/kit.slint";
+   export { SettingsWindow, MaktabSettings, PageView, PageSample, Tokens, PaletteItem, CaretKeys }
    ```
 
 3. After making the window, once for each window with a title bar:
@@ -388,6 +388,53 @@ form of alef, ya and ta marbuta; `Alt+Left` and `Alt+Right` go back and forward;
 Page Up, Page Down, Home and End scroll; Tab reaches every link; Esc leaves the search, then
 closes the window.
 
+## The caret: arrows, Home and End
+
+Slint's arrows step back and on in the text, so in an Arabic word each goes to the other side,
+and its Home and End are the wrong ways round. The kit's `Field` goes where the reader looks:
+
+| Key | Where the caret goes |
+| --- | --- |
+| Left, Right | Over one letter, to that side, as the text is drawn. From the side of a line on to the next one or back; one key gets through all lines, also where Arabic and English lines alternate. |
+| Ctrl (macOS: Option) + arrow | To the far side of the word. A number in an Arabic line is passed like a word. |
+| Home, End (macOS also Cmd + arrow) | To the start or the end of the line in its reading direction. |
+| Any of them + Shift | The same, and the selection grows. |
+
+This is Word's "visual" movement of the caret. Word for Windows differs in one thing: its Ctrl +
+arrow stops before the next word, not after the one it passed.
+
+**Fields.** Use `Field` instead of `TextInput`. `install_settings!` and `install_help!` connect the
+rules in the window they are given and in their own; the app only exports `CaretKeys`. An app
+that shows further windows calls `maktab_kit::install_caret! { ui: window, types: crate }` for each
+of them. For keys of its own a field sets `pressed`, not `key-pressed`, which would switch the rules off:
+
+```slint
+Field {
+    pressed(e) => {
+        if e.text == Key.Escape { root.cancel(); return accept; }
+        return reject;
+    }
+}
+```
+
+`pressed` gets every other key, but Left, Right, Home and End only when the rules have nothing to
+do: a field that needs the arrows for itself, as to choose in a list, sets `key-pressed`. A field with
+`input-type: password` has none of the rules, as its dots run from left to right.
+
+The read-only details of an error in the setup programs are a bare `TextInput` and move as
+Slint does.
+
+A text input that cannot be a `Field` asks `CaretKeys.place(...)` in its own `key-pressed`; the
+comment in `ui/caret.slint` shows how. Slint does not tell where it breaks a long line, so in a
+field of more than one row Home and End go to the edges of the whole paragraph if it has
+Arabic letters.
+
+**Text the app draws itself** has the rules in `maktab_kit::caret`, behind the `caret` feature
+(part of `settings`; no Slint). The app implements `Rows` for the rows it has already laid out:
+which way a row is read, the two sides of each letter from the left, and the row above and
+below. Only the rows a key passes are asked for. `step`, `step_word`, `row_edge` and `toward` then give the next
+`Spot`, which also tells beside which letter the caret is drawn where Arabic and English meet.
+
 ## The Bareed model
 
 **The Bareed theme is opt-in; the defaults are unchanged.** `Tokens` and every part of the kit
@@ -491,7 +538,7 @@ computer. "Clear list" keeps the pinned files. Pass the folder that "Delete my d
 the list goes with it.
 
 ```slint
-import { FileMenu, MissingFile, RecentFile, RecentFiles } from "@maktab-kit/kit.slint";
+import { FileMenu, MissingFile, OpeningFile, RecentFile, RecentFiles } from "@maktab-kit/kit.slint";
 export { RecentFile, RecentFiles }   // and PaletteItem
 
 // Inside the button that opens it, whose `clicked` calls `menu.show()`:
@@ -502,6 +549,7 @@ menu := FileMenu {
     closed => { /* focus the document again */ }
 }
 // Last in the window, over everything else:
+if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
 if RecentFiles.missing != "": MissingFile { width: 100%; height: 100%; answered => { /* focus */ } }
 ```
 
@@ -552,7 +600,18 @@ files::save(ui.window(), save, move |answer| match answer {
 - The list is read again each time the menu or the command field opens, so several windows and
   processes share it. Rows act on the file they show, even if the list changed meanwhile.
 - `open` is called only for a file that is there. For one that is gone, `RecentFiles.missing` is set
-  and `MissingFile` offers to remove it from the list.
+  and `MissingFile` offers to remove it from the list. Return keeps it: its drive can be away.
+- A drive can take a minute to answer. Until then `RecentFiles.opening` has the name of the file, and
+  `OpeningFile` says so at the bottom of the window; an app with a status bar can show
+  `RecentFiles.opening-text` there instead. If another file opens meanwhile, the late answer is
+  dropped. A new document must end the wait too, or the file opens over it a minute later: the app
+  calls `recent.stop()` there. After "Save as" it calls `recent.saved(path)`, not `opened`: that
+  does not end the wait.
+- Each time the menu or the command field opens, the files are looked for beside the window. A row
+  says "Not found" (`gone`) only after its drive has answered.
+- A file under the system's folder for temporary files, or on Windows under the one of Outlook's
+  attachments (`INetCache`), is not listed. Tests have their files there: they call `maktab_kit::recent::stand_in_temporary(folder)`
+  before the window is made, and `files::stand_in_disk` to play a slow drive.
 - `TitleBar` puts the files after the app's commands. They take the ids from
   `RecentFiles.first-command` (9300) on; set another start if the app uses those. A command field
   of the app's own calls `RecentFiles.commands(found, query, RecentFiles.first-command)` and
@@ -707,7 +766,7 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 
 - **Text** is written in reading order for search and copy, Arabic too: each glyph has its letters
   (ToUnicode, or ActualText), and right-to-left runs are marked. Fonts are embedded as subsets; one
-  whose licence forbids it is drawn as shapes.
+  whose license forbids it is drawn as shapes.
 - **Links** are only `http`, `https` and `mailto`.
 - **Windows** gets each page as a picture at up to 600 dots to the inch, since its printers take no
   PDF. **macOS and Linux** get the PDF itself, through CUPS.
@@ -716,6 +775,24 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.28
+
+- Add `if RecentFiles.opening != "": OpeningFile { … }` beside `MissingFile`, or show
+  `RecentFiles.opening-text` in the status bar.
+- A test that expects its files in the recent files and has them in a temporary folder calls
+  `maktab_kit::recent::stand_in_temporary` first.
+- In `MissingFile` Return keeps the file. A test that removed it with Return presses Tab before.
+- `RecentFile` has two more fields, `gone` and `opening`.
+- Call `recent.stop()` for a new document. A file on a slow drive would open over it otherwise.
+- Call `recent.saved(path)` instead of `opened` after "Save as".
+
+## Upgrading to 0.9.27
+
+- An app that calls `install_settings!` or `install_help!` exports one more global from its
+  `.slint`: `CaretKeys`. Without it the build stops with "cannot find `CaretKeys`".
+- A `Field` that sets `key-pressed` works as before, without the new rules for the arrows, Home and
+  End. Call that handler `pressed` to have both.
 
 ## Upgrading: tooltips are names
 

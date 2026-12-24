@@ -461,7 +461,7 @@ export component HelpWindow inherits Window {
                     accepted => {
                         if MaktabHelp.hits.length > 0 { MaktabHelp.go-to-hit(root.chosen); }
                     }
-                    key-pressed(e) => {
+                    pressed(e) => {
                         if root.searching && e.text == Key.DownArrow { root.choose(root.chosen + 1); return accept; }
                         if root.searching && e.text == Key.UpArrow { root.choose(root.chosen - 1); return accept; }
                         return reject;

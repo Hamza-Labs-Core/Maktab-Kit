@@ -8,14 +8,14 @@ import {
     TooltipState, TooltipLayer, IconButton, IconLabelButton, StateKind, StateIcon,
     BareedTheme, Icons, Action, TipBubble, MenuRow, DropMenu, StatusIcon, StatusButton, PlainTitleBar,
     UpdatePhase, UpdateBanner,
-    MaktabHelp, HelpWindow,
+    CaretKeys, Field, MaktabHelp, HelpWindow,
     MaktabSettings, SettingsWindow, SettingsSection, SettingsRow, SettingsSwitch,
     SaveDialog, SaveQuestion,
-    FileCommand, FileMenu, MissingFile, RecentFile, RecentFiles,
+    FileCommand, FileMenu, MissingFile, OpeningFile, RecentFile, RecentFiles,
 } from "@maktab-kit/kit.slint";
 import { IconSheet } from "icon-sheet.slint";
 
-export { MaktabHelp, HelpWindow, MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
+export { CaretKeys, MaktabHelp, HelpWindow, MaktabSettings, SettingsWindow, PageView, PageSample, Tokens, Accents, KitText, PaletteItem, TooltipState, BareedTheme, UpdatePhase, SaveQuestion }
 export { IconSheet }
 export { PrintSample, PrintState, PrintRow, PrintRowKind } from "print.slint";
 export { RecentFile, RecentFiles }
@@ -639,6 +639,7 @@ export component FileMenuPreview inherits Window {
             }
         }
     }
+    if RecentFiles.opening != "": OpeningFile { width: 100%; height: 100%; }
     if RecentFiles.missing != "": MissingFile {
         width: 100%; height: 100%;
         answered => { root.answered(); }
@@ -647,6 +648,16 @@ export component FileMenuPreview inherits Window {
 
 /// A title bar that is not inside `ChromeKeys`, as in an app that handles its
 /// other keys by itself.
+/// A field for a password alone in its window.
+export component PasswordPreview inherits Window {
+    in-out property <string> typed <=> field.text;
+    width: 300px;
+    height: 40px;
+    forward-focus: field;
+    init => { field.focus(); }
+    field := Field { input-type: password; width: 100%; height: 100%; }
+}
+
 export component BareBar inherits Window {
     width: 1200px;
     height: 200px;

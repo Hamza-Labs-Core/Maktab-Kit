@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Which files to ask for.
@@ -47,11 +48,13 @@ pub enum Answer {
 }
 
 type StandIn<Q> = RefCell<Option<Box<dyn FnMut(&Q) -> Answer>>>;
+type Disk = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 thread_local! {
     static ASKING: Cell<bool> = const { Cell::new(false) };
     static OPENS: StandIn<Ask> = const { RefCell::new(None) };
     static SAVES: StandIn<Save> = const { RefCell::new(None) };
+    static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
 }
 
 /// For tests: from now on `answer` answers [`open`] on this thread, at once,
@@ -64,6 +67,19 @@ pub fn stand_in(answer: impl FnMut(&Ask) -> Answer + 'static) {
 /// ending is added.
 pub fn stand_in_save(answer: impl FnMut(&Save) -> Answer + 'static) {
     SAVES.set(Some(Box::new(answer)));
+}
+
+/// For tests: from now on this answers on this thread, instead of the disk,
+/// whether a file is there. It is asked beside the window and may take its time,
+/// like a network drive that is away.
+pub fn stand_in_disk(answer: impl Fn(&Path) -> bool + Send + Sync + 'static) {
+    DISK.set(Some(Arc::new(answer)));
+}
+
+/// Asks the disk, or a test, whether a file is there.
+fn disk() -> Disk {
+    DISK.with_borrow(Clone::clone)
+        .unwrap_or_else(|| Arc::new(|path| path.is_file()))
 }
 
 /// What a test answers. `None`: this is no test.
@@ -335,18 +351,58 @@ fn later<T: 'static>(answered: Receiver<T>, then: impl FnOnce(Option<T>) + 'stat
 /// answer at once (a network folder that is away) is asked in the background.
 pub fn when_found(path: PathBuf, then: impl FnOnce(PathBuf, bool) + 'static) {
     let (answer, answered) = mpsc::channel();
-    let asked = path.clone();
+    let (asked, disk) = (path.clone(), disk());
     let _ = std::thread::Builder::new().spawn(move || {
-        let _ = answer.send(asked.is_file());
+        let _ = answer.send(disk(&asked));
     });
     match answered.recv_timeout(Duration::from_millis(100)) {
         Ok(found) => then(path, found),
         Err(RecvTimeoutError::Timeout) => later(answered, move |found| {
-            then(path, found.unwrap_or(false));
+            then(path, found.unwrap_or(true));
         }),
         // It could not be asked: let the app try, and say what went wrong.
         Err(RecvTimeoutError::Disconnected) => then(path, true),
     }
+}
+
+/// How many files are asked for at a time.
+const AT_ONCE: usize = 8;
+
+/// Asks for each path whether a file is there, beside the window, and calls
+/// `each` on this thread as the answers come. False: nothing could be asked.
+pub(crate) fn look_for(paths: Vec<PathBuf>, each: impl Fn(PathBuf, bool) + 'static) -> bool {
+    let (answer, answers) = mpsc::channel();
+    let threads = paths.len().min(AT_ONCE);
+    let left = Arc::new(Mutex::new(paths.into_iter()));
+    let mut asked = false;
+    for _ in 0..threads {
+        let (answer, disk, left) = (answer.clone(), disk(), left.clone());
+        let started = std::thread::Builder::new().spawn(move || {
+            // The lock is only held to take the next one.
+            let next = || left.lock().ok()?.next();
+            while let Some(path) = next() {
+                let found = disk(&path);
+                let _ = answer.send((path, found));
+            }
+        });
+        asked |= started.is_ok();
+    }
+    if asked {
+        gather(answers, each);
+    }
+    asked
+}
+
+fn gather(answers: Receiver<(PathBuf, bool)>, each: impl Fn(PathBuf, bool) + 'static) {
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        loop {
+            match answers.try_recv() {
+                Ok((path, found)) => each(path, found),
+                Err(TryRecvError::Empty) => return gather(answers, each),
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+    });
 }
 
 #[cfg(test)]

@@ -3,14 +3,32 @@
 //! in Arabic and English, joined to a real list on the disk.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::files::{self, Answer, Ask, Save};
-use maktab_kit::recent::{Shown, Store};
+use maktab_kit::recent::{self, Shown, Store};
 use maktab_kit_gallery::{
     FileMenuPreview, KitText, MaktabHelp, MaktabSettings, PaletteItem, RecentFiles, Tokens,
 };
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, LogicalSize, SharedString};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{cell::RefCell, rc::Rc, time::Duration};
+
+/// Some time goes by.
+fn turn() {
+    std::thread::sleep(Duration::from_millis(20));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..250 {
+        if done() {
+            return;
+        }
+        turn();
+    }
+    panic!("never: {what}");
+}
 
 struct Bed {
     ui: FileMenuPreview,
@@ -23,6 +41,8 @@ struct Bed {
 /// platform first, once.
 fn bed(rtl: bool) -> Bed {
     let dir = tempfile::tempdir().unwrap();
+    // The files of the test are temporary ones themselves.
+    recent::stand_in_temporary(dir.path().join("temporary"));
     let ui = FileMenuPreview::new().unwrap();
     ui.global::<Tokens>().set_rtl(rtl);
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -126,10 +146,18 @@ impl Bed {
             if !self.log.borrow().is_empty() || self.missing() != "" {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
-            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+            turn();
         }
         std::mem::take(&mut *self.log.borrow_mut())
+    }
+    fn opening(&self) -> SharedString {
+        self.ui.global::<RecentFiles>().get_opening()
+    }
+    /// The files that are said to be gone.
+    fn gone(&self) -> Vec<String> {
+        let files = self.ui.global::<RecentFiles>().get_files();
+        let gone = files.iter().filter(|file| file.gone);
+        gone.map(|file| file.name.into()).collect()
     }
     fn missing(&self) -> SharedString {
         self.ui.global::<RecentFiles>().get_missing()
@@ -319,7 +347,8 @@ fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
         let bed = bed(rtl);
         let text = bed.ui.global::<KitText>();
         std::fs::remove_file(bed.dir.path().join("c.docx")).unwrap();
-        for (keep, tabs) in [(true, 1), (false, 0)] {
+        // Return alone keeps the file: its drive can be away.
+        for (keep, tabs) in [(true, 0), (false, 1)] {
             bed.ui.invoke_open_menu();
             bed.times(3, Key::DownArrow);
             bed.press(Key::Return);
@@ -345,6 +374,123 @@ fn a_file_that_is_gone_is_said_and_removed_only_when_asked() {
             assert_eq!(bed.took(), ["answered"]);
         }
         assert_eq!(bed.kept(), ["a.docx"]);
+    }
+}
+
+#[test]
+fn a_drive_that_is_slow_to_answer_is_waited_for() {
+    i_slint_backend_testing::init_no_event_loop();
+    for rtl in [true, false] {
+        let away = Arc::new(AtomicBool::new(false));
+        let looks = Arc::new(AtomicUsize::new(0));
+        let (drive, looked) = (away.clone(), looks.clone());
+        // Its answer is on the way for as long as it sleeps.
+        files::stand_in_disk(move |path| {
+            let found = path.is_file();
+            if path.ends_with("a.docx") {
+                looked.fetch_add(1, Ordering::SeqCst);
+            }
+            while drive.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            found
+        });
+        let sleeps = |on| away.store(on, Ordering::Relaxed);
+        let bed = bed(rtl);
+        let text = bed.ui.global::<KitText>();
+        let recent = bed.ui.global::<RecentFiles>();
+        let some_time = || (0..15).for_each(|_| turn());
+
+        // It says that the file is being opened, not that it is gone.
+        sleeps(true);
+        recent.invoke_open(0);
+        some_time();
+        assert_eq!(bed.opening(), "c.docx");
+        assert_eq!((bed.missing(), bed.gone().len()), ("".into(), 0));
+        assert!(bed.log.borrow().is_empty());
+        let said = recent.get_opening_text();
+        assert!(said.contains("c.docx"), "{said}");
+        let note = ElementHandle::find_by_accessible_label(&bed.ui, &said).next();
+        assert!(note.is_some(), "rtl={rtl}");
+        let label = format!("{}, {}", bed.row("c.docx"), text.get_file_opening());
+        bed.ui.invoke_open_menu();
+        bed.button(&label);
+        bed.press(Key::Escape);
+        assert_eq!(bed.took(), ["closed"]);
+
+        // Another file is chosen: the answer about the first one is late.
+        recent.invoke_open(1);
+        assert_eq!(bed.opening(), "b.docx");
+        sleeps(false);
+        wait_until("b.docx opens", || !bed.log.borrow().is_empty());
+        some_time();
+        assert_eq!(bed.took(), ["open b.docx"]);
+        assert_eq!(bed.opening(), "");
+
+        // So it is after the button, and when the app opened something else.
+        for button in [true, false] {
+            sleeps(true);
+            recent.invoke_open(0);
+            assert_eq!(bed.opening(), "c.docx");
+            // It does not flash for a file that opens at once.
+            let note = recent.get_opening_text();
+            let shown = || {
+                ElementHandle::find_by_accessible_label(&bed.ui, &note)
+                    .next()
+                    .is_some()
+            };
+            assert!(!shown());
+            some_time();
+            assert!(shown());
+            if button {
+                bed.click(&text.get_stop_waiting());
+            } else {
+                // To save the document under a new name does not end the wait.
+                bed.recent.saved(&bed.dir.path().join("a.docx"));
+                assert_eq!(bed.opening(), "c.docx");
+                bed.recent.opened(&bed.dir.path().join("b.docx"));
+            }
+            assert_eq!(bed.opening(), "");
+            sleeps(false);
+            some_time();
+            assert!(bed.log.borrow().is_empty());
+            assert_eq!(bed.missing(), "");
+        }
+
+        // A file is gone only once its drive has said so.
+        let file = bed.dir.path().join("a.docx");
+        std::fs::remove_file(&file).unwrap();
+        sleeps(true);
+        recent.invoke_refresh();
+        some_time();
+        assert!(bed.gone().is_empty());
+        sleeps(false);
+        wait_until("a.docx is gone", || bed.gone() == ["a.docx"]);
+        // It comes back while the answer that it is gone is on the way: the
+        // list is read again, or the document is saved there.
+        for saved in [false, true] {
+            some_time();
+            let before = looks.load(Ordering::SeqCst);
+            sleeps(true);
+            bed.ui.invoke_open_menu();
+            wait_until("the drive looks", || looks.load(Ordering::SeqCst) > before);
+            let gone = text.get_file_not_found();
+            bed.button(&format!("{}, {gone}", bed.row("a.docx")));
+            bed.press(Key::Escape);
+            assert_eq!(bed.took(), ["closed"]);
+            std::fs::write(&file, "x").unwrap();
+            if saved {
+                bed.recent.saved(&file);
+            } else {
+                recent.invoke_refresh();
+            }
+            sleeps(false);
+            some_time();
+            wait_until("a.docx is back", || bed.gone().is_empty());
+            std::fs::remove_file(&file).unwrap();
+            recent.invoke_refresh();
+            wait_until("a.docx is gone again", || bed.gone() == ["a.docx"]);
+        }
     }
 }
 

@@ -17,6 +17,7 @@ import { KitText } from "strings.slint";
 import { IconShape } from "icon-types.slint";
 import { StateIcons } from "icons/state.slint";
 import { Tooltip, TooltipState } from "tooltip.slint";
+import { CaretKeys } from "caret.slint";
 
 /// One icon of the kit's 20×20 grid, drawn with a 1.5px round stroke.
 export component Icon inherits Path {
@@ -49,7 +50,24 @@ component FocusRing inherits Rectangle {
 /// A line of text to type in, without a frame: `TextInput` with the ink and
 /// the readable selection of the chrome. A bare `TextInput` takes both from
 /// the widget style, which does not know the theme of the chrome.
+///
+/// The arrows, Home and End go the right way in Arabic and mixed text too. For
+/// keys of its own a field sets `pressed`, not `key-pressed`: that would take
+/// the place of these rules. `pressed` gets Left, Right, Home and End only when
+/// the rules leave them to Slint. A password has none of the rules: its dots
+/// run from left to right, and nobody else needs its text.
 export component Field inherits TextInput {
+    /// Any other key, as in `key-pressed`.
+    callback pressed(KeyEvent) -> EventResult;
+    key-pressed(e) => {
+        if self.input-type == InputType.password { return root.pressed(e); }
+        let to = CaretKeys.place(e, self.text, self.cursor-position-byte-offset, self.anchor-position-byte-offset);
+        if to >= 0 {
+            self.set-selection-offsets(e.modifiers.shift ? self.anchor-position-byte-offset : to, to);
+            return accept;
+        }
+        return root.pressed(e);
+    }
     color: Tokens.ink;
     selection-foreground-color: Tokens.selection-ink;
     selection-background-color: Tokens.selection-background;

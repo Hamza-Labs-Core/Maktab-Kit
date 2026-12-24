@@ -37,7 +37,7 @@ fn prints_on_the_test_printer() {
 /// A4, A3 and A4 on its side, each with a frame along its four edges, which
 /// `.github/scripts/check_frames.py` looks for in what came out.
 fn framed() -> Printout {
-    let sheets = vec![(595.28, 841.89), (841.89, 1190.55), (841.89, 595.28)];
+    let sheets: Vec<(f32, f32)> = vec![(595.28, 841.89), (841.89, 1190.55), (841.89, 595.28)];
     let mut writer = Writer::new(&Info::default());
     let ink = Paint::Solid([0, 0, 0, 255]);
     for &(w, h) in &sheets {

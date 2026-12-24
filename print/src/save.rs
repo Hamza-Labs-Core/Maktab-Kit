@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Writes the PDF to the file the user chose.
-use crate::{Error, Result};
+use crate::{Cancel, Error, Result};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,12 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// and what it leads to is written; who may read a file that was there does
 /// not change.
 pub fn save(path: &Path, pdf: &[u8]) -> Result<()> {
+    save_unless(path, pdf, &Cancel::default())
+}
+
+/// The same, but once `cancel` says so the file stays as it was.
+pub(crate) fn save_unless(path: &Path, pdf: &[u8], cancel: &Cancel) -> Result<()> {
+    cancel.check()?;
     let failed = |e: std::io::Error| Error::File(e.to_string());
     let path = behind_links(path);
     let folder = match path.parent() {
@@ -42,9 +48,11 @@ pub fn save(path: &Path, pdf: &[u8]) -> Result<()> {
     file.write_all(pdf).map_err(failed)?;
     #[cfg(unix)]
     if let Some(rights) = rights {
-        file.as_file().set_permissions(rights).map_err(failed)?;
+        // Some network folders refuse it. The file is then only stricter.
+        let _ = file.as_file().set_permissions(rights);
     }
     file.as_file().sync_all().map_err(failed)?;
+    cancel.check()?;
     file.persist(&path).map_err(|e| failed(e.error))?;
     sweep(folder, OLD);
     Ok(())
@@ -130,6 +138,19 @@ mod tests {
         assert!(!ours.iter().any(|name| at(name).exists()));
         assert!(others.iter().all(|name| at(name).exists()));
         assert!(used.exists(), "someone is writing it");
+    }
+
+    #[test]
+    fn one_that_is_stopped_leaves_the_file_as_it_was() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.pdf");
+        std::fs::write(&path, "old").unwrap();
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let result = save_unless(&path, b"%PDF-new", &cancel);
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

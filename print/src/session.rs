@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 pub use crate::save::save;
+use crate::save::save_unless;
 
 /// English and Arabic.
 pub type Words = (&'static str, &'static str);
@@ -29,6 +30,10 @@ pub trait Printers: Send + Sync {
     fn ask(&self, printer: &Printer) -> Printer {
         printer.clone()
     }
+    /// Whether all pages of a job are printed on paper of one size.
+    fn one_paper(&self) -> bool {
+        false
+    }
     /// Tells `cancel` of each sheet, if it knows.
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()>;
 }
@@ -41,6 +46,9 @@ impl Printers for System {
     }
     fn ask(&self, printer: &Printer) -> Printer {
         system::ask(printer)
+    }
+    fn one_paper(&self) -> bool {
+        system::one_paper()
     }
     fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
         system::print(job, options, cancel)
@@ -126,6 +134,9 @@ pub enum Outcome {
     #[default]
     None,
     Printed,
+    /// The user stopped the print job, but the printer may have some of its
+    /// pages, or even all.
+    Stopped,
     Saved(PathBuf),
 }
 
@@ -143,6 +154,8 @@ pub struct View {
     pub busy: bool,
     /// On the way to the printer: closing now would stop it.
     pub printing: bool,
+    /// The PDF is not in its file yet: closing now would lose it.
+    pub saving: bool,
     pub message: String,
     /// The message is bad news.
     pub failed: bool,
@@ -188,6 +201,10 @@ struct State {
     progress: Option<(usize, usize)>,
     outcome: Outcome,
     action_error: Option<Error>,
+    /// A PDF was asked for that could not be saved then.
+    missed: bool,
+    /// See [`Printers::one_paper`].
+    one_paper: bool,
     build: Cancel,
     act: Cancel,
     closed: bool,
@@ -248,6 +265,8 @@ impl Session {
                 progress: None,
                 outcome: Outcome::None,
                 action_error: None,
+                missed: false,
+                one_paper: printers.one_paper(),
                 build: Cancel::default(),
                 act: Cancel::default(),
                 closed: false,
@@ -271,6 +290,7 @@ impl Session {
         let before = state.setup.clone();
         state.outcome = Outcome::None;
         state.action_error = None;
+        state.missed = false;
         change(&mut state);
         if state.setup != before {
             state.wanted += 1;
@@ -414,13 +434,16 @@ impl Session {
         (self.0.notify)();
     }
 
-    /// Writes the PDF to a file, in the colours of the document.
+    /// Writes the PDF to a file, in the colours of the document. The choices
+    /// can have changed while the user looked for a place; when
+    /// [`View::can_save`] says it cannot be saved now, the message tells so.
     pub fn save(&self, path: PathBuf) {
         let mut state = self.0.lock();
-        if !state.can_save() {
-            return;
+        if state.can_save() {
+            state.start(Action::Save(path));
+        } else {
+            state.missed = true;
         }
-        state.start(Action::Save(path));
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
@@ -431,20 +454,40 @@ impl Session {
         self.0.lock().is_printing()
     }
 
-    /// Stops that job. What the printer has already is not brought back.
-    pub fn stop(&self) {
+    /// A PDF is on its way to its file.
+    pub fn saving(&self) -> bool {
+        self.0.lock().is_saving()
+    }
+
+    /// One of the two, also while it still waits for the last choices.
+    pub fn busy_with_action(&self) -> bool {
+        self.0.lock().is_acting()
+    }
+
+    /// Stops it, and says what there is to tell when the window closes now:
+    /// it can have ended before. `None`: it ended with an error, which the
+    /// window still has to show.
+    pub fn stop(&self) -> Option<Outcome> {
         let mut state = self.0.lock();
-        if !state.is_printing() {
-            return;
+        if state.outcome != Outcome::None {
+            return Some(state.outcome.clone());
         }
+        if !state.is_acting() {
+            let well = state.action_error.is_none() && state.error.is_none();
+            return well.then_some(Outcome::None);
+        }
+        // What the printer has already is not brought back. A job that waits
+        // for the last choices has not begun.
+        let begun = state.acting && state.printing;
         state.act.cancel();
-        // One that waits for the last choices has not begun.
-        if state.action.take().is_some() {
-            state.action_error = Some(Error::Cancelled);
-        }
+        state.action = None;
         drop(state);
         self.0.changed.notify_all();
-        (self.0.notify)();
+        Some(if begun {
+            Outcome::Stopped
+        } else {
+            Outcome::None
+        })
     }
 
     /// Tells that there is no window to choose a file in.
@@ -564,7 +607,10 @@ fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
                         state.preview = None;
                         state.drawn = None;
                     }
-                    state.action = None;
+                    let action = state.action.take();
+                    // Its row says what is wrong, but not that.
+                    state.missed |=
+                        error == Error::NoPages && matches!(action, Some(Action::Save(_)));
                     state.error = Some(error);
                 }
             }
@@ -599,7 +645,7 @@ fn work(shared: &Arc<Shared>, source: &dyn Source, printers: &dyn Printers) {
                         Ok(Outcome::Printed)
                     }
                     Action::Save(path) => {
-                        save(&path, &job.pdf)?;
+                        save_unless(&path, &job.pdf, &cancel)?;
                         Ok(Outcome::Saved(path))
                     }
                 }
@@ -688,14 +734,23 @@ impl State {
     fn start(&mut self, action: Action) {
         self.outcome = Outcome::None;
         self.action_error = None;
+        self.missed = false;
         self.act = Cancel::default();
         self.printing = matches!(action, Action::Print(..));
         self.progress = None;
         self.action = Some(action);
     }
 
+    fn is_acting(&self) -> bool {
+        self.acting || self.action.is_some()
+    }
+
     fn is_printing(&self) -> bool {
-        self.printing && (self.acting || self.action.is_some())
+        self.printing && self.is_acting()
+    }
+
+    fn is_saving(&self) -> bool {
+        !self.printing && self.is_acting()
     }
 
     fn chosen_printer(&self) -> Option<&Printer> {
@@ -715,8 +770,7 @@ impl State {
     fn valid(&self) -> bool {
         // An old preview is not what would be printed now.
         self.error.is_none()
-            && self.action.is_none()
-            && !self.acting
+            && !self.is_acting()
             && (!matches!(self.setup.scale, Scale::Percent(_)) || percent(&self.percent).is_some())
     }
 
@@ -763,7 +817,7 @@ impl State {
     fn view(&self) -> View {
         let pages = self.job.as_ref().map_or(0, |j| j.sheets.len());
         let drawing = self.built != self.wanted;
-        let acting = self.acting || self.action.is_some();
+        let acting = self.is_acting();
         let (message, failed) = self.message(acting, drawing);
         View {
             rows: self.rows(acting),
@@ -779,15 +833,54 @@ impl State {
             // Until its picture is there, the preview shows another page.
             busy: drawing || acting || (self.error.is_none() && self.stale(self.built).is_some()),
             printing: self.is_printing(),
+            saving: self.is_saving(),
             message,
             failed,
             can_print: self.can_print(),
             can_save: self.can_save(),
-            outcome: self.outcome.clone(),
+            // The window closes with an outcome, and nobody would read this.
+            outcome: if self.missed {
+                Outcome::None
+            } else {
+                self.outcome.clone()
+            },
         }
     }
 
+    /// The sheets are not all of one size, whichever way they are turned.
+    fn mixed(&self) -> bool {
+        let sheets = self
+            .job
+            .as_ref()
+            .map_or(&[][..], |job| job.sheets.as_slice());
+        let upright = |&(w, h): &(f32, f32)| (w.min(h), w.max(h));
+        // CUPS takes paper that differs by less for the same.
+        let same = |a: f32, b: f32| (a - b).abs() <= 5.;
+        sheets.first().map(upright).is_some_and(|first| {
+            sheets
+                .iter()
+                .map(upright)
+                .any(|sheet| !same(sheet.0, first.0) || !same(sheet.1, first.1))
+        })
+    }
+
     fn message(&self, acting: bool, drawing: bool) -> (String, bool) {
+        let (news, failed) = self.news(acting, drawing);
+        if !self.missed || acting {
+            return (news, failed);
+        }
+        let missed = self.say((
+            "The PDF was not saved. Save it again.",
+            "لم يُحفظ ملف PDF. احفظه مرة أخرى.",
+        ));
+        if news.is_empty() {
+            (missed, true)
+        } else {
+            (format!("{news} {missed}"), true)
+        }
+    }
+
+    fn news(&self, acting: bool, drawing: bool) -> (String, bool) {
         if acting {
             let words = match self.progress {
                 Some((at, all)) if self.config.arabic => format!("الصفحة {at} من {all}"),
@@ -805,6 +898,14 @@ impl State {
             .or(self.error.as_ref().filter(|_| !drawing));
         if let Some(error) = error {
             let (words, why): (Words, &str) = match error {
+                // In the queue of Windows, or in the window of a printer that
+                // makes files.
+                Error::Cancelled if self.printing => {
+                    return (
+                        self.say(("Printing was canceled.", "أُلغيت الطباعة.")),
+                        false,
+                    );
+                }
                 // Its own row says it.
                 Error::NoPages | Error::Cancelled => return (String::new(), false),
                 Error::TooManyPages => (
@@ -861,7 +962,14 @@ impl State {
                 self.say(("Sent to the printer.", "أُرسل إلى الطابعة.")),
                 false,
             ),
-            Outcome::None => (String::new(), false),
+            Outcome::None if self.one_paper && self.chosen_printer().is_some() && self.mixed() => (
+                self.say((
+                    "The printer uses one paper size for all pages. Larger pages become smaller.",
+                    "تستخدم الطابعة مقاس ورق واحدًا لكل الصفحات. تُصغَّر الصفحات الأكبر.",
+                )),
+                false,
+            ),
+            Outcome::None | Outcome::Stopped => (String::new(), false),
         }
     }
 

@@ -52,6 +52,8 @@ export global PrintState {
     in property <bool> can-save;
     /// A job is on its way to the printer: `close` asks before it stops it.
     in property <bool> printing;
+    /// A PDF is on its way to its file: `close` asks here too.
+    in property <bool> saving;
     /// That question is open.
     in-out property <bool> asking;
 
@@ -69,7 +71,7 @@ export global PrintState {
     callback print();
     callback save();
     callback close();
-    /// The answer to the question: stop the job, and close.
+    /// The answer to the question: stop printing or saving, and close.
     callback stop();
     /// Something changed on another thread: read it again.
     callback refresh();
@@ -487,7 +489,7 @@ component StopQuestion inherits FocusScope {
             y: 20px;
             width: parent.width - 44px;
             height: self.preferred-height;
-            text: KitText.print-stop-question;
+            text: PrintState.saving ? KitText.print-unsaved-question : KitText.print-stop-question;
             wrap: word-wrap;
             color: Tokens.ink;
             font-size: 14px;
@@ -497,14 +499,14 @@ component StopQuestion inherits FocusScope {
             primary: true;
             x: Tokens.rtl ? parent.width - self.width - 22px : 22px;
             y: parent.height - 54px;
-            text: KitText.print-keep;
+            text: PrintState.saving ? KitText.print-keep-saving : KitText.print-keep;
             description: words.text;
             clicked => { root.kept(); }
         }
         stop := Choice {
             x: Tokens.rtl ? keep.x - self.width - 10px : keep.x + keep.width + 10px;
             y: parent.height - 54px;
-            text: KitText.print-stop;
+            text: PrintState.saving ? KitText.print-stop-saving : KitText.print-stop;
             clicked => { root.stopped(); }
         }
     }

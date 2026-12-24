@@ -775,9 +775,12 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   printers take no PDF. Each sheet is printed on paper of its own size where the printer has it.
 - **macOS and Linux** get the PDF itself, through CUPS. A job has one paper there, that of its
   first sheet, or the usual one of the printer if it does not have that. A larger sheet, such as
-  one of A3 in a document of A4, becomes smaller to fit; the others keep their size.
+  one of A3 in a document of A4, becomes smaller to fit; the others keep their size, and the print
+  window says so.
 - **A running job** shows the page it is at on Windows. Closing the print window asks before it
-  stops the job, and `print_window::hold_close` asks the same when the app is to close.
+  stops the job, or a PDF that is not saved yet, and `print_window::hold_close` asks the same when
+  the app is to close. After `Outcome::Stopped`, tell the user that some pages may already have
+  been printed.
 - **Saving** asks with `files::save`. In a test, `files::stand_in_save` answers for it.
 - **Choices of one app** (gridlines, slides per page) are `Config::extras`; they come back in
   `Setup::options`.

@@ -3,6 +3,7 @@
 //! macOS has and Linux installs with the printing system. CUPS takes the PDF
 //! as it is, so text and lines stay sharp at the resolution of the printer.
 use super::fit::{SLACK, fitted};
+use super::region::usual_paper;
 use super::{JobOptions, Printer, Sides};
 use crate::setup::Paper;
 use crate::{Cancel, Error, Printout, Result};
@@ -89,7 +90,7 @@ impl Cups {
     pub fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
         let &first = job.sheets.first().ok_or(Error::NoPages)?;
         cancel.check()?;
-        let paper = loaded(&self.choices(&options.printer), first);
+        let paper = loaded(&self.choices(&options.printer), first, usual_paper);
         cancel.check()?;
         let fitted = fitted(job, paper.size)?;
         let pdf = fitted.as_deref().unwrap_or(&job.pdf);
@@ -226,8 +227,9 @@ struct Loaded {
 
 /// The paper of the printer for a sheet of this size: the same one if the
 /// printer has it, or else the one it usually takes. A size made for the sheet
-/// would stop the printer until someone brings such paper.
-fn loaded(choices: &str, sheet: (f32, f32)) -> Loaded {
+/// would stop the printer until someone brings such paper. `usual` is the paper
+/// of the region, when nothing else is known.
+fn loaded(choices: &str, sheet: (f32, f32), usual: impl FnOnce() -> (f32, f32)) -> Loaded {
     let sheet = (sheet.0.min(sheet.1), sheet.0.max(sheet.1));
     let listed = values(choices, &["PageSize", "media"]).unwrap_or_default();
     let mut papers = Vec::new();
@@ -272,10 +274,9 @@ fn loaded(choices: &str, sheet: (f32, f32)) -> Loaded {
             media: Some(media.into()),
             size: sheet,
         },
-        // What is inside both A4 and Letter.
         None => Loaded {
             media: None,
-            size: (595., 792.),
+            size: usual(),
         },
     }
 }
@@ -380,7 +381,7 @@ mod tests {
     #[test]
     fn takes_the_paper_the_printer_has() {
         let pick = |choices: &str, sheet| {
-            let paper = loaded(choices, sheet);
+            let paper = loaded(choices, sheet, || (612., 792.));
             let size = (paper.size.0.round(), paper.size.1.round());
             (paper.media.unwrap_or_default(), size)
         };
@@ -402,9 +403,9 @@ mod tests {
         assert_eq!(pick(network, (612., 792.)).0, "na_letter_8.5x11in");
         // One that does not tell.
         assert_eq!(pick("", (842., 1191.)).0, "A3");
-        assert_eq!(pick("", (960., 540.)), (String::new(), (595., 792.)));
+        assert_eq!(pick("", (960., 540.)), (String::new(), (612., 792.)));
         let odd = "PageSize/Media Size: *Roll Label\n";
-        assert_eq!(pick(odd, (595., 842.)), (String::new(), (595., 792.)));
+        assert_eq!(pick(odd, (595., 842.)), (String::new(), (612., 792.)));
     }
 
     #[test]

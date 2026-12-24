@@ -38,7 +38,7 @@ pub(super) fn tiles<E>(
     let pixels = picture.rgba.as_chunks::<4>().0;
     let row = |y: usize| &pixels[y * width..(y + 1) * width];
     let inked = |p: &[u8; 4]| p[..3] != [255; 3];
-    let height = if width == 0 { 0 } else { pixels.len() / width };
+    let height = pixels.len().checked_div(width).unwrap_or(0);
     let mut y = 0;
     while y < height {
         // The tile starts and ends with a row that has ink.

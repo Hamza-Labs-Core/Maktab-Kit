@@ -133,6 +133,13 @@ fn main() {
         state.set_asking(true);
         draw(&window);
         save(&window, &folder.join(format!("print-stop-{name}@2x.png")));
+        state.set_saving(true);
+        draw(&window);
+        save(
+            &window,
+            &folder.join(format!("print-unsaved-{name}@2x.png")),
+        );
+        state.set_saving(false);
         state.set_asking(false);
 
         // On other paper, in black and white, with a mistake in the pages.

@@ -7,8 +7,9 @@ mod sample;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::files::{self, Answer, Save};
 use maktab_kit::print::session::{Config, Extra, Outcome, Printers};
+use maktab_kit::print::setup::Paper;
 use maktab_kit::print::system::{JobOptions, Printer, Sides};
-use maktab_kit::print::{Cancel, Printout, Result};
+use maktab_kit::print::{Cancel, Printout, Result, Setup, Source};
 use maktab_kit_gallery::{MaktabHelp, MaktabSettings, PrintSample, PrintState, print_window};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, SharedString};
@@ -440,9 +441,85 @@ fn asks_before_it_stops_a_running_job() {
         bed.wait(|s| s.get_asking());
         bed.click(&bed.element(stop));
         assert!(!bed.state().get_open());
-        assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+        assert_eq!(*bed.closed.borrow(), [Outcome::Stopped]);
         assert!(!print_window::hold_close(&bed.ui));
     }
+}
+
+/// The document, which takes its time over another paper.
+struct Slow(Arc<AtomicBool>);
+impl Source for Slow {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        while setup.paper != Paper::Document && self.0.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sample::Report.build(setup, cancel)
+    }
+}
+
+#[test]
+fn asks_before_it_loses_a_pdf() {
+    for (arabic, keep, stop) in [
+        (false, "Keep saving", "Stop saving"),
+        (true, "متابعة الحفظ", "إيقاف الحفظ"),
+    ] {
+        for stopped in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("long.pdf");
+            let bed = bed(arabic, Some(path.clone()));
+            bed.state().invoke_close();
+            bed.closed.take();
+            let (slow, log) = (Arc::new(AtomicBool::new(true)), bed.closed.clone());
+            print_window::open(
+                &bed.ui,
+                Config::new(arabic, "Long"),
+                Arc::new(Slow(slow.clone())),
+                print_window::Hooks {
+                    closed: Box::new(move |_, outcome| log.borrow_mut().push(outcome)),
+                    printers: bed.notes.clone(),
+                    ..Default::default()
+                },
+            );
+            bed.settle();
+            bed.state().invoke_choose("paper".into(), 2);
+            bed.state().invoke_save();
+            bed.wait(|s| s.get_saving());
+            assert!(print_window::hold_close(&bed.ui));
+            bed.wait(|s| s.get_asking());
+            bed.element(keep);
+            if stopped {
+                bed.click(&bed.element(stop));
+                assert!(!bed.state().get_open());
+                assert_eq!(*bed.closed.borrow(), [Outcome::None]);
+                assert!(!path.exists());
+            } else {
+                bed.key(Key::Return);
+                bed.wait(|s| !s.get_asking());
+                slow.store(false, Ordering::Relaxed);
+                bed.wait(|s| !s.get_open());
+                assert_eq!(*bed.closed.borrow(), [Outcome::Saved(path.clone())]);
+                assert!(path.is_file());
+            }
+            assert!(!print_window::hold_close(&bed.ui));
+        }
+    }
+}
+
+#[test]
+fn a_job_that_was_done_before_the_answer_is_printed() {
+    let bed = bed(false, None);
+    bed.state().invoke_print();
+    assert!(print_window::hold_close(&bed.ui));
+    let end = Instant::now() + Duration::from_secs(60);
+    while bed.notes.jobs.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "never printed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The window has not heard of the end yet.
+    std::thread::sleep(Duration::from_millis(500));
+    bed.state().invoke_stop();
+    assert_eq!(*bed.closed.borrow(), [Outcome::Printed]);
 }
 
 #[test]

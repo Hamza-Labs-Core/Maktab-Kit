@@ -136,8 +136,7 @@ macro_rules! print_window {
                 state.on_print(move || {
                     o.session.print();
                     if let Some(ui) = weak.upgrade() {
-                        // At once, for whoever closes the window right now.
-                        ui.global::<PrintState>().set_printing(o.session.printing());
+                        mark(&ui, &o.session);
                     }
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());
@@ -145,7 +144,7 @@ macro_rules! print_window {
                     use $crate::files::Answer;
                     let Some(ui) = weak.upgrade() else { return };
                     let place = $crate::print::pdf_place(&(o.hooks.suggest)(&ui), arabic);
-                    let o = Rc::downgrade(&o);
+                    let (o, weak) = (Rc::downgrade(&o), weak.clone());
                     $crate::files::save(ui.window(), place, move |answer| {
                         let Some(o) = o.upgrade().filter(|o| !o.closed.get()) else {
                             return;
@@ -156,6 +155,9 @@ macro_rules! print_window {
                             }
                             Answer::Cancelled => {}
                             Answer::Unavailable => o.session.no_picker(),
+                        }
+                        if let Some(ui) = weak.upgrade() {
+                            mark(&ui, &o.session);
                         }
                     });
                 });
@@ -168,9 +170,10 @@ macro_rules! print_window {
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());
                 state.on_stop(move || {
-                    o.session.stop();
-                    if let Some(ui) = weak.upgrade() {
-                        close(&ui, &o, Outcome::None);
+                    let Some(ui) = weak.upgrade() else { return };
+                    match o.session.stop() {
+                        Some(outcome) => close(&ui, &o, outcome),
+                        None => refresh(&ui, &o, arabic),
                     }
                 });
                 let (o, weak) = (open.clone(), ui.as_weak());
@@ -185,18 +188,27 @@ macro_rules! print_window {
                 state.set_open(true);
             }
 
-            /// Whether a job is still on its way to the printer. The panel
-            /// then asks the user whether to stop it. An app calls this when
-            /// its window is to close, and keeps the window open on `true`.
+            /// Whether a job is still on its way to the printer, or a PDF to
+            /// its file. The panel then asks the user whether to stop it. An
+            /// app calls this when its window is to close, and keeps the
+            /// window open on `true`.
             #[allow(dead_code)]
             pub fn hold_close(ui: &$window) -> bool {
                 use ::slint::ComponentHandle as _;
                 let state = ui.global::<PrintState>();
-                let hold = state.get_open() && state.get_printing();
+                let hold = state.get_open() && (state.get_printing() || state.get_saving());
                 if hold {
                     state.set_asking(true);
                 }
                 hold
+            }
+
+            /// At once, for whoever closes the window right now.
+            fn mark(ui: &$window, session: &Session) {
+                use ::slint::ComponentHandle as _;
+                let state = ui.global::<PrintState>();
+                state.set_printing(session.printing());
+                state.set_saving(session.saving());
             }
 
             fn close(ui: &$window, open: &Rc<Open>, outcome: Outcome) {
@@ -208,6 +220,7 @@ macro_rules! print_window {
                 open.closed.set(true);
                 state.set_open(false);
                 state.set_printing(false);
+                state.set_saving(false);
                 state.set_asking(false);
                 state.set_rows(::slint::ModelRc::default());
                 state.set_preview(::slint::Image::default());
@@ -313,8 +326,9 @@ macro_rules! print_window {
                 state.set_position(view.position.into());
                 state.set_busy(view.busy);
                 state.set_printing(view.printing);
-                if !view.printing {
-                    // The job ended while the question was open.
+                state.set_saving(view.saving);
+                if !view.printing && !view.saving {
+                    // The work ended while the question was open.
                     state.set_asking(false);
                 }
                 state.set_message(view.message.into());

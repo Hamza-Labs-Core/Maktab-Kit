@@ -5,9 +5,9 @@ export { PrintState, PrintRow, PrintRowKind }
 
 export component PrintSample inherits Window {
     in-out property <int> under-clicks;
-    in property <bool> rtl <=> Tokens.rtl;
-    in property <bool> dark <=> Tokens.dark;
-    in property <color> accent <=> Tokens.accent;
+    in-out property <bool> rtl <=> Tokens.rtl;
+    in-out property <bool> dark <=> Tokens.dark;
+    in-out property <color> accent <=> Tokens.accent;
     title: "Maktab";
     width: 1180px;
     height: 780px;

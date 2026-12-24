@@ -12,6 +12,8 @@ pub mod cups;
 mod fit;
 #[cfg(windows)]
 mod gdi;
+#[cfg(any(unix, test))]
+mod region;
 #[cfg(any(windows, test))]
 mod tiles;
 
@@ -66,6 +68,12 @@ pub fn printers() -> Result<Vec<Printer>> {
         printers.sort_by_key(|p| (!p.default, p.title.to_lowercase()));
         printers
     })
+}
+
+/// Whether all pages of a job are printed on paper of one size, as CUPS does.
+/// Larger ones become smaller.
+pub fn one_paper() -> bool {
+    cfg!(unix)
 }
 
 /// Asks a printer what it can do. A network printer that is switched off can

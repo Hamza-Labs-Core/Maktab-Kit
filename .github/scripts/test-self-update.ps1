@@ -44,7 +44,8 @@ if ($Mode -eq 'Published') {
     }
 }
 
-$profileArgs = if ($Release) { @('--release') } else { @() }
+# @() around it: a list of one would come out as text, and be passed letter by letter.
+$profileArgs = @(if ($Release) { '--release' })
 $built = Join-Path $TargetDir $(if ($Release) { 'release' } else { 'debug' })
 function Build-Setup($version) {
     $env:MAKTAB_SUITE_VERSION = $version

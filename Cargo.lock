@@ -2972,6 +2972,7 @@ dependencies = [
  "i-slint-backend-testing",
  "libc",
  "maktab-print",
+ "objc2-app-kit 0.3.2",
  "rfd",
  "roxmltree",
  "semver",
@@ -2987,6 +2988,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
  "zip",
 ]
 

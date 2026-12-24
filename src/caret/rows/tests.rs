@@ -161,6 +161,15 @@ impl Rows for Text {
         let range = &self.rows[row].range;
         (a.min(b) >= range.start && a.max(b) <= range.end).then_some((a, b))
     }
+    fn blank(&self, row: usize) -> usize {
+        let Row { range, letters, .. } = &self.rows[row];
+        let marks = letters.iter().filter(|(a, b)| *a.max(b) <= range.start);
+        if self.starts_right(row) {
+            letters.len() - marks.count()
+        } else {
+            marks.count()
+        }
+    }
     fn paragraph(&self, row: usize) -> Cow<'_, str> {
         self.paragraphs[self.rows[row].paragraph].0.into()
     }
@@ -208,6 +217,37 @@ fn an_arrow_goes_to_its_side() {
         let text = text(paragraphs);
         assert_eq!(text.walk(*from, *right, None), *way, "{paragraphs:?}");
     }
+}
+
+/// What is typed in an item without text goes after its mark.
+#[test]
+fn the_caret_of_an_empty_item_is_after_its_mark() {
+    for (rtl, after) in [(LTR, 2), (RTL, 0)] {
+        let mut text = text(&[("- ", rtl), ("I", rtl)]);
+        text.rows[0].range.start = 2;
+        let item = Spot {
+            row: 0,
+            at: 2,
+            left: after,
+        };
+        assert_eq!(text.spot(2), item);
+        assert_eq!(row_edge(&text, 0, false), item);
+        // An arrow that comes back to it, too.
+        let mut down = None;
+        let way = text.walk_on(item, !rtl, None, &mut down);
+        let back = text.walk_on(way[way.len() - 1], rtl, None, &mut down);
+        assert_eq!(back[back.len() - 1], item);
+    }
+}
+
+/// Three bytes between `b` and `c` are not drawn in the row.
+#[test]
+fn the_caret_after_a_picture_that_floats_is_at_its_place() {
+    let mut text = text(&[("abcd", LTR)]);
+    text.rows[0].range = 0..7;
+    text.rows[0].letters = vec![(0, 1), (1, 2), (2, 6), (6, 7)];
+    let left = [0, 1, 2, 5, 6, 7].map(|at| spot(&text, 0, at).left);
+    assert_eq!(left, [0, 1, 2, 2, 3, 4]);
 }
 
 #[test]

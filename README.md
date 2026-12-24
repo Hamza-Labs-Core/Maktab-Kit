@@ -726,11 +726,14 @@ directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks th
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 
-## Upgrading to 0.9.29
+## Upgrading to 0.9.30
 
 - Ctrl and an arrow stop where a word starts on Windows and Linux, in every `Field` and in text
   that goes by `caret::step_word`. A test of an app that presses them expects other places there
   than on macOS.
+- `caret::spot` puts the caret right after something that no letter stands for, such as a picture
+  that floats, at its place and no longer after the next letter. An app whose rows have the marks
+  of lists among their letters adds `Rows::blank`: where the caret is in an item without text.
 
 ## Upgrading to 0.9.28
 

@@ -31,6 +31,17 @@ pub trait Rows {
     /// that the caret passes without a stop, such as those outside
     /// [`Self::range`].
     fn letter(&self, row: Self::Row, letter: usize) -> Option<(usize, usize)>;
+    /// How many letters are to the left of the caret in a row where
+    /// [`Self::letter`] has none, such as an item of a list without text. An app
+    /// that has the mark of a list among the letters of its row tells here
+    /// where the mark ends. The others need not: it is where the row starts.
+    fn blank(&self, row: Self::Row) -> usize {
+        if self.starts_right(row) {
+            self.letters(row)
+        } else {
+            0
+        }
+    }
     /// The text of the paragraph. Asked for once, for a step by a word.
     fn paragraph(&self, row: Self::Row) -> Cow<'_, str>;
 
@@ -55,7 +66,9 @@ pub struct Spot<Row> {
 }
 
 /// Where the caret is drawn at a place, when no arrow brought it there: beside
-/// the letter before it, where what is typed goes on.
+/// the letter before it, where what is typed goes on. No letter has a side at a
+/// place right after something that is not drawn in the row, such as a picture
+/// that floats: the caret is where that is.
 pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> {
     let after = at > rows.range(row).start;
     let count = rows.letters(row);
@@ -69,18 +82,14 @@ pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> 
                 .filter(|(at, ..)| *at != usize::MAX)
         })
     };
+    let places = || sides().map(|(place, ..)| place);
+    let near = places().filter(|place| *place <= at).max();
+    let near = near.or_else(|| places().min());
+    let beside = |side: &(usize, usize, bool)| Some(side.0) == near;
     let left = sides()
-        .find(|(place, _, ends)| after && *ends && *place == at)
-        .or_else(|| sides().find(|(place, ..)| *place == at))
-        .or_else(|| {
-            sides()
-                .filter(|(place, ..)| *place > at)
-                .min_by_key(|(place, ..)| *place)
-        })
-        .or_else(|| sides().max_by_key(|(place, ..)| *place))
-        .map_or(if rows.starts_right(row) { count } else { 0 }, |side| {
-            side.1
-        });
+        .find(|side| after && side.2 && beside(side))
+        .or_else(|| sides().find(beside))
+        .map_or_else(|| rows.blank(row), |side| side.1);
     Spot { row, at, left }
 }
 

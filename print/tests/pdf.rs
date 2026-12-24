@@ -234,6 +234,29 @@ fn enlarged_pixel_art_stays_sharp() {
         canvas.pop();
     });
     assert!(!is_smooth(&pdf));
-    let (pdf, _) = small_page(1., |canvas| place(canvas, 6.));
+    // Two colours, down to half a point for each pixel.
+    let (pdf, _) = small_page(1., |canvas| place(canvas, 5.));
+    assert!(!is_smooth(&pdf));
+    let (pdf, _) = small_page(1., |canvas| place(canvas, 3.));
     assert!(is_smooth(&pdf));
+}
+
+/// A QR code with one pixel for each of its squares, an inch wide on the page.
+/// Pictures with more colours are smooth at that size.
+#[test]
+fn a_small_qr_code_stays_sharp() {
+    for (third, smooth) in [(false, false), (true, true)] {
+        let code: Vec<u8> = (0..81 * 81_u32)
+            .flat_map(|i| match i {
+                0 if third => [255, 0, 0, 255],
+                _ if (i % 81 + i / 81).is_multiple_of(2) => [0, 0, 0, 255],
+                _ => [255; 4],
+            })
+            .collect();
+        let code: Arc<[u8]> = code.into();
+        let (pdf, _) = small_page(1., |canvas| {
+            assert!(canvas.pixels(&code, (81, 81), false, 0., 0., 72., 72.));
+        });
+        assert_eq!(is_smooth(&pdf), smooth);
+    }
 }

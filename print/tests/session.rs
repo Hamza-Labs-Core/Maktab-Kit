@@ -8,7 +8,7 @@ use maktab_print::system::{JobOptions, Printer, Sides};
 use maktab_print::{Cancel, Error, Printout, Result, Setup, Source, Tell};
 use sample::Report;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -18,6 +18,8 @@ struct Fake {
     refuse: Option<&'static str>,
     /// The printer that makes files.
     files: &'static str,
+    /// It takes no job for now.
+    stuck: AtomicBool,
 }
 
 impl Printers for Fake {
@@ -27,7 +29,11 @@ impl Printers for Fake {
     fn makes_files(&self, printer: &Printer) -> bool {
         printer.name == self.files
     }
-    fn print(&self, job: &Printout, options: &JobOptions, _: &Cancel) -> Result<()> {
+    fn print(&self, job: &Printout, options: &JobOptions, cancel: &Cancel) -> Result<()> {
+        while self.stuck.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if let Some(why) = self.refuse {
             return Err(Error::Printer(why.into()));
         }
@@ -58,7 +64,7 @@ fn office() -> Vec<Printer> {
 }
 
 struct Bed {
-    session: Session,
+    session: Arc<Session>,
     printers: Arc<Fake>,
     changed: mpsc::Receiver<()>,
 }
@@ -71,7 +77,7 @@ fn bed(config: Config, source: impl Source + 'static, printers: Fake) -> Bed {
         let _ = tx.lock().unwrap().send(());
     });
     Bed {
-        session,
+        session: Arc::new(session),
         printers,
         changed,
     }
@@ -96,6 +102,18 @@ impl Bed {
             !v.busy && v.pages > 0 && v.rows[0].options.len() == self.printers.printers.len()
         })
     }
+}
+
+/// Runs a test in which something must follow at once. It gives `false` when
+/// this computer was too slow for that, and then it is run again.
+fn in_time(test: impl Fn() -> bool) {
+    assert!((0..20).any(|_| test()), "never fast enough");
+}
+
+/// For [`in_time`]: what followed `start` came so soon that the user cannot have
+/// read what appeared after it.
+fn at_once(start: Instant) -> bool {
+    start.elapsed() < Duration::from_millis(700)
 }
 
 fn row<'a>(view: &'a View, id: &str) -> &'a Row {
@@ -418,7 +436,7 @@ impl Source for Trouble {
             1 => panic!("a damaged document"),
             2 => loop {
                 cancel.check()?;
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(1));
             },
             _ => Report.build(setup, cancel),
         }
@@ -707,7 +725,7 @@ impl Source for Closer {
         self.asked.lock().unwrap().push(sheet);
         while !self.may.load(Ordering::Relaxed) {
             cancel.check()?;
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         let found = ("Page 2 has a broken picture.", "في الصفحة 2 صورة تالفة.");
         if setup.pages != "1" {
@@ -733,9 +751,52 @@ fn closer(arabic: bool) -> (Bed, Arc<AtomicBool>, Arc<Mutex<Vec<usize>>>) {
 
 const BROKEN: &str = "Page 2 has a broken picture.";
 
+/// Looks at its own window when it is asked to look at the pages.
+#[derive(Default)]
+struct Order {
+    build: AtomicBool,
+    window: OnceLock<Weak<Session>>,
+    /// For each look, whether the preview of its pages was there.
+    drawn: Mutex<Vec<bool>>,
+}
+struct Ordered(Arc<Order>);
+impl Source for Ordered {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        while !self.0.build.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Report.build(setup, cancel)
+    }
+    fn look(&self, _: &Setup, _: usize, _: &Cancel, _: &Tell<'_>) -> Result<()> {
+        let window = self.0.window.get().and_then(Weak::upgrade);
+        let view = window.map(|window| window.view());
+        let drawn = view.is_some_and(|v| v.preview.is_some() && !v.busy);
+        self.0.drawn.lock().unwrap().push(drawn);
+        Ok(())
+    }
+}
+
 /// The preview does not wait for it, and the note comes by itself.
 #[test]
 fn a_closer_look_comes_after_the_preview() {
+    let order = Arc::new(Order::default());
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let config = Config::new(false, "Report");
+    let bed = bed(config, Ordered(order.clone()), printers);
+    order.window.set(Arc::downgrade(&bed.session)).unwrap();
+    bed.session.resize(400, 400);
+    order.build.store(true, Ordering::Relaxed);
+    for (looks, paper) in [(1, 3), (2, 1)] {
+        bed.until("looked", |_| order.drawn.lock().unwrap().len() == looks);
+        bed.session.choose("paper", paper);
+    }
+    bed.until("looked", |_| order.drawn.lock().unwrap().len() == 3);
+    assert_eq!(*order.drawn.lock().unwrap(), [true; 3]);
+
     let (bed, may, asked) = closer(false);
     bed.session.resize(400, 400);
     let view = bed.until("drawn", |v| v.preview.is_some() && !v.busy);
@@ -775,9 +836,9 @@ fn a_closer_look_is_told_before_printing_and_saving() {
         let view = bed.until("checking", |v| v.printing && !v.message.contains("Sending"));
         assert_eq!(arabic(&view.message), in_arabic);
         assert!(view.checking && bed.printers.jobs.lock().unwrap().is_empty());
-        let start = Instant::now();
         may.store(true, Ordering::Relaxed);
         let view = bed.until("held", |v| !v.printing);
+        assert!(view.print_held && !view.save_held);
         assert!(view.failed && view.can_print && view.outcome == Outcome::None);
         assert!(!view.notes.is_empty() && arabic(&view.message) == in_arabic);
         assert!(
@@ -787,11 +848,6 @@ fn a_closer_look_is_told_before_printing_and_saving() {
                     .ends_with("To print anyway, click Print again.")
         );
         assert!(!view.checking);
-        // The second click of a double-click is no answer.
-        if start.elapsed() < Duration::from_millis(500) {
-            bed.session.print();
-            assert!(!bed.session.printing());
-        }
         assert!(bed.printers.jobs.lock().unwrap().is_empty());
         std::thread::sleep(Duration::from_millis(800));
         bed.session.print();
@@ -811,6 +867,8 @@ fn a_closer_look_is_told_before_printing_and_saving() {
             may.store(true, Ordering::Relaxed);
             let view = bed.until("held", |v| !v.saving);
             assert!(view.failed && view.can_save && !view.notes.is_empty());
+            assert!(view.save_held && !view.print_held);
+            assert_eq!(bed.session.held_place().as_ref(), Some(&to));
             assert!(
                 in_arabic
                     || view
@@ -823,6 +881,32 @@ fn a_closer_look_is_told_before_printing_and_saving() {
             bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
             std::fs::remove_file(&to).unwrap();
         }
+    }
+}
+
+/// The second click of a double-click is no answer to what appeared after the
+/// first one, and neither is a click that was on its way before the first note.
+#[test]
+fn a_click_on_its_way_confirms_nothing() {
+    for asked in [false, true] {
+        in_time(|| {
+            let (bed, may, _) = closer(false);
+            bed.ready();
+            if asked {
+                bed.session.print();
+                bed.until("waiting", |v| v.checking);
+            }
+            let start = Instant::now();
+            may.store(true, Ordering::Relaxed);
+            bed.until("told", |v| v.notes.contains(BROKEN) && !v.printing);
+            bed.session.print();
+            let printing = bed.session.printing();
+            if !at_once(start) {
+                return false;
+            }
+            assert!(!printing && bed.printers.jobs.lock().unwrap().is_empty());
+            true
+        });
     }
 }
 
@@ -850,13 +934,13 @@ fn a_closer_look_ends_with_its_window() {
     let end = Instant::now() + Duration::from_secs(60);
     while asked.lock().unwrap().is_empty() {
         assert!(Instant::now() < end, "never asked");
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
     drop(first);
     // The document is let go: only this test knows of the switch.
     while Arc::strong_count(&may) > 1 {
         assert!(Instant::now() < end, "still looking");
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(1));
     }
     let printers = Fake {
         printers: office(),
@@ -883,6 +967,8 @@ impl Source for Unsure {
 }
 
 const NOT_ALL: &str = "Not all pages could be checked. A picture or some text may be missing.";
+/// While the look still goes on.
+const NOT_YET: &str = "Not all pages are checked yet. A picture or some text may be missing.";
 
 /// A look that fails says so, and only once.
 #[test]
@@ -919,7 +1005,7 @@ fn a_closer_look_that_does_not_end_blocks_nothing() {
         assert!(bed.printers.jobs.lock().unwrap().is_empty());
         assert!(view.can_print && view.failed && arabic(&view.notes) == in_arabic);
         if !in_arabic {
-            assert_eq!(view.notes, NOT_ALL);
+            assert_eq!(view.notes, NOT_YET);
             let words = "Nothing was printed yet. To print anyway, click Print again.";
             assert_eq!(view.message, words);
         }
@@ -930,6 +1016,94 @@ fn a_closer_look_that_does_not_end_blocks_nothing() {
         assert!(start.elapsed() < Duration::from_secs(8), "waits only once");
         assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
     }
+}
+
+/// Turning pages and changing the size of the window, which draw the preview
+/// again and again, do not make that longer.
+#[test]
+fn drawing_does_not_stretch_the_wait() {
+    let printers = Fake {
+        printers: office(),
+        ..Fake::default()
+    };
+    let bed = bed(Config::new(false, "Report"), Unsure(false), printers);
+    bed.ready();
+    bed.session.print();
+    let start = Instant::now();
+    for turn in 0.. {
+        if !bed.session.printing() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(40), "still waiting");
+        bed.session.resize(600 + turn % 50, 800);
+        bed.session.go_to(turn as usize % 3);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(start.elapsed() > Duration::from_secs(8), "it has some time");
+    let view = bed.session.view();
+    assert!(view.print_held && view.notes == NOT_YET);
+}
+
+/// Has nothing to look for, but needs a moment to know that.
+struct Quick;
+impl Source for Quick {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        Report.build(setup, cancel)
+    }
+    fn look(&self, _: &Setup, _: usize, _: &Cancel, _: &Tell<'_>) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(20));
+        Ok(())
+    }
+}
+
+/// Builds nothing before it may.
+struct Gated<S>(Arc<AtomicBool>, S);
+impl<S: Source> Source for Gated<S> {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        while !self.0.load(Ordering::Relaxed) {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.1.build(setup, cancel)
+    }
+    fn look(&self, setup: &Setup, sheet: usize, cancel: &Cancel, tell: &Tell<'_>) -> Result<()> {
+        self.1.look(setup, sheet, cancel, tell)
+    }
+}
+
+/// Prints before the pages are built. Gives whether the job came before the
+/// preview, and without a word about checking the pages.
+fn prints_unnoticed(source: impl Source + 'static) -> bool {
+    let printers = Fake {
+        printers: office(),
+        stuck: true.into(),
+        ..Fake::default()
+    };
+    let gate = Arc::new(AtomicBool::new(false));
+    let source = Gated(gate.clone(), source);
+    let bed = bed(Config::new(false, "Report"), source, printers);
+    bed.until("the printers", |v| v.rows[0].options.len() == 2);
+    bed.session.resize(2000, 2000);
+    bed.session.print();
+    gate.store(true, Ordering::Relaxed);
+    let noticed = AtomicBool::new(false);
+    let view = bed.until("at the printer", |v| {
+        if v.message.contains("Checking") {
+            noticed.store(true, Ordering::Relaxed);
+        }
+        v.printing && !v.checking
+    });
+    bed.printers.stuck.store(false, Ordering::Relaxed);
+    bed.until("printed", |v| v.outcome == Outcome::Printed);
+    view.preview.is_none() && !noticed.into_inner()
+}
+
+/// An app without anything to look for does not wait for the preview when the
+/// user prints before the pages are built.
+#[test]
+fn a_look_that_ends_at_once_is_not_noticed() {
+    in_time(|| prints_unnoticed(Report));
+    in_time(|| prints_unnoticed(Quick));
 }
 
 /// Builds and looks step by step, as the test lets it.
@@ -956,7 +1130,7 @@ impl Source for Stepped {
     fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
         while !self.0.build.load(Ordering::Relaxed) {
             cancel.check()?;
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         let mut job = Report.build(setup, cancel)?;
         let why = || ("Only for paper.".into(), "للورق فقط.".into());
@@ -979,7 +1153,7 @@ impl Source for Stepped {
                     format!("صفحات: {pages}."),
                 )]);
             }
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         steps.looks.fetch_sub(1, Ordering::SeqCst);
         if steps.fail.load(Ordering::Relaxed) {
@@ -1043,19 +1217,13 @@ fn findings_are_told_one_by_one() {
     });
     bed.ready();
     steps.parts.store(1, Ordering::Relaxed);
-    let start = Instant::now();
     bed.until("first", |v| v.notes == "Pages: 1.");
-    // This click was on its way before the note.
-    if start.elapsed() < Duration::from_millis(500) {
-        bed.session.print();
-        assert!(!bed.session.printing());
-    }
     std::thread::sleep(Duration::from_millis(800));
     bed.session.print();
     bed.until("waiting", |v| v.checking);
     steps.parts.store(2, Ordering::Relaxed);
     let view = bed.until("held", |v| !v.printing);
-    assert_eq!(view.notes, format!("Pages: 1, 2. {NOT_ALL}"));
+    assert_eq!(view.notes, format!("Pages: 1, 2. {NOT_YET}"));
     // More of them do not keep the button from working.
     for parts in 3..=6 {
         std::thread::sleep(Duration::from_millis(200));
@@ -1067,8 +1235,44 @@ fn findings_are_told_one_by_one() {
     assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
 }
 
+/// A later note that appeared just before the click was not read either. The
+/// job is held back for it, but only once.
+#[test]
+fn a_note_just_before_the_click_is_told_first() {
+    in_time(|| {
+        let (bed, steps) = stepped(Steps {
+            build: true.into(),
+            ..Steps::default()
+        });
+        bed.ready();
+        steps.parts.store(1, Ordering::Relaxed);
+        bed.until("first", |v| v.notes == "Pages: 1.");
+        std::thread::sleep(Duration::from_millis(800));
+        let start = Instant::now();
+        steps.parts.store(2, Ordering::Relaxed);
+        bed.until("second", |v| v.notes == "Pages: 1, 2.");
+        bed.session.print();
+        let view = bed.session.view();
+        if !at_once(start) {
+            return false;
+        }
+        assert!(!view.printing && view.print_held && view.can_print);
+        assert!(view.message.contains("Nothing was printed yet."));
+        assert_eq!(view.notes, format!("Pages: 1, 2. {NOT_YET}"));
+        assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        std::thread::sleep(Duration::from_millis(800));
+        steps.parts.store(3, Ordering::Relaxed);
+        bed.until("third", |v| v.notes.starts_with("Pages: 1, 2, 3."));
+        bed.session.print();
+        bed.until("printed", |v| v.outcome == Outcome::Printed);
+        assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
+        true
+    });
+}
+
 /// Quick choices never have more than one look at work, also when it does not
-/// stop at once. A look that ends late and well takes its warning back.
+/// stop at once. A look that ends late and well takes its warning back, but not
+/// that nothing was printed.
 #[test]
 fn one_look_at_a_time() {
     let (bed, steps) = stepped(Steps {
@@ -1084,13 +1288,57 @@ fn one_look_at_a_time() {
     assert_eq!(steps.most.load(Ordering::SeqCst), 1);
     bed.session.print();
     let view = bed.until("given up", |v| !v.printing);
-    assert!(view.notes.starts_with("Not all pages could be checked."));
+    assert_eq!(view.notes, NOT_YET);
     assert!(view.message.starts_with("Nothing was printed yet."));
     steps.end.store(true, Ordering::Relaxed);
     let view = bed.until("checked", |v| v.notes.is_empty());
-    assert_eq!((view.message.as_str(), view.failed), ("", false));
+    let words = "Nothing was printed yet. Click Print again.";
+    assert_eq!((view.message.as_str(), view.failed), (words, true));
+    assert!(view.print_held && view.can_print);
     assert_eq!(steps.most.load(Ordering::SeqCst), 1);
     assert!(bed.printers.jobs.lock().unwrap().is_empty());
+    bed.session.print();
+    let view = bed.until("printed", |v| v.outcome == Outcome::Printed);
+    assert_eq!(
+        (view.message.as_str(), view.print_held),
+        ("Sent to the printer.", false)
+    );
+}
+
+/// The same for saving, in both languages, until the user does something.
+#[test]
+fn a_good_end_does_not_hide_that_nothing_was_saved() {
+    let to = std::env::temp_dir().join(format!("maktab-good-{}.pdf", std::process::id()));
+    let (bed, steps) = stepped(Steps {
+        build: true.into(),
+        clean: true,
+        ..Steps::default()
+    });
+    bed.ready();
+    bed.session.choosing();
+    bed.session.save(to.clone());
+    let view = bed.until("given up", |v| !v.saving);
+    assert_eq!(view.notes, NOT_YET);
+    steps.end.store(true, Ordering::Relaxed);
+    let view = bed.until("checked", |v| v.notes.is_empty());
+    let words = "The PDF was not saved yet. Click Save as PDF again.";
+    assert_eq!((view.message.as_str(), view.failed), (words, true));
+    assert!(view.save_held && !to.exists());
+    // Another page is no answer.
+    bed.session.go_to(1);
+    bed.session.speak(true);
+    let view = bed.session.view();
+    assert!(arabic(&view.message) && view.message.contains("PDF"));
+    assert_eq!(bed.session.held_place(), Some(to.clone()));
+    // Another choice is one, and so is asking again.
+    bed.session.write("copies", "2");
+    let view = bed.session.view();
+    assert!(view.message.is_empty() && !view.save_held);
+    assert_eq!(bed.session.held_place(), None);
+    bed.session.choosing();
+    bed.session.save(to.clone());
+    bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+    std::fs::remove_file(to).unwrap();
 }
 
 /// What is found while the user looks for a place is told before the PDF is
@@ -1100,35 +1348,37 @@ fn one_look_at_a_time() {
 fn what_is_found_while_a_place_is_chosen_is_always_told() {
     let to = std::env::temp_dir().join(format!("maktab-later-{}.pdf", std::process::id()));
     for just_before in [false, true] {
-        let (bed, steps) = stepped(Steps {
-            build: true.into(),
-            ..Steps::default()
+        in_time(|| {
+            let (bed, steps) = stepped(Steps {
+                build: true.into(),
+                ..Steps::default()
+            });
+            bed.ready();
+            if !just_before {
+                bed.session.choosing();
+            }
+            let start = Instant::now();
+            steps.parts.store(1, Ordering::Relaxed);
+            bed.until("found", |v| v.notes == "Pages: 1.");
+            if just_before {
+                bed.session.choosing();
+                if !at_once(start) {
+                    return false;
+                }
+            }
+            bed.session.save(to.clone());
+            let view = bed.session.view();
+            assert!(!view.saving && view.message.contains("The PDF was not saved yet."));
+            assert_eq!(view.notes, format!("Pages: 1. {NOT_YET}"));
+            assert!(!to.exists());
+            bed.session.choosing();
+            steps.parts.store(2, Ordering::Relaxed);
+            bed.until("more", |v| v.notes.starts_with("Pages: 1, 2."));
+            bed.session.save(to.clone());
+            bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
+            std::fs::remove_file(&to).unwrap();
+            true
         });
-        bed.ready();
-        if !just_before {
-            bed.session.choosing();
-        }
-        let start = Instant::now();
-        steps.parts.store(1, Ordering::Relaxed);
-        bed.until("found", |v| v.notes == "Pages: 1.");
-        if just_before {
-            bed.session.choosing();
-        }
-        if just_before && start.elapsed() > Duration::from_millis(600) {
-            // This computer is too slow to tell.
-            continue;
-        }
-        bed.session.save(to.clone());
-        let view = bed.session.view();
-        assert!(!view.saving && view.message.contains("The PDF was not saved yet."));
-        assert_eq!(view.notes, format!("Pages: 1. {NOT_ALL}"));
-        assert!(!to.exists());
-        bed.session.choosing();
-        steps.parts.store(2, Ordering::Relaxed);
-        bed.until("more", |v| v.notes.starts_with("Pages: 1, 2."));
-        bed.session.save(to.clone());
-        bed.until("saved", |v| v.outcome == Outcome::Saved(to.clone()));
-        std::fs::remove_file(&to).unwrap();
     }
 }
 
@@ -1143,7 +1393,7 @@ fn a_look_that_fails_later_is_told_again() {
     bed.session.print();
     bed.until("waiting", |v| v.checking);
     steps.parts.store(1, Ordering::Relaxed);
-    bed.until("held", |v| !v.printing && v.notes.ends_with(NOT_ALL));
+    bed.until("held", |v| !v.printing && v.notes.ends_with(NOT_YET));
     steps.end.store(true, Ordering::Relaxed);
     bed.until("checked", |v| v.notes == "Pages: 1.");
     steps.end.store(false, Ordering::Relaxed);

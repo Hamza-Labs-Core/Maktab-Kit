@@ -657,7 +657,8 @@ impl Canvas<'_> {
     /// Pictures are drawn smoothly when they are turned or scaled. Enlarged
     /// pixel art, such as a QR code or a small icon, keeps its sharp squares:
     /// at most 256 pixels on each side and 64 colours, with each pixel at least
-    /// one point large on the page. A JPEG file is always smooth.
+    /// one point large on the page, or half a point with only two colours. A
+    /// JPEG file is always smooth.
     pub fn picture(&mut self, data: &Arc<[u8]>, x: f32, y: f32, w: f32, h: f32) -> bool {
         let key = data.as_ptr() as usize;
         if !self.shared.images.contains_key(&key) {
@@ -874,21 +875,27 @@ const ART_COLOURS: usize = 64;
 /// large. Smaller squares are hardly seen, but their steps are when the picture
 /// is turned.
 const ART_PIXEL: f32 = 1.;
+/// The same with only two colours. A QR code can have one pixel for each of its
+/// squares and be small on the page, and scanners need their edges.
+const TWO_COLOUR_PIXEL: f32 = 0.5;
 
 /// A picture as it goes into the PDF.
 #[derive(Clone)]
 struct Picture {
     /// With `/Interpolate`: readers mix the colours of neighbouring pixels.
     smooth: krilla::image::Image,
-    /// Pixel art also has this one, for places where it is enlarged.
-    sharp: Option<krilla::image::Image>,
+    /// Pixel art also has this one, for places where its pixels are at least
+    /// this many points large.
+    sharp: Option<(krilla::image::Image, f32)>,
 }
 
 impl Picture {
     /// From rows of red, green, blue and opacity.
     fn new(rgba: Vec<u8>, size: (u32, u32)) -> Option<Self> {
-        let sharp = is_pixel_art(&rgba, size)
-            .then(|| krilla::image::Image::from_rgba8(rgba.clone(), size.0, size.1));
+        let sharp = sharp_from(&rgba, size).map(|least| {
+            let image = krilla::image::Image::from_rgba8(rgba.clone(), size.0, size.1);
+            (image, least)
+        });
         let smooth = krilla::image::Image::from_custom(Pixels::new(&rgba, size), true).ok()?;
         Some(Self { smooth, sharp })
     }
@@ -898,20 +905,29 @@ impl Picture {
         let (across, down) = self.smooth.size();
         let pixel = (w / across as f32).min(h / down as f32);
         match self.sharp {
-            Some(sharp) if pixel >= ART_PIXEL => sharp,
+            Some((sharp, least)) if pixel >= least => sharp,
             _ => self.smooth,
         }
     }
 }
 
-fn is_pixel_art(rgba: &[u8], (w, h): (u32, u32)) -> bool {
+/// How many points large the pixels of pixel art must be to stay sharp. `None`
+/// for any other picture.
+fn sharp_from(rgba: &[u8], (w, h): (u32, u32)) -> Option<f32> {
     if w.max(h) > ART_SIDE {
-        return false;
+        return None;
     }
     let mut colours = HashSet::new();
-    rgba.as_chunks::<4>().0.iter().all(|&pixel| {
+    for &pixel in rgba.as_chunks::<4>().0 {
         colours.insert(if pixel[3] == 0 { [0; 4] } else { pixel });
-        colours.len() <= ART_COLOURS
+        if colours.len() > ART_COLOURS {
+            return None;
+        }
+    }
+    Some(if colours.len() <= 2 {
+        TWO_COLOUR_PIXEL
+    } else {
+        ART_PIXEL
     })
 }
 

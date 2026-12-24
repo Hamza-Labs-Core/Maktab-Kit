@@ -10,6 +10,8 @@ use crate::preview::{Pixels, Preview};
 use crate::setup::{Margins, Orientation, Paper, Scale};
 use crate::system::{JobOptions, Printer, Sides};
 use crate::{Cancel, Error, Printout, Result, Setup, Source, system};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,12 +25,22 @@ pub type Words = (&'static str, &'static str);
 /// How long printing and saving wait for [`Source::look`].
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// Most apps have nothing to look for, or know it already. Their look ends
+/// within this time, and nothing else is begun or said until then.
+const BRIEF: Duration = Duration::from_millis(100);
+
 /// Nothing is printed this soon after the first note about these pages, or
 /// after a job was held back. A click or a key that was on its way before the
 /// note was on screen is no answer to it.
 const QUIET: Duration = Duration::from_millis(700);
 
-/// Told when it did not end in that time, or failed.
+/// Told when it did not end in that time and still goes on.
+const NOT_YET_CHECKED: Words = (
+    "Not all pages are checked yet. A picture or some text may be missing.",
+    "لم تُفحص كل الصفحات بعد. قد تنقص صورة أو جزء من النص.",
+);
+
+/// Told when it failed.
 const UNCHECKED: Words = (
     "Not all pages could be checked. A picture or some text may be missing.",
     "لم تُفحص كل الصفحات. قد تنقص صورة أو جزء من النص.",
@@ -186,6 +198,11 @@ pub struct View {
     pub saving: bool,
     /// One of the two waits for the pages, and has not begun.
     pub checking: bool,
+    /// One of the two was asked for and held back: `message` says that nothing
+    /// was printed or saved yet, until the user asks again or chooses
+    /// something else.
+    pub print_held: bool,
+    pub save_held: bool,
     pub message: String,
     /// The message is bad news.
     pub failed: bool,
@@ -242,7 +259,7 @@ struct State {
     missed: bool,
     /// What [`Source::look`] found so far, and what of it was ever told.
     late: Vec<(String, String)>,
-    told: Vec<(String, String)>,
+    told: HashSet<u64>,
     /// It did not end in time, or failed, and whether that was ever told.
     unchecked: bool,
     told_unchecked: bool,
@@ -253,12 +270,15 @@ struct State {
     looked: u64,
     /// The `built` for which nobody waits for it any more.
     skipped: u64,
-    /// Since when the action waits for it.
+    /// Since when the action waits for it. Nothing else that is done
+    /// meanwhile, such as drawing another page, makes that later.
     since: Option<Instant>,
     /// When something new was found last, since the user asked to print or save.
     unread: Option<Instant>,
     /// An action was held back, for the user to read that first.
     held: bool,
+    /// Where that one was to be saved.
+    held_place: Option<PathBuf>,
     /// When the first new note about these pages appeared, or the last action
     /// was held back. Later notes do not count: the user could wait for ever.
     news_at: Option<Instant>,
@@ -338,7 +358,7 @@ impl Session {
                 action_error: None,
                 missed: false,
                 late: Vec::new(),
-                told: Vec::new(),
+                told: HashSet::new(),
                 unchecked: false,
                 told_unchecked: false,
                 look_running: false,
@@ -348,6 +368,7 @@ impl Session {
                 since: None,
                 unread: None,
                 held: false,
+                held_place: None,
                 news_at: None,
                 one_paper: printers.one_paper(),
                 look: Cancel::default(),
@@ -519,8 +540,9 @@ impl Session {
         }
     }
 
-    /// Prints, unless [`View::can_print`] says it cannot, or a new note
-    /// appeared only just now.
+    /// Prints, unless [`View::can_print`] says it cannot, or the first new note
+    /// appeared only just now. When a later one did, the job is held back once
+    /// ([`View::print_held`]), for the user to read it.
     pub fn print(&self) {
         let mut state = self.0.lock();
         let too_soon = state.news_at.is_some_and(|at| at.elapsed() < QUIET);
@@ -534,7 +556,13 @@ impl Session {
             return;
         };
         let asked = state.asked.get(state.printer) == Some(&true);
+        let unread = state.unread.is_some_and(|at| at.elapsed() < QUIET);
+        // Asked again for the same pages, it prints them anyway.
+        let unread = unread && state.skipped != state.built;
         state.start(Action::Print(options, printer, asked));
+        if unread {
+            state.hold();
+        }
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
@@ -566,6 +594,13 @@ impl Session {
         drop(state);
         self.0.changed.notify_all();
         (self.0.notify)();
+    }
+
+    /// Where the PDF was to go that was held back ([`View::save_held`]): the
+    /// place to suggest when the user asks again.
+    pub fn held_place(&self) -> Option<PathBuf> {
+        let state = self.0.lock();
+        state.held_place.clone().filter(|_| state.held)
     }
 
     /// A job is on its way to the printer.
@@ -715,8 +750,8 @@ fn look(shared: &Arc<Shared>, source: &Arc<dyn Source>, state: &mut State) {
             }
             state.looked = built;
             if state.late.is_empty() && !state.unchecked {
-                // There is nothing left to read.
-                state.held = false;
+                // There is nothing left to read. A job that was held back is
+                // still not done, and the window goes on saying so.
                 state.unread = None;
                 state.news_at = None;
             }
@@ -791,9 +826,11 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                         state.drawn = None;
                     }
                     let action = state.action.take();
+                    // One that was held back cannot be asked for again now.
+                    let held = std::mem::take(&mut state.held) && !state.printing;
+                    let saving = held || matches!(action, Some(Action::Save(_)));
                     // Its row says what is wrong, but not that.
-                    state.missed |=
-                        error == Error::NoPages && matches!(action, Some(Action::Save(_)));
+                    state.missed |= error == Error::NoPages && saving;
                     state.error = Some(error);
                 }
             }
@@ -852,6 +889,21 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
             }
         } else if state.wants_look() {
             look(shared, source, &mut state);
+        } else if state.action.is_some() && state.since.is_none() {
+            // It waits for the look at the pages. Often that ends at once, and
+            // then neither the preview nor another message comes before the job.
+            state.since = Some(Instant::now());
+            state = shared
+                .changed
+                .wait_timeout_while(state, BRIEF, |s| {
+                    !s.closed && s.action.is_some() && s.waits_for_look()
+                })
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        } else if state.action.is_some() && state.patience().is_zero() {
+            // But not for ever.
+            state.cannot_check();
+            state.skipped = state.built;
         } else if let Some((drawn, scale)) = state.stale_preview(open.as_ref()) {
             let cancel = Cancel::default();
             state.build = cancel.clone();
@@ -879,19 +931,13 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                 }
             }
         } else if state.action.is_some() {
-            // It waits for the look at the pages, but not for ever.
-            let since = *state.since.get_or_insert_with(Instant::now);
-            let left = PATIENCE.saturating_sub(since.elapsed());
-            if !left.is_zero() {
-                state = shared
-                    .changed
-                    .wait_timeout(state, left)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-                continue;
-            }
-            state.cannot_check();
-            state.skipped = state.built;
+            let left = state.patience();
+            state = shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            continue;
         } else {
             state = shared
                 .changed
@@ -910,6 +956,14 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
 fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
         .unwrap_or_else(|_| Err(Error::Document(String::new())))
+}
+
+/// Enough to know a note again. A look can tell a long sentence once more with
+/// every page that it adds.
+fn mark(note: &(String, String)) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    note.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn whole(text: &str) -> Option<u16> {
@@ -946,6 +1000,7 @@ impl State {
         self.action_error = None;
         self.missed = false;
         self.held = false;
+        self.held_place = None;
         self.unread = None;
         self.since = None;
         self.act = Cancel::default();
@@ -956,9 +1011,12 @@ impl State {
 
     /// Takes the action back until the user asks again. Then these pages are
     /// not waited for any more, so the window says that they are not checked
-    /// yet. A look that ends well takes that back.
+    /// yet. A look that ends well takes only that back.
     fn hold(&mut self) {
-        self.action = None;
+        self.held_place = match self.action.take() {
+            Some(Action::Save(path)) => Some(path),
+            _ => None,
+        };
         self.held = true;
         self.skipped = self.built;
         self.news_at = Some(Instant::now());
@@ -982,9 +1040,11 @@ impl State {
 
     /// Shows all that the look at the pages found so far.
     fn tell(&mut self, found: Vec<(String, String)>) {
-        let news = found.iter().any(|note| !self.told.contains(note));
+        let mut news = false;
+        for note in &found {
+            news |= self.told.insert(mark(note));
+        }
         if news {
-            self.told.extend(found.iter().cloned());
             self.found_news();
         }
         self.late = found;
@@ -1004,6 +1064,12 @@ impl State {
 
     fn waits_for_look(&self) -> bool {
         self.is_unseen() && self.skipped != self.built
+    }
+
+    /// How long the action still waits for it.
+    fn patience(&self) -> Duration {
+        let waited = self.since.map_or(Duration::ZERO, |since| since.elapsed());
+        PATIENCE.saturating_sub(waited)
     }
 
     /// The preview comes first, unless the user does not wait for it.
@@ -1087,7 +1153,11 @@ impl State {
         let told = job.paper_only.iter().chain(&job.notes).chain(&self.late);
         let mut notes: Vec<String> = told.map(|words| self.of_app(words)).collect();
         if self.unchecked {
-            notes.push(self.say(UNCHECKED));
+            notes.push(self.say(if self.is_unseen() {
+                NOT_YET_CHECKED
+            } else {
+                UNCHECKED
+            }));
         }
         if self.one_paper && self.chosen_printer().is_some() && self.mixed() {
             notes.push(self.say((
@@ -1143,6 +1213,7 @@ impl State {
         let drawing = self.built != self.wanted;
         let acting = self.is_acting();
         let (message, failed) = self.message(acting, drawing);
+        let held = self.held && !acting;
         View {
             rows: self.rows(acting),
             page: self.page,
@@ -1159,6 +1230,8 @@ impl State {
             printing: self.is_printing(),
             saving: self.is_saving(),
             checking: self.is_checking(),
+            print_held: held && self.printing,
+            save_held: held && !self.printing,
             message,
             failed,
             notes: self.notes(),
@@ -1196,10 +1269,22 @@ impl State {
         if acting || !(self.missed || self.held) {
             return (news, failed);
         }
-        let missed = self.say(if self.held && self.printing {
+        // There may be nothing to print or save in spite of.
+        let clean = self.late.is_empty() && !self.unchecked;
+        let missed = self.say(if self.held && self.printing && clean {
+            (
+                "Nothing was printed yet. Click Print again.",
+                "لم يُطبع شيء بعد. انقر على «طباعة» مرة أخرى.",
+            )
+        } else if self.held && self.printing {
             (
                 "Nothing was printed yet. To print anyway, click Print again.",
                 "لم يُطبع شيء بعد. للطباعة رغم ذلك، انقر على «طباعة» مرة أخرى.",
+            )
+        } else if self.held && !self.is_paper_only() && clean {
+            (
+                "The PDF was not saved yet. Click Save as PDF again.",
+                "لم يُحفظ ملف PDF بعد. انقر على «حفظ بصيغة PDF» مرة أخرى.",
             )
         } else if self.held && !self.is_paper_only() {
             (
@@ -1227,7 +1312,10 @@ impl State {
             let words = match self.progress {
                 Some((at, all)) if self.config.arabic => format!("الصفحة {at} من {all}"),
                 Some((at, all)) => format!("Page {at} of {all}"),
-                None if !drawing && self.waits_for_look() => {
+                None if !drawing
+                    && self.waits_for_look()
+                    && self.since.is_some_and(|since| since.elapsed() >= BRIEF) =>
+                {
                     self.say(("Checking the pages…", "جارٍ فحص الصفحات…"))
                 }
                 None if self.printing => {

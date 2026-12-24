@@ -914,8 +914,62 @@ fn a_key_held_down_confirms_nothing() {
         assert!(bed.notes.jobs.lock().unwrap().is_empty());
         send(WindowEvent::KeyReleased { text });
         assert!(bed.state().get_notes().contains("Page 2"));
-        bed.click(&bed.element("Print"));
+        // A screen reader says so on the button.
+        let words = bed.state().get_message();
+        assert!(words.contains("Nothing was printed yet."));
+        let print = bed.element("Print");
+        assert_eq!(print.accessible_description().unwrap(), words);
+        let save = bed.element("Save as PDF");
+        assert_eq!(save.accessible_description().unwrap_or_default(), "");
+        bed.click(&print);
         bed.wait(|s| !s.get_open());
         assert_eq!(bed.notes.jobs.lock().unwrap().len(), 1);
     }
+}
+
+/// Asked again after the PDF was held back, the window suggests the same place.
+#[test]
+fn a_held_pdf_keeps_its_place() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Chosen.pdf");
+    let mut bed = bed(false, Some(path.clone()));
+    bed.state().invoke_close();
+    bed.notes = Arc::new(Notes::default());
+    let may = Arc::new(AtomicBool::new(false));
+    print_window::open(
+        &bed.ui,
+        Config::new(false, "Report"),
+        Arc::new(Closer(may.clone())),
+        print_window::Hooks {
+            suggest: Box::new(|_| Path::new("Reports").join("Report.pdf")),
+            printers: bed.notes.clone(),
+            ..Default::default()
+        },
+    );
+    bed.settle();
+    bed.click(&bed.element("Save as PDF"));
+    bed.wait(|s| s.get_checking());
+    may.store(true, Ordering::Relaxed);
+    bed.wait(|s| !s.get_saving());
+    let words = bed.state().get_message();
+    assert!(words.contains("The PDF was not saved yet.") && !path.exists());
+    let save = bed.element("Save as PDF");
+    assert_eq!(save.accessible_description().unwrap(), words);
+    let print = bed.element("Print");
+    assert_eq!(print.accessible_description().unwrap_or_default(), "");
+    bed.click(&save);
+    bed.wait(|s| !s.get_open());
+    assert!(path.exists());
+    let asked = bed.asked.borrow();
+    let places: Vec<_> = asked
+        .iter()
+        .map(|s| (s.folder.as_deref(), &*s.name))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            (Some(Path::new("Reports")), "Report.pdf"),
+            (Some(folder.path()), "Chosen.pdf"),
+        ]
+    );
 }

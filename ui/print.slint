@@ -52,7 +52,9 @@ export global PrintState {
     in property <bool> failed;
     /// What to know about these pages; never an error.
     in property <string> notes;
-    /// Why these pages cannot be saved as a PDF.
+    /// Why nothing was printed yet, after the user asked for it.
+    in property <string> why-not-printed;
+    /// The same for saving, or why these pages cannot be saved as a PDF.
     in property <string> why-not-saved;
     in property <bool> can-print;
     in property <bool> can-save;
@@ -706,6 +708,7 @@ export component PrintPanel inherits Rectangle {
                     primary: true;
                     icon: MailIcons.print;
                     label: KitText.print;
+                    description: PrintState.why-not-printed;
                     enabled: PrintState.can-print;
                     clicked => { PrintState.print(); }
                 }

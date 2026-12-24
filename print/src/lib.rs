@@ -156,8 +156,9 @@ pub trait Source: Send + Sync {
     /// ("Page 7 has…"): nothing else says which pages are meant.
     ///
     /// Called on another thread once the preview is shown, or once the user
-    /// prints or saves. Both wait for it, but only for some seconds: then, and
-    /// when it fails, the window says that not all pages could be checked.
+    /// prints or saves. Both wait for it, but only for some seconds: then the
+    /// window says that not all pages are checked yet, and when it fails, that
+    /// not all could be checked.
     /// `sheet` is on screen, counted from 0: its pages come first. Check
     /// `cancel` between pages: it stops when the choices change or the window
     /// closes, and the next look begins only after this one ended. Keep what

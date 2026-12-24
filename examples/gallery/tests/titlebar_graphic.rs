@@ -525,18 +525,39 @@ fn right_to_left_takes_the_mirrored_picture() {
             }
             bed.ui.set_graphic(graphic);
             let drawn = bed.draw();
-            lines.push(BARS.map(|bar| drawn.line(bar).to_vec()));
+            // Both rows that have nothing but the picture. In one line alone the
+            // slanted stripes can happen to look the same from either side.
+            lines.push(BARS.map(|bar| {
+                let row = |n: usize| {
+                    let start = ((bar * drawn.scale) as usize + n) * drawn.width;
+                    drawn.pixels[start..start + drawn.width].to_vec()
+                };
+                [0, 1, 2, 3].map(row)
+            }));
         }
         for bar in 0..BARS.len() {
-            let turned: Vec<_> = lines[0][bar].iter().rev().copied().collect();
-            let wrong = |line: &[Rgb8Pixel]| {
-                let wrong = line.iter().zip(&turned).filter(|(a, b)| a != b).count();
-                wrong as f32 / line.len() as f32
+            // The share of pixels that are not those of left to right, turned.
+            let wrong = |rows: &[Vec<Rgb8Pixel>; 4]| {
+                let pairs = rows.iter().zip(&lines[0][bar]);
+                let wrong: usize = pairs
+                    .map(|(row, ltr)| row.iter().zip(ltr.iter().rev()))
+                    .map(|pairs| pairs.filter(|(a, b)| a != b).count())
+                    .sum();
+                wrong as f32 / (4 * rows[0].len()) as f32
             };
-            // Stretched, an edge can fall on either of two pixels.
-            let most = if stretched { 0.02 } else { 0. };
-            assert!(wrong(&lines[1][bar]) <= most, "bar {bar}, {stretched}");
-            assert!(wrong(&lines[2][bar]) > 0.1, "bar {bar}, {stretched}");
+            // Stretched, each of the 17 edges of stripes in a line of 2200 pixels
+            // can fall on either of two pixels: 0.8%.
+            let most = if stretched { 0.008 } else { 0. };
+            let mirrored = wrong(&lines[1][bar]);
+            assert!(
+                mirrored <= most,
+                "mirrored: {mirrored} of it is wrong, bar {bar}, stretched {stretched}"
+            );
+            let other = wrong(&lines[2][bar]);
+            assert!(
+                other > 0.1,
+                "not mirrored: only {other} differs, bar {bar}, stretched {stretched}"
+            );
         }
     }
 }
@@ -1047,6 +1068,48 @@ fn the_graphic_takes_no_click() {
             assert!(contrast(words[usize::from(dark)], plate) >= 4.5, "the name");
             bed.key(Key::Return);
             assert_eq!(did(), [format!("rename {new}")]);
+        }
+    }
+}
+
+/// A picture that is not drawn 1:1 shows from its first column to its last, at
+/// the right places: a ramp, stretched and repeated.
+#[test]
+fn a_scaled_picture_is_shown_to_its_end() {
+    let bed = bed(RepaintBufferType::NewBuffer, 1.);
+    let mut pixels = slint::SharedPixelBuffer::<Rgb8Pixel>::new(128, 40);
+    for (i, pixel) in pixels.make_mut_slice().iter_mut().enumerate() {
+        *pixel = Rgb8Pixel::new((i % 128) as u8, 0, 0);
+    }
+    let picture = slint::Image::from_rgb8(pixels);
+    for (width, stretched, over) in [
+        (1100_usize, true, 1100_usize),
+        (2200, true, 2200),
+        (1100, false, 100),
+        (2200, false, 1000),
+    ] {
+        bed.resize(width as f32);
+        bed.ui.set_graphic(BarGraphic {
+            picture: picture.clone(),
+            tile_width: over as f32,
+            stretched,
+            cover: true,
+            ..Default::default()
+        });
+        let drawn = bed.draw();
+        for bar in BARS {
+            for (x, pixel) in drawn.line(bar).iter().enumerate() {
+                let x = x % over;
+                let right = (x * 128 / over) as i32;
+                let off = (i32::from(pixel.r) - right).abs();
+                // One column; two where the picture gets smaller.
+                let most = 128 / over as i32 + 1;
+                assert!(
+                    off <= most,
+                    "column {} at {x} of {over} and not {right}, stretched {stretched}",
+                    pixel.r
+                );
+            }
         }
     }
 }

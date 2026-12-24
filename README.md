@@ -321,6 +321,7 @@ TitleBar {
 - **Cost**: the picture is drawn with the bar, only when the bar is. Nothing runs between. Each
   repeat is one element, so make a small pattern into a picture at least as high as the bar and
   some 200px wide. A repeat narrower than 32px or lower than 8px is enlarged to that.
+  A picture that has to be enlarged a lot is drawn in slices, at most one for each of its columns.
 
 ## Settings: language, theme and dark page
 

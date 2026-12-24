@@ -57,6 +57,33 @@ export struct BarGraphic {
     cover: bool,
 }
 
+// The picture over the whole element, to its last column. The software renderer
+// steps through a picture in 256ths of its pixels, rounded down, so a wide one
+// that is not drawn 1:1 loses its end: of 128 columns over 2200 pixels, eight.
+// In slices, each with its own columns, no slice is off by more than about a
+// pixel of the screen. A slice has at least one column, and is then exact.
+component WholePicture inherits Rectangle {
+    in property <image> picture;
+    property <physical-length> across: root.width;
+    property <int> wide: max(1, round(root.across / 1phx));
+    property <int> source: max(1, root.picture.width);
+    property <int> slices: root.wide == root.source ? 1
+        : clamp(ceil(root.wide * root.wide / (256 * root.source)), 1, root.source);
+    pure function first-column(i: int) -> int { return round(i * root.source / root.slices); }
+    pure function edge(i: int) -> length { return round(root.first-column(i) * root.wide / root.source) * 1phx; }
+    for i in root.slices: Image {
+        x: root.edge(i);
+        y: 0px;
+        width: root.edge(i + 1) - root.edge(i);
+        height: root.height;
+        source: root.picture;
+        source-clip-x: root.first-column(i);
+        source-clip-width: root.first-column(i + 1) - root.first-column(i);
+        image-fit: fill;
+        accessible-role: none;
+    }
+}
+
 export component TitleBarGraphic inherits Rectangle {
     in property <BarGraphic> graphic;
     in property <bool> rtl: Tokens.rtl;
@@ -126,25 +153,21 @@ export component TitleBarGraphic inherits Rectangle {
     if root.has-tint: Rectangle {
         background: root.graphic.tint.with-alpha(clamp(root.graphic.tint-strength, 0, 1) * root.most-tint);
     }
-    if root.has-picture && root.graphic.stretched: Image {
+    if root.has-picture && root.graphic.stretched: WholePicture {
         width: 100%;
         height: 100%;
-        source: root.picture;
-        image-fit: fill;
+        picture: root.picture;
         opacity: root.shows;
-        accessible-role: none;
     }
     if root.has-picture && !root.graphic.stretched: Rectangle {
         opacity: root.shows;
-        for i in root.columns * root.rows: Image {
+        for i in root.columns * root.rows: WholePicture {
             property <int> column: mod(i, root.columns);
             x: root.rtl ? root.end - (self.column + 1) * root.tile-w : self.column * root.tile-w;
             y: floor(i / root.columns) * root.tile-h;
             width: root.tile-w;
             height: root.tile-h;
-            source: root.picture;
-            image-fit: fill;
-            accessible-role: none;
+            picture: root.picture;
         }
     }
 }

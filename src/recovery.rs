@@ -1046,19 +1046,26 @@ mod tests {
     const LONG: Duration = Duration::from_secs(30);
 
     /// A folder for copies, as an app has it.
-    struct Home(tempfile::TempDir, PathBuf);
+    struct Home {
+        // Dropping it deletes the folder.
+        _whole: tempfile::TempDir,
+        folder: PathBuf,
+    }
 
     impl Home {
         fn path(&self) -> &Path {
-            &self.1
+            &self.folder
         }
     }
 
     fn home() -> Home {
-        let home = tempfile::tempdir().unwrap();
-        let folder = home.path().join(FOLDER);
+        let whole = tempfile::tempdir().unwrap();
+        let folder = whole.path().join(FOLDER);
         fs::create_dir(&folder).unwrap();
-        Home(home, folder)
+        Home {
+            _whole: whole,
+            folder,
+        }
     }
 
     /// As if this file was written two minutes ago.

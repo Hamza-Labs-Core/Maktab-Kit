@@ -358,11 +358,15 @@ mod app {
     mod tests {
         use super::*;
 
-        struct Test(Rc<Cell<bool>>, Rc<()>);
+        struct Test {
+            there: Rc<Cell<bool>>,
+            // Let go with the window.
+            _document: Rc<()>,
+        }
 
         impl Window for Test {
             fn is_there(&self) -> bool {
-                self.0.get()
+                self.there.get()
             }
             fn keep(&self) {}
             #[cfg(target_os = "macos")]
@@ -378,7 +382,12 @@ mod app {
             i_slint_backend_testing::init_no_event_loop();
             let there: Vec<_> = (0..3).map(|_| Rc::new(Cell::new(true))).collect();
             let document = Rc::new(());
-            let add_one = |n: usize| add(Rc::new(Test(there[n].clone(), document.clone())));
+            let add_one = |n: usize| {
+                add(Rc::new(Test {
+                    there: there[n].clone(),
+                    _document: document.clone(),
+                }))
+            };
             add_one(0);
             add_one(1);
             assert_eq!(Rc::strong_count(&document), 3);

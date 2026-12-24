@@ -3,13 +3,13 @@
 # it with pointer and key events. It depends on the kit exactly as an app does.
 [package]
 name = "maktab-kit-gallery"
-version = "0.9.35"
+version = "0.9.36"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
 
 [dependencies]
-maktab-kit = { path = "../..", features = ["files", "help", "print", "settings"] }
+maktab-kit = { path = "../..", features = ["files", "help", "print", "recovery", "settings"] }
 # The sample document of the print window.
 maktab-print = { path = "../../print" }
 rustybuzz = "0.20"
@@ -22,6 +22,17 @@ i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+
+# Starts copies of itself, which the system or a menu then ends.
+[[test]]
+name = "session_end"
+harness = false
 
 [build-dependencies]
 # The guide's build helper only: no Slint in the build script.

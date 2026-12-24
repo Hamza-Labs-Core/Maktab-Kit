@@ -37,6 +37,8 @@ Everything that is the same in every app lives here once:
 | Signed in-app self-update (`update` feature, off by default) and opt-in `UpdateBanner` | `src/update/`, `ui/update.slint` |
 | Saving over the open file (`save` feature, off by default), what a save would lose (`ooxml`), and `SaveDialog` | `src/store.rs`, `src/ooxml.rs`, `ui/save.slint` |
 | The question about unsaved changes, the same in every app (`UnsavedDialog`), and long file names shortened in the middle | `ui/unsaved.slint`, `src/names.rs` |
+| Copies of unsaved work, for getting it back after a crash (`recovery` feature, off by default; no Slint), and the offer of them (`RecoveredDialog`) | `src/recovery.rs`, `ui/unsaved.slint` |
+| The end of the session, and Quit on macOS, without losing unsaved work | `src/session.rs` |
 | Files dragged from another program onto the window, with the place where they are let go | `src/drops.rs` |
 | The files an app opened last, the system's windows for opening and saving files (`files` feature, off by default), and the File menu | `src/recent.rs`, `src/files.rs`, `ui/file-menu.slint` |
 
@@ -51,7 +53,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.35" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.36" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -583,8 +585,72 @@ maktab_kit::install_unsaved! { ui: ui, types: crate }
   appears. While a job is printing or a PDF is being saved, the print window asks its own question
   and this one answers `keep`. `print_window::hold_close` still comes first in
   `on_close_requested`: it also holds a window that has nothing unsaved.
+- **Quit on macOS**: call [`session::install`](#when-the-app-or-the-computer-stops) for the window
+  with the document. The Quit that Slint adds to a window without a menu of its own, also for Cmd+Q
+  while Settings or help is active, ends the app without asking; so does Quit from the Dock.
+  `session` catches them all, brings the window with the document to the front and closes it like
+  the close button, so the question comes once, and not at all when nothing is unsaved. An app may
+  still have its own Quit in a `MenuBar`, for its own words (`role: quit`, ending in
+  `window::act(&ui, "close")`); it never comes twice. A window with a function named `quit` cannot
+  use `role: quit`: Slint fails with "Function must be called".
 - `note` adds a line about what saving does to this file, for example to its signature. `title` and
   `text` can be set for something that is not a file, such as a draft of a message.
+
+## When the app or the computer stops
+
+A crash, a power cut or a shutdown asks nothing. So an app keeps a copy of unsaved work while the
+person works, and offers it at the next start. Two parts:
+
+**`recovery`** (feature `recovery`) keeps the copies in the app's data folder, where "Delete my
+data" of the uninstaller takes them too. The app says how a document becomes bytes and back.
+
+```rust
+use maktab_kit::recovery::{self, About, Kind, Made, Recovery};
+
+// The ending never changes. `format` goes up when an older version of the app
+// could not read what is in the copies.
+const KIND: Kind = Kind { extension: "xlsx", format: 1 };
+
+let folder = recovery::folder("Jadawel");
+let mut found = recovery::found(&folder, KIND);   // before `start`
+found.only_of(opened_file);                       // a window with a file offers only its copies
+let mut recovery = Recovery::start(&folder, KIND);
+
+// In a timer that runs every two seconds:
+if !dirty { recovery.clear() } else if recovery.is_due(state) {
+    recovery.copy(state, About { path, stamp, more }, || {
+        let document = document.clone();          // on this thread
+        move || Ok(Made { bytes: write(&document)?, lost: None })   // beside it
+    });
+}
+```
+
+- **Never give up because the ordinary save would.** When the strict writer refuses, write what is
+  on screen as a new file and name in `lost` what that lacks. The app then says so after the restore.
+- Call `clear` right after a save that worked and after Discard, and `finish` when the window closes.
+- The copy is written beside the window's thread, at most every ten seconds, and less often when it
+  takes long or is large. Keep what runs on the window's thread, the first closure, to a clone.
+- Offer `found.offers[0]` in `RecoveredDialog`. Restore shows it as unsaved changes of its file and
+  `adopt`s the copy, so that it stays until the work is saved. `about.stamp` tells whether that file
+  changed since: compare it with `recovery::stamp` of the file.
+- A copy that is on offer or belongs to an open window is locked, so no other window offers it.
+- **Every later version reads the copies of all older ones.** Keep a copy of each old format in the
+  tests. A copy from a newer version is never touched; show `recovery::newer_text` when
+  `found.newer` has any.
+
+**`session`** (feature `winit`) hears about the end of the session:
+
+```rust
+maktab_kit::session::install(&ui, |ui| keep_a_copy_now(ui));   // Recovery::copy_now
+```
+
+- Shutdown, restart and signing out write the copy at once and ask nothing. Call `copy_now`, also
+  when the last copy is only seconds old: it writes only what changed since.
+- Windows tells the window, and macOS the app. Where a desktop on Linux ends its apps with a signal,
+  that counts too; where it only takes the display away, the last regular copy is what is left.
+- On macOS it also catches Quit: see [Unsaved changes](#unsaved-changes).
+- It uses no `on_winit_window_event`: that one stays the app's, for [`drops`](#files-dropped-on-the-window).
+- `examples/gallery/tests/session_end.rs` ends real programs this way on each system.
 
 ## Files dropped on the window
 
@@ -874,6 +940,12 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.36
+
+- Nothing has to change. An app that can lose work calls `session::install` and uses the feature
+  `recovery`: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).
+- An app that shows `RecoveredDialog` exports `RecoveredAnswer` from its `.slint`.
 
 ## Upgrading to 0.9.35
 

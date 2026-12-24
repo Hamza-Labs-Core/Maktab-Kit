@@ -13,6 +13,10 @@
 //! - `snap`: Windows 11 Snap Layouts on the custom maximize button.
 //! - `drops`: files dragged from another program onto the window, with the
 //!   place where they are let go.
+//! - `session` (behind the `winit` feature): the end of the session, and Quit
+//!   on macOS, so that neither loses unsaved work.
+//! - `recovery` (behind the `recovery` feature; no Slint): copies of unsaved
+//!   work, for getting it back when the app or the computer stops.
 //! - `motion`: the system's reduce-motion setting, for the spinners.
 //! - `names`: a long file name shortened in the middle, for the kit's
 //!   sentences about a file.
@@ -65,6 +69,10 @@ pub mod plural;
 pub mod print;
 #[cfg(feature = "files")]
 pub mod recent;
+#[cfg(feature = "recovery")]
+pub mod recovery;
+#[cfg(feature = "winit")]
+pub mod session;
 #[cfg(feature = "settings")]
 pub mod settings;
 #[cfg(feature = "shared")]

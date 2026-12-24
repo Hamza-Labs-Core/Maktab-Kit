@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-install"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "flate2",
  "maktab-kit",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "ed25519-dalek",
  "flate2",
@@ -2972,6 +2972,7 @@ dependencies = [
  "i-slint-backend-testing",
  "libc",
  "maktab-print",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "rfd",
  "roxmltree",
@@ -2994,23 +2995,25 @@ dependencies = [
 
 [[package]]
 name = "maktab-kit-gallery"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "i-slint-backend-testing",
  "image",
  "maktab-kit",
  "maktab-print",
+ "objc2 0.6.5",
  "png 0.17.16",
  "rustybuzz",
  "slint",
  "slint-build",
  "tempfile",
  "ttf-parser",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "maktab-print"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "hayro",
  "hayro-write",
@@ -3025,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-setup"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "embed-resource",
  "flate2",
@@ -3045,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-suite-setup"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "ed25519-dalek",
  "embed-resource",
@@ -3069,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "maktab-uninstall"
-version = "0.9.35"
+version = "0.9.36"
 dependencies = [
  "embed-resource",
  "maktab-kit",

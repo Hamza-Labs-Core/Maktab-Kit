@@ -646,6 +646,16 @@ fn work_that_was_left_is_offered_in_the_same_box() {
         assert_eq!(log.take(), [RecoveredAnswer::Restore]);
     }
     ui.global::<Tokens>().set_rtl(false);
+    // The app offers again while the offer is open, as after its own dialog.
+    ui.invoke_offer();
+    wait(0);
+    ui.invoke_edit();
+    assert!(ui.get_document_has_focus());
+    ui.invoke_offer();
+    wait(0);
+    assert!(!ui.get_document_has_focus());
+    press(&ui, Key::Escape);
+    assert_eq!(log.take(), [RecoveredAnswer::Later]);
     ui.set_document("".into());
     offer();
     let said = dialog(&ui, "Unsaved work was found").accessible_description();

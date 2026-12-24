@@ -445,6 +445,9 @@ export component RecoveredDialog inherits Rectangle {
     /// What the copy lacks, if it does.
     in property <string> note;
     callback answered(RecoveredAnswer);
+    private property <int> asked;
+    /// Offer, or give the focus back to an offer that is open already.
+    public function ask() { root.open = true; root.asked += 1; }
     width: 100%;
     height: 100%;
     if root.open: Question {
@@ -455,6 +458,7 @@ export component RecoveredDialog inherits Rectangle {
         title: Tokens.rtl ? "عُثر على عمل لم يُحفظ" : "Unsaved work was found";
         text: (root.name == "" ? (Tokens.rtl ? "ملف جديد" : "New file") : FileNames.shown(root.name)) + (root.when == "" ? "" : " · " + root.when);
         note: root.note;
+        asked: root.asked;
         answered(chosen) => {
             root.answered(chosen == UnsavedAnswer.save ? RecoveredAnswer.restore
                 : chosen == UnsavedAnswer.keep ? RecoveredAnswer.later : RecoveredAnswer.delete);

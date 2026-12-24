@@ -632,7 +632,7 @@ if !dirty { recovery.clear() } else if recovery.is_due(state) {
   takes long or is large. Keep what runs on the window's thread, the first closure, to a clone.
 - Offer `found.offers[0]` in `RecoveredDialog`. Restore shows it as unsaved changes of its file and
   `adopt`s the copy, so that it stays until the work is saved. `about.stamp` tells whether that file
-  changed since: compare it with `recovery::stamp` of the file.
+  changed since: with `store`, `Document::restored` asks before the first save replaces it.
 - A copy that is on offer or belongs to an open window is locked, so no other window offers it.
 - **Every later version reads the copies of all older ones.** Keep a copy of each old format in the
   tests. A copy from a newer version is never touched; show `recovery::newer_text` when

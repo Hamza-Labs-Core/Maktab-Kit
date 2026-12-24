@@ -296,6 +296,8 @@ pub struct Recovery {
     outcome: Arc<Mutex<Outcome>>,
     /// The state of the last copy.
     copied: Option<State>,
+    /// A copy may be there: one was started or taken over, and not removed since.
+    kept: bool,
     /// The copy was removed, and none was started since.
     cleared: bool,
     /// `finish` already settled this window, so `Drop` does not wait again.
@@ -337,6 +339,7 @@ impl Recovery {
             busy: Arc::default(),
             outcome: Arc::default(),
             copied: None,
+            kept: false,
             cleared: false,
             finished: false,
         }
@@ -377,6 +380,7 @@ impl Recovery {
         let make = prepare();
         let window = start.elapsed() * WINDOW_SHARE;
         self.copied = Some(state);
+        self.kept = true;
         self.cleared = false;
         let round = self.round.load(Ordering::Acquire);
         let place = self.place.clone();
@@ -449,6 +453,7 @@ impl Recovery {
     /// The work is saved, or not wanted.
     pub fn clear(&mut self) {
         self.copied = None;
+        self.kept = false;
         self.cleared = true;
         self.outcome().next = None;
         self.round.fetch_add(1, Ordering::AcqRel);
@@ -457,7 +462,7 @@ impl Recovery {
 
     /// A copy may be there, or on its way.
     pub fn is_kept(&self) -> bool {
-        self.copied.is_some()
+        self.kept
     }
 
     /// Why the last copy could not be made.
@@ -519,7 +524,9 @@ impl Recovered {
 
     /// Go on keeping the copy, for the window that shows it now.
     pub fn adopt(self) -> Recovery {
-        Recovery::at(self.place)
+        let mut recovery = Recovery::at(self.place);
+        recovery.kept = true;
+        recovery
     }
 
     /// The name of the file, or `untitled` for a document without one.
@@ -803,7 +810,11 @@ mod tests {
         assert_eq!(offer.read().unwrap(), "عمل لم يحفظ".as_bytes());
         assert!(found(folder, KIND).offers.is_empty(), "another offers it");
         // Taken over and then saved, it is gone.
-        offer.adopt().clear();
+        let mut mine = offer.adopt();
+        assert!(mine.is_kept());
+        mine.clear();
+        assert!(!mine.is_kept());
+        drop(mine);
         assert!(names(folder).is_empty());
     }
 

@@ -21,6 +21,7 @@ export component UnsavedPreview inherits Window {
     callback recovered(RecoveredAnswer);
     public function edit() { page.focus(); }
     public function ask() { unsaved.ask(); }
+    public function offer() { recovered-work.ask(); }
     title: "Maktab";
     min-width: 200px;
     min-height: 200px;
@@ -55,7 +56,7 @@ export component UnsavedPreview inherits Window {
             }
         }
     }
-    RecoveredDialog {
+    recovered-work := RecoveredDialog {
         open <=> root.offering;
         name: root.document;
         when: root.when;

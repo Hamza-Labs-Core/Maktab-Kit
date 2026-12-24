@@ -591,6 +591,28 @@ impl Document {
             confirmed: None,
         }
     }
+    /// The document of a recovery copy that was restored. The file at `path` may
+    /// have changed since the copy was made: unless it still is the one with
+    /// this [`stamp`](crate::recovery::stamp), the first save asks before it
+    /// replaces the file. Do not take [`input`](Self::input) for what is on
+    /// screen here.
+    #[cfg(feature = "recovery")]
+    pub fn restored(path: &Path, stamp: Option<&str>) -> Self {
+        let now = Version::read(path).ok();
+        let same = now.filter(|now| stamp == Some(crate::recovery::stamp(&now.bytes).as_str()));
+        Self {
+            // A file that no save takes for the one on disk.
+            current: same.or_else(|| {
+                let path = resolve(path).ok()?;
+                Some(Version {
+                    path,
+                    bytes: Vec::new(),
+                })
+            }),
+            imported: true,
+            confirmed: None,
+        }
+    }
     /// Original parser input, only until the first successful save.
     pub fn input(&self) -> Option<&[u8]> {
         self.current
@@ -1411,6 +1433,35 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"later");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(feature = "recovery")]
+    #[test]
+    fn a_restored_document_replaces_only_the_file_it_is_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"original").unwrap();
+        let stamp = crate::recovery::stamp(b"original");
+        let mut same = Document::restored(&path, Some(&stamp));
+        let save = |document: &mut Document, yes| {
+            document.save(&path, b"restored".to_vec(), "", false, yes, |_| true)
+        };
+        assert_eq!(save(&mut same, false), Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"restored");
+
+        for stamp in [Some(stamp.as_str()), None] {
+            fs::write(&path, b"changed").unwrap();
+            let mut other = Document::restored(&path, stamp);
+            assert!(matches!(save(&mut other, false), Err(Stop::Ask(_))));
+            assert_eq!(fs::read(&path).unwrap(), b"changed");
+            assert_eq!(save(&mut other, true), Ok(()));
+            assert_eq!(fs::read(&path).unwrap(), b"restored");
+        }
+
+        fs::remove_file(&path).unwrap();
+        let mut gone = Document::restored(&path, None);
+        assert!(matches!(save(&mut gone, false), Err(Stop::Copy(_))));
+        assert!(!path.exists());
     }
 
     #[test]

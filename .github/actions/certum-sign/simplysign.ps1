@@ -34,7 +34,7 @@ $Msi = "https://files.certum.eu/software/SimplySignDesktop/Windows/$Version/Simp
 $MsiSha256 = 'CE2B38EF0124A574BC08E5558726099CAAC79A7C58B8D3D712F629371FE1BCB7'
 $MsiSigner = 'Asseco|Certum'
 $MsiFolder = Join-Path $(if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }) 'simplysign-installer'
-# 6 tries. With the time that a silent host takes, 4 to 7 minutes.
+# 6 tries: 4 to 7 minutes when the host is silent, at most 34.
 $MsiPauses = 15, 30, 45, 60, 90
 $Exe = Join-Path $env:ProgramFiles 'Certum\SimplySign Desktop\SimplySignDesktop.exe'
 $CodeSigning = '1.3.6.1.5.5.7.3.3'
@@ -63,8 +63,11 @@ function Get-Msi {
     $file = Join-Path $MsiFolder "SimplySignDesktop-$Version.msi"
     $source = Get-Installer $file $MsiSha256 $MsiSigner {
         param($to)
-        # Neither a host that is silent nor one that stops halfway holds the job.
-        Invoke-WebRequest -Uri $Msi -OutFile $to -ConnectionTimeoutSeconds 30 -OperationTimeoutSeconds 60
+        # At most 5 minutes each, and 1 without an answer or without data. The
+        # curl of Windows: Invoke-WebRequest has no limit for the whole of it.
+        & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location --proto '=https' --ssl-revoke-best-effort `
+            --connect-timeout 30 --speed-limit 1 --speed-time 60 --max-time 300 --output $to $Msi
+        if ($LASTEXITCODE) { throw "curl ended with $LASTEXITCODE" }
     } $MsiPauses
     Write-Host "SimplySign Desktop $Version installer: $source, hash and signature checked"
     Set-Output source $source

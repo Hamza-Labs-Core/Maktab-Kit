@@ -12,26 +12,39 @@ function Get-InstallerFault([string]$Path, [string]$Sha256, [string]$Signer) {
     if ($sig.SignerCertificate.Subject -notmatch $Signer) { return "it is signed by $($sig.SignerCertificate.Subject)" }
 }
 
-# Leaves the checked installer at $Path and returns where it came from: 'cache'
-# or 'download'. $Download gets the path to write to. There is one try more than
-# there are pauses (in seconds). Throws, with no file left, when none succeeds.
+# The same, for a file that may be anything or nothing. Nothing but that file
+# stays in its folder, so that nothing beside it is there when it is installed.
+function Get-FolderFault([string]$Path, [string]$Sha256, [string]$Signer) {
+    try {
+        Get-ChildItem -LiteralPath (Split-Path $Path) -Force | Where-Object { $_.Name -ne (Split-Path $Path -Leaf) } |
+            Remove-Item -Recurse -Force
+        Get-InstallerFault $Path $Sha256 $Signer
+    } catch { "it cannot be checked: $($_.Exception.Message)" }
+}
+
+# Leaves the checked installer at $Path, alone in its folder, and returns where
+# it came from: 'cache' or 'download'. $Download gets the path to write to. There
+# is one try more than there are pauses (in seconds). Throws when none succeeds.
 function Get-Installer([string]$Path, [string]$Sha256, [string]$Signer, [scriptblock]$Download, [int[]]$Pauses) {
+    $folder = Split-Path $Path
     if (Test-Path -LiteralPath $Path) {
-        $fault = Get-InstallerFault $Path $Sha256 $Signer
+        $fault = Get-FolderFault $Path $Sha256 $Signer
         if (-not $fault) { return 'cache' }
         Write-Host "::warning::The installer in the cache is thrown away: $fault"
-        Remove-Item -LiteralPath $Path -Recurse -Force
     }
-    New-Item -ItemType Directory -Path (Split-Path $Path) -Force | Out-Null
     $tries = $Pauses.Count + 1
     for ($i = 1; ; $i++) {
         try {
+            if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+            New-Item -ItemType Directory -Path $folder -Force | Out-Null
             & $Download $Path | Out-Null
-            $fault = Get-InstallerFault $Path $Sha256 $Signer
+            $fault = Get-FolderFault $Path $Sha256 $Signer
         } catch { $fault = $_.Exception.Message }
         if (-not $fault) { return 'download' }
-        if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-        if ($i -eq $tries) { throw "No installer after $tries tries: $fault" }
+        if ($i -eq $tries) {
+            Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+            throw "No installer after $tries tries: $fault"
+        }
         Write-Host "Download try $i of $tries failed: $fault. The next one is in $($Pauses[$i - 1]) s"
         Start-Sleep -Seconds $Pauses[$i - 1]
     }

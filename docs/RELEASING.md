@@ -25,6 +25,7 @@ An app adds **two files** and changes **one**:
 | --- | --- |
 | `.github/workflows/release.yml` | new: calls the kit's workflow (below) |
 | `packaging/notes/v<version>.md` | new: the release notes for that version |
+| `.github/workflows/certum-cache.yml` | keeps the installer that signing needs: see [Keep the installer in the cache](#keep-the-installer-in-the-cache) |
 | `Cargo.toml` (and `Cargo.lock`) | the version bump |
 
 The workflow puts the `.ico` into `<App>.exe` if the app's own build did not,
@@ -236,10 +237,16 @@ jobs:
     uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/certum-cache.yml@v<Kit version>
 ```
 
-It gets no secrets and installs nothing. GitHub deletes the entries used longest
-ago once a repository has more than 10 GB of caches. That can take less than a
-day, so it runs on each push to main too, shortly before a tag. When it fails,
-Certum did not answer: run it again before you tag.
+It gets no secrets and installs nothing.
+
+- Raise the Kit version in both workflows together.
+- Tag only when this workflow has passed on main for the last merge. When it
+  fails, Certum did not answer or the cache was not saved: run it again first.
+- GitHub deletes the entries used longest ago once a repository has more than
+  10 GB of caches. That can take less than a day, so it runs on each push to
+  main too, not only once a day.
+- GitHub pauses the daily run after 60 days without activity in the repository.
+  After such a time, run it by hand (and enable it again) before you tag.
 
 ## The setup program
 

@@ -41,17 +41,35 @@ runs:
     - name: Find the place of the SimplySign installer
       id: place
       shell: pwsh
-      run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate'
+      run: |
+        $ErrorActionPreference = 'Stop'
+        & "$env:GITHUB_ACTION_PATH/simplysign.ps1" locate
+        $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        "scripts=$scripts" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
     # Kept by certum-cache.yml on the default branch. Only read here: what a tag
-    # saves, no other tag can read. The next step checks what comes from it.
+    # saves, no other tag can read. The installer itself is checked before it is
+    # installed. But a cache is unpacked with full paths, so an altered entry
+    # could write other files of this runner too. Hence the step after this one,
+    # which sees a change to the scripts of this action and to nothing else.
     - name: Take the installer from the cache
       if: steps.place.outputs.needed == 'true'
       continue-on-error: true
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: 3
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.place.outputs.folder }}
         key: ${{ steps.place.outputs.key }}
         restore-keys: ${{ steps.place.outputs.key }}-
+    - name: Check that the cache did not change this action
+      if: steps.place.outputs.needed == 'true'
+      shell: pwsh
+      env:
+        SCRIPTS: ${{ steps.place.outputs.scripts }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $scripts = (Get-ChildItem -LiteralPath $env:GITHUB_ACTION_PATH -File | Sort-Object Name | Get-FileHash -Algorithm SHA256).Hash -join ','
+        if (-not $env:SCRIPTS -or $scripts -ne $env:SCRIPTS) { throw 'The scripts of the signing action are not what they were before the cache was restored' }
     - name: Install SimplySign Desktop
       shell: pwsh
       run: '& "$env:GITHUB_ACTION_PATH/simplysign.ps1" install'

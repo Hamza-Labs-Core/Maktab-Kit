@@ -61,6 +61,22 @@ try {
     Assert (Get-It $late) 'download' 'the sixth try can succeed'
     Assert $calls 6 'and is the last'
 
+    # Only the installer stays in its folder.
+    Reset { & $good $file; Set-Content -LiteralPath (Join-Path (Split-Path $file) 'other.dll') -Value 'x'
+        New-Item -ItemType Directory -Path (Join-Path (Split-Path $file) 'more/inside') | Out-Null; $script:calls = 0 }
+    Assert (Get-It $silent) 'cache' 'a good file is taken with others beside it'
+    Assert ((Get-ChildItem -LiteralPath (Split-Path $file) -Force).Name -join ',') 'installer.exe' 'and the others are deleted'
+
+    # What cannot be checked counts as a bad file.
+    Reset { New-Item -ItemType Directory -Path (Join-Path $file 'inside') | Out-Null }
+    Assert (Get-It $good) 'download' 'a folder of that name is replaced'
+    Assert (Get-InstallerFault $file $sha 'Microsoft') '' 'by the right file'
+    Reset { & $good $file; $script:calls = 0 }
+    $lock = [IO.File]::Open($file, 'Open', 'Read', 'None')
+    try { Assert ((Get-It $good) -like 'refused: *') True 'a locked file is not used' } finally { $lock.Dispose() }
+    Assert $calls 0 'and nothing is downloaded over it'
+    Assert (Get-It $good) 'cache' 'when it is free again it is taken'
+
     # The hash alone is not enough.
     Reset { & $good $file; $script:calls = 0 }
     Assert ((Get-It $good -Signer 'Asseco|Certum') -like 'refused: *it is signed by *Microsoft*') True 'another signer is refused'

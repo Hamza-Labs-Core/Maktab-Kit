@@ -2771,9 +2771,9 @@ mod tests {
             assert!(!ui.get_delete_data(), "off until the user ticks it");
             assert!(find(r"C:\Users\Name\AppData\Local\Demo").is_some());
             let whole = if rtl {
-                "يحذف «حذف بياناتي» مجلد البيانات كله وكل ما فيه: الإعدادات والملفات الأخيرة وأي نسخ استرداد لعمل لم يُحفظ. لا يمكن التراجع عن ذلك."
+                "يحذف «حذف بياناتي» كل ما في مجلد البيانات، كالملفات الأخيرة ونسخ استرداد العمل غير المحفوظ. وتبقى الإعدادات المشتركة بين تطبيقات مكتب. لا يمكن التراجع عن ذلك."
             } else {
-                "“Delete my data” deletes the whole data folder and everything in it: settings, recent files and any recovery copies of unsaved work. This cannot be undone."
+                "“Delete my data” deletes everything in the data folder, such as recent files and recovery copies of unsaved work. Settings shared by Maktab apps stay. This cannot be undone."
             };
             let said = find(whole).unwrap();
             // From top to bottom, each ends above the next, with some room

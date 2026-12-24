@@ -59,11 +59,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.21
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.23
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.21                 # the same ref as in `uses:`
+      kit-ref: v0.9.23                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -164,7 +164,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.21
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.23
   with:
     files: |
       dist/app/App.exe
@@ -290,7 +290,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.21", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.23", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -421,6 +421,9 @@ state and app floors first:
   assets are attached, and publishes.
 - Already-published release → fails with an error and never overwrites live
   release assets.
+- **Notices**: `suite-setup/THIRD-PARTY-NOTICES.txt` has the licenses of the
+  fonts and data inside Maktab Setup. It is in the Linux archive and the macOS
+  app, and beside the downloads of all systems as `MaktabSetup-NOTICES.txt`.
 - Suffixed/prerelease tags (such as `v0.9.3-rc1`) → never published from this
   workflow (neither automatically on tag push nor manually via
   `workflow_dispatch`) and never marked Latest.

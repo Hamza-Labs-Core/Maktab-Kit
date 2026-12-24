@@ -563,11 +563,13 @@ export component UpdateBannerPreview inherits Window {
 /// Settings with a section of the app's own, as an app adds it.
 export component GallerySettings inherits SettingsWindow {
     in-out property <bool> autosave: true;
-    show-updates: true;
+    /// Without them it is the window of an app that has nothing to add.
+    in property <bool> own-sections: true;
+    show-updates: root.own-sections;
     version: "0.9.0";
     update-phase: UpdatePhase.latest;
     update-message: KitText.update-latest;
-    SettingsSection {
+    if root.own-sections: SettingsSection {
         title: Tokens.rtl ? "معرض العدة" : "Kit gallery";
         SettingsRow {
             label: Tokens.rtl ? "الحفظ التلقائي" : "Autosave";
@@ -639,5 +641,28 @@ export component FileMenuPreview inherits Window {
     if RecentFiles.missing != "": MissingFile {
         width: 100%; height: 100%;
         answered => { root.answered(); }
+    }
+}
+
+/// A title bar that is not inside `ChromeKeys`, as in an app that handles its
+/// other keys by itself.
+export component BareBar inherits Window {
+    width: 1200px;
+    height: 200px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+    callback app-key();
+    public function open-palette() { bar.open-palette(); }
+    // What the bar leaves goes on to the app.
+    FocusScope {
+        focus-on-tab-navigation: false;
+        key-pressed(e) => {
+            if e.text == Key.F1 { root.app-key(); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            alignment: start;
+            bar := TitleBar { app: 5; }
+        }
     }
 }

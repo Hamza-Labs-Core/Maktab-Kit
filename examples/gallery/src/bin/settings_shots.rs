@@ -8,7 +8,9 @@
 //!   anywhere but where the theme and language buttons were: an app that
 //!   adopts Settings gets the gear there, and nothing else changes.
 //! - `settings-<language>-<theme>@2x.png`: the Settings window, and
-//!   `-not-saved`, `-focus` and `-white-pages` for its other states.
+//!   `-not-saved`, `-focus` and `-white-pages` for its other states. These
+//!   have a section of the app and the updates; `-shared-only` has neither.
+//!   Each is as tall as the window makes itself.
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use maktab_kit::settings;
 use maktab_kit::shared::{Choices, Language, Store, Theme};
@@ -179,6 +181,15 @@ fn main() {
     surface.dispatch_event(WindowEvent::WindowActiveChanged(true));
     surface.set_size(slint::PhysicalSize::new(2 * 580, 2 * 560));
     let state = window.global::<MaktabSettings>();
+    let draw = |surface: &MinimalSoftwareWindow| {
+        // The window follows what its sections need on the next turns.
+        for _ in 0..4 {
+            draw(surface);
+        }
+        let (tall, needed) = (surface.size().height as f32 / 2., state.get_needed());
+        assert!((tall - needed).abs() < 1., "{tall} tall, needs {needed}");
+        draw(surface)
+    };
     for (name, rtl, dark) in cases {
         choose(rtl, dark);
         save(
@@ -196,6 +207,12 @@ fn main() {
             &folder.join(format!("settings-{name}-white-pages@2x.png")),
         );
         state.set_page(1);
+        window.set_own_sections(false);
+        save(
+            &draw(&surface),
+            &folder.join(format!("settings-{name}-shared-only@2x.png")),
+        );
+        window.set_own_sections(true);
     }
     for _ in 0..2 {
         let text = slint::SharedString::from(Key::Tab);

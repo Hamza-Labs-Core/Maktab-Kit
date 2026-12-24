@@ -439,6 +439,40 @@ fn a_page_of_a_newer_version_stays_when_the_page_is_flipped_here() {
 }
 
 #[test]
+fn the_window_is_as_tall_as_its_sections() {
+    let ui = adopted(None);
+    ui.global::<maktab_kit_gallery::MaktabSettings>()
+        .invoke_open();
+    let window = settings::window::<GallerySettings>().expect("Settings is open");
+    let height = || {
+        for _ in 0..5 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+        }
+        window.window().size().to_logical(1.).height
+    };
+    let needed = || {
+        window
+            .global::<maktab_kit_gallery::MaktabSettings>()
+            .get_needed()
+    };
+    let with_sections = height();
+    assert!((with_sections - needed()).abs() < 2., "{with_sections}");
+
+    // It follows when an app takes sections away or adds them.
+    window.set_own_sections(false);
+    let shared_only = height();
+    assert!((shared_only - needed()).abs() < 2., "{shared_only}");
+    assert!(shared_only + 80. < with_sections, "no empty space is left");
+    window.set_own_sections(true);
+    assert!((height() - with_sections).abs() < 2.);
+
+    // Not once the user has given it a size.
+    window.window().set_size(LogicalSize::new(580., 300.));
+    window.set_own_sections(false);
+    assert!((height() - 300.).abs() < 2.);
+}
+
+#[test]
 fn tab_brings_what_a_small_window_hides_into_view() {
     let ui = adopted(None);
     ui.global::<maktab_kit_gallery::MaktabSettings>()

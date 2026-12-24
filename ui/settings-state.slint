@@ -35,12 +35,16 @@ export global MaktabSettings {
     in-out property <bool> saved: true;
     /// The dark pages to choose from.
     in-out property <[PageSample]> pages;
+    /// The height at which the Settings window shows all its sections.
+    in-out property <length> needed;
 
     /// Open the Settings window (the gear, Ctrl+, the command, a menu item).
     callback open();
     /// What the Settings window's own frame asks for: `drag`, `close` or
     /// `resize0` to `resize7`.
     callback frame(string);
+    /// The sections need this height now.
+    callback fit(length);
     callback choose-language(int);
     callback choose-theme(int);
     callback choose-page(int);

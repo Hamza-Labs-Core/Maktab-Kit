@@ -49,7 +49,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.21" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.23" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -296,6 +296,9 @@ export component AppSettings inherits SettingsWindow {
 }
 ```
 
+The window is as tall as its sections, and follows when they change until the user gives it a size of
+its own. It scrolls only on a screen that is too small for all of it.
+
 `SettingsRow` takes any control; `SettingsChoice` is one of a few, `SettingsSwitch` on or off.
 Both work with the keyboard and screen readers.
 
@@ -373,7 +376,8 @@ maktab_kit::install_help! {
 ```
 
 An app with a title bar of its own shows `if MaktabHelp.ready: HelpButton { }` beside the gear, and
-opens help on F1 with `MaktabHelp.open("")`. `MaktabHelp.open("find")` opens it at a page.
+opens help on F1 alone, without Ctrl, Shift, Alt or Meta, with `MaktabHelp.open("")`. The kit's
+`TitleBar`, its open command field and `ChromeKeys` do that by themselves, and take `Ctrl+,` too. `MaktabHelp.open("find")` opens it at a page.
 
 In the window: `Ctrl+F` goes to the search, which finds Arabic with or without marks and in any
 form of alef, ya and ta marbuta; `Alt+Left` and `Alt+Right` go back and forward; the arrow keys,

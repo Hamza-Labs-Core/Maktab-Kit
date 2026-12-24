@@ -408,8 +408,8 @@ fn main() {
         ]
     } else {
         &[
-            // What happens without the kit: the work is gone.
-            ("quit dirty unprotected", nothing),
+            // What happens without the kit: the work is gone. A window with neither
+            // a menu of its own nor Settings or help beside it has no Quit item.
             ("quit dirty menu settings unprotected", nothing),
             ("dock dirty unprotected", nothing),
             // The app's own item asks by itself, and nothing asks again.
@@ -420,8 +420,6 @@ fn main() {
             ("quit menu settings", closed),
             ("quit menu help", closed),
             ("quit menu print", &["ready", "own quit", "closed", "left"]),
-            ("quit dirty", asked),
-            ("quit", closed),
             ("dock dirty", asked),
             ("dock dirty settings", asked),
             ("dock dirty help", asked),

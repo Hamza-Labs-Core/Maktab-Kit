@@ -587,8 +587,8 @@ maktab_kit::install_unsaved! { ui: ui, types: crate }
   and this one answers `keep`. `print_window::hold_close` still comes first in
   `on_close_requested`: it also holds a window that has nothing unsaved.
 - **Quit on macOS**: call [`session::install`](#when-the-app-or-the-computer-stops) for the window
-  with the document. The Quit that Slint adds to a window without a menu of its own, also for Cmd+Q
-  while Settings or help is active, ends the app without asking; so does Quit from the Dock.
+  with the document. The Quit that Slint adds for Settings and help, also for Cmd+Q while one of
+  them is active, ends the app without asking; so does Quit from the Dock.
   `session` catches them all, brings the window with the document to the front and closes it like
   the close button, so the question comes once for each window with unsaved work, and not at all
   when nothing is unsaved. An app may

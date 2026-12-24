@@ -548,7 +548,7 @@ fn is_cut_short(previous: &Path) -> bool {
 
 /// Some drives cannot, and the files in it are there all the same.
 #[cfg(unix)]
-fn flush_folder(folder: &Path) {
+pub(crate) fn flush_folder(folder: &Path) {
     let _ = fs::File::open(folder).and_then(|f| f.sync_all());
 }
 

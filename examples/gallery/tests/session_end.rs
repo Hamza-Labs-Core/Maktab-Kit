@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The end of the session and Quit, each in a program of its own: the system
-//! ends this one for real. Windows gets its two messages, macOS and Linux the
-//! signal, and macOS also Quit from the menu, with Settings, help or the print
-//! window in front, and the message of a shutdown.
+//! ends this one for real. Windows gets its two messages, for one window and for
+//! three, macOS and Linux the signal, and macOS also Quit from the menu, with
+//! Settings, help or the print window in front, and the message of a shutdown.
 //!
 //! What a program did stands in a file, since it may not get to say it.
 #[path = "../../../print/tests/sample/mod.rs"]
@@ -35,11 +35,23 @@ fn later(milliseconds: u64, then: impl FnOnce() + 'static) {
     Timer::single_shot(Duration::from_millis(milliseconds), then);
 }
 
+/// The most that the windows may take together for one message.
+fn limit(case: &str) -> Duration {
+    if case.starts_with("term") || case.starts_with("hangup") {
+        maktab_kit::session::SIGNAL
+    } else {
+        maktab_kit::session::TIME
+    }
+}
+
 /// Three windows with unsaved work in one program.
 fn three(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
     let (stays, panics, fails) = (has("stays"), has("panics"), has("fails"));
-    let before = Rc::new(Cell::new(maktab_kit::session::TIME));
+    let limit = limit(case);
+    let before = Rc::new(Cell::new(limit));
+    // The first window needs long, once.
+    let slow = Rc::new(Cell::new(has("slow")));
     let windows: Vec<_> = (1..=3)
         .map(|number| {
             let ui = PrintSample::new().unwrap();
@@ -62,13 +74,26 @@ fn three(case: &str) {
                 });
                 CloseRequestResponse::KeepWindowShown
             });
-            let before = before.clone();
+            let (before, slow) = (before.clone(), slow.clone());
             maktab_kit::session::install(
                 &ui,
                 move |_, left| {
-                    // Each one takes some of the time from those after it.
-                    assert!(left <= before.replace(left));
-                    assert!(number == 1 || left < maktab_kit::session::TIME);
+                    if number == 1 {
+                        // Every message has its own time.
+                        assert!(left <= limit && left > limit / 2);
+                    } else {
+                        // Each one takes some of it from those after it.
+                        assert!(left < limit && left <= before.get());
+                    }
+                    before.set(left);
+                    if left.is_zero() {
+                        log(&format!("no time {number}"));
+                        return false;
+                    }
+                    if slow.take() {
+                        // All of it on Windows, and there is more after a signal.
+                        std::thread::sleep(left.min(Duration::from_secs(4)));
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                     assert!(!panics || number != 1, "this window has a mistake");
                     if fails && number == 1 {
@@ -83,10 +108,12 @@ fn three(case: &str) {
             ui
         })
         .collect();
-    let (weak, what) = (windows[0].as_weak(), case.to_owned());
+    let all: Vec<_> = windows.iter().map(|ui| ui.as_weak()).collect();
+    let what = case.to_owned();
     later(1500, move || {
         log("ready");
-        system::end(&weak.unwrap(), &what);
+        let all: Vec<_> = all.iter().map(|ui| ui.unwrap()).collect();
+        system::end(&all, &what);
     });
     later(8000, || {
         log("goes on");
@@ -94,6 +121,34 @@ fn three(case: &str) {
     });
     slint::run_event_loop().unwrap();
     log("left");
+}
+
+/// Go on once the window that should be in front is: the app's own, or the
+/// one that was opened over it. Its menu is the one that shows then. A program
+/// that has just started can need long for that.
+#[cfg(target_os = "macos")]
+fn in_front(ui: &PrintSample, own: bool, start: Instant, then: impl FnOnce() + 'static) {
+    let is_so = system::is_own_in_front(ui) == Some(own);
+    if !is_so && start.elapsed() > Duration::from_secs(20) {
+        let name = if own {
+            "the app's window"
+        } else {
+            "the opened window"
+        };
+        // In the list of what happened, where the failure is read.
+        log(&format!("{name} was not in front after 20 seconds"));
+        panic!("{name} was not in front after 20 seconds");
+    }
+    let weak = ui.as_weak();
+    later(200, move || {
+        let ui = weak.unwrap();
+        // In front the whole time: the window has heard of it as well.
+        if is_so && system::is_own_in_front(&ui) == Some(own) {
+            then();
+        } else {
+            in_front(&ui, own, start, then);
+        }
+    });
 }
 
 fn child(case: &str) {
@@ -144,10 +199,11 @@ fn child(case: &str) {
     });
     if !has("unprotected") {
         let unsaved = dirty.clone();
+        let limit = limit(case);
         maktab_kit::session::install(
             &ui,
             move |_, left| {
-                assert!(left <= maktab_kit::session::TIME && !left.is_zero());
+                assert!(left <= limit && !left.is_zero());
                 if unsaved.get() {
                     log("kept");
                 }
@@ -160,16 +216,9 @@ fn child(case: &str) {
 
     let weak = ui.as_weak();
     let over = case.to_owned();
-    later(1000, move || {
+    let open = move || {
         let ui = weak.unwrap();
         let has = |word: &str| over.split(' ').any(|w| w == word);
-        if cfg!(target_os = "macos") {
-            // Started by a program and not by a person, it is not the active
-            // app, and only an active window sets its menu.
-            use slint::winit_030::WinitWindowAccessor;
-            ui.window()
-                .with_winit_window(|window| window.focus_window());
-        }
         if has("settings") {
             ui.global::<MaktabSettings>().invoke_open();
         }
@@ -185,32 +234,60 @@ fn child(case: &str) {
             );
             assert!(ui.global::<PrintState>().get_open());
         }
-    });
+    };
     let weak = ui.as_weak();
     let what = case.to_owned();
-    later(2500, move || {
+    let end = move || {
         log("ready");
-        system::end(&weak.unwrap(), &what);
-    });
-    // Still here: the person is being asked, or goes on.
-    let weak = ui.as_weak();
-    later(4500, move || {
         let ui = weak.unwrap();
-        log(if ui.get_asks_unsaved() {
-            "waits for the answer"
-        } else {
-            "goes on"
+        // Still here: the person is being asked, or goes on.
+        let weak = ui.as_weak();
+        later(2000, move || see(&weak.unwrap()));
+        system::end(&[ui], &what);
+    };
+    #[cfg(not(target_os = "macos"))]
+    {
+        later(1000, open);
+        later(2500, end);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The print window lies over the document, in the same window.
+        let own = !has("settings") && !has("help");
+        let weak = ui.as_weak();
+        later(1000, move || {
+            use slint::winit_030::WinitWindowAccessor;
+            let ui = weak.unwrap();
+            // Started by a program and not by a person, it is not the active
+            // app, and only an active window sets its menu.
+            ui.window()
+                .with_winit_window(|window| window.focus_window());
+            let weak = ui.as_weak();
+            // Opened earlier, the other window could lose the front to this one.
+            in_front(&ui, true, Instant::now(), move || {
+                open();
+                in_front(&weak.unwrap(), own, Instant::now(), end);
+            });
         });
-        assert!(!ui.get_asks_unsaved() || !ui.global::<PrintState>().get_open());
-        if ui.get_asks_unsaved() {
-            ui.set_asks_unsaved(false);
-            ui.invoke_answered(UnsavedAnswer::Discard);
-        } else {
-            slint::quit_event_loop().unwrap();
-        }
-    });
+    }
     slint::run_event_loop().unwrap();
     log("left");
+}
+
+/// What the person sees some time after the end was sent.
+fn see(ui: &PrintSample) {
+    log(if ui.get_asks_unsaved() {
+        "waits for the answer"
+    } else {
+        "goes on"
+    });
+    assert!(!ui.get_asks_unsaved() || !ui.global::<PrintState>().get_open());
+    if ui.get_asks_unsaved() {
+        ui.set_asks_unsaved(false);
+        ui.invoke_answered(UnsavedAnswer::Discard);
+    } else {
+        slint::quit_event_loop().unwrap();
+    }
 }
 
 #[cfg(windows)]
@@ -224,7 +301,7 @@ mod system {
         SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
 
-    pub fn end(ui: &PrintSample, case: &str) {
+    fn native(ui: &PrintSample) -> HWND {
         let window = ui.window().with_winit_window(|window| {
             let handle = window.window_handle().unwrap().as_raw();
             let RawWindowHandle::Win32(handle) = handle else {
@@ -232,13 +309,42 @@ mod system {
             };
             handle.hwnd.get() as HWND
         });
-        let send = |message, w| {
-            // SAFETY: a window of this thread, and messages without pointers.
-            unsafe { SendMessageW(window.unwrap(), message, w, 0) }
+        window.unwrap()
+    }
+
+    /// Every window hears the question before the first one hears the end.
+    pub fn end(all: &[PrintSample], case: &str) {
+        let windows: Vec<HWND> = all.iter().map(native).collect();
+        // SAFETY: windows of this thread, and messages without pointers.
+        let send = |window, message, w| unsafe { SendMessageW(window, message, w, 0) };
+        let ask = move |windows: &[HWND]| {
+            for window in windows {
+                let answer = send(*window, WM_QUERYENDSESSION, 0);
+                assert_eq!(answer, 1, "the shutdown goes on");
+            }
         };
-        assert_eq!(send(WM_QUERYENDSESSION, 0), 1, "the shutdown goes on");
+        ask(&windows);
         // Another program stopped it, or it really comes.
-        send(WM_ENDSESSION, usize::from(!case.contains("called-off")));
+        let comes = usize::from(!case.contains("called-off"));
+        let again = case.contains("again");
+        let tell = move || {
+            for window in &windows {
+                send(*window, WM_ENDSESSION, comes);
+            }
+            if again {
+                // The app is still there, and the next end comes right after.
+                ask(&windows);
+                for window in &windows {
+                    send(*window, WM_ENDSESSION, 1);
+                }
+            }
+        };
+        if case.contains("late") {
+            // Longer than all of them together may take for one message.
+            super::later(3300, tell);
+        } else {
+            tell();
+        }
     }
 }
 
@@ -246,7 +352,7 @@ mod system {
 mod system {
     use maktab_kit_gallery::PrintSample;
 
-    pub fn end(_: &PrintSample, case: &str) {
+    pub fn end(_: &[PrintSample], case: &str) {
         super::signal(if case.contains("hangup") {
             "HUP"
         } else {
@@ -267,11 +373,34 @@ mod system {
     use maktab_kit_gallery::PrintSample;
     use objc2::runtime::{AnyObject, Sel};
     use objc2::{class, msg_send};
+    use slint::ComponentHandle;
+    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::{CStr, c_char};
     use std::ptr::null_mut;
 
     const fn code(letters: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*letters)
+    }
+
+    /// Whether the window with the keys is this one, or `None` if the app has none.
+    pub fn is_own_in_front(ui: &PrintSample) -> Option<bool> {
+        let own = ui.window().with_winit_window(|window| {
+            let handle = window.window_handle().unwrap().as_raw();
+            let RawWindowHandle::AppKit(handle) = handle else {
+                panic!("no window of macOS")
+            };
+            let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+            // SAFETY: a view of this thread that its window holds.
+            let own: *mut AnyObject = unsafe { msg_send![view, window] };
+            own
+        });
+        // SAFETY: plain messages of AppKit on the main thread, with its types.
+        let front: *mut AnyObject = unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            msg_send![app, keyWindow]
+        };
+        (!front.is_null()).then(|| own == Some(front))
     }
 
     /// The Quit item of the menu that shows now: that of the active window.
@@ -332,7 +461,7 @@ mod system {
         }
     }
 
-    pub fn end(_: &PrintSample, case: &str) {
+    pub fn end(_: &[PrintSample], case: &str) {
         match case.split(' ').next().unwrap() {
             "quit" => choose_quit(),
             "dock" => send_quit(None),
@@ -392,6 +521,12 @@ fn main() {
     let nothing: &[&str] = &["ready"];
     #[cfg_attr(windows, allow(unused))]
     let three_kept: &[&str] = &["ready", "kept 1", "kept 2", "kept 3"];
+    let three_twice: &[&str] = &[
+        "ready", "kept 1", "kept 2", "kept 3", "kept 1", "kept 2", "kept 3", "goes on", "left",
+    ];
+    let others_twice: &[&str] = &[
+        "ready", "kept 2", "kept 3", "kept 2", "kept 3", "goes on", "left",
+    ];
     let own: &[&str] = &[
         "ready",
         "own quit",
@@ -408,6 +543,66 @@ fn main() {
             ),
             ("called-off dirty", &["ready", "kept", "goes on", "left"]),
             ("shutdown", &["ready", "goes on", "left"]),
+            ("shutdown three", three_twice),
+            ("shutdown three late", three_twice),
+            (
+                "called-off three",
+                &["ready", "kept 1", "kept 2", "kept 3", "goes on", "left"],
+            ),
+            // The time that the first one took says nothing about the next.
+            (
+                "called-off three slow again",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
+            (
+                "shutdown three slow again",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
+            ("shutdown three panics", others_twice),
+            ("shutdown three fails unheard", others_twice),
+            (
+                "shutdown three slow",
+                &[
+                    "ready",
+                    "kept 1",
+                    "no time 2",
+                    "no time 3",
+                    "kept 1",
+                    "kept 2",
+                    "kept 3",
+                    "goes on",
+                    "left",
+                ],
+            ),
         ]
     } else if cfg!(target_os = "linux") {
         &[
@@ -415,6 +610,7 @@ fn main() {
             ("hangup dirty", kept),
             ("term", nothing),
             ("term three", three_kept),
+            ("term three slow", three_kept),
             ("term three panics", &["ready", "kept 2", "kept 3"]),
             ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
         ]
@@ -445,6 +641,7 @@ fn main() {
             ("term dirty", kept),
             ("term", nothing),
             ("shutdown three", three_kept),
+            ("term three slow", three_kept),
             ("shutdown three panics", &["ready", "kept 2", "kept 3"]),
             ("hangup three fails unheard", &["ready", "kept 2", "kept 3"]),
             // One question after the other, and one that goes on stops Quit.

@@ -2,7 +2,7 @@
 # Writes the licenses of the Rust libraries in an app, as its release does, and
 # fails when one has no license text. For an app's CI on pull requests:
 #
-#   - uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.40
+#   - uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.41
 #     with:
 #       package: jadawel
 #

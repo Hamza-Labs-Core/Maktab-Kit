@@ -39,6 +39,8 @@ export struct PrintRow {
 
 export global PrintState {
     in-out property <bool> open;
+    /// The language of the window, which can change while it is open.
+    out property <bool> arabic: Tokens.rtl;
     in property <[PrintRow]> rows;
     /// The sheet shown, counted from 0, and how many there are.
     in property <int> page;
@@ -48,6 +50,10 @@ export global PrintState {
     in property <bool> busy;
     in property <string> message;
     in property <bool> failed;
+    /// What to know about these pages; never an error.
+    in property <string> notes;
+    /// Why these pages cannot be saved as a PDF.
+    in property <string> why-not-saved;
     in property <bool> can-print;
     in property <bool> can-save;
     /// A job is on its way to the printer: `close` asks before it stops it.
@@ -529,6 +535,10 @@ export component PrintPanel inherits Rectangle {
     property <bool> asking: PrintState.asking;
     changed asking => { if !root.asking { keys.focus(); } }
 
+    // The words of the rows come from Rust.
+    property <bool> arabic: PrintState.arabic;
+    changed arabic => { PrintState.refresh(); }
+
     // Nothing under the panel gets the pointer or the wheel.
     TouchArea { scroll-event(e) => { accept } }
 
@@ -600,16 +610,27 @@ export component PrintPanel inherits Rectangle {
                 }
             }
             footer := Rectangle {
-                property <length> note: PrintState.message != "" ? 40px : 0px;
+                // Two lines have room; what needs more gets more, up to half
+                // of the panel. Longer notes scroll.
+                property <length> limit: max(36px, root.height / 2 - 60px);
+                property <length> news: PrintState.message == "" ? 0px
+                    : PrintState.notes == "" ? max(36px, min(message.preferred-height, self.limit))
+                    : min(message.preferred-height, self.limit * 0.6);
+                property <length> gap: PrintState.message != "" && PrintState.notes != "" ? 4px : 0px;
+                property <length> told: PrintState.notes == "" ? 0px
+                    : max(PrintState.message == "" ? 36px : 16px, min(notes-text.preferred-height, self.limit - self.news - self.gap));
+                property <length> words: self.news + self.gap + self.told;
+                property <length> note: self.words > 0px ? self.words + 4px : 0px;
                 y: parent.height - self.height;
                 width: 100%;
                 height: 60px + self.note;
                 Rectangle { y: 0px; height: 1px; background: Tokens.border-card; }
-                if PrintState.message != "": Text {
+                message := Text {
+                    visible: self.text != "";
                     x: root.pad;
                     y: 8px;
                     width: parent.width - 2 * root.pad;
-                    height: 36px;
+                    height: footer.news;
                     text: PrintState.message;
                     color: PrintState.failed ? Tokens.err-ink : Tokens.ink-body;
                     font-size: 12px;
@@ -618,12 +639,55 @@ export component PrintPanel inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-alignment: Tokens.rtl ? right : left;
                 }
+                // The arrows read notes that do not fit.
+                notes-keys := FocusScope {
+                    x: root.pad - 6px;
+                    y: notes.y - 2px;
+                    width: parent.width - 2 * root.pad + 12px;
+                    height: notes.height + 4px;
+                    enabled: notes.visible && notes.longer;
+                    focus-on-click: false;
+                    accessible-role: groupbox;
+                    accessible-label: KitText.print-notes;
+                    accessible-description: PrintState.notes;
+                    function move(by: length) {
+                        notes.content-y = min(0px, max(notes.height - notes.content-height, notes.content-y + by));
+                    }
+                    key-pressed(e) => {
+                        if e.text == Key.UpArrow { self.move(32px); return accept; }
+                        if e.text == Key.DownArrow { self.move(-32px); return accept; }
+                        return reject;
+                    }
+                    if notes-keys.has-focus: Ring { }
+                }
+                notes := ScrollView {
+                    property <bool> longer: notes-text.preferred-height > self.height + 1px;
+                    visible: PrintState.notes != "";
+                    y: 8px + footer.news + footer.gap;
+                    width: 100%;
+                    height: footer.told;
+                    content-width: self.visible-width;
+                    content-height: max(self.height, notes-text.preferred-height);
+                    notes-text := Text {
+                        x: root.pad;
+                        width: footer.width - 2 * root.pad;
+                        height: max(notes.height, self.preferred-height);
+                        text: PrintState.notes;
+                        changed text => { notes.content-y = 0px; }
+                        color: Tokens.ink-body;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-alignment: Tokens.rtl ? right : left;
+                    }
+                }
                 save-button := IconLabelButton {
                     x: Tokens.rtl ? print-button.x - self.width - 8px : print-button.x + print-button.width + 8px;
                     y: parent.height - 46px;
                     size: 32px;
                     icon: AppIcons.export;
                     label: KitText.save-pdf;
+                    description: PrintState.why-not-saved;
                     enabled: PrintState.can-save;
                     clicked => { PrintState.save(); }
                 }

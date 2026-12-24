@@ -911,7 +911,11 @@ export component TitleBar inherits Rectangle {
 /// Mac), wherever keyboard focus is inside it. The title bar and its command
 /// field take the last two by themselves. Give it focus at startup
 /// (`forward-focus` on the window) so the shortcut works from the start.
+///
+/// A click does not bring the focus here: that would take it from a scope of the
+/// app inside this one, and the app's own shortcuts would stop.
 export component ChromeKeys inherits FocusScope {
+    focus-on-click: false;
     callback open-palette();
     // K, and the letter on the same key in the Arabic layout.
     function handle(e: KeyEvent) -> EventResult {

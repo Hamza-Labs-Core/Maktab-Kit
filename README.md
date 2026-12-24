@@ -50,7 +50,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.32" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.33" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -759,6 +759,12 @@ directional icon also give `mirrored`; `cargo test` (`tests/icons.rs`) checks th
 exact left-right flip, and its failure message prints the value to paste. A new group is a new
 file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 
+## Upgrading to 0.9.33
+
+- A click on an empty place no longer brings the focus to `ChromeKeys`, so the app's own shortcuts
+  go on. An app where such a click is to end typing calls `focus()` in a `TouchArea`, as the gallery
+  does.
+
 ## Upgrading to 0.9.30
 
 - Ctrl and an arrow stop where a word starts on Windows and Linux, in every `Field` and in text
@@ -766,8 +772,9 @@ file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
   than on macOS.
 - In an Arabic line each press by words moves the caret to the side of the arrow, also beside a
   number, on every system. Before a number it stops at the end of the word before.
-- Ctrl with Backspace or Delete in a `Field` deletes to where Ctrl with an arrow stops. A text input
-  of the app's own asks `CaretKeys.word-to-delete(...)`, selects up to there and returns `reject`.
+- Ctrl with Backspace or Delete in a `Field` deletes to where a word starts, in the order of the
+  text. Beside a number in an Arabic line Ctrl with an arrow stops elsewhere. A text input of the
+  app's own asks `CaretKeys.word-to-delete(...)`, selects up to there and returns `reject`.
 - `caret::spot` puts the caret right after something that no letter stands for, such as a picture
   that floats, at its place and no longer after the next letter. An app whose rows have the marks
   of lists among their letters adds `Rows::blank`: where the caret is in an item without text.

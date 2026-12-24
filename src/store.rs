@@ -1267,9 +1267,17 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => fs::remove_file(from),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // Memory cards and some shares have no links.
-        Err(_) if matches!(to.try_exists(), Ok(false)) => fs::rename(from, to),
-        Err(e) => Err(e),
+        // Memory cards and some shares have no links. An empty file takes the
+        // name there, which fails when there is one, and is then replaced.
+        Err(_) => {
+            drop(fs::File::create_new(to)?);
+            fs::rename(from, to).inspect_err(|_| {
+                // Only the empty file from above is ours to remove.
+                if fs::metadata(to).is_ok_and(|file| file.len() == 0) {
+                    let _ = fs::remove_file(to);
+                }
+            })
+        }
     }
 }
 
@@ -1789,14 +1797,21 @@ mod tests {
             Err(e) => println!("persist_noclobber alone: fails, {:?}", e.error),
         }
         let _ = fs::remove_file(&plain);
-        drop(fs::File::create_new(&path).unwrap());
+        move_new(&temp, &path).unwrap();
+        // The next one does not replace it.
+        fs::write(&temp, b"late").unwrap();
         assert_eq!(
-            fs::File::create_new(&path).unwrap_err().kind(),
+            move_new(&temp, &path).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        fs::rename(&temp, &path).unwrap();
+        fs::remove_file(&temp).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"zero");
+        // Only to know: no save fails when the drive refuses it.
         #[cfg(unix)]
-        fs::File::open(dir.path()).unwrap().sync_all().unwrap();
+        println!(
+            "flushing the folder: {:?}",
+            fs::File::open(dir.path()).and_then(|folder| folder.sync_all())
+        );
 
         let mut doc = Document::from_input(&path, b"zero".to_vec());
         for bytes in [&b"one"[..], b"two, longer"] {

@@ -394,28 +394,45 @@ pub fn install(
     Ok(kept)
 }
 
-fn profile(app: &AppSpec) -> io::Result<PathBuf> {
-    let home = desktop::home()?;
-    let base = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else if app.id == AppId::Nosos {
-        std::env::var_os("XDG_STATE_HOME")
+/// The folders with the data of an app.
+fn profiles(app: &AppSpec) -> io::Result<Vec<PathBuf>> {
+    let var = |name| {
+        std::env::var_os(name)
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .unwrap_or(home.join(".local/state"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or(home.join(".local/share"))
     };
-    Ok(
-        fs_ops::resolve_user_path(&base).join(if app.id == AppId::Bareed {
-            "Bareed/Desktop"
+    let (data, state) = (var("XDG_DATA_HOME"), var("XDG_STATE_HOME"));
+    Ok(profiles_in(app, &desktop::home()?, data, state))
+}
+
+fn profiles_in(
+    app: &AppSpec,
+    home: &Path,
+    data: Option<PathBuf>,
+    state: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let bases = if cfg!(target_os = "macos") {
+        vec![home.join("Library/Application Support")]
+    } else {
+        // Nosos keeps everything here, and the other apps their copies of
+        // unsaved work (`maktab_kit::recovery::folder`).
+        let state = state.unwrap_or_else(|| home.join(".local/state"));
+        let data = data.unwrap_or_else(|| home.join(".local/share"));
+        if app.id == AppId::Nosos {
+            vec![state]
         } else {
-            &app.name_en
-        }),
-    )
+            vec![data, state]
+        }
+    };
+    let name = if app.id == AppId::Bareed {
+        "Bareed/Desktop"
+    } else {
+        &app.name_en
+    };
+    bases
+        .iter()
+        .map(|base| fs_ops::resolve_user_path(base).join(name))
+        .collect()
 }
 
 fn delete_profile(path: &Path, kept: &mut Vec<PathBuf>) {
@@ -425,6 +442,10 @@ fn delete_profile(path: &Path, kept: &mut Vec<PathBuf>) {
             .any(|part| matches!(part, std::path::Component::ParentDir))
     {
         kept.push(path.to_owned());
+        return;
+    }
+    // An app that never kept anything here.
+    if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return;
     }
     // Only the explicit profile choice grants this permission. Never cross
@@ -459,7 +480,9 @@ pub fn uninstall(app: &AppSpec, delete_data: bool) -> io::Result<Vec<PathBuf>> {
         .map_err(|e| io::Error::other(format!("{e:?}")))?;
     let mut kept = desktop::unregister(app, &dir)?;
     if delete_data {
-        delete_profile(&profile(app)?, &mut kept);
+        for profile in profiles(app)? {
+            delete_profile(&profile, &mut kept);
+        }
     }
     if !result.kept.is_empty() {
         kept.push(dir)
@@ -756,6 +779,46 @@ mod tests {
         assert_eq!(kept, vec![other.clone()]);
         assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(fs::read(other.join("personal")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn delete_my_data_takes_the_copies_of_unsaved_work_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        for app in crate::catalog::official_catalog() {
+            // The place that `maktab_kit::recovery::folder` gives.
+            let state = if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".local/state"
+            };
+            let name = if app.id == AppId::Bareed {
+                "Bareed/Desktop"
+            } else {
+                &app.name_en
+            };
+            let copies = home.join(state).join(name).join("recovery");
+            fs::create_dir_all(&copies).unwrap();
+            fs::write(copies.join("1a-1-0.txt"), "note").unwrap();
+            let folders = profiles_in(&app, &home, None, None);
+            let mut kept = Vec::new();
+            for folder in &folders {
+                delete_profile(folder, &mut kept);
+            }
+            // A folder that is not there is not one that was kept.
+            assert!(kept.is_empty(), "{kept:?}");
+            assert!(!copies.parent().unwrap().exists(), "{folders:?}");
+        }
+        // The folders that the person chose for the system count.
+        let app = crate::catalog::official_catalog()
+            .into_iter()
+            .find(|app| app.id == AppId::Jadawel)
+            .unwrap();
+        let (data, state) = (home.join("data"), home.join("state"));
+        let folders = profiles_in(&app, &home, Some(data.clone()), Some(state.clone()));
+        if cfg!(target_os = "linux") {
+            assert_eq!(folders, [data.join("Jadawel"), state.join("Jadawel")]);
+        }
     }
 
     #[test]

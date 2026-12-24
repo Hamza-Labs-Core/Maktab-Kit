@@ -141,9 +141,14 @@ fn recovery_prefix(path: &Path) -> String {
 // Never clean up a name alone. A sync client can reuse a staging or
 // backup name while the editor is validating it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileId(u64, u64, u64);
+pub(crate) struct FileId(u64, u64, u64);
 
-fn identity(file: &fs::File) -> io::Result<FileId> {
+pub(crate) fn identity(file: &fs::File) -> io::Result<FileId> {
+    #[cfg(test)]
+    if let Some(next) = tests::RENUMBERS.get() {
+        tests::RENUMBERS.set(Some(next + 1));
+        return Ok(FileId(0, next, file.metadata()?.len()));
+    }
     #[cfg(windows)]
     {
         let info = file_info(file)?;
@@ -301,7 +306,9 @@ impl Refused {
             io::ErrorKind::NotFound => Self::Gone,
             io::ErrorKind::AlreadyExists => Self::Changed,
             io::ErrorKind::WouldBlock => Self::Busy,
-            io::ErrorKind::Unsupported => Self::Linked,
+            // Ours says that something would be lost. One of the system only
+            // says that the drive cannot do something.
+            io::ErrorKind::Unsupported if error.raw_os_error().is_none() => Self::Linked,
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::Full,
             io::ErrorKind::Other | io::ErrorKind::InvalidData => Self::Unverified,
             _ => Self::Failed,
@@ -469,20 +476,33 @@ fn working_prefix(path: &Path) -> String {
 }
 
 /// Put a document back under its name when a save stopped between two moves,
-/// which only drives without a real replacement need. Call before opening.
+/// which only drives without a real replacement need. Its name can be missing
+/// then, or belong to an empty file. Call before opening.
 pub fn restore_missing(path: &Path) -> bool {
-    if !matches!(path.try_exists(), Ok(false)) || path.symlink_metadata().is_ok() {
-        return false;
-    }
-    let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
-        return false;
-    };
-    let folder = if folder.as_os_str().is_empty() {
-        Path::new(".")
+    let empty = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() == 0);
+    let emptied = empty(path);
+    let path = if emptied {
+        let Ok(path) = resolve(path) else {
+            return false;
+        };
+        path
     } else {
-        folder
+        if !matches!(path.try_exists(), Ok(false)) || path.symlink_metadata().is_ok() {
+            return false;
+        }
+        let (Some(name), Some(folder)) = (path.file_name(), path.parent()) else {
+            return false;
+        };
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        folder.join(name)
     };
-    let path = folder.join(name);
+    let Some(folder) = path.parent() else {
+        return false;
+    };
     let Ok(claim) = claim(&path) else {
         return false;
     };
@@ -491,18 +511,45 @@ pub fn restore_missing(path: &Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
+        .map(|e| e.path())
+        .filter(|file| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
             name.starts_with(&prefix)
                 && name.ends_with(".previous")
+                && fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() > 0)
+                && (!emptied || is_cut_short(file))
                 // The old version of a completed save is not the document.
-                && !pending_backup(&e.path())
+                && !pending_backup(file)
         })
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
-    let restored = previous.is_some_and(|e| move_new(&e.path(), &path).is_ok());
+        .max_by_key(|file| fs::metadata(file).and_then(|m| m.modified()).ok());
+    let restored = previous.is_some_and(|file| {
+        if emptied {
+            // In one step, so that the name is never missing.
+            empty(&path) && fs::rename(&file, &path).is_ok()
+        } else {
+            move_new(&file, &path).is_ok()
+        }
+    });
+    #[cfg(unix)]
+    if restored {
+        flush_folder(folder);
+    }
     drop(claim);
     restored
+}
+
+/// Whether the new file is still beside this old version: then the save never
+/// gave it the name of the document. It is not so when a person or another
+/// program emptied the document, nor while the save is still running.
+fn is_cut_short(previous: &Path) -> bool {
+    let new = previous.with_extension("");
+    fs::metadata(&new).is_ok_and(|m| m.is_file()) && !active(&new)
+}
+
+/// Some drives cannot, and the files in it are there all the same.
+#[cfg(unix)]
+fn flush_folder(folder: &Path) {
+    let _ = fs::File::open(folder).and_then(|f| f.sync_all());
 }
 
 /// Write a document and leave another version beside it, the way a save that
@@ -591,6 +638,28 @@ impl Document {
             confirmed: None,
         }
     }
+    /// The document of a recovery copy that was restored. The file at `path` may
+    /// have changed since the copy was made: unless it still is the one with
+    /// this [`stamp`](crate::recovery::stamp), the first save asks before it
+    /// replaces the file. Do not take [`input`](Self::input) for what is on
+    /// screen here.
+    #[cfg(feature = "recovery")]
+    pub fn restored(path: &Path, stamp: Option<&str>) -> Self {
+        let now = Version::read(path).ok();
+        let same = now.filter(|now| stamp == Some(crate::recovery::stamp(&now.bytes).as_str()));
+        Self {
+            // A file that no save takes for the one on disk.
+            current: same.or_else(|| {
+                let path = resolve(path).ok()?;
+                Some(Version {
+                    path,
+                    bytes: Vec::new(),
+                })
+            }),
+            imported: true,
+            confirmed: None,
+        }
+    }
     /// Original parser input, only until the first successful save.
     pub fn input(&self) -> Option<&[u8]> {
         self.current
@@ -618,7 +687,8 @@ impl Document {
             };
             let id = identity(&open).ok();
             drop(open);
-            if fs::read(&file).is_ok_and(|bytes| bytes == current.bytes) {
+            // An empty one is only the name that a move had taken.
+            if fs::read(&file).is_ok_and(|bytes| bytes.is_empty() || bytes == current.bytes) {
                 let _ = fs::remove_file(file);
                 continue;
             }
@@ -750,7 +820,7 @@ fn publish_in(
     let mut tmp = Some(tmp);
     drop(patience.run(in_use_or_denied, || {
         let file = tmp.take().ok_or(io::ErrorKind::NotFound)?;
-        file.persist_noclobber(&staged).map_err(|e| {
+        persist_new(file, &staged).map_err(|e| {
             tmp = Some(e.file);
             e.error
         })
@@ -761,7 +831,7 @@ fn publish_in(
     // Every attempt looks again whether the file is still the one that was
     // read. Nothing of ours is open between two attempts, so another program
     // can finish its own save, and then this one is refused.
-    let (file, backup) = match patience.run(in_use_or_denied, || -> io::Result<_> {
+    let (file, number, backup) = match patience.run(in_use_or_denied, || -> io::Result<_> {
         prepare(path, &fs::File::open(&staged)?)?;
         step("replace")?;
         #[cfg(windows)]
@@ -782,8 +852,9 @@ fn publish_in(
         single_link(&fs::File::open(path)?)?;
         step("staged")?;
         ours = Some(mark(&fs::File::open(&staged)?)?);
+        let number = identity(&file).ok();
         let backup = exchange(path, &staged)?;
-        Ok((file, backup))
+        Ok((file, number, backup))
     }) {
         Ok(pair) => pair,
         Err(e) => {
@@ -791,7 +862,11 @@ fn publish_in(
                 return Err(io::Error::other(Orphaned(staged)));
             }
             match fs::File::open(&staged) {
-                Ok(new) if identity(&new).ok() == Some(staged_id) => {
+                // Some network drives number a file anew after a rename.
+                Ok(new)
+                    if identity(&new).ok() == Some(staged_id)
+                        || fs::read(&staged).is_ok_and(|now| now == bytes) =>
+                {
                     let mark = mark(&new).ok();
                     drop(new);
                     if fs::remove_file(&staged).is_err() {
@@ -806,6 +881,13 @@ fn publish_in(
         }
     };
     step("exchanged")?;
+    // A drive that says yes to a swap and only renames has no old version left.
+    // The document is saved under its name.
+    #[cfg(unix)]
+    if matches!(backup.try_exists(), Ok(false)) && fs::read(path).is_ok_and(|now| now == bytes) {
+        flush_folder(folder);
+        return Ok(());
+    }
     // The pathname can change even with a live handle. Check both identities.
     #[cfg(windows)]
     let displaced_guard = patience
@@ -841,7 +923,7 @@ fn publish_in(
                 .to_string_lossy()
                 .trim_start_matches(&working)
         ));
-        copy.persist_noclobber(&name).map_err(|e| e.error)?;
+        persist_new(copy, &name).map_err(|e| e.error)?;
         if !linked && displaced.as_deref().ok() == Some(old.bytes.as_slice()) {
             let _ = fs::remove_file(backup);
         }
@@ -851,6 +933,9 @@ fn publish_in(
         // Never leave an unverified installation in place. Keep unexpected
         // bytes under a recovery name rather than deleting a third party edit.
         let previous = mark(&displaced_guard).ok();
+        // A drive may number a file anew when it gets another name. Then the
+        // number does not tell whether the file in place is ours.
+        let numbered = number.is_some() && identity(&displaced_guard).ok() == number;
         drop(displaced_guard);
         drop(file);
         // On Windows nobody can write it from here until it is swapped back. A
@@ -867,6 +952,7 @@ fn publish_in(
                 && !again.is_empty()
                 && installed.as_ref().is_ok_and(|bytes| *bytes == again);
             if whole
+                && numbered
                 && !linked
                 && displaced.as_deref().ok() == Some(old.bytes.as_slice())
                 && fs::remove_file(&backup).is_err()
@@ -894,15 +980,20 @@ fn publish_in(
     if displaced.as_deref().ok() != Some(old.bytes.as_slice()) {
         return Err(io::Error::other(Displaced(backup)));
     }
+    // The new file has to be on the drive before the old one goes.
+    #[cfg(unix)]
+    flush_folder(folder);
     let previous = identity(&displaced_guard)?;
-    if fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
-        && fs::remove_file(&backup).is_err()
-    {
+    // Some network drives number a file anew each time. An old version that
+    // stayed would be offered as unsaved work.
+    let same = fs::File::open(&backup).and_then(|f| identity(&f)).ok() == Some(previous)
+        || fs::read(&backup).is_ok_and(|now| now == old.bytes);
+    if same && fs::remove_file(&backup).is_err() {
         // Another program holds the old version. The save is done all the same.
         delete_later(backup, mark(&displaced_guard).ok());
     }
     #[cfg(unix)]
-    let _ = fs::File::open(folder).and_then(|f| f.sync_all());
+    flush_folder(folder);
     Ok(())
 }
 
@@ -1232,15 +1323,60 @@ fn copy_marks(_: &fs::File, _: &fs::File) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Give a finished file its name, which must be free.
+fn persist_new(
+    file: tempfile::NamedTempFile,
+    to: &Path,
+) -> Result<fs::File, tempfile::PersistError> {
+    // The driver for FAT32 may say yes and replace a file all the same.
+    #[cfg(target_os = "macos")]
+    if !to.parent().is_some_and(crate::drive::swaps_names) {
+        return persist_new_with(file, to, |file, _| {
+            let error = io::Error::from_raw_os_error(libc::ENOTSUP);
+            Err(tempfile::PersistError { error, file })
+        });
+    }
+    persist_new_with(file, to, |file, to| file.persist_noclobber(to))
+}
+
+fn persist_new_with(
+    file: tempfile::NamedTempFile,
+    to: &Path,
+    persist: impl FnOnce(tempfile::NamedTempFile, &Path) -> Result<fs::File, tempfile::PersistError>,
+) -> Result<fs::File, tempfile::PersistError> {
+    match persist(file, to) {
+        // Memory cards can lack both the move that replaces nothing and links.
+        #[cfg(unix)]
+        Err(e) if e.error.kind() != io::ErrorKind::AlreadyExists => {
+            match move_new(e.file.path(), to) {
+                Ok(()) => Ok(e.file.into_file()),
+                Err(error) => Err(tempfile::PersistError {
+                    error,
+                    file: e.file,
+                }),
+            }
+        }
+        done => done,
+    }
+}
+
 /// A move that never writes over a file which appeared at the new name.
 #[cfg(unix)]
 fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     match fs::hard_link(from, to) {
         Ok(()) => fs::remove_file(from),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // Memory cards and some shares have no links.
-        Err(_) if matches!(to.try_exists(), Ok(false)) => fs::rename(from, to),
-        Err(e) => Err(e),
+        // Memory cards and some shares have no links. An empty file takes the
+        // name there, which fails when there is one, and is then replaced.
+        Err(_) => {
+            drop(fs::File::create_new(to)?);
+            fs::rename(from, to).inspect_err(|_| {
+                // Only the empty file from above is ours to remove.
+                if fs::metadata(to).is_ok_and(|file| file.len() == 0) {
+                    let _ = fs::remove_file(to);
+                }
+            })
+        }
     }
 }
 
@@ -1251,6 +1387,10 @@ fn exchange_by_moves(path: &Path, staged: &Path) -> io::Result<PathBuf> {
     let mut name = staged.as_os_str().to_owned();
     name.push(".previous");
     let backup = PathBuf::from(name);
+    // After a crash between the moves, the new file proves what happened.
+    if let Some(folder) = staged.parent() {
+        flush_folder(folder);
+    }
     move_new(path, &backup)?;
     if let Err(failure) = move_new(staged, path) {
         let _ = move_new(&backup, path);
@@ -1261,9 +1401,33 @@ fn exchange_by_moves(path: &Path, staged: &Path) -> io::Result<PathBuf> {
 
 #[cfg(unix)]
 fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if !crate::drive::swaps_names(path) {
+        return exchange_by_moves(path, staged);
+    }
+    // In this order, a drive that only renames still leaves the new file under
+    // the name of the document.
+    match swap(staged, path) {
+        Ok(()) => Ok(staged.to_owned()),
+        // Network shares, memory cards and some disks have no exchange.
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) =>
+        {
+            exchange_by_moves(path, staged)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Swap two names in one step, as far as the drive tells the truth.
+#[cfg(unix)]
+fn swap(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let a = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    let b = std::ffi::CString::new(staged.as_os_str().as_bytes())?;
+    let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both absolute, terminated paths outlive the syscall.
     #[cfg(target_os = "linux")]
     let status = unsafe {
@@ -1289,25 +1453,25 @@ fn exchange(path: &Path, staged: &Path) -> io::Result<PathBuf> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let status = {
         let _ = (a, b);
-        return exchange_by_moves(path, staged);
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     };
     if status != 0 {
-        let error = io::Error::last_os_error();
-        // Network shares, memory cards and some disks have no exchange.
-        if matches!(
-            error.raw_os_error(),
-            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
-        ) {
-            return exchange_by_moves(path, staged);
-        }
-        return Err(error);
+        return Err(io::Error::last_os_error());
     }
-    Ok(staged.to_owned())
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Set, every look at a file gives it another number, as on some
+        /// network drives.
+        pub(super) static RENUMBERS: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_partial_failures_restore_document_name() {
@@ -1411,6 +1575,35 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"later");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(feature = "recovery")]
+    #[test]
+    fn a_restored_document_replaces_only_the_file_it_is_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"original").unwrap();
+        let stamp = crate::recovery::stamp(b"original");
+        let mut same = Document::restored(&path, Some(&stamp));
+        let save = |document: &mut Document, yes| {
+            document.save(&path, b"restored".to_vec(), "", false, yes, |_| true)
+        };
+        assert_eq!(save(&mut same, false), Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"restored");
+
+        for stamp in [Some(stamp.as_str()), None] {
+            fs::write(&path, b"changed").unwrap();
+            let mut other = Document::restored(&path, stamp);
+            assert!(matches!(save(&mut other, false), Err(Stop::Ask(_))));
+            assert_eq!(fs::read(&path).unwrap(), b"changed");
+            assert_eq!(save(&mut other, true), Ok(()));
+            assert_eq!(fs::read(&path).unwrap(), b"restored");
+        }
+
+        fs::remove_file(&path).unwrap();
+        let mut gone = Document::restored(&path, None);
+        assert!(matches!(save(&mut gone, false), Err(Stop::Copy(_))));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1582,6 +1775,85 @@ mod tests {
     }
 
     #[test]
+    fn a_document_left_empty_between_two_moves_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Report.docx");
+        let prefix = recovery_prefix(&path);
+        let staged = dir.path().join(format!("{prefix}a"));
+        let previous = dir.path().join(format!("{prefix}a.previous"));
+        fs::write(&path, b"").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        // The first move had only taken the name.
+        fs::write(&previous, b"").unwrap();
+        assert!(!restore_missing(&path));
+        fs::write(&previous, b"old").unwrap();
+        // The save is still running in another window.
+        #[cfg(unix)]
+        {
+            let _busy = lock(fs::File::open(&staged).unwrap()).unwrap();
+            assert!(!restore_missing(&path));
+            assert_eq!(fs::read(&path).unwrap(), b"");
+        }
+        assert!(restore_missing(&path));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert!(staged.exists() && !previous.exists());
+        assert!(!restore_missing(&path));
+        // Without the new file, somebody else emptied the document.
+        fs::remove_file(&staged).unwrap();
+        fs::write(&path, b"").unwrap();
+        fs::write(&previous, b"old").unwrap();
+        assert!(!restore_missing(&path));
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert!(previous.exists());
+    }
+
+    #[test]
+    fn an_empty_leftover_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Report.docx");
+        fs::write(&path, b"old").unwrap();
+        let prefix = recovery_prefix(&path);
+        fs::write(dir.path().join(format!("{prefix}a.previous")), b"").unwrap();
+        let doc = Document::from_input(&path, b"old".to_vec());
+        assert!(doc.take_recovery(false).is_none());
+        fs::write(dir.path().join(format!("{prefix}b.previous")), b"").unwrap();
+        fs::write(dir.path().join(format!("{prefix}b")), b"new").unwrap();
+        let offer = doc.take_recovery(false).unwrap();
+        assert_eq!(fs::read(offer.path()).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_drive_that_numbers_files_anew_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        RENUMBERS.set(Some(1));
+        let mut doc = Document::from_input(&path, b"old".to_vec());
+        doc.save(&path, b"mid".to_vec(), "", false, false, |_| true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"mid");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // The new file reads back wrong, and nothing tells that it is ours.
+        let result = publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    fs::write(&path, b"bad")?;
+                }
+                Ok(())
+            },
+        );
+        RENUMBERS.set(None);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let kept = doc.recovery_files();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(&kept[0]).unwrap(), b"mid");
+    }
+
+    #[test]
     fn replace_for_apps_that_keep_a_stamp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file");
@@ -1700,6 +1972,183 @@ mod tests {
             );
             assert_eq!(fs::read(&path).unwrap(), b"old");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_its_name_on_a_drive_that_only_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("file");
+        let made = |bytes: &[u8]| {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(bytes).unwrap();
+            file
+        };
+        // What macOS says when the drive cannot promise to replace nothing.
+        let refuse = |file, _: &Path| {
+            Err(tempfile::PersistError {
+                error: io::Error::from_raw_os_error(libc::ENOTSUP),
+                file,
+            })
+        };
+        persist_new_with(made(b"new"), &to, refuse).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A file that is there stays, and nothing is left beside it.
+        assert!(persist_new_with(made(b"late"), &to, refuse).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// On a real drive with exFAT or FAT32, which CI makes. The apps count on
+    /// what is asked of the drive here for their new files.
+    #[test]
+    #[ignore = "needs MAKTAB_TEST_STICK, a folder on a USB stick"]
+    fn saves_on_a_usb_stick() {
+        let stick = std::env::var_os("MAKTAB_TEST_STICK").expect("MAKTAB_TEST_STICK");
+        let dir = tempfile::tempdir_in(stick).unwrap();
+        let path = dir.path().join("عقد report.docx");
+        let names = || {
+            fs::read_dir(dir.path())
+                .unwrap()
+                .map(|file| file.unwrap().file_name())
+                // macOS keeps its marks in files of its own on such a drive.
+                .filter(|name| !name.to_string_lossy().starts_with("._"))
+                .collect::<Vec<_>>()
+        };
+        // A new file, the way the apps make one.
+        let temp = dir.path().join("temp");
+        fs::write(&temp, b"zero").unwrap();
+        let link = fs::hard_link(&temp, dir.path().join("link"));
+        assert!(link.is_err(), "a drive with hard links proves nothing");
+        // Only to know: whether the drive has the move that replaces nothing,
+        // without which every save failed before `persist_new`.
+        let plain = dir.path().join("plain");
+        match tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .persist_noclobber(&plain)
+        {
+            Ok(_) => println!("persist_noclobber alone: works"),
+            Err(e) => println!("persist_noclobber alone: fails, {:?}", e.error),
+        }
+        let _ = fs::remove_file(&plain);
+        move_new(&temp, &path).unwrap();
+        // The next one does not replace it.
+        fs::write(&temp, b"late").unwrap();
+        assert_eq!(
+            move_new(&temp, &path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::remove_file(&temp).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"zero");
+        // Only to know: no save fails when the drive refuses it.
+        #[cfg(unix)]
+        println!(
+            "flushing the folder: {:?}",
+            fs::File::open(dir.path()).and_then(|folder| folder.sync_all())
+        );
+
+        // What the drive answers to a swap, and what it did.
+        #[cfg(unix)]
+        {
+            let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+            fs::write(&a, b"a").unwrap();
+            fs::write(&b, b"b").unwrap();
+            let answer = swap(&a, &b);
+            let honest = answer.is_err()
+                || fs::read(&a).is_ok_and(|now| now == b"b")
+                    && fs::read(&b).is_ok_and(|now| now == b"a");
+            println!("swap: {answer:?}, true: {honest}");
+            #[cfg(target_os = "macos")]
+            {
+                println!("drive: {:?}", crate::drive::kind(dir.path()));
+                assert!(!crate::drive::swaps_names(dir.path()));
+            }
+            // Elsewhere nothing asks before a swap.
+            #[cfg(not(target_os = "macos"))]
+            assert!(honest);
+            let _ = (fs::remove_file(a), fs::remove_file(b));
+        }
+
+        // With its steps, so that the log tells which one a drive refuses.
+        let old = Version::read(&path).unwrap();
+        let saved = publish(
+            &old,
+            b"steps",
+            |_| true,
+            |step| {
+                println!("saving: {step}");
+                Ok(())
+            },
+        );
+        println!("saved: {saved:?}, now there: {:?}", names());
+        saved.unwrap();
+
+        let mut doc = Document::from_input(&path, b"steps".to_vec());
+        for bytes in [&b"one"[..], b"two, longer", b"3"] {
+            doc.save(&path, bytes.to_vec(), "", false, false, |_| true)
+                .unwrap_or_else(|stop| match stop {
+                    Stop::Ask(why) | Stop::Copy(why) => panic!("not saved: {why}"),
+                    Stop::Failed => panic!("not saved"),
+                });
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(names(), [path.file_name().unwrap()]);
+        }
+        // Saved by another program meanwhile: its version stays.
+        fs::write(&path, b"other").unwrap();
+        let saved = doc.save(&path, b"mine".to_vec(), "", false, false, |_| true);
+        assert!(matches!(saved, Err(Stop::Ask(_))));
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(names(), [path.file_name().unwrap()]);
+        // The stick was pulled out between two moves: one name is taken, and the
+        // new file does not have it yet.
+        let staged = dir.path().join(format!("{}a", recovery_prefix(&path)));
+        fs::write(&staged, b"new").unwrap();
+        move_new(&path, &staged.with_extension("previous")).unwrap();
+        fs::write(&path, b"").unwrap();
+        assert!(restore_missing(&path));
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        let doc = Document::from_input(&path, b"other".to_vec());
+        let offer = doc.take_recovery(false).unwrap();
+        assert_eq!(fs::read(offer.path()).unwrap(), b"new");
+        assert_eq!(names().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drive_that_only_renames_keeps_the_document_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        // The new file has replaced the old one, which is gone.
+        publish(
+            &Version::read(&path).unwrap(),
+            b"new",
+            |_| true,
+            |phase| {
+                if phase == "exchanged" {
+                    for file in fs::read_dir(dir.path())?.flatten() {
+                        if file.file_name() != "file" {
+                            fs::remove_file(file.path())?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_drives_of_macos_are_trusted_to_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(crate::drive::kind(dir.path()).as_deref(), Some("apfs"));
+        assert!(crate::drive::swaps_names(dir.path()));
+        assert!(!crate::drive::swaps_names(Path::new("/dev")));
+        assert!(!crate::drive::swaps_names(&dir.path().join("missing")));
     }
 
     #[cfg(unix)]

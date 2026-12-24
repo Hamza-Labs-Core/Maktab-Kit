@@ -16,6 +16,8 @@ include = ["/src", "/ui", "/build.rs", "/LICENSE", "/README.md"]
 [features]
 ooxml = ["dep:zip", "dep:roxmltree"]
 save = ["dep:tempfile", "dep:windows-sys", "dep:libc"]
+# Copies of unsaved work, for getting it back after a crash. No Slint.
+recovery = ["save"]
 # Enabled only by integration-test workers built with xtask setup --test.
 test-registry = []
 default = ["winit"]
@@ -25,7 +27,15 @@ default = ["winit"]
 slint = ["dep:slint"]
 # Move, resize and Snap Layouts through the native window. Turn it off only
 # for a UI crate that never opens a desktop window.
-winit = ["slint", "slint?/unstable-winit-030", "dep:windows-sys", "dep:objc2-app-kit", "dep:x11rb"]
+winit = [
+    "slint",
+    "slint?/unstable-winit-030",
+    "dep:libc",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:windows-sys",
+    "dep:x11rb",
+]
 # The print window and "Save as PDF" of the document apps (`print/`).
 print = ["files", "dep:maktab-print"]
 # The recent files of an app and the system's window for opening files.
@@ -127,6 +137,8 @@ windows-sys = { version = "0.61", optional = true, features = [
 # Where the pointer is while files are dragged over the window. The windows of
 # the app bring both crates already.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Quit from the Dock has to ask about unsaved changes.
+objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
     "NSResponder",

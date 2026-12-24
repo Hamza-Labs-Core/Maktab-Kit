@@ -17,8 +17,8 @@
 //! - release workflow policy verification (S1, S10)
 
 use crate::{
-    ActiveBanner, AppRowData, DEFAULT_WIN_H, DEFAULT_WIN_W, OverallActivity, PromptCoordinator,
-    SuitePhase, SuiteSetup, UiSnapshot, apply_cancel_or_close,
+    ActiveBanner, AppRowData, DEFAULT_WIN_H, DEFAULT_WIN_W, OverallActivity, OwnUpdate,
+    PromptCoordinator, SuitePhase, SuiteSetup, UiSnapshot, apply_cancel_or_close,
     catalog::{
         AppId, AppSpec, InstallInspector, InstalledState, InstallerCliStyle, OFFICIAL_PUBLISHER,
         inspect_dir, inspect_dir_for, official_catalog,
@@ -3620,6 +3620,78 @@ fn screenshots() {
         ("done-en-dark", false, true, "done", SuitePhase::Done, w, h),
         ("done-ar-light", true, false, "done", SuitePhase::Done, w, h),
         ("done-ar-dark", true, true, "done", SuitePhase::Done, w, h),
+        (
+            "updating-en-light",
+            false,
+            false,
+            "updating",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "updating-en-dark",
+            false,
+            true,
+            "updating",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "updating-ar-light",
+            true,
+            false,
+            "updating",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "updating-ar-dark",
+            true,
+            true,
+            "updating",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-en-light",
+            false,
+            false,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-en-dark",
+            false,
+            true,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-ar-light",
+            true,
+            false,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
+        (
+            "update-failed-ar-dark",
+            true,
+            true,
+            "update-failed",
+            SuitePhase::Ready,
+            w,
+            h,
+        ),
     ];
 
     for (name, rtl, dark, mode, phase, rw, rh) in shots {
@@ -3628,6 +3700,7 @@ fn screenshots() {
         ui.set_phase(phase);
         ui.set_is_cancelling(false);
         ui.set_show_download_latest(false);
+        ui.set_update_text("".into());
         ui.set_all_checked(true);
         ui.set_some_checked(true);
         ui.set_selected_count(5);
@@ -3670,6 +3743,14 @@ fn screenshots() {
         ui.set_apps(sample_rows(&ui, rtl, mode));
         ui.invoke_scroll_to_row(0);
         match mode {
+            "updating" | "update-failed" => {
+                let snap = if mode == "updating" {
+                    updating_snapshot()
+                } else {
+                    update_failed_snapshot()
+                };
+                render_snapshot(&ui, &snap, Lang::from_rtl(rtl));
+            }
             "progress" => {
                 let lang = Lang::from_rtl(rtl);
                 let snap = running_snapshot();
@@ -4146,6 +4227,140 @@ fn the_footer_shows_whole_words_at_the_smallest_size() {
             }
         }
     }
+}
+
+/// Every app is current, and Maktab downloads its own new version.
+fn updating_snapshot() -> UiSnapshot {
+    let entries = official_catalog().into_iter().map(|spec| {
+        let mut entry = AppEntry::new(spec, true);
+        entry.availability = AppAvailability::UpToDate {
+            installed: Version::new(0, 2, 0),
+        };
+        entry
+    });
+    let mut snap = UiSnapshot::new(entries.collect());
+    snap.mode = SessionMode::AfterCheck { cancelled: false };
+    snap.own_update = OwnUpdate::Downloading {
+        received: 9 * 1024 * 1024,
+        total: 21 * 1024 * 1024,
+    };
+    snap
+}
+
+fn update_failed_snapshot() -> UiSnapshot {
+    let mut snap = updating_snapshot();
+    snap.own_update = OwnUpdate::None;
+    snap.newer = ActiveBanner::UpdateFailed {
+        version: Version::new(0, 9, 37),
+    };
+    snap
+}
+
+#[test]
+fn maktab_shows_its_own_update_beside_a_usable_window() {
+    let (ui, _window) = new_test_suite_ui(DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32);
+    for (lang, status, failed) in [
+        (
+            Lang::En,
+            "Updating Maktab… 42%",
+            "Maktab could not update itself",
+        ),
+        (Lang::Ar, "جارٍ تحديث مكتب… 42%", "تعذّر على مكتب تحديث نفسه"),
+    ] {
+        ui.set_rtl(lang.is_rtl());
+        let mut snap = updating_snapshot();
+        snap.entries[1].availability = AppAvailability::NotInstalled {
+            latest: Version::new(0, 2, 0),
+        };
+        // Without a checked download, nothing could be installed anyway.
+        snap.entries[1].verified_asset = Some((
+            Version::new(0, 2, 0),
+            ReleaseAsset {
+                size: 40 * 1024 * 1024,
+                sha256: "00".repeat(32),
+                url: None,
+                filename: None,
+            },
+        ));
+        snap.entries[1].selected = true;
+        render_snapshot(&ui, &snap, lang);
+        assert_eq!(ui.get_update_text(), status);
+        assert!(ui.get_layout_update_height() > 0.0);
+        assert!(ui.get_primary_enabled() && !ui.get_selection_locked());
+        assert_eq!(ui.get_phase(), SuitePhase::Ready);
+
+        // It shows beside a running install too, and waits for its end.
+        let mut running = running_snapshot();
+        running.own_update = OwnUpdate::Waiting;
+        render_snapshot(&ui, &running, lang);
+        assert!(!ui.get_update_text().is_empty());
+        assert_eq!(ui.get_phase(), SuitePhase::Running);
+
+        // Results with a failure: nothing runs that could finish.
+        let finishing = ui.get_update_text();
+        running.mode = SessionMode::AfterBatch { cancelled: true };
+        render_snapshot(&ui, &running, lang);
+        assert_ne!(ui.get_phase(), SuitePhase::Running);
+        assert_ne!(ui.get_update_text(), finishing);
+        assert!(ui.get_update_text().contains(if lang.is_rtl() {
+            "المرة القادمة"
+        } else {
+            "next time"
+        }));
+
+        // Nothing new starts once the new version opens.
+        snap.own_update = OwnUpdate::Opening;
+        render_snapshot(&ui, &snap, lang);
+        assert!(!ui.get_primary_enabled() && ui.get_selection_locked());
+
+        render_snapshot(&ui, &update_failed_snapshot(), lang);
+        assert_eq!(ui.get_update_text(), "");
+        assert_eq!(ui.get_layout_update_height(), 0.0);
+        assert!(ui.get_show_download_latest());
+        assert_eq!(ui.get_banner_title(), failed);
+        assert!(ui.get_banner_desc().contains("0.9.37"));
+    }
+}
+
+#[test]
+fn a_new_maktab_never_interrupts_an_install_or_a_question() {
+    let mut snap = updating_snapshot();
+    assert!(snap.may_make_way());
+    for mode in [
+        SessionMode::Running,
+        SessionMode::PromptOpenApp,
+        SessionMode::PromptUnknownVersion,
+        SessionMode::AfterBatch { cancelled: true },
+    ] {
+        snap.mode = mode;
+        assert!(!snap.may_make_way(), "{mode:?}");
+    }
+}
+
+/// The person starts an install while Maktab still downloads.
+#[cfg(windows)]
+#[test]
+fn an_update_waits_for_the_install_and_then_goes_on() {
+    let mut snap = updating_snapshot();
+    snap.mode = SessionMode::Running;
+    let snapshot = Mutex::new(snap);
+    let cancel = SuiteCancel::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let update =
+            scope.spawn(|| crate::wait_for_way(&snapshot, &cancel, || tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert!(!update.is_finished());
+        assert_ne!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+        snapshot.lock().unwrap().mode = SessionMode::AfterCheck { cancelled: false };
+        assert_eq!(update.join().unwrap(), Ok(()));
+    });
+    assert_eq!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+    cancel.request_cancel();
+    assert_eq!(
+        crate::wait_for_way(&snapshot, &cancel, || ()),
+        Err(UpdateError::Cancelled)
+    );
 }
 
 /// A batch midway: one app done, one installing, one ready, two downloading and

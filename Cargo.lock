@@ -2972,6 +2972,7 @@ dependencies = [
  "i-slint-backend-testing",
  "libc",
  "maktab-print",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "rfd",
  "roxmltree",
@@ -3000,12 +3001,14 @@ dependencies = [
  "image",
  "maktab-kit",
  "maktab-print",
+ "objc2 0.6.5",
  "png 0.17.16",
  "rustybuzz",
  "slint",
  "slint-build",
  "tempfile",
  "ttf-parser",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

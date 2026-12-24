@@ -3394,10 +3394,12 @@ mod tests {
             // Retry only the identified backup left by a completed save.
             (("src/store.rs", "publish_in"), ["remove_file"].into()),
             (("src/store.rs", "pending_backup"), ["remove_file"].into()),
-            (
-                ("src/store.rs", "exchange"),
-                ["replace", "renameat2"].into(),
-            ),
+            // ReplaceFileW, which keeps the old file under a backup name.
+            (("src/store.rs", "exchange"), ["replace"].into()),
+            // Swaps the document and its verified new version, never one-way.
+            (("src/store.rs", "swap"), ["renameat2"].into()),
+            // The old version, over the empty file a cut-short save left there.
+            (("src/store.rs", "restore_missing"), ["rename"].into()),
             (
                 ("src/store.rs", "move_new"),
                 ["MoveFileExW", "remove_file", "rename"].into(),
@@ -3409,6 +3411,16 @@ mod tests {
             (("src/store.rs", "take_recovery"), ["remove_file"].into()),
             // The person asked, and the file is still the one offered.
             (("src/store.rs", "discard"), ["remove_file"].into()),
+            // Copies of unsaved work: only files named after one window, in the
+            // form that the kit gives them, whose lock is held, in a folder with
+            // the name `recovery` that is no link. `remove` runs
+            // when the work is saved or not wanted, `drop` takes the lock file
+            // away when no copy is there, and `sweep` clears what was being
+            // written by a window that is gone.
+            (("src/recovery.rs", "remove"), ["remove_file"].into()),
+            (("src/recovery.rs", "write"), ["replace"].into()),
+            (("src/recovery.rs", "drop"), ["remove_file"].into()),
+            (("src/recovery.rs", "sweep"), ["remove_file"].into()),
             (
                 ("suite-setup/src/platform.rs", "cleanup_app_stage_dir"),
                 ["remove_dir"].into(),
@@ -3502,6 +3514,12 @@ mod tests {
             // These operations never target the install tree or documents.
             (("src/update/reopen.rs", "store"), ["replace"].into()),
             (("src/update/reopen.rs", "put_back"), ["rename"].into()),
+            // Only the empty folder that this call has just made, if the
+            // file system does not keep its access rights.
+            (
+                ("src/update/reopen.rs", "create_private_dir"),
+                ["remove_dir"].into(),
+            ),
             (
                 ("src/update/peers.rs", "delete_request"),
                 ["remove_file"].into(),

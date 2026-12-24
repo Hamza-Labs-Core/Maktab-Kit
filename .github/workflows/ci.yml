@@ -14,6 +14,41 @@ permissions:
   contents: read
 
 jobs:
+  # USB sticks have exFAT or FAT32, which know no hard links and more.
+  sticks:
+    name: USB sticks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
+      - name: Make a drive with exFAT and one with FAT32
+        shell: bash
+        run: bash .github/scripts/usb-sticks.sh
+      - name: Save on exFAT
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKTAB_TEST_STICK="$STICK_EXFAT" cargo test -p maktab-kit --no-default-features --features save,ooxml \
+            --locked --lib saves_on_a_usb_stick -- --ignored --nocapture | tee exfat.log
+          grep -q '1 passed' exfat.log
+      - name: Save on FAT32
+        if: ${{ !cancelled() && env.STICK_FAT32 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKTAB_TEST_STICK="$STICK_FAT32" cargo test -p maktab-kit --no-default-features --features save,ooxml \
+            --locked --lib saves_on_a_usb_stick -- --ignored --nocapture | tee fat32.log
+          grep -q '1 passed' fat32.log
   checks:
     name: checks (${{ matrix.os }})
     strategy:
@@ -25,6 +60,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: runner.os == 'Linux'
@@ -51,6 +87,9 @@ jobs:
       # The Maktab-wide settings file alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
+      # The copies of unsaved work alone, without Slint.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p maktab-kit --no-default-features --features recovery --all-targets --locked -- -D warnings
       # The rules for the caret alone, without Slint.
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
@@ -66,10 +105,9 @@ jobs:
           tree=$(cargo tree --locked -p maktab-kit --no-default-features --features console -e normal --prefix none --format '{p}' | tr -d '\r')
           echo "$tree"
           lines=$(printf '%s\n' "$tree" | wc -l)
-          # The version of the package, so that a new one needs no change here.
-          want="maktab-kit v$(sed -n '/^version = "/{s/^version = "\([^"]*\)".*/\1/p;q;}' Cargo.toml)"
-          if [[ "$lines" -ne 1 || ( "$tree" != "$want" && "$tree" != "$want "* ) ]]; then
-            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting '$want'"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | tr -d '\r' | head -1)
+          if [[ -z "$version" || "$lines" -ne 1 || "$tree " != "maktab-kit v$version "* ]]; then
+            echo "::error::maktab-kit --no-default-features --features console must output exactly one line starting 'maktab-kit v$version'"
             exit 1
           fi
       - name: Check simplysign.ps1 PowerShell syntax
@@ -92,7 +130,7 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-installer-cache.ps1
       - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features save,ooxml --locked
+        run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features recovery,ooxml --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast --workspace --locked
         env:
@@ -216,6 +254,19 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: ./.github/scripts/test-self-install.ps1
+      - name: An installed Maktab updates itself, and survives a broken release
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./.github/scripts/test-self-update.ps1 Local
+      # A failure here is about the release that is out, not about this change.
+      - name: The PUBLISHED release can be installed by the self-update
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/scripts/test-self-update.ps1 Published
       - name: Run two-drive uninstall tests on a mounted second NTFS volume
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
@@ -390,6 +441,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
       - run: python3 .github/scripts/test_library_notices.py
       - name: The setup of each app, through the action the apps use
         uses: ./.github/actions/library-notices
@@ -435,6 +488,8 @@ jobs:
           path: base
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |

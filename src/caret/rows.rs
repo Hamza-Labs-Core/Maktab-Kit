@@ -42,7 +42,8 @@ pub trait Rows {
             0
         }
     }
-    /// The text of the paragraph. Asked for once, for a step by a word.
+    /// The text of the paragraph. Asked for once for a step by a word, and for
+    /// a place that no letter has at a side.
     fn paragraph(&self, row: Self::Row) -> Cow<'_, str>;
 
     /// While Shift is held, the place where the selection starts, as seen from
@@ -68,7 +69,7 @@ pub struct Spot<Row> {
 /// Where the caret is drawn at a place, when no arrow brought it there: beside
 /// the letter before it, where what is typed goes on. No letter has a side at a
 /// place right after something that is not drawn in the row, such as a picture
-/// that floats: the caret is where that is.
+/// that floats: the caret is where that is. Inside a letter it goes after it.
 pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> {
     let after = at > rows.range(row).start;
     let count = rows.letters(row);
@@ -83,8 +84,19 @@ pub fn spot<R: Rows + ?Sized>(rows: &R, row: R::Row, at: usize) -> Spot<R::Row> 
         })
     };
     let places = || sides().map(|(place, ..)| place);
-    let near = places().filter(|place| *place <= at).max();
-    let near = near.or_else(|| places().min());
+    let near = if places().any(|place| place == at) {
+        Some(at)
+    } else {
+        let before = places().filter(|place| *place < at).max();
+        let next = places().filter(|place| *place > at).min();
+        let text = rows.paragraph(row);
+        let inside = at < text.len() && text.grapheme_indices(true).all(|(i, _)| i != at);
+        if inside {
+            next.or(before)
+        } else {
+            before.or(next)
+        }
+    };
     let beside = |side: &(usize, usize, bool)| Some(side.0) == near;
     let left = sides()
         .find(|side| after && side.2 && beside(side))
@@ -139,16 +151,31 @@ impl Words {
         Self::Start
     };
 
-    /// The words of a text, in order.
-    pub(super) fn of(self, text: &str) -> Vec<Range<usize>> {
+    /// The words of a text, in order. In one that is read from right to left a
+    /// date, a time or an amount is one word: its parts run the other way.
+    pub(super) fn of(self, text: &str, rtl: bool) -> Vec<Range<usize>> {
+        let words = self.parts(text);
+        if rtl {
+            whole_numbers(text, words)
+        } else {
+            words
+        }
+    }
+
+    fn parts(self, text: &str) -> Vec<Range<usize>> {
         let range = |(start, word): (usize, &str)| start..start + word.len();
         if self == Self::Far {
             return text.unicode_word_indices().map(range).collect();
         }
+        // Text from other programs has marks that only tell the direction.
+        let blank = |c: char| {
+            c.is_whitespace()
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        };
         let marks = |word: &str| !word.contains(char::is_alphanumeric);
         let mut words: Vec<Range<usize>> = vec![];
         let parts = text.split_word_bound_indices();
-        for part in parts.filter(|(_, part)| !part.trim().is_empty()) {
+        for part in parts.filter(|(_, part)| !part.chars().all(blank)) {
             let part = range(part);
             match words.last_mut() {
                 // Three dots are one.
@@ -164,6 +191,47 @@ impl Words {
         }
         words
     }
+}
+
+/// Whether a word is a number, also with the marks between its digits.
+pub(super) fn is_number(word: &str) -> bool {
+    word.contains(char::is_numeric) && !word.contains(char::is_alphabetic)
+}
+
+/// Joins the parts of each number, such as `12/05/2026`, and its signs, as in
+/// `+966` and `50%`.
+fn whole_numbers(text: &str, words: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut whole: Vec<Range<usize>> = vec![];
+    for mut word in words {
+        // A sign that a number has taken.
+        if whole.last().is_some_and(|last| word.start < last.end) {
+            continue;
+        }
+        if !is_number(&text[word.clone()]) {
+            whole.push(word);
+            continue;
+        }
+        let after = &text[word.end..];
+        let rest = after.trim_start_matches(['%', '٪', '‰', '$', '€', '£', '¥']);
+        word.end += after.len() - rest.len();
+        if let Some(last) = whole.iter().rposition(|w| is_number(&text[w.clone()])) {
+            let between = &text[whole[last].end..word.start];
+            if !between.contains(|c: char| c.is_whitespace() || c.is_alphanumeric()) {
+                whole.truncate(last + 1);
+                whole[last].end = word.end;
+                continue;
+            }
+        }
+        let before = text[..word.start].trim_end_matches(['+', '-', '−', '$', '€', '£', '¥']);
+        if before.is_empty() || before.ends_with(char::is_whitespace) {
+            word.start = before.len();
+            while whole.last().is_some_and(|last| last.start >= word.start) {
+                whole.pop();
+            }
+        }
+        whole.push(word);
+    }
+    whole
 }
 
 /// The same by a word: on a Mac to its far side, and elsewhere to where a word
@@ -303,7 +371,7 @@ fn next_word<R: Rows + ?Sized>(
     stop: Words,
 ) -> (Spot<R::Row>, Option<bool>) {
     let paragraph = rows.paragraph(from.row);
-    let words = stop.of(&paragraph);
+    let words = stop.of(&paragraph, rows.starts_right(from.row));
     // On in the row it stops before a word, and on the way back after it.
     let before = stop == Words::Start && right != rows.starts_right(from.row);
     let word_of = |letter: usize| {

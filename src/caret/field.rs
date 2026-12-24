@@ -8,7 +8,7 @@
 //! Slint does not tell where it breaks a long line, so in a field of more than
 //! one row Home and End go to the start and the end of the whole paragraph
 //! when it has Arabic letters.
-use super::rows::Words;
+use super::rows::{Words, is_number};
 use std::cell::RefCell;
 use std::ops::Range;
 use unicode_bidi::{BidiClass, BidiInfo, Direction, Level, get_base_direction};
@@ -45,6 +45,36 @@ impl Way {
             .replace(left_down.map(|down| (text.to_owned(), to, down)));
         Some(to)
     }
+}
+
+/// How far Ctrl with Backspace, or with Delete when it is `on`, deletes from
+/// `at`: to where a word starts, as Ctrl with an arrow goes, but in the order of
+/// the text. None at the end of the text, and on a Mac, where Slint does it.
+pub fn word_beside(text: &str, at: usize, on: bool) -> Option<usize> {
+    if Words::HERE == Words::Start {
+        start_beside(text, at, on)
+    } else {
+        None
+    }
+}
+
+fn start_beside(text: &str, at: usize, on: bool) -> Option<usize> {
+    let (start, end) = line_at(text, at);
+    let from = at.clamp(start, end);
+    // The break between two lines goes by itself.
+    if on && from == end {
+        return (end < text.len()).then_some(end + 1);
+    }
+    if !on && from == start {
+        return start.checked_sub(1);
+    }
+    let words = Words::Start.of(&text[start..end], runs_left(text, (start, end)));
+    let mut starts = words.into_iter().map(|word| start + word.start);
+    Some(if on {
+        starts.find(|word| *word > from).unwrap_or(end)
+    } else {
+        starts.rfind(|word| *word < from).unwrap_or(start)
+    })
 }
 
 /// True for a letter that is written from right to left.
@@ -116,6 +146,9 @@ struct Step {
 
 /// A line as it is on the screen.
 struct Line {
+    /// It is read from right to left.
+    rtl: bool,
+    classes: Vec<BidiClass>,
     levels: Vec<Level>,
     /// The places of the caret in the text, in order, and how many letters are
     /// to the left of it there. Slint draws the caret before the letter that
@@ -125,32 +158,7 @@ struct Line {
 
 impl Line {
     fn new(line: &str) -> Self {
-        Self::of(line, BidiInfo::new(line, None))
-    }
-
-    /// A line that is read from right to left, as words are passed in it: a
-    /// number comes after the word before it, and ends on its left side.
-    fn for_words(line: &str) -> Self {
-        let blank = get_base_direction(line) == Direction::Mixed;
-        let mut bidi = BidiInfo::new(line, blank.then(Level::rtl));
-        // A number beside Latin letters goes with them, but not one in Arabic
-        // digits.
-        let mut latin = false;
-        for (class, level) in bidi.original_classes.iter().zip(&mut bidi.levels) {
-            match class {
-                BidiClass::L => latin = true,
-                BidiClass::R | BidiClass::AL => latin = false,
-                _ => {}
-            }
-            let passed = !latin || *class == BidiClass::AN;
-            if passed && level.is_ltr() && level.number() >= 2 {
-                *level = Level::rtl();
-            }
-        }
-        Self::of(line, bidi)
-    }
-
-    fn of(line: &str, bidi: BidiInfo) -> Self {
+        let bidi = BidiInfo::new(line, None);
         let letters: Vec<(usize, Level)> = line
             .grapheme_indices(true)
             .map(|(i, _)| (i, bidi.levels[i]))
@@ -166,7 +174,10 @@ impl Line {
             _ => 0,
         };
         stops.push((line.len(), end));
+        let rtl = bidi.paragraphs.first().is_some_and(|p| p.level.is_rtl());
         Self {
+            rtl,
+            classes: bidi.original_classes,
             levels: bidi.levels,
             stops,
         }
@@ -178,19 +189,68 @@ impl Line {
         self.stops[after.saturating_sub(1)].1
     }
 
-    /// The right or the left side of each word.
-    fn sides(&self, words: Vec<Range<usize>>, right: bool) -> Vec<(usize, usize)> {
-        words
-            .into_iter()
-            .map(|word| {
-                let at = if self.levels[word.start].is_rtl() == right {
+    /// Whether a word is a number in a line from right to left that stands by
+    /// itself. One after Latin letters goes with them, but not one in Arabic
+    /// digits.
+    fn number(&self, line: &str, word: &Range<usize>) -> bool {
+        use BidiClass::{AL, AN, L, R};
+        let mut before = self.classes[..word.start].iter().rev();
+        self.rtl
+            && is_number(&line[word.clone()])
+            && (self.classes[word.clone()].contains(&AN)
+                || before.find(|class| matches!(class, L | R | AL)) != Some(&L))
+    }
+
+    /// Where an arrow by words stops, each with the letters to the left of it.
+    ///
+    /// Slint draws the caret beside the letter that follows. So before a part
+    /// that runs against the line, as a number in an Arabic one, it is already
+    /// at the far side of it. On the near side is the end of the word before.
+    fn sides(&self, line: &str, stop: Words, right: bool) -> Vec<(usize, usize)> {
+        let words = stop.of(line, self.rtl);
+        // Whether one place is nearer to where the line starts than another.
+        let nearer = |a: usize, b: usize| {
+            let (a, b) = (self.left_of(a), self.left_of(b));
+            if self.rtl { a > b } else { a < b }
+        };
+        let near = stop == Words::Start || right == self.rtl;
+        let mut sides = vec![];
+        for (i, word) in words.iter().enumerate() {
+            let number = self.number(line, word);
+            let against = number || self.levels[word.start].is_rtl() != self.rtl;
+            sides.push(if !near {
+                if against && !number {
                     word.start
                 } else {
                     word.end
-                };
-                (at, self.left_of(at))
-            })
-            .collect()
+                }
+            } else if !against {
+                word.start
+            } else if !number && nearer(word.end, word.start) {
+                word.end
+            } else {
+                let mut ends = words[..i].iter().rev().map(|word| word.end);
+                ends.find(|end| nearer(*end, word.start)).unwrap_or(0)
+            });
+            // What is typed after a number at the end of the line goes on there.
+            if number && word.end == line.len() {
+                sides.push(word.end);
+            }
+        }
+        sides.into_iter().map(|at| (at, self.left_of(at))).collect()
+    }
+
+    /// The places of the caret but for those in a number, unless it is in that
+    /// one already.
+    fn open(&self, line: &str, stop: Words, from: Option<usize>) -> Vec<(usize, usize)> {
+        let mut numbers = stop.of(line, self.rtl);
+        numbers.retain(|word| {
+            let inside = from.is_some_and(|from| word.start < from && from < word.end);
+            !inside && self.number(line, word)
+        });
+        let hidden = |at: usize| at > 0 && numbers.iter().any(|word| word.contains(&at));
+        let stops = self.stops.iter().copied();
+        stops.filter(|(at, _)| !hidden(*at)).collect()
     }
 }
 
@@ -231,14 +291,7 @@ fn step(
         return None;
     }
     let rtl = runs_left(text, (start, end));
-    let shown = |line: &str, rtl: bool| {
-        if key.word.is_some() && rtl {
-            Line::for_words(line)
-        } else {
-            Line::new(line)
-        }
-    };
-    let seen = shown(line, rtl);
+    let seen = Line::new(line);
     let from = at.clamp(start, end) - start;
     let now = seen.left_of(from);
     if ends {
@@ -265,11 +318,9 @@ fn step(
             .min_by_key(|(way, stop)| (*way, stop.abs_diff(from)))
     };
     let found = if let Some(stop) = key.word {
-        // The side that the arrow points to, or the one where the line starts.
-        let side = if stop == Words::Far { key.right } else { rtl };
-        next(&seen.sides(stop.of(line), side)).or_else(|| {
+        next(&seen.sides(line, stop, key.right)).or_else(|| {
             // After the last word there can be a dot.
-            seen.stops
+            seen.open(line, stop, Some(from))
                 .iter()
                 .filter_map(|(stop, left)| Some((way(*left).filter(|n| *n > 0)?, *stop)))
                 .max_by_key(|(way, stop)| (*way, std::cmp::Reverse(stop.abs_diff(from))))
@@ -289,15 +340,16 @@ fn step(
         _ => return Some((at.min(text.len()), Some(left_down))),
     };
     let (start, end) = line_at(text, edge);
-    let other = shown(&text[start..end], runs_left(text, (start, end)));
+    let line = &text[start..end];
+    let other = Line::new(line);
+    let stops = match key.word {
+        Some(stop) => other.open(line, stop, None),
+        None => other.stops,
+    };
     // From the side where the key comes in, so that a part which runs the
     // other way is not passed over.
-    let first = other.stops.iter().min_by_key(|(stop, left)| {
-        let way = if key.right {
-            *left
-        } else {
-            other.stops.len() - left
-        };
+    let first = stops.iter().min_by_key(|(stop, left)| {
+        let way = if key.right { *left } else { line.len() - left };
         (way, stop.abs_diff(edge - start))
     });
     first.map(|(stop, _)| (start + stop, Some(left_down)))
@@ -510,6 +562,17 @@ mod tests {
                 walk_on(text, 22, true, Some(stop), &mut left_down),
                 [16, 11, 15, 10, 0]
             );
+            // A number at the end of a line is not entered from below.
+            let text = "ميناء 12\nبحر";
+            let mut left_down = None;
+            assert_eq!(
+                walk_on(text, 0, false, Some(stop), &mut left_down),
+                [10, 13, 14, 20]
+            );
+            assert_eq!(
+                walk_on(text, 20, true, Some(stop), &mut left_down),
+                [14, 13, 10, 0]
+            );
         }
     }
 
@@ -519,12 +582,15 @@ mod tests {
         assert_eq!(walk(number, 0, false, true)[..1], [10]);
         // A number in an Arabic line is passed like a word.
         assert_eq!(walk("ميناء 12", 0, false, true), [10, 13]);
-        assert_eq!(walk("ميناء 12", 13, true, true), [11, 0]);
-        assert_eq!(walk("ميناء 12", 12, false, true), [13]);
+        assert_eq!(walk("ميناء 12", 13, true, true), [10, 0]);
+        // From the middle of it, too.
+        assert_eq!(walk("ميناء 12", 12, false, true), [11]);
+        assert_eq!(walk("ميناء 12", 12, true, true), [13, 10, 0]);
         assert_eq!(walk("ميناء 1.5 بحر", 0, false, true), [10, 14, 21]);
-        assert_eq!(walk("12 بحر", 0, false, true), [2, 9]);
-        assert_eq!(walk("بحر\n12\nبر", 0, false, true), [6, 7, 9, 10, 14]);
-        assert_eq!(walk("بحر\n12\nبر", 14, true, true), [10, 9, 7, 6, 0]);
+        // The caret at the start is on the left of the number already.
+        assert_eq!(walk("12 بحر", 0, false, true), [9]);
+        assert_eq!(walk("بحر\n12\nبر", 0, false, true), [6, 9, 7, 10, 14]);
+        assert_eq!(walk("بحر\n12\nبر", 14, true, true), [10, 7, 9, 6, 0]);
         // One beside Latin letters goes with them.
         let latin = "ميناء Port 12";
         assert_eq!(walk(latin, 0, false, true)[0], 10);
@@ -555,16 +621,33 @@ mod tests {
             ("ميناء بحر", 0, left, &[11, 17]),
             ("ميناء بحر", 17, right, &[11, 0]),
             ("ميناء بحر.", 0, left, &[11, 17, 18]),
-            ("ميناء 12", 0, left, &[11, 13]),
-            ("ميناء 12", 13, right, &[11, 0]),
-            ("ميناء ١٢", 0, left, &[11, 15]),
-            ("ميناء 1.5 بحر", 0, left, &[11, 15, 21]),
-            ("بحر\n12\nبر", 0, left, &[6, 7, 9, 10, 14]),
+            // Before a number: at the end of the word before it, as Slint
+            // draws the caret at the first digit on the left of the number.
+            ("ميناء 12", 0, left, &[10, 13]),
+            ("ميناء 12", 13, right, &[10, 0]),
+            ("ميناء ١٢", 0, left, &[10, 15]),
+            ("ميناء 1.5 بحر", 0, left, &[10, 15, 21]),
+            ("ميناء 1.5 بحر", 21, right, &[15, 10, 0]),
+            ("تقرير 2026.", 0, left, &[10, 15, 16]),
+            ("تقرير 2026.", 16, right, &[15, 10, 0]),
+            ("12 بحر", 0, left, &[3, 9]),
+            ("12 بحر", 9, right, &[3, 0]),
+            ("بحر\n12\nبر", 0, left, &[6, 9, 7, 10, 14]),
+            // A date, a time, an amount and a phone number are one word.
+            ("موعد 12/05/2026 صباحا", 0, left, &[8, 20, 30]),
+            ("موعد 12/05/2026 صباحا", 30, right, &[20, 8, 0]),
+            ("الساعة 10:30", 0, left, &[12, 18]),
+            ("المبلغ 1,250.50 ر.س", 0, left, &[12, 22, 27]),
+            ("نسبة 50% فقط", 0, left, &[8, 13, 19]),
+            ("هاتف 050-123-4567", 0, left, &[8, 21]),
+            ("هاتف +966 50", 0, left, &[8, 13, 16]),
             // A word that runs the other way: beside it, as the line is read.
             ("Port ميناء", 0, right, &[15, 5]),
             ("Port ميناء", 5, left, &[15, 0]),
             ("ميناء Port 12", 0, left, &[18, 15, 11]),
             ("ميناء Port 12", 11, right, &[15, 18, 0]),
+            ("ميناء one two بحر", 0, left, &[10, 14, 19, 25]),
+            ("ميناء one two بحر", 25, right, &[19, 14, 10, 0]),
         ];
         for (text, from, right, way) in table {
             let steps = walk_on(text, *from, *right, Some(Words::Start), &mut None);
@@ -581,6 +664,75 @@ mod tests {
             step("one two", 0, 0, key, None).map(|(at, _)| at)
         };
         assert_eq!((word(Words::Start), word(Words::Far)), (Some(4), None));
+    }
+
+    /// Each press, to where the text ends or the line has nothing further on
+    /// that side.
+    #[test]
+    fn by_words_the_caret_is_drawn_on_the_side_of_the_arrow() {
+        for text in [
+            "تقرير 2026",
+            "تقرير 2026.",
+            "تقرير (2026)",
+            "ميناء ١٢",
+            "الساعة 10:30",
+            "موعد 12/05/2026 صباحا",
+            "موعد 12-05-2026",
+            "المبلغ 1,250.50 ر.س",
+            "نسبة 50%",
+            "نسبة 50% فقط",
+            "50% خصم",
+            "$50 سعر",
+            "هاتف +966 50 123 4567",
+            "هاتف 050-123-4567 مكتب",
+            "2026 تقرير",
+            "رقم 12 و 13",
+            "رقم:12",
+            "ميناء Port",
+            "ميناء Port 12",
+            "ميناء Port ١٢",
+            "ميناء one two بحر",
+            "Port ميناء 12",
+        ] {
+            let drawn = Line::new(text);
+            for stop in [Words::Start, Words::Far] {
+                for (from, right) in [(0, !drawn.rtl), (text.len(), drawn.rtl)] {
+                    let way = walk_on(text, from, right, Some(stop), &mut None);
+                    assert!(!way.is_empty(), "{text}");
+                    let mut at = from;
+                    for to in way {
+                        let (was, now) = (drawn.left_of(at), drawn.left_of(to));
+                        let moved = if right { now > was } else { now < was };
+                        assert!(moved, "{text}: {at} to {to}, {stop:?}");
+                        at = to;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_is_deleted_to_where_the_arrows_stop() {
+        let all = |text: &str, on: bool| {
+            let mut at = if on { 0 } else { text.len() };
+            let mut way = vec![];
+            while let Some(to) = start_beside(text, at, on) {
+                way.push(to);
+                at = to;
+            }
+            way
+        };
+        for (text, on, back) in [
+            ("one, two", vec![3, 5, 8], vec![5, 3, 0]),
+            ("one\ntwo", vec![3, 4, 7], vec![4, 3, 0]),
+            ("ميناء بحر", vec![11, 17], vec![11, 0]),
+            ("موعد 12/05/2026", vec![9, 19], vec![9, 0]),
+            ("", vec![], vec![]),
+        ] {
+            assert_eq!((all(text, true), all(text, false)), (on, back), "{text}");
+        }
+        let here = cfg!(not(target_vendor = "apple")).then_some(4);
+        assert_eq!(word_beside("one two", 0, true), here);
     }
 
     #[test]

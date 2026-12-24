@@ -13,6 +13,19 @@ export global CaretKeys {
     /// a word, and with Shift. -1: where Slint does.
     callback step(string, int, int, bool, bool, bool) -> int;
     step(text, at, anchor, right, word, keep) => { return -1; }
+    /// Connected by the kit: where a word starts before a place in the text, or
+    /// after it. -1: as Slint finds it.
+    pure callback word-beside(string, int, bool) -> int;
+    word-beside(text, at, on) => { return -1; }
+
+    /// How far Ctrl with Backspace or Delete goes from the caret, or -1. `Field`
+    /// selects this and leaves the key to Slint, which deletes what is selected.
+    public function word-to-delete(e: KeyEvent, text: string, at: int, anchor: int) -> int {
+        if at != anchor || !e.modifiers.control || e.modifiers.alt || e.modifiers.meta
+            || Platform.os == OperatingSystemType.macos { return -1; }
+        return e.text == Key.Backspace ? root.word-beside(text, at, false)
+            : e.text == Key.Delete ? root.word-beside(text, at, true) : -1;
+    }
 
     /// Where a key brings the caret of a text, or -1 when it does not or Slint
     /// is right. `Field` asks for itself; another text input, but not one for a

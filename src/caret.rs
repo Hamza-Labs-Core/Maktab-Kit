@@ -24,7 +24,7 @@
 mod field;
 mod rows;
 
-pub use field::{Way, line_edge};
+pub use field::{Way, line_edge, word_beside};
 pub use rows::{Rows, Spot, outer, row_edge, spot, step, step_word, toward};
 
 /// Connect the keys of the kit's `Field`s in a window to the rules here.
@@ -51,6 +51,10 @@ macro_rules! install_caret {
         keys.on_step(move |text, at, anchor, right, word, keep| {
             let [at, anchor] = [at, anchor].map(|at| usize::try_from(at).unwrap_or(0));
             let to = way.step(&text, at, anchor, right, word, keep);
+            to.and_then(|to| i32::try_from(to).ok()).unwrap_or(-1)
+        });
+        keys.on_word_beside(|text, at, on| {
+            let to = $crate::caret::word_beside(&text, usize::try_from(at).unwrap_or(0), on);
             to.and_then(|to| i32::try_from(to).ok()).unwrap_or(-1)
         });
     }};

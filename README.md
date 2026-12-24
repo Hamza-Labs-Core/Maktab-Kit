@@ -396,7 +396,8 @@ and its Home and End are the wrong ways round. The kit's `Field` goes where the 
 | Key | Where the caret goes |
 | --- | --- |
 | Left, Right | Over one letter, to that side, as the text is drawn. From the side of a line on to the next one or back; one key gets through all lines, also where Arabic and English lines alternate. |
-| Ctrl + arrow (Windows, Linux) | To the start of the next word or punctuation mark on that side, as in Word: on its left in an English line, on its right in an Arabic one. A number in an Arabic line is passed like a word. |
+| Ctrl + arrow (Windows, Linux) | To the start of the next word or punctuation mark on that side, as in Word: on its left in an English line, on its right in an Arabic one. In an Arabic line a number is one word, also a date, a time or an amount. |
+| Ctrl + Backspace, Delete (Windows, Linux) | Deletes to where a word starts, in the order of the text. |
 | Option + arrow (macOS) | To the far side of the word. |
 | Home, End (macOS also Cmd + arrow) | To the start or the end of the line in its reading direction. |
 | Any of them + Shift | The same, and the selection grows. |
@@ -731,6 +732,10 @@ file in `ui/icons/`, exported from `ui/kit.slint` and shown in the gallery.
 - Ctrl and an arrow stop where a word starts on Windows and Linux, in every `Field` and in text
   that goes by `caret::step_word`. A test of an app that presses them expects other places there
   than on macOS.
+- In an Arabic line each press by words moves the caret to the side of the arrow, also beside a
+  number, on every system. Before a number it stops at the end of the word before.
+- Ctrl with Backspace or Delete in a `Field` deletes to where Ctrl with an arrow stops. A text input
+  of the app's own asks `CaretKeys.word-to-delete(...)`, selects up to there and returns `reject`.
 - `caret::spot` puts the caret right after something that no letter stands for, such as a picture
   that floats, at its place and no longer after the next letter. An app whose rows have the marks
   of lists among their letters adds `Rows::blank`: where the caret is in an item without text.

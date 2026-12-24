@@ -240,11 +240,10 @@ fn the_caret_of_an_empty_item_is_after_its_mark() {
     }
 }
 
-/// Three bytes between `b` and `c` are not drawn in the row.
+/// The picture has three bytes between `b` and `c`, and is not drawn in the row.
 #[test]
 fn the_caret_after_a_picture_that_floats_is_at_its_place() {
-    let mut text = text(&[("abcd", LTR)]);
-    text.rows[0].range = 0..7;
+    let mut text = text(&[("ab\u{fffc}cd", LTR)]);
     text.rows[0].letters = vec![(0, 1), (1, 2), (2, 6), (6, 7)];
     let left = [0, 1, 2, 5, 6, 7].map(|at| spot(&text, 0, at).left);
     assert_eq!(left, [0, 1, 2, 2, 3, 4]);
@@ -359,6 +358,11 @@ fn on_windows_an_arrow_stops_where_a_word_starts() {
         // A number too, in both kinds of digits.
         (&[("ميناء 12", RTL)], 0, left, &[11, 13]),
         (&[("ميناء ١٢", RTL)], 0, left, &[11, 15]),
+        // A date is one word in an Arabic row.
+        (&[("موعد 12/05/2026 غدا", RTL)], 0, left, &[9, 20, 26]),
+        (&[("موعد 12/05/2026 غدا", RTL)], 26, right, &[20, 19, 0]),
+        // The marks for the direction are no words.
+        (&[("one \u{200f} two", LTR)], 0, right, &[8, 11]),
         // In a word that runs the other way: at the same side.
         (&[("ميناء Port 12 بحر", RTL)], 0, left, &[11, 15, 19, 25]),
         (&[("ميناء Port 12 بحر", RTL)], 25, right, &[19, 15, 18, 0]),

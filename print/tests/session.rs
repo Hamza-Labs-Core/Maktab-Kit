@@ -817,3 +817,79 @@ fn a_closer_look_can_be_stopped() {
     bed.until("printed", |v| v.outcome == Outcome::Printed);
     assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
 }
+
+/// Another document gets nothing of it, and nothing goes on in the background.
+#[test]
+fn a_closer_look_ends_with_its_window() {
+    let (first, may, asked) = closer(false);
+    let end = Instant::now() + Duration::from_secs(60);
+    while asked.lock().unwrap().is_empty() {
+        assert!(Instant::now() < end, "never asked");
+        std::thread::yield_now();
+    }
+    drop(first);
+    // The document is let go: only this test knows of the switch.
+    while Arc::strong_count(&may) > 1 {
+        assert!(Instant::now() < end, "still looking");
+        std::thread::yield_now();
+    }
+    let second = bed(Config::new(false, "Other"), Report, Fake::default());
+    let view = second.ready();
+    assert!(view.notes.is_empty() && !view.failed);
+}
+
+/// Fails on a damaged page, or never ends.
+struct Unsure(bool);
+impl Source for Unsure {
+    fn build(&self, setup: &Setup, cancel: &Cancel) -> Result<Printout> {
+        Report.build(setup, cancel)
+    }
+    fn look(&self, _: &Setup, _: usize, cancel: &Cancel) -> Result<Vec<(String, String)>> {
+        assert!(!self.0, "a damaged page");
+        loop {
+            cancel.check()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Printing waits for some seconds at most, and then only once.
+#[test]
+fn a_closer_look_that_does_not_end_blocks_nothing() {
+    for (in_arabic, fails) in [(false, true), (true, false)] {
+        let printers = Fake {
+            printers: office(),
+            ..Fake::default()
+        };
+        let bed = bed(Config::new(in_arabic, "Report"), Unsure(fails), printers);
+        bed.ready();
+        bed.session.print();
+        bed.until("given up", |v| !v.printing);
+        if !fails {
+            assert!(bed.printers.jobs.lock().unwrap().is_empty());
+        }
+        let view = bed.session.view();
+        // A look that failed at once can be told before the user prints.
+        if view.outcome == Outcome::None {
+            assert!(view.can_print && view.failed && arabic(&view.notes) == in_arabic);
+            assert!(
+                in_arabic
+                    || view.message == "Nothing was printed yet. Print again if that is fine."
+            );
+            let start = Instant::now();
+            bed.session.print();
+            bed.until("printed", |v| v.outcome == Outcome::Printed);
+            assert!(start.elapsed() < Duration::from_secs(8), "waits only once");
+        }
+        assert!(in_arabic || view.notes.starts_with("Not all pages could be checked."));
+        assert_eq!(bed.printers.jobs.lock().unwrap().len(), 1);
+        // Other choices are not held back again for the same reason.
+        if fails {
+            bed.session.choose("paper", 3);
+            bed.session.print();
+            bed.until("printed again", |_| {
+                bed.printers.jobs.lock().unwrap().len() == 2
+            });
+        }
+    }
+}

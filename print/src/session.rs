@@ -12,13 +12,22 @@ use crate::system::{JobOptions, Printer, Sides};
 use crate::{Cancel, Error, Printout, Result, Setup, Source, system};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use crate::save::save;
 use crate::save::save_unless;
 
 /// English and Arabic.
 pub type Words = (&'static str, &'static str);
+
+/// How long printing and saving wait for [`Source::look`].
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Told when it did not end in that time, or failed.
+const UNCHECKED: Words = (
+    "Not all pages could be checked. A picture or some text may be missing.",
+    "لم تُفحص كل الصفحات. قد تنقص صورة أو جزء من النص.",
+);
 
 /// Where the printers are. [`System`] is this computer; tests bring their own,
 /// so that nothing reaches a real printer.
@@ -230,6 +239,10 @@ struct State {
     /// The `built` that it was last started for, and that it is done with.
     looking: u64,
     looked: u64,
+    /// The `built` for which nobody waits for it any more.
+    skipped: u64,
+    /// Since when the action waits for it.
+    since: Option<Instant>,
     /// The user looks for a place for the PDF, and has not been told what
     /// `look` found since.
     choosing: bool,
@@ -314,6 +327,8 @@ impl Session {
                 told: Vec::new(),
                 looking: 0,
                 looked: 0,
+                skipped: 0,
+                since: None,
                 choosing: false,
                 held: false,
                 one_paper: printers.one_paper(),
@@ -637,6 +652,10 @@ fn list(shared: &Arc<Shared>, printers: &Arc<dyn Printers>) {
     }
 }
 
+fn unchecked() -> (String, String) {
+    (UNCHECKED.0.into(), UNCHECKED.1.into())
+}
+
 /// Lets the app look closely at the pages, on a thread of its own.
 fn look(shared: &Arc<Shared>, source: &Arc<dyn Source>, state: &mut State) {
     let cancel = Cancel::default();
@@ -645,21 +664,15 @@ fn look(shared: &Arc<Shared>, source: &Arc<dyn Source>, state: &mut State) {
     let (built, setup, sheet) = (state.built, state.setup.clone(), state.page);
     let (shared, source) = (shared.clone(), source.clone());
     std::thread::spawn(move || {
-        let found = guarded(|| source.look(&setup, sheet, &cancel)).unwrap_or_default();
+        let found = guarded(|| source.look(&setup, sheet, &cancel));
+        let found = found.unwrap_or_else(|_| vec![unchecked()]);
         let mut state = shared.lock();
         if state.closed || state.wanted != built {
             return;
         }
         state.looked = built;
-        let news = found.iter().any(|note| !state.told.contains(note));
+        let news = state.tell(found);
         state.choosing &= news;
-        if news {
-            state.told.extend(found.iter().cloned());
-            if state.action.is_some() {
-                state.hold();
-            }
-        }
-        state.late = found;
         drop(state);
         shared.changed.notify_all();
         (shared.notify)();
@@ -807,6 +820,20 @@ fn work(shared: &Arc<Shared>, source: &Arc<dyn Source>, printers: &dyn Printers)
                     state.drawn = Some(drawn);
                 }
             }
+        } else if state.action.is_some() {
+            // It waits for the look at the pages, but not for ever.
+            let since = *state.since.get_or_insert_with(Instant::now);
+            let left = PATIENCE.saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                state = shared
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
+            state.skipped = state.built;
+            state.tell(vec![unchecked()]);
         } else {
             state = shared
                 .changed
@@ -861,6 +888,7 @@ impl State {
         self.action_error = None;
         self.missed = false;
         self.held = false;
+        self.since = None;
         self.act = Cancel::default();
         self.printing = matches!(action, Action::Print(..));
         self.progress = None;
@@ -873,9 +901,27 @@ impl State {
         self.held = true;
     }
 
+    /// Shows what the look at the pages found. A waiting action is held back if
+    /// something of it is new, which is the answer.
+    fn tell(&mut self, found: Vec<(String, String)>) -> bool {
+        let news = found.iter().any(|note| !self.told.contains(note));
+        if news {
+            self.told.extend(found.iter().cloned());
+            if self.action.is_some() {
+                self.hold();
+            }
+        }
+        self.late = found;
+        news
+    }
+
     /// These pages were built, and [`Source::look`] is not done with them.
     fn is_unseen(&self) -> bool {
         self.job.is_some() && self.error.is_none() && self.looked != self.built
+    }
+
+    fn waits_for_look(&self) -> bool {
+        self.is_unseen() && self.skipped != self.built
     }
 
     /// The preview comes first, unless the user does not wait for it.
@@ -886,7 +932,7 @@ impl State {
     }
 
     fn next_action(&mut self) -> Option<Action> {
-        if self.is_unseen() {
+        if self.waits_for_look() {
             return None;
         }
         self.action.take()
@@ -1088,7 +1134,7 @@ impl State {
             let words = match self.progress {
                 Some((at, all)) if self.config.arabic => format!("الصفحة {at} من {all}"),
                 Some((at, all)) => format!("Page {at} of {all}"),
-                None if !drawing && self.is_unseen() => {
+                None if !drawing && self.waits_for_look() => {
                     self.say(("Checking the pages…", "جارٍ فحص الصفحات…"))
                 }
                 None if self.printing => {
@@ -1162,7 +1208,8 @@ impl State {
         if drawing {
             return (self.say(("Preparing pages…", "جارٍ تجهيز الصفحات…")), false);
         }
-        let partial = |job: &Arc<Printout>| job.partial || !self.late.is_empty();
+        let undrawn = self.late.iter().any(|note| note.0 != UNCHECKED.0);
+        let partial = |job: &Arc<Printout>| job.partial || undrawn;
         if self.job.as_ref().is_some_and(partial) {
             let words = (
                 "Some parts of this document could not be drawn.",

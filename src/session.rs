@@ -815,7 +815,18 @@ mod app {
                     window.hold(Unsaved::NOTHING);
                     next(rest, round, why);
                 }
-                Way::Closing => wait(window, rest, round, why),
+                Way::Closing => {
+                    // What ran is over and the window still asks: that is about
+                    // the changes. The question about a job ends with the job.
+                    if !window.unsaved().running {
+                        ASKED.with_borrow_mut(|asked| {
+                            if let Some((_, running)) = asked {
+                                *running = false;
+                            }
+                        });
+                    }
+                    wait(window, rest, round, why);
+                }
                 // Its save asks where to.
                 Way::Stays if picks_file() => wait(window, rest, round, why),
                 // The person wants to go on, and Quit is off. So is the end of
@@ -1007,23 +1018,42 @@ mod app {
             look();
             assert_eq!(asked(), [3, 0]);
 
+            // A save runs, and the app asks about the changes right away. The
+            // save ends while that question is open.
+            some[0].unsaved.set(Unsaved::of(true, true));
+            end();
+            assert_eq!(asked(), [4, 0]);
+            some[0].way.set(Way::Closing);
+            look();
+            some[0].unsaved.set(Unsaved::of(true, false));
+            look();
+            // The system asks again, and the question stays as it is.
+            end();
+            look();
+            assert_eq!(asked(), [4, 0]);
+            // The person keeps editing, and that was the answer.
+            some[0].way.set(Way::Stays);
+            look();
+            look();
+            assert_eq!(asked(), [4, 0]);
+
             // Only a job, and the person stops it: the next window asks.
             some[0].unsaved.set(Unsaved::of(false, true));
             some[0].way.set(Way::Closing);
             end();
-            assert_eq!(asked(), [4, 0]);
+            assert_eq!(asked(), [5, 0]);
             some[0].unsaved.set(Unsaved::NOTHING);
             some[0].way.set(Way::Stays);
             look();
-            assert_eq!(asked(), [4, 1]);
+            assert_eq!(asked(), [5, 1]);
 
             // An app that does not count its job as on the way asks once.
             some[1].unsaved.set(Unsaved::of(true, true));
             end();
-            assert_eq!(asked(), [4, 2]);
+            assert_eq!(asked(), [5, 2]);
             look();
             look();
-            assert_eq!(asked(), [4, 2]);
+            assert_eq!(asked(), [5, 2]);
         }
 
         /// "Save as" is open: nobody went back to work, and nothing asks.

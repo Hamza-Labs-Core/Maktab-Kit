@@ -64,9 +64,10 @@ enum Message {
 }
 
 impl Message {
-    /// Its place in [`OVER`]: the first two are one message of the system.
+    /// Its place in [`OVER`]. A forced question does not go on with the time of
+    /// a usual one before it: that may be longer, or over.
     fn clock(self) -> usize {
-        usize::from(self == Message::End)
+        self as usize
     }
 
     fn time(self) -> Duration {
@@ -82,7 +83,7 @@ type Clock = Cell<Option<Instant>>;
 
 thread_local! {
     /// When the time for each message about the end of this session is over.
-    static OVER: [Clock; 2] = const { [Cell::new(None), Cell::new(None)] };
+    static OVER: [Clock; 3] = const { [Cell::new(None), Cell::new(None), Cell::new(None)] };
 }
 
 /// What is left of the time for this message. The first window that asks
@@ -116,6 +117,35 @@ fn complain(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// What closing a window now would lose or cut off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unsaved {
+    #[default]
+    Nothing,
+    /// No changes, but something is still being printed or saved.
+    Running,
+    /// Changes, a draft, or values that are not applied yet.
+    Changes,
+}
+
+impl Unsaved {
+    /// Changes count before something that runs.
+    pub fn of(changes: bool, running: bool) -> Self {
+        match (changes, running) {
+            (true, _) => Self::Changes,
+            (false, true) => Self::Running,
+            (false, false) => Self::Nothing,
+        }
+    }
+}
+
+/// `true` is about changes.
+impl From<bool> for Unsaved {
+    fn from(changes: bool) -> Self {
+        Self::of(changes, false)
+    }
+}
+
 /// How far a window is with closing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -135,9 +165,13 @@ trait Window {
     /// Close it with Quit, whether there is something unsaved or not.
     #[cfg(target_os = "macos")]
     fn close(&self);
-    /// It has unsaved work, and is on screen to ask about it.
+    /// What is unsaved in it, if it is on screen to ask about it.
     #[cfg(any(windows, target_os = "macos"))]
-    fn has_to_ask(&self) -> bool;
+    fn unsaved(&self) -> Unsaved;
+    #[cfg(any(windows, target_os = "macos"))]
+    fn has_to_ask(&self) -> bool {
+        self.unsaved() != Unsaved::Nothing
+    }
     /// Let it ask, right now.
     #[cfg(any(windows, target_os = "macos"))]
     fn ask(&self);
@@ -147,7 +181,7 @@ trait Window {
     fn way(&self) -> Way;
     /// Tell the system why the session cannot end, or that it can.
     #[cfg(windows)]
-    fn hold(&self, on: bool);
+    fn hold(&self, why: Unsaved);
 }
 
 struct Of<C: ComponentHandle, K, U, W> {
@@ -165,7 +199,7 @@ impl<C, K, U, W> Window for Of<C, K, U, W>
 where
     C: ComponentHandle + 'static,
     K: Fn(&C, Duration) -> bool,
-    U: Fn(&C) -> bool,
+    U: Fn(&C) -> Unsaved,
     W: Fn(&C) -> bool,
 {
     fn is_there(&self) -> bool {
@@ -195,10 +229,12 @@ where
         });
     }
     #[cfg(any(windows, target_os = "macos"))]
-    fn has_to_ask(&self) -> bool {
-        let ui = self.ui.upgrade().filter(|ui| ui.window().is_visible());
+    fn unsaved(&self) -> Unsaved {
+        let Some(ui) = self.ui.upgrade().filter(|ui| ui.window().is_visible()) else {
+            return Unsaved::Nothing;
+        };
         // With a mistake in there, the close button knows better.
-        ui.is_some_and(|ui| catch_unwind(AssertUnwindSafe(|| (self.unsaved)(&ui))).unwrap_or(true))
+        catch_unwind(AssertUnwindSafe(|| (self.unsaved)(&ui))).unwrap_or(Unsaved::Changes)
     }
     #[cfg(any(windows, target_os = "macos"))]
     fn ask(&self) {
@@ -216,15 +252,22 @@ where
         }
     }
     #[cfg(windows)]
-    fn hold(&self, on: bool) {
-        self.reason.hold(on);
+    fn hold(&self, why: Unsaved) {
+        self.reason.hold(why);
     }
     #[cfg(any(windows, target_os = "macos"))]
     fn way(&self) -> Way {
         match self.ui.upgrade().filter(|ui| ui.window().is_visible()) {
             None => Way::Closed,
-            Some(ui) if (self.closing)(&ui) => Way::Closing,
-            Some(_) => Way::Stays,
+            Some(ui) => {
+                // With a mistake in there, nothing waits for this window.
+                let closing = catch_unwind(AssertUnwindSafe(|| (self.closing)(&ui)));
+                if closing.unwrap_or(false) {
+                    Way::Closing
+                } else {
+                    Way::Stays
+                }
+            }
         }
     }
 }
@@ -243,26 +286,34 @@ where
 ///
 /// `unsaved` says whether closing this window now would lose or cut off
 /// something: changes that are not in the file, a draft, a print job on its way
-/// (`print_window::busy`). It is asked right after `keep`, under the same
-/// conditions, and answers at once. When it cannot tell, it says `true`.
+/// (`print_window::busy`). It is a `bool`, or [`Unsaved`] to tell a print job
+/// from changes. Values that the app refused to apply and a word that the input
+/// method has not finished count as changes. In a window that agreed to close
+/// for an update nothing is unsaved any more. It is asked right after `keep`,
+/// under the same conditions, and answers at once. When it cannot tell, it says
+/// `true`.
 ///
 /// If something is unsaved at the end of the session, on Windows and macOS, the
 /// session waits, and the window gets the request to close that its close button
 /// sends: the app's own `on_close_requested` asks. With several windows the next
 /// one is asked once this one is closed. `closing` says whether it still is on
-/// that way: the question is open, or its save or a print job runs. A window
-/// that is neither closed nor on the way stays, and with it all that come after.
+/// that way: the question or one that follows it is open, or its save or a
+/// print job runs. That has to be so as soon as `on_close_requested` returns.
+/// While a window of [`files`](crate::files) is open, such as "Save as", the kit
+/// waits by itself. A window that is neither closed nor on the way stays, and
+/// with it all that come after.
 /// The app neither goes on with the end of the session nor stops it.
 ///
 /// Nothing is asked when a signal ends the app, when Windows ends the session by
-/// force, and of a window that is not on screen.
+/// force, and of a window that is not on screen: an app asks before it hides one
+/// with unsaved work.
 ///
 /// On macOS a Quit that would end the app without a question goes to the windows
 /// in the same way, whether they have unsaved work or not.
-pub fn install<C: ComponentHandle + 'static>(
+pub fn install<C: ComponentHandle + 'static, U: Into<Unsaved> + 'static>(
     ui: &C,
     keep: impl Fn(&C, Duration) -> bool + 'static,
-    unsaved: impl Fn(&C) -> bool + 'static,
+    unsaved: impl Fn(&C) -> U + 'static,
     closing: impl Fn(&C) -> bool + 'static,
 ) {
     #[cfg(windows)]
@@ -270,7 +321,7 @@ pub fn install<C: ComponentHandle + 'static>(
     let window: Rc<dyn Window> = Rc::new(Of {
         ui: ui.as_weak(),
         keep,
-        unsaved,
+        unsaved: move |ui: &C| unsaved(ui).into(),
         closing,
         #[cfg(windows)]
         reason: Rc::clone(&reason),
@@ -298,11 +349,14 @@ pub fn speak(arabic: bool) {
 /// Why the session cannot end. Windows shows it beside the name of the app, on
 /// a screen that covers the question.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn reason(arabic: bool) -> &'static str {
-    if arabic {
-        "لديك تغييرات غير محفوظة. اختر «إلغاء» للعودة إليها."
-    } else {
-        "You have unsaved changes. Choose Cancel to go back to them."
+fn reason(why: Unsaved, arabic: bool) -> &'static str {
+    match (why, arabic) {
+        (Unsaved::Running, true) => "ما زالت هناك طباعة أو حفظ قيد التنفيذ. اختر «إلغاء» للعودة.",
+        (Unsaved::Running, false) => {
+            "Something is still being printed or saved. Choose Cancel to go back."
+        }
+        (_, true) => "لديك تغييرات غير محفوظة. اختر «إلغاء» للعودة إليها.",
+        (_, false) => "You have unsaved changes. Choose Cancel to go back to them.",
     }
 }
 
@@ -332,7 +386,7 @@ fn front(window: &slint::Window) {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Message, Window, app, is_arabic, reason, start_anew};
+    use super::{Message, Unsaved, Window, app, is_arabic, reason, start_anew};
     use slint::ComponentHandle;
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -356,24 +410,30 @@ mod windows {
     pub(super) struct Reason {
         /// Null while there is no native window.
         window: Cell<HWND>,
-        held: Cell<bool>,
+        held: Cell<Unsaved>,
     }
 
     impl Reason {
-        pub(super) fn hold(&self, on: bool) {
+        pub(super) fn hold(&self, why: Unsaved) {
             let window = self.window.get();
-            if window.is_null() || self.held.replace(on) == on {
+            if window.is_null() {
+                return;
+            }
+            let before = self.held.replace(why);
+            if before == why {
                 return;
             }
             // SAFETY: a window of this thread that is still there, and a text
             // that ends in a zero and is copied. Without the line the session
             // waits all the same, so a failure changes nothing.
             unsafe {
-                if on {
-                    let text: Vec<u16> = reason(is_arabic()).encode_utf16().chain([0]).collect();
-                    ShutdownBlockReasonCreate(window, text.as_ptr());
-                } else {
+                if before != Unsaved::Nothing {
                     ShutdownBlockReasonDestroy(window);
+                }
+                if why != Unsaved::Nothing {
+                    let text = reason(why, is_arabic()).encode_utf16();
+                    let text: Vec<u16> = text.chain([0]).collect();
+                    ShutdownBlockReasonCreate(window, text.as_ptr());
                 }
             }
         }
@@ -430,7 +490,7 @@ mod windows {
             match msg {
                 WM_DESTROY => {
                     let reason = Rc::clone(&(*data).reason);
-                    reason.hold(false);
+                    reason.hold(Unsaved::Nothing);
                     reason.window.set(std::ptr::null_mut());
                 }
                 WM_NCDESTROY => {
@@ -464,6 +524,8 @@ mod windows {
 /// The windows of the app: one answer for all of them, and one question after
 /// the other.
 mod app {
+    #[cfg(windows)]
+    use super::Unsaved;
     #[cfg(any(windows, target_os = "macos"))]
     use super::Way;
     use super::{Message, Window};
@@ -476,6 +538,10 @@ mod app {
     /// Between two looks for windows that are gone. What the app gave for one
     /// can hold its document and the lock of its copy.
     const LOOK: Duration = Duration::from_secs(5);
+
+    /// Between two looks at a window that asks.
+    #[cfg(any(windows, target_os = "macos"))]
+    const LATER: Duration = Duration::from_millis(100);
 
     thread_local! {
         static WINDOWS: RefCell<Vec<Rc<dyn Window>>> = const { RefCell::new(Vec::new()) };
@@ -581,19 +647,42 @@ mod app {
         let round = next_round();
         #[cfg(windows)]
         for window in windows() {
-            window.hold(window.has_to_ask());
+            window.hold(window.unsaved());
         }
         // Not a timer: the message does not wake up the loop of the app.
         let later = slint::invoke_from_event_loop(move || {
-            if ROUND.get() == round {
-                let mut windows = windows();
-                windows.sort_by_key(|window| window.way() != Way::Closing);
-                next(windows.into_iter(), round, Why::End);
-            }
+            begin(round);
         });
         if later.is_err() {
             let_go();
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn begin(round: u64) {
+        if ROUND.get() != round {
+            return;
+        }
+        if picks_file() {
+            // It lies over the window that would ask, and what comes of it may
+            // be the save that this is about.
+            slint::Timer::single_shot(LATER, move || begin(round));
+            return;
+        }
+        let mut windows = windows();
+        windows.sort_by_key(|window| window.way() != Way::Closing);
+        next(windows.into_iter(), round, Why::End);
+    }
+
+    /// The system's window for files is open, in whichever window of the app.
+    #[cfg(all(feature = "files", any(windows, target_os = "macos")))]
+    fn picks_file() -> bool {
+        crate::files::asking()
+    }
+
+    #[cfg(all(not(feature = "files"), any(windows, target_os = "macos")))]
+    fn picks_file() -> bool {
+        false
     }
 
     /// No window holds up the end of the session any more.
@@ -601,7 +690,7 @@ mod app {
     fn let_go() {
         #[cfg(windows)]
         for window in windows() {
-            window.hold(false);
+            window.hold(Unsaved::Nothing);
         }
     }
 
@@ -662,17 +751,19 @@ mod app {
         round: u64,
         why: Why,
     ) {
-        slint::Timer::single_shot(Duration::from_millis(100), move || {
+        slint::Timer::single_shot(LATER, move || {
             if ROUND.get() != round {
                 return;
             }
             match window.way() {
                 Way::Closed => {
                     #[cfg(windows)]
-                    window.hold(false);
+                    window.hold(Unsaved::Nothing);
                     next(rest, round, why);
                 }
                 Way::Closing => wait(window, rest, round, why),
+                // Its save asks where to.
+                Way::Stays if picks_file() => wait(window, rest, round, why),
                 // The person wants to go on, and Quit is off. So is the end of
                 // the session: the next one asks again.
                 Way::Stays => let_go(),
@@ -698,8 +789,8 @@ mod app {
             #[cfg(target_os = "macos")]
             fn close(&self) {}
             #[cfg(any(windows, target_os = "macos"))]
-            fn has_to_ask(&self) -> bool {
-                false
+            fn unsaved(&self) -> super::super::Unsaved {
+                super::super::Unsaved::Nothing
             }
             #[cfg(any(windows, target_os = "macos"))]
             fn ask(&self) {}
@@ -710,7 +801,7 @@ mod app {
                 Way::Stays
             }
             #[cfg(windows)]
-            fn hold(&self, _: bool) {}
+            fn hold(&self, _: Unsaved) {}
         }
 
         /// Each one gets all of the time, whatever was used before it.
@@ -733,8 +824,8 @@ mod app {
                 fn close(&self) {
                     unreachable!("it is not on screen")
                 }
-                fn has_to_ask(&self) -> bool {
-                    false
+                fn unsaved(&self) -> super::super::Unsaved {
+                    super::super::Unsaved::Nothing
                 }
                 fn ask(&self) {
                     unreachable!("it is not on screen")
@@ -754,6 +845,76 @@ mod app {
             OVER.with(|clocks| clocks[Message::End.clock()].set(Some(Instant::now())));
             assert!(!quit(), "nothing to wait for");
             assert_eq!(kept.get(), 3);
+        }
+
+        /// "Save as" is open: nobody went back to work, and nothing asks.
+        #[cfg(all(feature = "files", any(windows, target_os = "macos")))]
+        #[test]
+        fn a_window_for_files_is_waited_for() {
+            use super::super::Unsaved;
+
+            struct Asks {
+                asked: Cell<u32>,
+                way: Cell<Way>,
+            }
+            impl Window for Asks {
+                fn is_there(&self) -> bool {
+                    true
+                }
+                fn keep(&self, _: Message) {}
+                #[cfg(target_os = "macos")]
+                fn close(&self) {}
+                fn unsaved(&self) -> Unsaved {
+                    Unsaved::Changes
+                }
+                fn ask(&self) {
+                    self.asked.set(self.asked.get() + 1);
+                }
+                fn front(&self) {}
+                fn way(&self) -> Way {
+                    self.way.get()
+                }
+                #[cfg(windows)]
+                fn hold(&self, _: Unsaved) {}
+            }
+            i_slint_backend_testing::init_no_event_loop();
+            let some: Vec<_> = (0..3)
+                .map(|_| {
+                    let window = Rc::new(Asks {
+                        asked: Cell::new(0),
+                        way: Cell::new(Way::Stays),
+                    });
+                    add(window.clone());
+                    window
+                })
+                .collect();
+            let asked = || some.iter().map(|w| w.asked.get()).collect::<Vec<_>>();
+            let look = || i_slint_backend_testing::mock_elapsed_time(LATER);
+
+            // Open before the end of the session came.
+            crate::files::pretend_asking(true);
+            begin(next_round());
+            look();
+            assert_eq!(asked(), [0, 0, 0]);
+            crate::files::pretend_asking(false);
+            look();
+            assert_eq!(asked(), [1, 0, 0]);
+
+            // Opened by the answer to the question.
+            crate::files::pretend_asking(true);
+            look();
+            look();
+            assert_eq!(asked(), [1, 0, 0]);
+            crate::files::pretend_asking(false);
+            some[0].way.set(Way::Closed);
+            look();
+            assert_eq!(asked(), [1, 1, 0]);
+
+            // Cancelled there: the person goes on, and the others are not asked.
+            look();
+            some[1].way.set(Way::Closed);
+            look();
+            assert_eq!(asked(), [1, 1, 0]);
         }
 
         #[test]
@@ -1063,6 +1224,15 @@ mod tests {
         assert!(first <= FORCED && first > FORCED / 2);
         assert!(time_left(Message::Forced) <= first, "all windows share it");
         assert!(time_left(Message::End) > TIME / 2);
+        // Another program said no after a yes of this one, just now or a while
+        // ago, and the person shuts down anyway.
+        for over in [Duration::from_secs(2), Duration::ZERO] {
+            start_anew();
+            let over = Instant::now() + over;
+            OVER.with(|clocks| clocks[Message::Question.clock()].set(Some(over)));
+            let left = time_left(Message::Forced);
+            assert!(left <= FORCED && left > FORCED / 2);
+        }
         // It comes right after a question that was answered with no.
         start_anew();
         assert!(time_left(Message::Question) > TIME / 2);
@@ -1073,10 +1243,16 @@ mod tests {
     /// Windows cuts off what is longer.
     #[test]
     fn the_reason_fits_and_follows_the_language() {
-        for arabic in [false, true] {
-            assert!(reason(arabic).encode_utf16().count() < 256);
+        for why in [Unsaved::Running, Unsaved::Changes] {
+            for arabic in [false, true] {
+                assert!(reason(why, arabic).encode_utf16().count() < 256);
+            }
+            assert_ne!(reason(why, false), reason(why, true));
         }
-        assert_ne!(reason(false), reason(true));
+        for arabic in [false, true] {
+            let running = reason(Unsaved::Running, arabic);
+            assert_ne!(running, reason(Unsaved::Changes, arabic));
+        }
         speak(true);
         assert!(is_arabic());
         speak(false);

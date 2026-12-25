@@ -10,6 +10,7 @@
 mod sample;
 
 use maktab_kit::print::session::Config;
+use maktab_kit::session::Unsaved;
 use maktab_kit_gallery::{
     GUIDE, MaktabHelp, MaktabSettings, PrintSample, PrintState, UnsavedAnswer, print_window,
 };
@@ -49,7 +50,7 @@ fn limit(case: &str) -> Duration {
 fn three(case: &str) {
     let has = |word: &str| case.split(' ').any(|w| w == word);
     let (stays, panics, fails) = (has("stays"), has("panics"), has("fails"));
-    let (forced, mixed) = (has("forced"), has("mixed"));
+    let (forced, mixed, confused) = (has("forced"), has("mixed"), has("confused"));
     let limit = limit(case);
     let before = Rc::new(Cell::new(limit));
     // The first window needs long, once.
@@ -106,7 +107,10 @@ fn three(case: &str) {
                     true
                 },
                 move |_| !mixed || number == 3,
-                |ui| ui.get_asks_unsaved(),
+                move |ui| {
+                    assert!(!confused || number != 1, "this window has a mistake");
+                    ui.get_asks_unsaved()
+                },
             );
             ui.show().unwrap();
             ui
@@ -228,7 +232,7 @@ fn child(case: &str) {
                 }
                 true
             },
-            move |ui| changes.get() || print_window::busy(ui),
+            move |ui| Unsaved::of(changes.get(), print_window::busy(ui)),
             |ui| ui.get_asks_unsaved() || print_window::busy(ui),
         );
     }
@@ -383,6 +387,8 @@ mod system {
     fn check(window: HWND, held: bool, case: &str) {
         let words = if case.contains("arabic") {
             "تغييرات غير محفوظة"
+        } else if case.contains("job") {
+            "being printed"
         } else {
             "unsaved changes"
         };
@@ -805,6 +811,14 @@ fn main() {
                     "left",
                 ],
             ),
+            // Nobody can tell how far the first one is, so nothing waits for it.
+            (
+                "shutdown three confused",
+                &[
+                    "ready", "kept 1", "kept 2", "kept 3", "not yet", "asked 1", "closed 1",
+                    "goes on", "left",
+                ],
+            ),
             // Two may close, and the third one asks for all of them.
             (
                 "shutdown three mixed",
@@ -971,6 +985,12 @@ fn main() {
                     "keeps editing 2",
                     "goes on",
                     "left",
+                ],
+            ),
+            (
+                "shutdown three confused",
+                &[
+                    "ready", "kept 1", "kept 2", "kept 3", "asked 1", "closed 1", "goes on", "left",
                 ],
             ),
             (

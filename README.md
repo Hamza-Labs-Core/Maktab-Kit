@@ -785,10 +785,12 @@ impl Document {
 **`session`** (feature `winit`) hears about the end of the session:
 
 ```rust
+use maktab_kit::session::Unsaved;
+
 maktab_kit::session::install(
     &ui,
     |ui, left| keep_a_copy_now(ui, left),   // Recovery::copy_now; true when nothing is missing
-    |ui| ui.get_dirty() || is_saving(ui) || print_window::busy(ui),              // unsaved
+    |ui| Unsaved::of(ui.get_dirty(), is_saving(ui) || print_window::busy(ui)),   // unsaved
     |ui| ui.get_asks_unsaved() || is_saving(ui) || print_window::busy(ui),       // closing
 );
 ```
@@ -801,16 +803,25 @@ maktab_kit::session::install(
   app's own `on_close_requested` asks. Several windows ask one after the other. An open question is
   not opened again. Without unsaved work nothing is held up.
 - `unsaved` says whether closing now would lose or cut off something, in any tab or form of the
-  window. `closing` says whether the window is still on its way to closing: its question is open, or
-  the save or a print job after it runs. When it says `false` and the window is still there, the
-  person goes on working, and the other windows are not asked.
+  window. That is more than the dirty flag: values that the app refused to apply, an open crop and a
+  word that the input method has not finished count too. A plain `bool` means changes; `Unsaved::of`
+  tells them from something that only runs, and Windows shows a line for that. Once the window agreed
+  to close for an update it says `false`: those changes are saved or let go, and a window that takes
+  no input would hold up the shutdown.
+- `closing` says whether the window is still on its way to closing: its question is open, or one that
+  follows it, such as "saving would lose something" or "the file changed", or the save or a print job
+  runs. It has to be `true` as soon as `on_close_requested` returns. When it says `false` and the
+  window is still there, the person goes on working, and the other windows are not asked. While
+  `files::asking()`, for example in "Save as", the kit waits by itself. A system window that the app
+  opens without `files` counts in `closing`.
 - **The app never goes on with the shutdown, and never stops it itself.** Windows shows its own screen
   first, with the app and one line of the kit; Cancel leads to the question, and "Shut down anyway"
   ends the app with its copy. After Cancel the shutdown is off, and the person chooses it again. On
   macOS the question stops the shutdown, and the person chooses it again too.
 - That line is in the language of `settings`. An app without it calls `session::speak(arabic)`.
 - Nothing asks when Windows ends the session by force, when a signal ends the app, and in a window
-  that is not on screen. Linux has no way that works on every desktop: only the copy counts there.
+  that is not on screen: ask before hiding one with unsaved work. An installer that forces the close
+  (`RmForceShutdown`) ends the app although it said no. Only the copy helps then. Linux has no way that works on every desktop: only the copy counts there.
 - **All windows share three seconds** (`session::TIME`) for each message of the system. Windows sends
   two, and each has its own; `left` is less than a second when it ends the session by force. A signal on macOS or Linux leaves 14 seconds (`session::SIGNAL`). `left`
   is what remains; give it to `copy_now`. A window that finds nothing left has its last regular copy.
@@ -1150,13 +1161,24 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   app does not compile without it:
 
   ```rust
+  use maktab_kit::session::Unsaved;
+
   maktab_kit::session::install(
       &ui,
       |ui, left| ui.invoke_keep_now(left.as_millis() as i64),
-      |ui| ui.get_dirty() || print_window::busy(ui),          // new
-      |ui| ui.get_unsaved_open() || print_window::busy(ui),
+      |ui| Unsaved::of(ui.get_dirty(), is_saving(ui) || print_window::busy(ui)),   // new
+      |ui| ui.get_unsaved_open() || is_saving(ui) || print_window::busy(ui),
   );
   ```
+
+- `is_saving` stands for the app's own save, from the answer to its end, with an open "Save as" window
+  and every question that follows. The kit sees "Save as" by itself when it comes from `files`.
+- `closing`, the last closure, has to be `true` as soon as `on_close_requested` returns with an open
+  question. Otherwise the kit takes it that the person went back to work.
+- `unsaved` includes what the app refused to apply, such as invalid values, an open crop or a half
+  composed word, and not only the dirty flag. It is `false` once the window agreed to an update.
+- **Ask before hiding a window with unsaved work.** One that is not on screen is not asked at the end
+  of the session, and has only its copy.
 
 - With unsaved work, shutdown, restart, signing out and installers now lead to the app's own question
   on Windows and macOS: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).

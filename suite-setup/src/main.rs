@@ -38,7 +38,10 @@ mod unix;
 #[cfg(test)]
 mod tests;
 
-use catalog::{AppId, AppSpec, SUITE_OFFICIAL_DOWNLOAD_URL, SystemInspector, official_catalog};
+use catalog::{
+    AppId, AppSpec, InstallInspector, SUITE_OFFICIAL_DOWNLOAD_URL, SystemInspector,
+    official_catalog,
+};
 use engine::{
     AppEntry, AppRunState, BatchProgress, CliArgs, OpenAppDecision, PresentationPhase,
     ProgressObserver, QuietObserver, RetryAction, SessionMode, SuiteCancel, SuiteEngine,
@@ -50,7 +53,9 @@ use maktab_kit::update::status::{Lang, UpdateError};
 use self_update::{Step, Updates};
 use semver::Version;
 use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
-use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
+use source::{
+    InstallerRunner, OnlinePackageSource, PackageSource, SUITE_TARGET, SystemInstallerRunner,
+};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -1417,7 +1422,7 @@ fn update_itself(
 
 /// Waits until the window can make way, and keeps new installs from starting
 /// from that moment on.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn wait_for_way(
     snapshot: &Mutex<UiSnapshot>,
     cancel: &SuiteCancel,
@@ -1527,14 +1532,18 @@ fn spawn_refresh(
     });
 }
 
-fn spawn_install(
+fn spawn_install<S, R, I>(
     weak: slint::Weak<SuiteSetup>,
-    engine: Arc<Mutex<LiveEngine>>,
+    engine: Arc<Mutex<SuiteEngine<S, R, I>>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     active_run: Arc<ActiveRun>,
     lang: Lang,
     retry_failed_only: bool,
-) {
+) where
+    S: PackageSource + 'static,
+    R: InstallerRunner + 'static,
+    I: InstallInspector + 'static,
+{
     let (run_id, cancel, prompts) = {
         let mut snap = snapshot.lock().unwrap();
         // The new version is about to close this window.

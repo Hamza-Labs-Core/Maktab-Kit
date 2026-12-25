@@ -577,47 +577,119 @@ fn an_app_looks_again_when_its_turn_to_ask_comes() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
-/// The window opens the new version only after the whole batch, as
-/// `spawn_install` leaves the running mode then.
-#[cfg(windows)]
+/// The same way as in the window: `spawn_install` runs the batch and asks
+/// through its observer, while the update waits to take over.
 #[test]
 fn a_new_maktab_waits_for_every_install_and_question() {
-    use crate::{SessionMode, UiSnapshot};
-    let mut engine = engine(&six());
+    use crate::{ActiveRun, OwnUpdate, SessionMode, UiSnapshot, spawn_install, wait_for_way};
+    let engine = engine(&six());
     *engine.runner.fake.running.lock().unwrap() = vec![AppId::Nosos];
-    let mut snap = UiSnapshot::new(engine.entries.clone());
-    snap.mode = SessionMode::Running;
-    let snapshot = Mutex::new(snap);
-    let (waiting, asked, over) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(false)),
-        AtomicBool::new(false),
-    );
-    let (update, question) = (Arc::clone(&waiting), Arc::clone(&asked));
-    // Bareed's setup runs until the question of Nosos was answered.
+    // Bareed's setup runs until the test lets it end.
+    let release = Arc::new(AtomicBool::new(false));
+    let end = Arc::clone(&release);
     *engine.runner.fake.on_run.lock().unwrap() = Some(Arc::new(move |id| {
-        assert!(id != AppId::Bareed || eventually(|| question.load(Ordering::SeqCst)));
+        assert!(id != AppId::Bareed || eventually(|| end.load(Ordering::SeqCst)));
     }));
-    let mut watcher = Watcher::answering(move |_, _| {
-        assert!(eventually(|| update.load(Ordering::SeqCst)));
-        asked.store(true, Ordering::SeqCst);
-        OpenAppDecision::CloseAndContinue
+    let (ui, _window) = new_test_suite_ui(680, 650);
+    let snapshot = Arc::new(Mutex::new(UiSnapshot::new(engine.entries.clone())));
+    let active_run = Arc::new(ActiveRun::new());
+    spawn_install(
+        ui.as_weak(),
+        Arc::new(Mutex::new(engine)),
+        Arc::clone(&snapshot),
+        Arc::clone(&active_run),
+        Lang::En,
+        false,
+    );
+    let done = |snap: &UiSnapshot| {
+        snap.entries
+            .iter()
+            .filter(|e| matches!(e.run_state, AppRunState::Done { .. }))
+            .count()
+    };
+    // Not a scoped thread: a failure below must not wait for it.
+    let shared = Arc::clone(&snapshot);
+    let update = std::thread::spawn(move || {
+        let way = wait_for_way(&shared, &SuiteCancel::new(), || ());
+        (way, done(&shared.lock().unwrap()))
     });
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let cancel = SuiteCancel::new();
-            crate::wait_for_way(&snapshot, &cancel, || waiting.store(true, Ordering::SeqCst))
-                .unwrap();
-            assert!(over.load(Ordering::SeqCst), "Maktab left too early");
-        });
-        let summary =
-            engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut watcher);
-        assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
-        over.store(true, Ordering::SeqCst);
-        let mut snap = snapshot.lock().unwrap();
-        snap.entries = engine.entries.clone();
-        snap.mode = SessionMode::AfterBatch { cancelled: false };
-    });
+    // It looks every tenth of a second: give it a few chances to go wrong.
+    let still_waits = || {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_ne!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+        assert!(!update.is_finished());
+    };
+    assert!(eventually(|| {
+        let snap = snapshot.lock().unwrap();
+        snap.mode == SessionMode::PromptOpenApp && done(&snap) == 4
+    }));
+    still_waits();
+    active_run.respond_prompt(OpenAppDecision::CloseAndContinue);
+    // All questions are answered and only one setup is left.
+    assert!(eventually(|| {
+        let snap = snapshot.lock().unwrap();
+        snap.mode == SessionMode::Running && done(&snap) == 5
+    }));
+    still_waits();
+    release.store(true, Ordering::SeqCst);
+    assert!(eventually(|| update.is_finished()));
+    assert_eq!(update.join().unwrap(), (Ok(()), 6));
+}
+
+/// Cancels the batch when the app is looked at for the last time before its
+/// setup starts, and waits until its row says so.
+struct LateCancel {
+    inner: FakeInspector,
+    looks: Arc<AtomicUsize>,
+    cancel: Arc<SuiteCancel>,
+    updates: Arc<Mutex<Vec<(AppId, AppRunState, BatchProgress)>>>,
+}
+
+impl InstallInspector for LateCancel {
+    fn inspect(&self, app: &AppSpec) -> InstalledState {
+        // Once for the queue, once before and once after asking if it runs.
+        if self.looks.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+            self.cancel.request_cancel();
+            assert!(eventually(|| {
+                let updates = self.updates.lock().unwrap();
+                updates.iter().any(|u| u.1 == AppRunState::Cancelled)
+            }));
+        }
+        self.inner.inspect(app)
+    }
+    fn executable_path(&self, app: &AppSpec) -> Option<PathBuf> {
+        self.inner.executable_path(app)
+    }
+}
+
+#[test]
+fn a_cancelled_row_never_says_that_it_installs() {
+    let engine = engine(&[(AppId::Nosos, 1000)]);
+    let mut watcher = Watcher::default();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(SuiteCancel::new());
+    let mut engine = SuiteEngine {
+        entries: engine.entries,
+        target: engine.target,
+        source: engine.source,
+        runner: engine.runner,
+        inspector: LateCancel {
+            inner: engine.inspector,
+            looks: Arc::clone(&looks),
+            cancel: Arc::clone(&cancel),
+            updates: Arc::clone(&watcher.updates),
+        },
+        free_space: engine.free_space,
+        log_file: engine.log_file,
+        watermark_root: engine.watermark_root,
+    };
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut watcher);
+    assert_eq!(looks.load(Ordering::SeqCst), 3);
+    assert_eq!(summary.exit_code, SuiteExitCode::Cancelled as u8);
+    assert!(engine.runner.fake.executed.lock().unwrap().is_empty());
+    let updates = watcher.updates.lock().unwrap();
+    assert!(updates.iter().all(|u| u.1 != AppRunState::Installing));
+    assert_eq!(updates.last().unwrap().1, AppRunState::Cancelled);
 }
 
 #[test]

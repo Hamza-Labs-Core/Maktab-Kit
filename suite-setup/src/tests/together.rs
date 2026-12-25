@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Real installs beside each other. They change the account they run in, so CI
 //! starts them by name, on Linux and macOS with a home folder made for them.
+//! Anywhere else they refuse to run.
 
 use super::*;
 use crate::{
@@ -11,16 +12,45 @@ use crate::{
 use maktab_kit::update::verify::{VerifyOptions, verify_feed_bytes};
 use std::{collections::VecDeque, time::Instant};
 
-/// Nobody's own computer: a CI runner, and on Unix a home folder for the test.
+/// A machine that GitHub made for this one job, never somebody's own runner.
+/// Returns its folder for temporary files.
+fn only_on_a_throwaway_machine() -> PathBuf {
+    for (name, wanted) in [
+        ("GITHUB_ACTIONS", "true"),
+        ("RUNNER_ENVIRONMENT", "github-hosted"),
+    ] {
+        let value = std::env::var(name).unwrap_or_default();
+        assert_eq!(value, wanted, "{name}: this test runs in CI only");
+    }
+    let temp = PathBuf::from(std::env::var_os("RUNNER_TEMP").expect("RUNNER_TEMP"));
+    temp.canonicalize().unwrap()
+}
+
+/// An account without any of the apps, and on Unix a home folder made for the
+/// test, with everything the installs write inside it.
 fn only_where_nothing_can_be_lost() {
-    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let temp = only_on_a_throwaway_machine();
+    assert!(temp.is_dir());
     #[cfg(unix)]
     {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        assert!(
+            home != temp && home.starts_with(&temp),
+            "{} is not a home folder for a test",
+            home.display()
+        );
         assert!(home.join(".trial").is_file());
+        for name in ["XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR"] {
+            let folder = PathBuf::from(std::env::var_os(name).expect(name));
+            assert!(folder.starts_with(&home), "{name}={}", folder.display());
+        }
         for app in official_catalog() {
             assert!(app.paths.destination().unwrap().starts_with(&home));
         }
+    }
+    for app in official_catalog() {
+        let state = inspect(&app);
+        assert_eq!(state, InstalledState::NotInstalled, "{}", app.name_en);
     }
 }
 
@@ -194,11 +224,10 @@ fn main() {
     }
 
     /// Hands out the packages, and no download ends before all have begun.
-    #[derive(Clone)]
     struct Shelf {
         feeds: HashMap<AppId, Vec<u8>>,
         packages: HashMap<AppId, Vec<u8>>,
-        start: Arc<Barrier>,
+        start: Barrier,
     }
 
     impl PackageSource for Shelf {
@@ -232,11 +261,12 @@ fn main() {
         apps
     }
 
-    fn shelf(work: &Path) -> Shelf {
+    /// The packages that the test left in `folder`.
+    fn shelf(folder: &Path) -> Shelf {
         let keys = signing_keys_for_all();
-        let packages: HashMap<_, _> = catalog()
+        let packages: HashMap<_, _> = AppId::ALL
             .iter()
-            .map(|app| (app.id, package(app, work)))
+            .map(|id| (*id, fs::read(folder.join(id.slug())).unwrap()))
             .collect();
         let feeds = packages
             .iter()
@@ -256,62 +286,100 @@ fn main() {
         Shelf {
             feeds,
             packages,
-            start: Arc::new(Barrier::new(6)),
+            start: Barrier::new(6),
         }
     }
 
     /// Six packages go through the same batch as in the window, again and
-    /// again on an account where all of them want the same new folders.
+    /// again. Every round has a home folder of its own, made here, where all
+    /// six want the same new folders. The home is set for a process of the
+    /// round, never for this one.
     #[test]
-    #[ignore = "changes the account; CI runs it"]
+    #[ignore = "installs apps; CI runs it"]
     fn six_real_installs_and_uninstalls_at_once() {
-        only_where_nothing_can_be_lost();
-        let work = tempfile::tempdir().unwrap();
-        let shelf = shelf(work.path());
-        for round in 0..15 {
-            let mut engine = SuiteEngine::new(
-                catalog(),
-                None,
-                SUITE_TARGET,
-                shelf.clone(),
-                SystemInstallerRunner::default(),
-                SystemInspector,
-                None,
-            );
-            engine.refresh_all(Lang::En);
-            let mut quiet = QuietObserver { allow_close: false };
-            let summary =
-                engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
-            assert_eq!(
-                summary.exit_code,
-                SuiteExitCode::Success as u8,
-                "round {round}: {summary:?}"
-            );
-            let apps = catalog();
-            for app in &apps {
-                assert_eq!(
-                    inspect(app),
-                    InstalledState::Installed(VERSION.parse().unwrap()),
-                    "{} in round {round}",
-                    app.name_en
-                );
-                let folder = app.paths.destination().unwrap();
-                assert!(app.paths.executable(&folder).is_file());
-                if app.id != AppId::Bareed {
-                    let part = fs::read(folder.join("part-149")).unwrap();
-                    assert_eq!(part, 149u32.to_le_bytes().repeat(8192));
-                }
-            }
-            assert_registered(&apps, true);
-            uninstall_all(&apps);
-            for app in &apps {
-                assert_eq!(inspect(app), InstalledState::NotInstalled);
-            }
-            assert_registered(&apps, false);
-            // The next round finds none of the shared folders on Linux.
-            #[cfg(target_os = "linux")]
-            fs::remove_dir_all(std::env::var_os("XDG_DATA_HOME").unwrap()).unwrap();
+        let temp = only_on_a_throwaway_machine();
+        let work = tempfile::tempdir_in(&temp).unwrap();
+        let shelf = tempfile::tempdir_in(&temp).unwrap();
+        for app in catalog() {
+            let bytes = package(&app, work.path());
+            fs::write(shelf.path().join(app.id.slug()), bytes).unwrap();
         }
+        for round in 0..15 {
+            let own = tempfile::Builder::new()
+                .prefix("home-")
+                .tempdir_in(&temp)
+                .unwrap();
+            let home = own.path();
+            fs::write(home.join(".trial"), "").unwrap();
+            for name in ["tmp", "run"] {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(home.join(name))
+                    .unwrap();
+            }
+            println!("Round {round} in {}", home.display());
+            run(Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture"])
+                .arg("tests::together::fixtures::one_round_in_a_new_home")
+                .env("TOGETHER_SHELF", shelf.path())
+                .env("HOME", home)
+                .env("CFFIXED_USER_HOME", home)
+                .env("TMPDIR", home.join("tmp"))
+                .env("XDG_RUNTIME_DIR", home.join("run"))
+                .env("XDG_DATA_HOME", home.join(".local/share"))
+                .env("XDG_STATE_HOME", home.join(".local/state"))
+                .env("XDG_CACHE_HOME", home.join(".cache")));
+            // A name that matches no test would end well too.
+            assert!(home.join("round-done").is_file(), "round {round} never ran");
+        }
+    }
+
+    #[test]
+    #[ignore = "a part of the test above"]
+    fn one_round_in_a_new_home() {
+        only_where_nothing_can_be_lost();
+        let shelf = PathBuf::from(std::env::var_os("TOGETHER_SHELF").expect("TOGETHER_SHELF"));
+        let apps = catalog();
+        let mut engine = SuiteEngine::new(
+            catalog(),
+            None,
+            SUITE_TARGET,
+            self::shelf(&shelf),
+            SystemInstallerRunner::default(),
+            SystemInspector,
+            None,
+        );
+        engine.refresh_all(Lang::En);
+        let mut quiet = QuietObserver { allow_close: false };
+        let summary =
+            engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
+        assert_eq!(
+            summary.exit_code,
+            SuiteExitCode::Success as u8,
+            "{summary:?}"
+        );
+        for app in &apps {
+            assert_eq!(
+                inspect(app),
+                InstalledState::Installed(VERSION.parse().unwrap()),
+                "{}",
+                app.name_en
+            );
+            let folder = app.paths.destination().unwrap();
+            assert!(app.paths.executable(&folder).is_file());
+            if app.id != AppId::Bareed {
+                let part = fs::read(folder.join("part-149")).unwrap();
+                assert_eq!(part, 149u32.to_le_bytes().repeat(8192));
+            }
+        }
+        assert_registered(&apps, true);
+        uninstall_all(&apps);
+        for app in &apps {
+            assert_eq!(inspect(app), InstalledState::NotInstalled);
+        }
+        assert_registered(&apps, false);
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        fs::write(home.join("round-done"), "").unwrap();
     }
 }
 

@@ -56,7 +56,16 @@ impl<'a> BatchMeter<'a> {
     /// can never deliver an older total after a newer one. A download that
     /// starts over keeps its highest count until it passes it.
     pub(super) fn report(&self, idx: usize, entry: &AppEntry) {
+        self.report_if(idx, entry, || true);
+    }
+
+    /// Reports only if `still` holds at that moment, and says whether it did.
+    /// Asked under the lock, so no report of another thread comes in between.
+    fn report_if(&self, idx: usize, entry: &AppEntry, still: impl FnOnce() -> bool) -> bool {
         let mut bytes = self.received.lock().unwrap_or_else(PoisonError::into_inner);
+        if !still() {
+            return false;
+        }
         let now = match entry.run_state {
             AppRunState::Downloading { received, total } => received.min(total),
             AppRunState::Verifying | AppRunState::Ready => entry.download_bytes(),
@@ -68,6 +77,7 @@ impl<'a> BatchMeter<'a> {
             total: self.total,
         };
         self.observer.on_app_update(idx, entry, progress);
+        true
     }
 }
 
@@ -569,10 +579,16 @@ where
         // Z3: Per-app Preparing -> Committing/Cancelled gate checked right
         // before Command::status inside `run_quiet_setup`.
         let gate = self.cancel.begin_app_gate(idx);
-        entry.run_state = AppRunState::Installing;
-        self.meter.report(idx, entry);
         if (self.is_cancelled)() {
             let _ = gate.request_cancel();
+        }
+        // A cancel settles the gate before any row says so. A row that already
+        // says it was cancelled therefore never says that it installs.
+        entry.run_state = AppRunState::Installing;
+        if !self.meter.report_if(idx, entry, || !gate.is_cancelled()) {
+            self.cancel.request_cancel();
+            entry.run_state = AppRunState::Cancelled;
+            return;
         }
         let result =
             self.runner

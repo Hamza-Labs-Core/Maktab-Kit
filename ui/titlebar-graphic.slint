@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MPL-2.0
+// A picture behind the contents of a title bar. `TitleBar` and `PlainTitleBar`
+// have it inside: give them a `graphic`. An app that draws a bar of its own
+// puts a `TitleBarGraphic` first in it, over the bar's own colour:
+//
+//     Rectangle {
+//         height: Tokens.titlebar-height; background: Tokens.card;
+//         cloth := TitleBarGraphic { graphic: root.graphic; }
+//         IconButton { icon: …; text: …; bar-ink: cloth.bar-ink; }
+//         Text { text: …; color: Tokens.ink; }
+//     }
+//
+// Without a graphic nothing is drawn, and every colour below is the one the
+// bars have always had.
+//
+// The kit limits how strong a graphic gets. With any picture at all, even one
+// of pure black and white, and any suite accent as its tint, text in
+// `Tokens.ink` keeps 4.5:1, and marks in the colours below 3:1. A `cover` has
+// no such limit: `maktab_kit::graphic::check_cover` measures its picture.
+// `examples/gallery/tests/titlebar_graphic.rs` measures it on drawn bars.
+import { Tokens } from "tokens.slint";
+
+/// What a title bar shows behind its contents. An app gives another one for
+/// the dark theme: `graphic: Tokens.dark ? { … } : { … };`. What is left out
+/// is not drawn.
+export struct BarGraphic {
+    /// The picture, repeated from the start edge. What is transparent in it
+    /// shows the bar.
+    picture: image,
+    /// The same picture for screens at 125, 150, 175 and 200%, each that much
+    /// larger. The bar takes the smallest that is large enough, or the largest
+    /// there is. Not needed: without them it always takes `picture`.
+    picture-125: image,
+    picture-150: image,
+    picture-175: image,
+    picture-200: image,
+    /// The mirrored picture for right to left; without one `picture` is used
+    /// as it is.
+    picture-rtl: image,
+    /// How wide one repeat is; its height follows. 0: one logical pixel for
+    /// each pixel of the picture. At least 32px wide and 8px high: put more of
+    /// a smaller pattern into one picture.
+    tile-width: length,
+    /// One picture over the whole bar instead of repeats.
+    stretched: bool,
+    /// How much of the picture shows, from 0 to 1: 1 is as strong as stays
+    /// readable.
+    strength: float,
+    /// A colour over the bar and under the picture, e.g. `Tokens.accent`.
+    tint: color,
+    /// How much of the tint shows, from 0 to 1, as `strength`.
+    tint-strength: float,
+    /// The picture is the bar's surface: all of it shows, without the tint and
+    /// whatever `strength` says. Whoever gives it sees to it that the bar can be
+    /// read: pale for the light theme, deep for the dark one, and tested with
+    /// `maktab_kit::graphic::check_cover`.
+    cover: bool,
+}
+
+// The picture over the whole element, to its last column. The software renderer
+// steps through a picture in 256ths of its pixels, rounded down, so a wide one
+// that is not drawn 1:1 loses its end: of 128 columns over 2200 pixels, eight.
+// In slices, each with its own columns, no slice is off by more than about a
+// pixel of the screen. A slice has at least one column, and is then exact.
+component WholePicture inherits Rectangle {
+    in property <image> picture;
+    property <physical-length> across: root.width;
+    property <int> wide: max(1, round(root.across / 1phx));
+    property <int> source: max(1, root.picture.width);
+    property <int> slices: root.wide == root.source ? 1
+        : clamp(ceil(root.wide * root.wide / (256 * root.source)), 1, root.source);
+    pure function first-column(i: int) -> int { return round(i * root.source / root.slices); }
+    pure function edge(i: int) -> length { return round(root.first-column(i) * root.wide / root.source) * 1phx; }
+    for i in root.slices: Image {
+        x: root.edge(i);
+        y: 0px;
+        width: root.edge(i + 1) - root.edge(i);
+        height: root.height;
+        source: root.picture;
+        source-clip-x: root.first-column(i);
+        source-clip-width: root.first-column(i + 1) - root.first-column(i);
+        image-fit: fill;
+        accessible-role: none;
+    }
+}
+
+export component TitleBarGraphic inherits Rectangle {
+    in property <BarGraphic> graphic;
+    in property <bool> rtl: Tokens.rtl;
+    in property <bool> dark: Tokens.dark;
+
+    // What `strength` 1 and `tint-strength` 1 are.
+    property <float> most-picture: 0.18;
+    property <float> most-tint: 0.25;
+
+    // Screen pixels to a logical one. Here and not where the pictures are: a
+    // global does not know it.
+    property <float> scale: 1px / 1phx;
+    property <image> sharp: root.scale < 1.01 ? root.graphic.picture
+        : root.scale < 1.26 && root.graphic.picture-125.width > 0 ? root.graphic.picture-125
+        : root.scale < 1.51 && root.graphic.picture-150.width > 0 ? root.graphic.picture-150
+        : root.scale < 1.76 && root.graphic.picture-175.width > 0 ? root.graphic.picture-175
+        : root.graphic.picture-200.width > 0 ? root.graphic.picture-200
+        : root.graphic.picture-175.width > 0 ? root.graphic.picture-175
+        : root.graphic.picture-150.width > 0 ? root.graphic.picture-150
+        : root.graphic.picture-125.width > 0 ? root.graphic.picture-125
+        : root.graphic.picture;
+    property <image> picture: root.rtl && root.graphic.picture-rtl.width > 0 ? root.graphic.picture-rtl : root.sharp;
+    property <bool> has-picture: Tokens.bar-graphics && (root.graphic.cover || root.graphic.strength > 0) && root.picture.width > 0 && root.picture.height > 0;
+    property <bool> has-tint: Tokens.bar-graphics && !root.graphic.cover && root.graphic.tint-strength > 0;
+    property <float> shows: root.graphic.cover ? 1 : clamp(root.graphic.strength, 0, 1) * root.most-picture;
+
+    /// There is something behind the contents of the bar.
+    out property <bool> shown: root.has-picture || root.has-tint;
+
+    // For what lies on the bar. Without a graphic: what the bar always had.
+    // `maktab_kit::graphic` has the same values; a test compares them.
+    property <color> strong: root.dark ? #f5f7fa : #111827;
+    /// All text and quiet icons, and `bar-ink` of `IconButton`, `StateIcon` and
+    /// `Action`. Transparent without a graphic, which leaves those as they are.
+    out property <color> bar-ink: root.shown ? root.strong : transparent;
+    /// Quiet icons.
+    out property <color> quiet: root.shown ? root.strong : Tokens.ink-body;
+    /// Focus rings.
+    out property <color> ring: root.shown ? root.strong : Tokens.focus;
+    /// The border of a control, such as the command field.
+    out property <color> border: !root.shown ? Tokens.border-control : root.dark ? #c3cdda : #374151;
+    /// The command field, and its text and icon.
+    out property <color> field: !root.shown ? Tokens.glass : root.dark ? #1b1e24 : #ffffff;
+    out property <color> field-ink: !root.shown ? Tokens.ink-muted : root.dark ? #c3cdda : #4b5563;
+    /// The saved state.
+    out property <color> saved: !root.shown ? Tokens.valid-ink : root.dark ? #6ee7b7 : #064e3b;
+    out property <color> unsaved: !root.shown ? Tokens.warn-ink : root.dark ? #fcd34d : #7c2d12;
+
+    // Each repeat is an element, so a tiny picture is enlarged: the widest
+    // screen then has some hundreds of them and not a hundred thousand.
+    property <length> asked: max(32px, 8px * root.picture.width / max(1, root.picture.height),
+        root.graphic.tile-width > 0px ? root.graphic.tile-width
+            : root.graphic.picture.width * 1px);
+    // Whole pixels of the screen, so that no seam shows between two repeats at
+    // any scale, and nothing shimmers while the window gets wider.
+    property <physical-length> tile-across: root.asked;
+    property <physical-length> tile-down: root.asked * root.picture.height / max(1, root.picture.width);
+    property <physical-length> across: root.width;
+    property <length> tile-w: max(1, round(root.tile-across / 1phx)) * 1phx;
+    property <length> tile-h: max(1, round(root.tile-down / 1phx)) * 1phx;
+    property <length> end: round(root.across / 1phx) * 1phx;
+    property <int> columns: ceil(root.end / root.tile-w);
+    property <int> rows: ceil(root.height / root.tile-h);
+
+    // As large as the bar it is in.
+    clip: true;
+    if root.has-tint: Rectangle {
+        background: root.graphic.tint.with-alpha(clamp(root.graphic.tint-strength, 0, 1) * root.most-tint);
+    }
+    if root.has-picture && root.graphic.stretched: WholePicture {
+        width: 100%;
+        height: 100%;
+        picture: root.picture;
+        opacity: root.shows;
+    }
+    if root.has-picture && !root.graphic.stretched: Rectangle {
+        opacity: root.shows;
+        for i in root.columns * root.rows: WholePicture {
+            property <int> column: mod(i, root.columns);
+            x: root.rtl ? root.end - (self.column + 1) * root.tile-w : self.column * root.tile-w;
+            y: floor(i / root.columns) * root.tile-h;
+            width: root.tile-w;
+            height: root.tile-h;
+            picture: root.picture;
+        }
+    }
+}

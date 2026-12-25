@@ -25,6 +25,7 @@
 import { BareedTheme } from "bareed.slint";
 import { Icons } from "image-icons.slint";
 import { Label, Action } from "action.slint";
+import { BarGraphic, TitleBarGraphic } from "titlebar-graphic.slint";
 
 export component WindowButtons inherits FlexboxLayout {
     /// Hover and press of the maximize button, reported by the native
@@ -37,6 +38,8 @@ export component WindowButtons inherits FlexboxLayout {
     in property <string> minimize-text: BareedTheme.rtl ? "تصغير" : "Minimize";
     in property <string> maximize-text: BareedTheme.rtl ? "تكبير أو استعادة" : "Maximize or restore";
     in property <string> close-text: BareedTheme.rtl ? "إغلاق" : "Close";
+    /// On a graphic, as in `Action`.
+    in property <color> bar-ink: transparent;
     /// The maximize button's rectangle in window coordinates (logical px),
     /// for the native Snap Layouts hit test.
     out property <length> maximize-x: maximize-button.absolute-position.x;
@@ -46,22 +49,29 @@ export component WindowButtons inherits FlexboxLayout {
     /// `minimize`, `maximize` or `close`.
     callback chrome(string);
     flex-direction: BareedTheme.row; flex-wrap: no-wrap; alignment: start;
-    Action { icon: Icons.minimize; hint: root.minimize-text; trigger => { root.chrome("minimize"); } }
+    Action { bar-ink: root.bar-ink; icon: Icons.minimize; hint: root.minimize-text; trigger => { root.chrome("minimize"); } }
     maximize-button := Action {
+        bar-ink: root.bar-ink;
         icon: Icons.maximize; hint: root.maximize-text;
         native-hovered: root.maximize-hovered;
         native-pressed: root.maximize-pressed;
         trigger => { root.chrome("maximize"); }
     }
-    Action { icon: Icons.close; hint: root.close-text; trigger => { root.chrome("close"); } }
+    Action { bar-ink: root.bar-ink; icon: Icons.close; hint: root.close-text; trigger => { root.chrome("close"); } }
 }
 
 export component PlainTitleBar inherits Rectangle {
     /// The app's icon, drawn 24px square, and its name.
     in property <image> icon;
     in property <string> title;
+    /// A picture behind the bar; none at first. See `BarGraphic`. Choose it
+    /// with `BareedTheme.dark`.
+    in property <BarGraphic> graphic;
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
+    /// The ink for the app's own controls on a graphic: `bar-ink` of `Action`,
+    /// and the colour of a text. Transparent without a graphic.
+    out property <color> bar-ink: under.bar-ink;
     in property <string> minimize-text: BareedTheme.rtl ? "تصغير" : "Minimize";
     in property <string> maximize-text: BareedTheme.rtl ? "تكبير أو استعادة" : "Maximize or restore";
     in property <string> close-text: BareedTheme.rtl ? "إغلاق" : "Close";
@@ -73,12 +83,14 @@ export component PlainTitleBar inherits Rectangle {
     /// `maximize` or `close`.
     callback chrome(string);
     height: BareedTheme.titlebar-height; background: BareedTheme.paper;
+    under := TitleBarGraphic { graphic: root.graphic; rtl: BareedTheme.rtl; dark: BareedTheme.dark; }
     TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
     FlexboxLayout { flex-direction: BareedTheme.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: BareedTheme.rtl ? 0px : 16px; padding-right: BareedTheme.rtl ? 16px : 0px; spacing: 10px;
         Image { width: 24px; height: 24px; source: root.icon; }
         Label { text: root.title; width: max(54px, self.preferred-width); font-weight: 700; font-size: BareedTheme.font-size-title; }
         @children
         buttons := WindowButtons {
+            bar-ink: under.bar-ink;
             maximize-hovered: root.maximize-hovered;
             maximize-pressed: root.maximize-pressed;
             minimize-text: root.minimize-text;

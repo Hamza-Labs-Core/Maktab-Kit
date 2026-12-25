@@ -18,6 +18,7 @@ import { Tooltip, TooltipState } from "tooltip.slint";
 import { NavIcons } from "icons/navigation.slint";
 import { Field, IconLabelButton, IconButton, StateIcon, StateKind } from "controls.slint";
 import { AppIcons } from "icons/app.slint";
+import { BarGraphic, TitleBarGraphic } from "titlebar-graphic.slint";
 import { Icons } from "image-icons.slint";
 import { PaletteItem, PageSample, MaktabSettings } from "settings-state.slint";
 import { MaktabHelp, GuideBlock, GuideRow, GuideLink, GuideHit } from "help-state.slint";
@@ -137,14 +138,17 @@ export global SharedKeys {
 
 component PaperMenu inherits Rectangle {
     in property <bool> compact;
+    in property <color> bar-ink: transparent;
+    in property <color> border: Tokens.border-control;
     width: compact ? 60px : toggle.width + 32px;
     border-radius: Tokens.radius;
-    background: PageView.active > 0 ? Tokens.accent-soft : transparent;
+    background: PageView.active == 0 ? transparent : root.bar-ink != transparent ? Tokens.surface : Tokens.accent-soft;
     height: 28px;
     toggle := IconLabelButton {
         x: Tokens.rtl ? 32px : 0px;
         visible: !root.compact;
-        border-color: PageView.active > 0 ? Tokens.focus : Tokens.border-control;
+        bar-ink: root.bar-ink;
+        border-color: root.bar-ink != transparent ? root.border : PageView.active > 0 ? Tokens.focus : Tokens.border-control;
         label: PageView.action;
         shortcut: PageView.shortcut;
         icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
@@ -155,7 +159,7 @@ component PaperMenu inherits Rectangle {
     if root.compact: IconButton {
         x: Tokens.rtl ? 32px : 0px;
         icon: PageView.active > 0 ? AppIcons.white-page : AppIcons.dark-page;
-        text: PageView.action; shortcut: PageView.shortcut;
+        text: PageView.action; shortcut: PageView.shortcut; bar-ink: root.bar-ink;
         accessible-checkable: true;
         accessible-checked: PageView.active > 0;
         clicked => { PageView.choose(0); }
@@ -164,6 +168,7 @@ component PaperMenu inherits Rectangle {
         x: Tokens.rtl ? 0px : parent.width - 28px;
         icon: NavIcons.expand;
         text: Tokens.rtl ? "عرض الصفحة" : "Page view";
+        bar-ink: root.bar-ink;
         clicked => { menu.show(); }
     }
     function apply-choice(id:int) { if id != 0 || PageView.active > 0 { PageView.choose(id); } menu.close(); }
@@ -253,13 +258,15 @@ component Button inherits Rectangle {
     /// Hover and press reported from outside, for the native maximize button.
     in property <bool> outside-hover;
     in property <bool> outside-press;
+    /// On a graphic, as in `IconButton`.
+    in property <color> bar-ink: transparent;
     out property <bool> hovered: area.has-hover || root.outside-hover;
     out property <bool> pressed: area.pressed || root.outside-press;
     callback trigger();
     height: pill ? 24px : 28px;
     border-radius: 5px;
-    border-width: pill ? 1px : 0px;
-    border-color: root.hovered ? Tokens.border-strong : Tokens.border-card;
+    border-width: pill || (root.hovered && !root.danger && root.bar-ink != transparent) ? 1px : 0px;
+    border-color: root.bar-ink != transparent ? root.bar-ink : root.hovered ? Tokens.border-strong : Tokens.border-card;
     background: root.danger && root.hovered ? Tokens.close-hover
         : root.pill ? Tokens.surface
         : root.pressed ? Tokens.control
@@ -299,7 +306,7 @@ component Button inherits Rectangle {
     if focus.has-focus: Rectangle {
         border-radius: root.border-radius;
         border-width: 2px;
-        border-color: Tokens.focus;
+        border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
     }
 }
 
@@ -367,6 +374,8 @@ export component TitleBar inherits Rectangle {
     /// Snap Layouts handler on Windows, where the system owns that button.
     in property <bool> maximize-hovered;
     in property <bool> maximize-pressed;
+    /// A picture behind the bar; none at first. See `BarGraphic`.
+    in property <BarGraphic> graphic;
 
     /// The maximize button's rectangle in window coordinates (logical px),
     /// for the native Snap Layouts hit test.
@@ -422,6 +431,7 @@ export component TitleBar inherits Rectangle {
     height: Tokens.titlebar-height;
     background: Tokens.card;
     accessible-role: groupbox;
+    under := TitleBarGraphic { graphic: root.graphic; }
 
     // The empty bar moves the window. Each plain click goes to the host, which
     // pairs two quick clicks into maximize/restore: the built-in double-click
@@ -464,6 +474,7 @@ export component TitleBar inherits Rectangle {
             switcher := Button {
                 label: (Tokens.rtl ? root.me.ar : root.me.en) + " · " + KitText.switch-apps;
                 width: name.preferred-width + 55px;
+                bar-ink: under.bar-ink;
                 trigger => { root.open-switcher(); }
                 Row {
                     x: 6px;
@@ -477,7 +488,7 @@ export component TitleBar inherits Rectangle {
                         font-weight: 600;
                         vertical-alignment: center;
                     }
-                    Glyph { width: 10px; height: 10px; stroke-width: 2px; commands: IconPaths.chevron-down; }
+                    Glyph { width: 10px; height: 10px; stroke: under.quiet; stroke-width: 2px; commands: IconPaths.chevron-down; }
                 }
             }
             Rectangle { width: 1px; height: 16px; background: Tokens.border-card; }
@@ -485,6 +496,7 @@ export component TitleBar inherits Rectangle {
                 icon: AppIcons.save;
                 text: KitText.save;
                 shortcut: "Ctrl+S";
+                bar-ink: under.bar-ink;
                 clicked => { root.save(); }
             }
             title := Rectangle {
@@ -494,7 +506,8 @@ export component TitleBar inherits Rectangle {
                 height: 24px;
                 border-radius: 4px;
                 border-width: 1px;
-                border-color: root.editing ? Tokens.accent : title-area.has-hover && root.can-rename ? Tokens.border-card : transparent;
+                border-color: root.editing ? (under.shown ? under.border : Tokens.accent)
+                    : title-area.has-hover && root.can-rename ? (under.shown ? under.border : Tokens.border-card) : transparent;
                 background: root.editing ? Tokens.surface : transparent;
                 accessible-role: text;
                 accessible-label: KitText.document-title + ": " + root.document;
@@ -546,6 +559,8 @@ export component TitleBar inherits Rectangle {
                 width: self.visible ? 16px : 0px;
                 state: root.saved ? StateKind.saved : StateKind.unsaved;
                 text: root.saved ? KitText.saved : KitText.unsaved;
+                color: !under.shown ? transparent : root.saved ? under.saved : under.unsaved;
+                bar-ink: under.bar-ink;
                 focusable: self.visible;
             }
         }
@@ -558,8 +573,9 @@ export component TitleBar inherits Rectangle {
             height: 26px;
             border-radius: Tokens.radius;
             border-width: 1px;
-            background: Tokens.glass;
-            border-color: field-area.has-hover || field-focus.has-focus ? Tokens.border-strong : Tokens.border-control;
+            background: under.field;
+            border-color: !(field-area.has-hover || field-focus.has-focus) ? under.border
+                : under.shown ? Tokens.ink : Tokens.border-strong;
             accessible-role: button;
             accessible-label: KitText.command-field-label;
             accessible-action-default => { root.open-palette(); }
@@ -579,10 +595,10 @@ export component TitleBar inherits Rectangle {
                     width: parent.width - shortcut.width - 8px;
                     height: 26px;
                     gap: 7px;
-                    Glyph { width: 13px; height: 13px; stroke: Tokens.ink-muted; commands: IconPaths.search; }
+                    Glyph { width: 13px; height: 13px; stroke: under.field-ink; commands: IconPaths.search; }
                     Text {
                         text: KitText.command-field;
-                        color: field-area.has-hover ? Tokens.ink-secondary : Tokens.ink-muted;
+                        color: field-area.has-hover ? Tokens.ink-secondary : under.field-ink;
                         font-size: 12px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -597,7 +613,7 @@ export component TitleBar inherits Rectangle {
             if field-focus.has-focus: Rectangle {
                 border-radius: Tokens.radius;
                 border-width: 2px;
-                border-color: Tokens.focus;
+                border-color: under.ring;
             }
         }
 
@@ -608,21 +624,23 @@ export component TitleBar inherits Rectangle {
             height: parent.height;
             gap: 6px;
             pack: end;
-            if PageView.available: PaperMenu { compact: root.zone-width < 370px; }
-            if MaktabHelp.ready: HelpButton { }
+            if PageView.available: PaperMenu { compact: root.zone-width < 370px; bar-ink: under.bar-ink; border: under.border; }
+            if MaktabHelp.ready: HelpButton { bar-ink: under.bar-ink; }
             // Language and theme are in Settings, in every app that has it
             // (`maktab_kit::install_settings!`). Until then the bar keeps its two
             // buttons, so no app is ever without a way to change them.
-            if MaktabSettings.ready: SettingsButton { }
+            if MaktabSettings.ready: SettingsButton { bar-ink: under.bar-ink; }
             // The icon shows the appearance a click switches to.
             if !MaktabSettings.ready: IconButton {
                 icon: Tokens.dark ? AppIcons.sun : AppIcons.moon;
                 text: KitText.theme-hint;
+                bar-ink: under.bar-ink;
                 clicked => { root.toggle-theme(); }
             }
             if root.show-language && !MaktabSettings.ready: IconButton {
                 icon: AppIcons.language;
                 text: KitText.language-hint;
+                bar-ink: under.bar-ink;
                 clicked => { root.toggle-language(); }
             }
             // The window buttons, 32×28 with 2px between them.
@@ -635,12 +653,14 @@ export component TitleBar inherits Rectangle {
                 accessible-label: KitText.window-controls;
                 Button {
                     label: KitText.minimize;
+                    bar-ink: under.bar-ink;
                     width: 32px;
                     trigger => { root.chrome("minimize"); }
-                    Glyph { x: 10px; y: 8px; stroke-width: 2px; commands: IconPaths.minimize; }
+                    Glyph { x: 10px; y: 8px; stroke: under.quiet; stroke-width: 2px; commands: IconPaths.minimize; }
                 }
                 max-button := Button {
                     label: root.maximized ? KitText.restore : KitText.maximize;
+                    bar-ink: under.bar-ink;
                     width: 32px;
                     outside-hover: root.maximize-hovered;
                     outside-press: root.maximize-pressed;
@@ -650,16 +670,18 @@ export component TitleBar inherits Rectangle {
                         y: 8.5px;
                         width: 11px;
                         height: 11px;
+                        stroke: under.quiet;
                         stroke-width: 2px;
                         commands: root.maximized ? IconPaths.restore : IconPaths.maximize;
                     }
                 }
                 close := Button {
                     label: KitText.close;
+                    bar-ink: under.bar-ink;
                     width: 32px;
                     danger: true;
                     trigger => { root.chrome("close"); }
-                    Glyph { x: 10px; y: 8px; stroke: close.hovered ? #ffffff : Tokens.ink-body; stroke-width: 2px; commands: IconPaths.close; }
+                    Glyph { x: 10px; y: 8px; stroke: close.hovered ? #ffffff : under.quiet; stroke-width: 2px; commands: IconPaths.close; }
                 }
             }
         }

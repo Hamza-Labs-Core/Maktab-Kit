@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MPL-2.0
+// The title bars with a graphic behind them: the suite's bar, the Bareed
+// model's, and one an app draws itself around the kit's parts.
+import {
+    Tokens, AppIcons, TitleBar, PlainTitleBar, BareedTheme, Suite, Action, IconButton, IconLabelButton,
+    BarGraphic, TitleBarGraphic,
+} from "@maktab-kit/kit.slint";
+import { NososCashmere } from "@maktab-kit/cashmere/nosos.slint";
+import { JadawelCashmere } from "@maktab-kit/cashmere/jadawel.slint";
+import { Shara2e7Cashmere } from "@maktab-kit/cashmere/shara2e7.slint";
+import { WathaeqCashmere } from "@maktab-kit/cashmere/wathaeq.slint";
+import { RosoomCashmere } from "@maktab-kit/cashmere/rosoom.slint";
+import { BareedCashmere } from "@maktab-kit/cashmere/bareed.slint";
+export { BarGraphic }
+
+export component GraphicSample inherits Window {
+    in property <BarGraphic> graphic;
+    in property <int> app: 1;
+    in property <bool> saved: true;
+    in property <string> typed;
+    /// What a bar asked for.
+    callback did(string);
+    /// What lies on a graphic, to compare with `maktab_kit::graphic::inks`.
+    out property <[color]> inks: [own.bar-ink, own.border, own.saved, own.unsaved, own.quiet, own.ring, Tokens.ink];
+    /// The cashmere of the app in this row of `Suite.apps`; Maktab has none.
+    public pure function cashmere(app: int, dark: bool) -> BarGraphic {
+        return app == 1 ? (dark ? NososCashmere.dark : NososCashmere.light)
+            : app == 2 ? (dark ? JadawelCashmere.dark : JadawelCashmere.light)
+            : app == 3 ? (dark ? Shara2e7Cashmere.dark : Shara2e7Cashmere.light)
+            : app == 4 ? (dark ? WathaeqCashmere.dark : WathaeqCashmere.light)
+            : app == 5 ? (dark ? RosoomCashmere.dark : RosoomCashmere.light)
+            : (dark ? BareedCashmere.dark : BareedCashmere.light);
+    }
+
+    no-frame: true;
+    preferred-width: 1100px;
+    preferred-height: 160px;
+    background: Tokens.base;
+    default-font-family: Tokens.font;
+
+    TitleBar {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        app: root.app;
+        document: Tokens.rtl ? "تقرير المبيعات.docx" : "Sales report.docx";
+        saved: root.saved;
+        unsaved: !root.saved;
+        show-save: true;
+        show-language: true;
+        can-rename: true;
+        chrome(action) => { root.did(action); }
+        save => { root.did("save"); }
+        rename(name) => { root.did("rename " + name); }
+        graphic: root.graphic;
+    }
+    plain := PlainTitleBar {
+        chrome(action) => { root.did("plain " + action); }
+        x: 0px;
+        y: 40px;
+        width: 100%;
+        icon: Suite.apps[root.app].icon;
+        title: BareedTheme.rtl ? Suite.apps[root.app].ar : Suite.apps[root.app].en;
+        graphic: root.graphic;
+        Action { text: BareedTheme.rtl ? "مزامنة" : "Sync"; height: 28px; bar-ink: plain.bar-ink; trigger => { root.did("sync"); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    // A bar of the app's own.
+    Rectangle {
+        y: 78px;
+        height: 40px;
+        background: Tokens.card;
+        own := TitleBarGraphic { graphic: root.graphic; }
+        Text {
+            x: Tokens.rtl ? parent.width - self.width - 14px : 14px;
+            text: Tokens.rtl ? "شريط التطبيق نفسه" : "The app's own bar";
+            color: Tokens.ink;
+            font-size: 12px;
+            font-weight: 500;
+        }
+        IconButton {
+            x: Tokens.rtl ? 6px : parent.width - self.width - 6px;
+            icon: AppIcons.info;
+            text: "Own button";
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 40px : parent.width - self.width - 40px;
+            icon: AppIcons.info;
+            text: "Checked";
+            checked: true;
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 74px : parent.width - self.width - 74px;
+            icon: AppIcons.info;
+            text: "Delete";
+            destructive: true;
+            bar-ink: own.bar-ink;
+        }
+        IconButton {
+            x: Tokens.rtl ? 108px : parent.width - self.width - 108px;
+            icon: AppIcons.info;
+            text: "Checked delete";
+            destructive: true;
+            checked: true;
+            bar-ink: own.bar-ink;
+        }
+        // The page button of an app with a bar of its own.
+        IconLabelButton {
+            x: Tokens.rtl ? 142px : parent.width - self.width - 142px;
+            icon: AppIcons.dark-page;
+            label: "Own page";
+            bar-ink: own.bar-ink;
+        }
+    }
+    Text {
+        x: 14px;
+        y: 128px;
+        text: root.typed;
+        color: Tokens.ink;
+        font-size: 13px;
+    }
+}

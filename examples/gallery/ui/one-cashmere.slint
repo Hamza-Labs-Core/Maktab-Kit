@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: MPL-2.0
+// An app with its own cashmere. `build.rs` compiles this, and
+// `tests/titlebar_graphic.rs` looks at which pictures went into it.
+// As every app does, it exports `Tokens`, so that Rust can change the theme.
+// Otherwise the theme never changes, and the compiler leaves the light cloth out.
+import { TitleBar, Tokens } from "@maktab-kit/kit.slint";
+import { NososCashmere } from "@maktab-kit/cashmere/nosos.slint";
+export { Tokens }
+
+export component OneCashmere inherits Window {
+    TitleBar { app: 1; graphic: NososCashmere.graphic; }
+}

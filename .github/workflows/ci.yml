@@ -403,6 +403,17 @@ jobs:
       # The Bareed model, in its own theme: new pictures, beside the ones above.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
+      # The cashmere pictures are what their script makes.
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/cashmere"
+          "$RUNNER_TEMP/cashmere/bin/pip" install --quiet numpy==2.3.4 pillow==12.0.0
+          "$RUNNER_TEMP/cashmere/bin/python" tools/cashmere.py --check
+      # The title bars with a graphic behind them: each app's cashmere, and a
+      # plain test picture.
+      - if: ${{ !cancelled() }}
+        run: cargo run -p maktab-kit-gallery --bin graphic_shots --locked -- screenshots/titlebar-graphic
       # The print window with the sample document.
       - if: ${{ !cancelled() }}
         run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
@@ -426,6 +437,12 @@ jobs:
         with:
           name: gallery-screenshots
           path: screenshots/
+          if-no-files-found: error
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: titlebar-graphic
+          path: screenshots/titlebar-graphic/
           if-no-files-found: error
       - if: always() && runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -134,3 +134,26 @@ pub fn adopt_help(ui: &Gallery, online: impl Fn(&str) + 'static) {
         online: online,
     }
 }
+
+/// A plain test picture for `TitleBar.graphic`: slanted stripes of black, white
+/// and nothing. Black and white are the darkest and the lightest any picture
+/// can be, so what stays readable on this one does so on every other. It fits
+/// itself on all sides, with two pixels to a logical one at `tile_width`
+/// [`TEST_TILE`]. `mirrored` slants the other way.
+pub fn test_picture(mirrored: bool) -> slint::Image {
+    const SIDE: u32 = 2 * TEST_TILE as u32;
+    let mut picture = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(SIDE, SIDE);
+    for (i, pixel) in picture.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+        let x = if mirrored { SIDE - 1 - x } else { x };
+        *pixel = match (x + y) / 8 % 4 {
+            0 => slint::Rgba8Pixel::new(0, 0, 0, 255),
+            2 => slint::Rgba8Pixel::new(255, 255, 255, 255),
+            _ => slint::Rgba8Pixel::new(0, 0, 0, 0),
+        };
+    }
+    slint::Image::from_rgba8(picture)
+}
+
+/// How wide the test picture is on screen, in logical pixels.
+pub const TEST_TILE: f32 = 64.;

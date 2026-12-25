@@ -111,6 +111,11 @@ export component IconButton inherits Rectangle {
     in property <bool> primary;
     /// Mirror the icon in right-to-left mode.
     in property <bool> directional;
+    /// On a title bar with a graphic: `TitleBarGraphic.bar-ink`, for the icon,
+    /// the focus ring and a line around the button under the pointer.
+    /// A checked button is filled with it. Transparent, the default: the
+    /// button's own colours.
+    in property <color> bar-ink: transparent;
     /// 28px (toolbars, rows) or 32px (ribbons, title areas).
     in property <length> size: 28px;
 
@@ -140,13 +145,15 @@ export component IconButton inherits Rectangle {
     height: root.size;
     border-radius: Tokens.radius;
     background: root.primary ? (root.down ? Tokens.accent-hover.darker(0.1) : root.hot ? Tokens.accent-hover : Tokens.accent)
+        // Nothing see-through on a graphic.
+        : root.checked && root.bar-ink != transparent ? root.bar-ink.mix(Tokens.surface, root.down ? 0.88 : root.hot ? 0.94 : 1)
         : root.checked ? (root.hot ? Tokens.accent-soft.with-alpha(0.28) : Tokens.accent-soft)
-        : root.destructive && root.hot ? Tokens.err-bg
+        : root.destructive && root.hot && root.bar-ink == transparent ? Tokens.err-bg
         : root.down ? Tokens.control
         : root.hot ? Tokens.surface
         : transparent;
-    border-width: root.checked && !root.primary ? 1px : 0px;
-    border-color: Tokens.accent.with-alpha(0.45);
+    border-width: (root.checked && !root.primary) || (root.hot && root.bar-ink != transparent) ? 1px : 0px;
+    border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.accent.with-alpha(0.45);
     opacity: root.enabled ? 1 : 0.4;
 
     accessible-role: button;
@@ -176,9 +183,13 @@ export component IconButton inherits Rectangle {
         width: root.size >= 32px ? 20px : 16px;
         height: self.width;
         color: root.primary ? Tokens.primary-ink
+            : root.checked && root.bar-ink != transparent ? Tokens.surface
+            // The error colour is too faint on a graphic; the plate brings it.
+            : root.destructive && !root.hot && root.bar-ink != transparent ? root.bar-ink
             : root.destructive ? Tokens.err-ink
             : root.checked ? Tokens.accent-ink
             : root.hot ? Tokens.ink
+            : root.bar-ink != transparent ? root.bar-ink
             : Tokens.ink-body;
     }
     if root.picture.width > 0: Image {
@@ -202,7 +213,16 @@ export component IconButton inherits Rectangle {
         hovered: area.has-hover;
         focused: focus.has-focus;
     }
-    if focus.has-focus: FocusRing { border-radius: root.border-radius; }
+    if focus.has-focus: FocusRing {
+        // Inside the filled plate of a checked button on a graphic.
+        property <bool> within: root.checked && !root.primary && root.bar-ink != transparent;
+        x: self.within ? 2px : 0px;
+        y: self.x;
+        width: root.width - 2 * self.x;
+        height: root.height - 2 * self.x;
+        border-radius: root.border-radius - self.x;
+        border-color: self.within ? Tokens.surface : root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
+    }
 }
 
 /// A button with an icon and a label, for primary actions that keep their
@@ -220,6 +240,10 @@ export component IconLabelButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> destructive;
     in property <bool> directional;
+    /// On a title bar with a graphic: `TitleBarGraphic.bar-ink`, for the focus
+    /// ring and the line around the button. Transparent, the default: the
+    /// button's own colours.
+    in property <color> bar-ink: transparent;
     /// 28px or 32px tall.
     in property <length> size: 28px;
 
@@ -245,12 +269,12 @@ export component IconLabelButton inherits Rectangle {
     width: 2 * root.pad + root.icon-size + 6px + text.preferred-width;
     border-radius: Tokens.radius;
     background: root.primary ? (root.down ? Tokens.accent-hover.darker(0.1) : root.hot ? Tokens.accent-hover : Tokens.accent)
-        : root.destructive && root.hot ? Tokens.err-bg
+        : root.destructive && root.hot && root.bar-ink == transparent ? Tokens.err-bg
         : root.down ? Tokens.control
         : root.hot ? Tokens.control
         : Tokens.surface;
     border-width: root.primary ? 0px : 1px;
-    border-color: root.hot ? Tokens.border-strong : Tokens.border-control;
+    border-color: root.bar-ink != transparent ? root.bar-ink : root.hot ? Tokens.border-strong : Tokens.border-control;
     opacity: root.enabled ? 1 : 0.4;
 
     accessible-role: button;
@@ -306,7 +330,10 @@ export component IconLabelButton inherits Rectangle {
         hovered: area.has-hover;
         focused: focus.has-focus;
     }
-    if focus.has-focus: FocusRing { border-radius: root.border-radius; }
+    if focus.has-focus: FocusRing {
+        border-radius: root.border-radius;
+        border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
+    }
 }
 
 /// The states `StateIcon` knows. `custom` draws `StateIcon.icon` in
@@ -329,6 +356,9 @@ export component StateIcon {
     in property <IconShape> icon;
     /// For `custom`, or to replace a state's colour; transparent: the state's.
     in property <color> color: transparent;
+    /// The focus ring's colour on a title bar with a graphic:
+    /// `TitleBarGraphic.bar-ink`; transparent: the usual one.
+    in property <color> bar-ink: transparent;
     /// The icon size, 16px or 20px.
     in property <length> size: 16px;
     /// Let Tab reach it, so keyboard users see its tooltip too.
@@ -427,5 +457,6 @@ export component StateIcon {
         width: parent.width + 4px;
         height: parent.height + 4px;
         border-radius: 4px;
+        border-color: root.bar-ink != transparent ? root.bar-ink : Tokens.focus;
     }
 }

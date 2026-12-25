@@ -56,7 +56,7 @@ It is for an app's **desktop UI crate only**. Never add it to a crate that build
 
 ```toml
 [dependencies]
-maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.43" }
+maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.44" }
 # The app keeps its own backend and renderer features; the kit enables none.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
@@ -711,7 +711,7 @@ maktab_kit::install_unsaved! { ui: ui, types: crate }
 
 ## When the app or the computer stops
 
-A crash, a power cut or a shutdown asks nothing. So an app keeps a copy of unsaved work while the
+A crash or a power cut asks nothing, and at a shutdown nobody may be there to answer. So an app keeps a copy of unsaved work while the
 person works, and offers it at the next start. Two parts:
 
 **`recovery`** (feature `recovery`) keeps the copies in the app's data folder, in a folder of its own
@@ -788,26 +788,40 @@ impl Document {
 maktab_kit::session::install(
     &ui,
     |ui, left| keep_a_copy_now(ui, left),   // Recovery::copy_now; true when nothing is missing
-    |ui| ui.get_asks_unsaved() || is_saving(ui),
+    |ui| ui.get_dirty() || is_saving(ui) || print_window::busy(ui),              // unsaved
+    |ui| ui.get_asks_unsaved() || is_saving(ui) || print_window::busy(ui),       // closing
 );
 ```
 
-- Shutdown, restart and signing out write the copy at once and ask nothing. Call `copy_now`, also
-  when the last copy is only seconds old: it writes only what changed since.
+- Shutdown, restart, signing out and installers that close apps (the Restart Manager of Windows)
+  write the copy at once. Call `copy_now`, also when the last copy is only seconds old: it writes
+  only what changed since.
+- **Then the app asks, when something is unsaved.** The system hears that the session cannot end yet,
+  the window comes to the front and gets the request to close that its close button sends, so the
+  app's own `on_close_requested` asks. Several windows ask one after the other. An open question is
+  not opened again. Without unsaved work nothing is held up.
+- `unsaved` says whether closing now would lose or cut off something, in any tab or form of the
+  window. `closing` says whether the window is still on its way to closing: its question is open, or
+  the save or a print job after it runs. When it says `false` and the window is still there, the
+  person goes on working, and the other windows are not asked.
+- **The app never goes on with the shutdown, and never stops it itself.** Windows shows its own screen
+  first, with the app and one line of the kit; Cancel leads to the question, and "Shut down anyway"
+  ends the app with its copy. After Cancel the shutdown is off, and the person chooses it again. On
+  macOS the question stops the shutdown, and the person chooses it again too.
+- That line is in the language of `settings`. An app without it calls `session::speak(arabic)`.
+- Nothing asks when Windows ends the session by force, when a signal ends the app, and in a window
+  that is not on screen. Linux has no way that works on every desktop: only the copy counts there.
 - **All windows share three seconds** (`session::TIME`) for each message of the system. Windows sends
-  two, and each has its own. A signal on macOS or Linux leaves 14 seconds (`session::SIGNAL`). `left`
+  two, and each has its own; `left` is less than a second when it ends the session by force. A signal on macOS or Linux leaves 14 seconds (`session::SIGNAL`). `left`
   is what remains; give it to `copy_now`. A window that finds nothing left has its last regular copy.
 - The message can come in the middle of a command of the app. Reach the document with `try_borrow`:
   when it is borrowed, return `false`, and the last regular copy is what is left.
-- **The session ends even when a copy failed**, on every system: a program that holds up a shutdown is
-  ended by force, or stops it with nobody there to answer. The failure goes to standard error, and
+- **A copy that failed changes nothing about the answer.** The failure goes to standard error, and
   the other windows still write theirs, also when one panics (unless the app is built with
   `panic = "abort"`).
 - Windows tells the window, and macOS the app. Where a desktop on Linux ends its apps with a signal,
   that counts too; where it only takes the display away, the last regular copy is what is left.
-- On macOS it also catches Quit: see [Unsaved changes](#unsaved-changes). The last closure says
-  whether the window is still on its way to closing: its question is open, or the save after it runs.
-  With several windows in one process Quit asks one after the other, and the first one in which the
+- On macOS it also catches Quit: see [Unsaved changes](#unsaved-changes). With several windows in one process Quit asks one after the other, and the first one in which the
   person keeps editing stops it there.
 - It uses no `on_winit_window_event`: that one stays the app's, for [`drops`](#files-dropped-on-the-window).
 - `examples/gallery/tests/session_end.rs` ends real programs this way on each system.
@@ -1129,6 +1143,26 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 - **Tests** never reach a printer: `Hooks::printers` takes one that only takes notes, and
   `print/tests/printer.rs` runs only where CI has set up a printer that writes files.
 - PDF files are not tagged for screen readers yet.
+
+## Upgrading to 0.9.44
+
+- `session::install` takes one more closure, third of four: whether the window has unsaved work. The
+  app does not compile without it:
+
+  ```rust
+  maktab_kit::session::install(
+      &ui,
+      |ui, left| ui.invoke_keep_now(left.as_millis() as i64),
+      |ui| ui.get_dirty() || print_window::busy(ui),          // new
+      |ui| ui.get_unsaved_open() || print_window::busy(ui),
+  );
+  ```
+
+- With unsaved work, shutdown, restart, signing out and installers now lead to the app's own question
+  on Windows and macOS: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).
+- Look at everything else that ends the app, such as `quit_event_loop` and the request of a setup: it
+  goes through `window::act(&ui, "close")`, or asks itself, while something is unsaved. A hint is no
+  question.
 
 ## Upgrading to 0.9.43
 

@@ -3,7 +3,7 @@
 # it with pointer and key events. It depends on the kit exactly as an app does.
 [package]
 name = "maktab-kit-gallery"
-version = "0.9.43"
+version = "0.9.44"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -24,7 +24,7 @@ i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"
 tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Shutdown", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = "0.6"

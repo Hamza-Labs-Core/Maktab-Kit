@@ -3,19 +3,22 @@
 //! signs out. And Quit on macOS, from the Dock or while Settings or help is
 //! the active window.
 //!
-//! None of these close the window the usual way, so the app never gets to ask
-//! about unsaved changes. When the session ends there is no time for a
-//! question: the app writes its recovery copy at once and the next start
-//! offers it. Quit does have time, and goes the way of the close button.
+//! None of these close the window the usual way, so the app would never get to
+//! ask about unsaved changes. With unsaved work it writes its recovery copy at
+//! once, says that the session cannot end yet, and asks as its close button
+//! does. Without any it holds nothing up. The copy is for when nobody answers,
+//! or the person shuts down all the same: the next start offers it.
 //!
 //! - Windows: `WM_QUERYENDSESSION` and `WM_ENDSESSION`, heard in a subclass of
-//!   the window. The app's one filter for window events stays free.
+//!   the window. The app's one filter for window events stays free. Installers
+//!   that close apps (the Restart Manager) send the same two.
 //! - macOS: `applicationShouldTerminate:`. The window toolkit has no such
 //!   method in its app delegate, so it is added there; one that is there
 //!   already is left as it is.
 //! - macOS and Linux: `SIGTERM` and `SIGHUP`, which end an app from outside.
-//!   Not every Linux desktop sends one before it takes the display away. The
-//!   copies made while the person works are what counts there.
+//!   They cannot be answered, so there is only the copy. Not every Linux
+//!   desktop sends one before it takes the display away. The copies made while
+//!   the person works are what counts there.
 use slint::ComponentHandle;
 use std::{
     cell::Cell,
@@ -38,6 +41,12 @@ pub const TIME: Duration = Duration::from_secs(3);
 /// seconds or more before they end it by force.
 pub const SIGNAL: Duration = Duration::from_secs(14);
 
+/// How long the question may take when the session is ended by force. Windows
+/// ends a program that has not answered it after one second, and gives it more
+/// time when it then says that the session ends.
+#[cfg_attr(not(windows), allow(dead_code))]
+const FORCED: Duration = Duration::from_millis(700);
+
 /// The end of the session comes again when another program has stopped it. After
 /// this long it is a new one.
 const ANOTHER: Duration = Duration::from_secs(30);
@@ -48,8 +57,25 @@ const ANOTHER: Duration = Duration::from_secs(30);
 enum Message {
     /// The session may end. Only Windows says that.
     Question,
+    /// It ends whatever the answer is. Only Windows says that.
+    Forced,
     /// It ends.
     End,
+}
+
+impl Message {
+    /// Its place in [`OVER`]: the first two are one message of the system.
+    fn clock(self) -> usize {
+        usize::from(self == Message::End)
+    }
+
+    fn time(self) -> Duration {
+        if self == Message::Forced {
+            FORCED
+        } else {
+            TIME
+        }
+    }
 }
 
 type Clock = Cell<Option<Instant>>;
@@ -67,12 +93,12 @@ fn time_left(message: Message) -> Duration {
         // All windows are asked before the first one hears of the end. So this
         // is about another end, and the app lived through the last one: an
         // installer closes apps that way too.
-        if message == Message::Question && clocks[Message::End as usize].get().is_some() {
+        if message != Message::End && clocks[Message::End.clock()].get().is_some() {
             start_anew();
         }
-        let clock = &clocks[message as usize];
+        let clock = &clocks[message.clock()];
         let over = clock.get().filter(|over| now < *over + ANOTHER);
-        let over = over.unwrap_or(now + TIME);
+        let over = over.unwrap_or(now + message.time());
         clock.set(Some(over));
         over.saturating_duration_since(now)
     })
@@ -92,7 +118,7 @@ fn complain(line: &str) {
 
 /// How far a window is with closing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 enum Way {
     /// It is not there, or not on screen.
     Closed,
@@ -104,29 +130,44 @@ enum Way {
 
 /// A window with a document.
 trait Window {
-    #[cfg(not(windows))]
     fn is_there(&self) -> bool;
     fn keep(&self, message: Message);
+    /// Close it with Quit, whether there is something unsaved or not.
     #[cfg(target_os = "macos")]
     fn close(&self);
-    #[cfg(target_os = "macos")]
+    /// It has unsaved work, and is on screen to ask about it.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn has_to_ask(&self) -> bool;
+    /// Let it ask, right now.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn ask(&self);
+    #[cfg(any(windows, target_os = "macos"))]
+    fn front(&self);
+    #[cfg(any(windows, target_os = "macos"))]
     fn way(&self) -> Way;
+    /// Tell the system why the session cannot end, or that it can.
+    #[cfg(windows)]
+    fn hold(&self, on: bool);
 }
 
-struct Of<C: ComponentHandle, K, W> {
+struct Of<C: ComponentHandle, K, U, W> {
     ui: slint::Weak<C>,
     keep: K,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    unsaved: U,
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     closing: W,
+    #[cfg(windows)]
+    reason: Rc<windows::Reason>,
 }
 
-impl<C, K, W> Window for Of<C, K, W>
+impl<C, K, U, W> Window for Of<C, K, U, W>
 where
     C: ComponentHandle + 'static,
     K: Fn(&C, Duration) -> bool,
+    U: Fn(&C) -> bool,
     W: Fn(&C) -> bool,
 {
-    #[cfg(not(windows))]
     fn is_there(&self) -> bool {
         self.ui.upgrade().is_some()
     }
@@ -136,9 +177,9 @@ where
         // A mistake in one window must not take the copies of the others.
         let kept = catch_unwind(AssertUnwindSafe(|| (self.keep)(&ui, left)));
         if !matches!(kept, Ok(true)) {
-            // The end of the session goes on: a program that holds it up is
-            // ended by force, or stops a shutdown nobody is there to answer.
-            complain("The session ends without a copy of the last unsaved changes.");
+            // Nothing else can be done about it here. The question may still
+            // come, and the person can save.
+            complain("There is no copy of the last unsaved changes.");
         }
     }
     #[cfg(target_os = "macos")]
@@ -153,7 +194,32 @@ where
             }
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
+    fn has_to_ask(&self) -> bool {
+        let ui = self.ui.upgrade().filter(|ui| ui.window().is_visible());
+        // With a mistake in there, the close button knows better.
+        ui.is_some_and(|ui| catch_unwind(AssertUnwindSafe(|| (self.unsaved)(&ui))).unwrap_or(true))
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn ask(&self) {
+        // What `window::act(ui, "close")` does, but not later: a second end of
+        // the session in between would ask twice.
+        if let Some(ui) = self.ui.upgrade() {
+            ui.window()
+                .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    fn front(&self) {
+        if let Some(ui) = self.ui.upgrade().filter(|ui| ui.window().is_visible()) {
+            front(ui.window());
+        }
+    }
+    #[cfg(windows)]
+    fn hold(&self, on: bool) {
+        self.reason.hold(on);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
     fn way(&self) -> Way {
         match self.ui.upgrade().filter(|ui| ui.window().is_visible()) {
             None => Way::Closed,
@@ -169,31 +235,48 @@ where
 /// `keep` has a copy of all unsaved work when it returns, also when the last
 /// one was made a moment ago (`recovery::Recovery::copy_now`). It gets the time
 /// that it may take, which is what the other windows have left of [`TIME`], or
-/// of [`SIGNAL`] when a signal ends the app, and says whether nothing is missing. If something is, the session ends all the
-/// same, on every system: nobody may be there to answer. It asks nothing. It
-/// can run in the middle of a command of the app, so it borrows with
-/// `try_borrow`: when that fails, the last regular copy is what is left. It can
-/// run twice, and the app can go on after it.
+/// of [`SIGNAL`] when a signal ends the app, and says whether nothing is
+/// missing. It is less than a second when the session is ended by force. It
+/// asks nothing. It can run in the middle of a command of the app, so it
+/// borrows with `try_borrow`: when that fails, the last regular copy is what is
+/// left. It can run several times, and the app can go on after it.
 ///
-/// On macOS a Quit that would end the app without a question goes to this
-/// window as [`window::act(ui, "close")`](crate::window::act) instead: to the
-/// app's own `on_close_requested`, which asks or closes. With several windows
-/// the next one is asked once this one is closed. `closing` says whether it
-/// still is on that way: the question is open, or its save runs. A window that
-/// is neither closed nor on the way stays, and with it all that come after.
+/// `unsaved` says whether closing this window now would lose or cut off
+/// something: changes that are not in the file, a draft, a print job on its way
+/// (`print_window::busy`). It is asked right after `keep`, under the same
+/// conditions, and answers at once. When it cannot tell, it says `true`.
+///
+/// If something is unsaved at the end of the session, on Windows and macOS, the
+/// session waits, and the window gets the request to close that its close button
+/// sends: the app's own `on_close_requested` asks. With several windows the next
+/// one is asked once this one is closed. `closing` says whether it still is on
+/// that way: the question is open, or its save or a print job runs. A window
+/// that is neither closed nor on the way stays, and with it all that come after.
+/// The app neither goes on with the end of the session nor stops it.
+///
+/// Nothing is asked when a signal ends the app, when Windows ends the session by
+/// force, and of a window that is not on screen.
+///
+/// On macOS a Quit that would end the app without a question goes to the windows
+/// in the same way, whether they have unsaved work or not.
 pub fn install<C: ComponentHandle + 'static>(
     ui: &C,
     keep: impl Fn(&C, Duration) -> bool + 'static,
+    unsaved: impl Fn(&C) -> bool + 'static,
     closing: impl Fn(&C) -> bool + 'static,
 ) {
+    #[cfg(windows)]
+    let reason = Rc::<windows::Reason>::default();
     let window: Rc<dyn Window> = Rc::new(Of {
         ui: ui.as_weak(),
         keep,
+        unsaved,
         closing,
+        #[cfg(windows)]
+        reason: Rc::clone(&reason),
     });
     #[cfg(windows)]
-    windows::install(ui, window);
-    #[cfg(not(windows))]
+    windows::install(ui, Rc::clone(&window), reason);
     app::add(window);
     #[cfg(unix)]
     signals::install();
@@ -201,54 +284,131 @@ pub fn install<C: ComponentHandle + 'static>(
     macos::install();
 }
 
-#[cfg(target_os = "macos")]
+thread_local! {
+    static ARABIC: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The language of the line that Windows shows while the session waits. Only an
+/// app that does not use `settings` has to say it, at the start and with every
+/// change. Without either it is English.
+pub fn speak(arabic: bool) {
+    ARABIC.set(Some(arabic));
+}
+
+/// Why the session cannot end. Windows shows it beside the name of the app, on
+/// a screen that covers the question.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reason(arabic: bool) -> &'static str {
+    if arabic {
+        "لديك تغييرات غير محفوظة. اختر «إلغاء» للعودة إليها."
+    } else {
+        "You have unsaved changes. Choose Cancel to go back to them."
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_arabic() -> bool {
+    #[cfg(feature = "settings")]
+    let chosen = crate::settings::look().map(|look| look.rtl);
+    #[cfg(not(feature = "settings"))]
+    let chosen = None;
+    ARABIC.get().or(chosen).unwrap_or(false)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 fn front(window: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
     window.with_winit_window(|w| {
         w.set_minimized(false);
         w.focus_window();
+        // Windows does not let every program take the front. The button in the
+        // taskbar says then that something waits.
+        #[cfg(windows)]
+        w.request_user_attention(Some(
+            slint::winit_030::winit::window::UserAttentionType::Informational,
+        ));
     });
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{Message, Window, start_anew};
+    use super::{Message, Window, app, is_arabic, reason, start_anew};
     use slint::ComponentHandle;
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::rc::Rc;
+    use std::{cell::Cell, rc::Rc};
     use windows_sys::Win32::{
         Foundation::HWND,
+        System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-            WindowsAndMessaging::{WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION},
+            WindowsAndMessaging::{
+                ENDSESSION_CRITICAL, WM_DESTROY, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+            },
         },
     };
 
     /// Not the one of `snap`.
     const ID: usize = 2;
 
-    pub(super) fn install<C: ComponentHandle + 'static>(ui: &C, tell: Rc<dyn Window>) {
+    /// The line of a window that says why the session cannot end.
+    #[derive(Default)]
+    pub(super) struct Reason {
+        /// Null while there is no native window.
+        window: Cell<HWND>,
+        held: Cell<bool>,
+    }
+
+    impl Reason {
+        pub(super) fn hold(&self, on: bool) {
+            let window = self.window.get();
+            if window.is_null() || self.held.replace(on) == on {
+                return;
+            }
+            // SAFETY: a window of this thread that is still there, and a text
+            // that ends in a zero and is copied. Without the line the session
+            // waits all the same, so a failure changes nothing.
+            unsafe {
+                if on {
+                    let text: Vec<u16> = reason(is_arabic()).encode_utf16().chain([0]).collect();
+                    ShutdownBlockReasonCreate(window, text.as_ptr());
+                } else {
+                    ShutdownBlockReasonDestroy(window);
+                }
+            }
+        }
+    }
+
+    struct Data {
+        window: Rc<dyn Window>,
+        reason: Rc<Reason>,
+    }
+
+    pub(super) fn install<C: ComponentHandle + 'static>(
+        ui: &C,
+        window: Rc<dyn Window>,
+        reason: Rc<Reason>,
+    ) {
         let weak = ui.as_weak();
         // The native window may only exist once the event loop runs.
         let _ = slint::spawn_local(async move {
             let Some(ui) = weak.upgrade() else { return };
-            let Ok(window) = ui.window().winit_window().await else {
+            let Ok(native) = ui.window().winit_window().await else {
                 return;
             };
-            let Ok(handle) = window.window_handle() else {
+            let Ok(handle) = native.window_handle() else {
                 return;
             };
             let RawWindowHandle::Win32(handle) = handle.as_raw() else {
                 return;
             };
-            let data = Box::into_raw(Box::new(tell));
+            let hwnd = handle.hwnd.get() as HWND;
+            reason.window.set(hwnd);
+            let data = Box::into_raw(Box::new(Data { window, reason }));
             // SAFETY: `data` is a live allocation handed to the subclass, which
             // frees it on WM_NCDESTROY; on failure we free it here.
             unsafe {
-                if SetWindowSubclass(handle.hwnd.get() as HWND, Some(callback), ID, data as usize)
-                    == 0
-                {
+                if SetWindowSubclass(hwnd, Some(callback), ID, data as usize) == 0 {
                     drop(Box::from_raw(data));
                 }
             }
@@ -266,8 +426,13 @@ mod windows {
         // SAFETY: the subclass owns this allocation on the UI thread until
         // WM_NCDESTROY, and every call below runs on that thread.
         unsafe {
-            let data = data as *mut Rc<dyn Window>;
+            let data = data as *mut Data;
             match msg {
+                WM_DESTROY => {
+                    let reason = Rc::clone(&(*data).reason);
+                    reason.hold(false);
+                    reason.window.set(std::ptr::null_mut());
+                }
                 WM_NCDESTROY => {
                     RemoveWindowSubclass(hwnd, Some(callback), id);
                     drop(Box::from_raw(data));
@@ -275,9 +440,19 @@ mod windows {
                 // Windows asks every window first and then says that it is so.
                 // Another program can still stop it in between, and the app
                 // goes on. So the second one copies what was typed since.
-                WM_QUERYENDSESSION => Rc::clone(&*data).keep(Message::Question),
-                WM_ENDSESSION if w != 0 => Rc::clone(&*data).keep(Message::End),
-                WM_ENDSESSION => start_anew(),
+                WM_QUERYENDSESSION => {
+                    let forced = l as u32 & ENDSESSION_CRITICAL != 0;
+                    let window = Rc::clone(&(*data).window);
+                    if !app::may_end(&window, forced) {
+                        return 0;
+                    }
+                }
+                WM_ENDSESSION if w != 0 => Rc::clone(&(*data).window).keep(Message::End),
+                // The screen of Windows that was over the question is gone.
+                WM_ENDSESSION => {
+                    start_anew();
+                    app::show_question();
+                }
                 _ => {}
             }
             // The usual answer to the question is yes.
@@ -286,10 +461,10 @@ mod windows {
     }
 }
 
-/// The windows of the app, where the system tells the app and not a window.
-#[cfg(not(windows))]
+/// The windows of the app: one answer for all of them, and one question after
+/// the other.
 mod app {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     use super::Way;
     use super::{Message, Window};
     use std::{
@@ -343,52 +518,166 @@ mod app {
         WINDOWS.with_borrow(Clone::clone)
     }
 
+    #[cfg(not(windows))]
     pub(super) fn keep() {
         for window in windows() {
             window.keep(Message::End);
         }
     }
 
+    /// Windows asks this window whether the session may end. It asks no other
+    /// one after a no, in this app or another, so this is about all windows here.
+    #[cfg(windows)]
+    pub(super) fn may_end(asked: &Rc<dyn Window>, forced: bool) -> bool {
+        if forced {
+            asked.keep(Message::Forced);
+            return true;
+        }
+        asked.keep(Message::Question);
+        if !asked.has_to_ask() {
+            return true;
+        }
+        for window in windows() {
+            if !Rc::ptr_eq(&window, asked) {
+                window.keep(Message::Question);
+            }
+        }
+        // That was it for this message. The next one has its own time.
+        super::start_anew();
+        ask();
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn has_to_ask() -> bool {
+        windows().iter().any(|window| window.has_to_ask())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    thread_local! {
+        /// Which round of questions this is. A newer one ends those before it.
+        static ROUND: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn next_round() -> u64 {
+        ROUND.set(ROUND.get() + 1);
+        ROUND.get()
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Why {
+        #[cfg(target_os = "macos")]
+        Quit,
+        /// Only windows with unsaved work close. The system takes the others.
+        End,
+    }
+
+    /// Let the windows with unsaved work ask, one after the other, once the
+    /// message of the system is answered. One that asks already goes on with it.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn ask() {
+        let round = next_round();
+        #[cfg(windows)]
+        for window in windows() {
+            window.hold(window.has_to_ask());
+        }
+        // Not a timer: the message does not wake up the loop of the app.
+        let later = slint::invoke_from_event_loop(move || {
+            if ROUND.get() == round {
+                let mut windows = windows();
+                windows.sort_by_key(|window| window.way() != Way::Closing);
+                next(windows.into_iter(), round, Why::End);
+            }
+        });
+        if later.is_err() {
+            let_go();
+        }
+    }
+
+    /// No window holds up the end of the session any more.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn let_go() {
+        #[cfg(windows)]
+        for window in windows() {
+            window.hold(false);
+        }
+    }
+
+    /// Bring the window that asks to the front, if there is one.
+    #[cfg(windows)]
+    pub(super) fn show_question() {
+        let _ = slint::invoke_from_event_loop(|| {
+            let mut windows = windows().into_iter();
+            if let Some(window) = windows.find(|w| w.way() == Way::Closing && w.has_to_ask()) {
+                window.front();
+            }
+        });
+    }
+
     /// Close one window after the other, as its close button does. Whether
-    /// there is any.
+    /// there is any. A second Quit starts over.
     #[cfg(target_os = "macos")]
     pub(super) fn quit() -> bool {
-        thread_local! {
-            /// A second Quit starts over, and the first one ends.
-            static QUIT: Cell<u64> = const { Cell::new(0) };
-        }
-        fn next(mut windows: std::vec::IntoIter<Rc<dyn Window>>, quit: u64) -> bool {
-            for window in windows.by_ref() {
-                if window.way() == Way::Closed {
-                    // It can neither ask nor close. Nobody hurries a Quit, and
-                    // the question of another window may have taken long.
-                    super::start_anew();
-                    window.keep(Message::End);
-                    continue;
-                }
-                window.close();
-                wait(window, windows, quit);
-                return true;
-            }
-            false
-        }
-        fn wait(window: Rc<dyn Window>, rest: std::vec::IntoIter<Rc<dyn Window>>, quit: u64) {
-            slint::Timer::single_shot(Duration::from_millis(100), move || {
-                if QUIT.get() != quit {
-                    return;
-                }
-                match window.way() {
-                    Way::Closed => {
-                        next(rest, quit);
+        next(windows().into_iter(), next_round(), Why::Quit)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn next(mut windows: std::vec::IntoIter<Rc<dyn Window>>, round: u64, why: Why) -> bool {
+        for window in windows.by_ref() {
+            match why {
+                #[cfg(target_os = "macos")]
+                Why::Quit => {
+                    if window.way() == Way::Closed {
+                        // It can neither ask nor close. Nobody hurries a Quit, and
+                        // the question of another window may have taken long.
+                        super::start_anew();
+                        window.keep(Message::End);
+                        continue;
                     }
-                    Way::Closing => wait(window, rest, quit),
-                    // The person wants to go on, and Quit is off.
-                    Way::Stays => {}
+                    window.close();
                 }
-            });
+                Why::End => {
+                    if !window.has_to_ask() {
+                        continue;
+                    }
+                    if window.way() != Way::Closing {
+                        window.ask();
+                    }
+                    window.front();
+                }
+            }
+            wait(window, windows, round, why);
+            return true;
         }
-        QUIT.set(QUIT.get() + 1);
-        next(windows().into_iter(), QUIT.get())
+        let_go();
+        false
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn wait(
+        window: Rc<dyn Window>,
+        rest: std::vec::IntoIter<Rc<dyn Window>>,
+        round: u64,
+        why: Why,
+    ) {
+        slint::Timer::single_shot(Duration::from_millis(100), move || {
+            if ROUND.get() != round {
+                return;
+            }
+            match window.way() {
+                Way::Closed => {
+                    #[cfg(windows)]
+                    window.hold(false);
+                    next(rest, round, why);
+                }
+                Way::Closing => wait(window, rest, round, why),
+                // The person wants to go on, and Quit is off. So is the end of
+                // the session: the next one asks again.
+                Way::Stays => let_go(),
+            }
+        });
     }
 
     #[cfg(test)]
@@ -408,10 +697,20 @@ mod app {
             fn keep(&self, _: Message) {}
             #[cfg(target_os = "macos")]
             fn close(&self) {}
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
+            fn has_to_ask(&self) -> bool {
+                false
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            fn ask(&self) {}
+            #[cfg(any(windows, target_os = "macos"))]
+            fn front(&self) {}
+            #[cfg(any(windows, target_os = "macos"))]
             fn way(&self) -> Way {
                 Way::Stays
             }
+            #[cfg(windows)]
+            fn hold(&self, _: bool) {}
         }
 
         /// Each one gets all of the time, whatever was used before it.
@@ -428,10 +727,19 @@ mod app {
                 }
                 fn keep(&self, message: Message) {
                     assert!(time_left(message) > TIME / 2);
-                    OVER.with(|clocks| clocks[message as usize].set(Some(Instant::now())));
+                    OVER.with(|clocks| clocks[message.clock()].set(Some(Instant::now())));
                     self.0.set(self.0.get() + 1);
                 }
                 fn close(&self) {
+                    unreachable!("it is not on screen")
+                }
+                fn has_to_ask(&self) -> bool {
+                    false
+                }
+                fn ask(&self) {
+                    unreachable!("it is not on screen")
+                }
+                fn front(&self) {
                     unreachable!("it is not on screen")
                 }
                 fn way(&self) -> Way {
@@ -443,7 +751,7 @@ mod app {
             for _ in 0..3 {
                 add(Rc::new(Hidden(kept.clone())));
             }
-            OVER.with(|clocks| clocks[Message::End as usize].set(Some(Instant::now())));
+            OVER.with(|clocks| clocks[Message::End.clock()].set(Some(Instant::now())));
             assert!(!quit(), "nothing to wait for");
             assert_eq!(kept.get(), 3);
         }
@@ -558,7 +866,7 @@ mod signals {
         // From the signal on, also when the windows hear of it later.
         let over = Instant::now() + SIGNAL;
         let told = slint::invoke_from_event_loop(move || {
-            OVER.with(|clocks| clocks[Message::End as usize].set(Some(over)));
+            OVER.with(|clocks| clocks[Message::End.clock()].set(Some(over)));
             app::keep();
             let _ = done.send(());
         });
@@ -646,12 +954,19 @@ mod macos {
         _app: *mut AnyObject,
     ) -> usize {
         if is_session(reason()) {
-            // The system does not wait long, and a question would stop it. So
-            // does a copy that could not be made: the last one is what is left.
             // One message for the whole app, so its time starts here.
             super::start_anew();
             app::keep();
-            return NOW;
+            if !app::has_to_ask() {
+                return NOW;
+            }
+            // Not `NSTerminateLater`: the system then ends the app right after
+            // the answer, inside its own loop. Nothing after the app's event
+            // loop would run, so a copy whose changes the person just discarded
+            // would be offered at the next start. It also gives up on its own
+            // after a while.
+            app::ask();
+            return CANCEL;
         }
         // After this returns: the question belongs into the loop of the app.
         // Without a window that could ask, the app has its copies.
@@ -711,7 +1026,7 @@ mod macos {
         use super::*;
 
         #[test]
-        fn only_the_end_of_the_session_is_not_asked_about() {
+        fn the_end_of_the_session_is_no_quit() {
             assert!(is_session(code(b"logo")) && is_session(0x7368_7574));
             assert!(!is_session(0) && !is_session(code(b"quia")));
         }
@@ -733,12 +1048,39 @@ mod tests {
         }
         // All of it is used up, and it does not start again.
         start_anew();
-        OVER.with(|clocks| clocks[Message::Question as usize].set(Some(Instant::now())));
+        OVER.with(|clocks| clocks[Message::Question.clock()].set(Some(Instant::now())));
         assert_eq!(time_left(Message::Question), Duration::ZERO);
         assert!(time_left(Message::End) > TIME / 2, "it has its own");
         // Another program stopped the end of the session.
         start_anew();
         assert!(time_left(Message::Question) > TIME / 2);
+    }
+
+    /// Windows does not wait longer than a second then.
+    #[test]
+    fn a_forced_end_leaves_less_for_the_question() {
+        let first = time_left(Message::Forced);
+        assert!(first <= FORCED && first > FORCED / 2);
+        assert!(time_left(Message::Forced) <= first, "all windows share it");
+        assert!(time_left(Message::End) > TIME / 2);
+        // It comes right after a question that was answered with no.
+        start_anew();
+        assert!(time_left(Message::Question) > TIME / 2);
+        start_anew();
+        assert!(time_left(Message::Forced) <= FORCED);
+    }
+
+    /// Windows cuts off what is longer.
+    #[test]
+    fn the_reason_fits_and_follows_the_language() {
+        for arabic in [false, true] {
+            assert!(reason(arabic).encode_utf16().count() < 256);
+        }
+        assert_ne!(reason(false), reason(true));
+        speak(true);
+        assert!(is_arabic());
+        speak(false);
+        assert!(!is_arabic());
     }
 
     /// Windows waits for the other programs, and for the person, before it says
@@ -776,8 +1118,8 @@ mod tests {
             return;
         };
         OVER.with(|clocks| {
-            clocks[Message::Question as usize].set(Some(old));
-            clocks[Message::End as usize].set(Some(Instant::now()));
+            clocks[Message::Question.clock()].set(Some(old));
+            clocks[Message::End.clock()].set(Some(Instant::now()));
         });
         assert_eq!(time_left(Message::End), Duration::ZERO);
         assert!(time_left(Message::Question) > TIME / 2);

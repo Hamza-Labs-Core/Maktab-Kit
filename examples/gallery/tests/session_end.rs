@@ -317,6 +317,24 @@ fn see(ui: &PrintSample, case: &str) {
         "goes on"
     });
     assert!(!ui.get_asks_unsaved() || !ui.global::<PrintState>().get_open());
+    if has("job") && (has("stops") || has("dirty")) && ui.global::<PrintState>().get_open() {
+        if has("stops") {
+            system::check_reason(ui, true, case);
+        }
+        // The person stops it, or it is done.
+        log("the job ends");
+        let print = ui.global::<PrintState>();
+        print.set_asking(false);
+        print.set_printing(false);
+        print.set_open(false);
+        if has("stops") {
+            once_more(ui);
+        } else {
+            let (weak, case) = (ui.as_weak(), case.to_owned());
+            later(2000, move || see(&weak.unwrap(), &case));
+        }
+        return;
+    }
     if !ui.get_asks_unsaved() {
         slint::quit_event_loop().unwrap();
         return;
@@ -333,14 +351,18 @@ fn see(ui: &PrintSample, case: &str) {
     };
     ui.set_asks_unsaved(false);
     ui.invoke_answered(answer);
-    if answer == UnsavedAnswer::Discard {
-        return;
+    if answer != UnsavedAnswer::Discard {
+        once_more(ui);
     }
+}
+
+/// The window is still there, and lets the session end. The person shuts down
+/// again.
+fn once_more(ui: &PrintSample) {
     let weak = ui.as_weak();
     later(500, move || {
         let ui = weak.unwrap();
         system::check_reason(&ui, false, "");
-        // The person shuts down once more.
         let weak = ui.as_weak();
         later(2000, move || see(&weak.unwrap(), "shutdown"));
         system::end(&[ui], "shutdown");
@@ -387,7 +409,7 @@ mod system {
     fn check(window: HWND, held: bool, case: &str) {
         let words = if case.contains("arabic") {
             "تغييرات غير محفوظة"
-        } else if case.contains("job") {
+        } else if case.contains("job") && !case.contains("dirty") {
             "being printed"
         } else {
             "unsaved changes"
@@ -786,6 +808,35 @@ fn main() {
                     "left",
                 ],
             ),
+            // The job runs as long as this program, unless the person stops it.
+            (
+                "shutdown job stops",
+                &[
+                    "ready",
+                    "not yet",
+                    "asks about the print job",
+                    "goes on",
+                    "the job ends",
+                    "goes on",
+                    "left",
+                ],
+            ),
+            // First about the job, and then about the changes.
+            (
+                "shutdown dirty job",
+                &[
+                    "ready",
+                    "kept",
+                    "not yet",
+                    "asks about the print job",
+                    "goes on",
+                    "the job ends",
+                    "asked",
+                    "waits for the answer",
+                    "discarded",
+                    "left",
+                ],
+            ),
             ("shutdown", &["ready", "goes on", "left"]),
             ("called-off", &["ready", "goes on", "left"]),
             (
@@ -961,6 +1012,31 @@ fn main() {
             (
                 "shutdown job",
                 &["ready", "asks about the print job", "goes on", "left"],
+            ),
+            // The job runs as long as this program, unless the person stops it.
+            (
+                "shutdown job stops",
+                &[
+                    "ready",
+                    "asks about the print job",
+                    "goes on",
+                    "the job ends",
+                ],
+            ),
+            // First about the job, and then about the changes.
+            (
+                "shutdown dirty job",
+                &[
+                    "ready",
+                    "kept",
+                    "asks about the print job",
+                    "goes on",
+                    "the job ends",
+                    "asked",
+                    "waits for the answer",
+                    "discarded",
+                    "left",
+                ],
             ),
             ("shutdown", nothing),
             ("term dirty", kept),

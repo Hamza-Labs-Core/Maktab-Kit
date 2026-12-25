@@ -800,8 +800,12 @@ maktab_kit::session::install(
   only what changed since.
 - **Then the app asks, when something is unsaved.** The system hears that the session cannot end yet,
   the window comes to the front and gets the request to close that its close button sends, so the
-  app's own `on_close_requested` asks. Several windows ask one after the other. An open question is
-  not opened again. Without unsaved work nothing is held up.
+  app's own `on_close_requested` asks. Several windows ask one after the other. Without
+  unsaved work nothing is held up.
+- **A print job or a save that runs is no answer.** The app gets the request all the same, so
+  `hold_close` asks whether to stop the job. When that is over and changes are left, the request comes
+  once more, for the question about them. A question that the kit's request opened is not requested
+  again. One that the person opened is, so asking twice has to be harmless.
 - `unsaved` says whether closing now would lose or cut off something, in any tab or form of the
   window. That is more than the dirty flag: values that the app refused to apply, an open crop and a
   word that the input method has not finished count too. A plain `bool` means changes; `Unsaved::of`
@@ -1179,7 +1183,9 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
   composed word, and not only the dirty flag. It is `false` once the window agreed to an update.
 - **Ask before hiding a window with unsaved work.** One that is not on screen is not asked at the end
   of the session, and has only its copy.
-
+- **The request to close can come at any time**: while the question is open, while a job runs, or
+  while the window waits for something. Show the same question again, and take the request for no
+  answer: closing twice must not stop anything that the first time only warned about.
 - With unsaved work, shutdown, restart, signing out and installers now lead to the app's own question
   on Windows and macOS: see [When the app or the computer stops](#when-the-app-or-the-computer-stops).
 - Look at everything else that ends the app, such as `quit_event_loop` and the request of a setup: it

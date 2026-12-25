@@ -816,8 +816,12 @@ maktab_kit::session::install(
   follows it, such as "saving would lose something" or "the file changed", or the save or a print job
   runs. It has to be `true` as soon as `on_close_requested` returns. When it says `false` and the
   window is still there, the person goes on working, and the other windows are not asked. While
-  `files::asking()`, for example in "Save as", the kit waits by itself. A system window that the app
-  opens without `files` counts in `closing`.
+  `files::asking()`, for example in "Save as", the kit waits by itself.
+- **A system window for files that the app opens without `files`**, for example with `rfd`, is unknown
+  to the kit. It counts in both answers while it is open: in `closing`, and in `unsaved` as something
+  that runs (`Unsaved::of(changes, panel_is_open)`), so that the question about changes comes once it
+  is closed. One that only opens a file, with nothing unsaved, counts in neither: it must not hold up
+  a shutdown. The request to close can come while it is open.
 - **The app never goes on with the shutdown, and never stops it itself.** Windows shows its own screen
   first, with the app and one line of the kit; Cancel leads to the question, and "Shut down anyway"
   ends the app with its copy. After Cancel the shutdown is off, and the person chooses it again. On
@@ -1177,6 +1181,7 @@ if PrintState.open: PrintPanel { y: 40px; width: parent.width; height: parent.he
 
 - `is_saving` stands for the app's own save, from the answer to its end, with an open "Save as" window
   and every question that follows. The kit sees "Save as" by itself when it comes from `files`.
+  A panel that the app opens with `rfd` or in another way has to count in both closures.
 - `closing`, the last closure, has to be `true` as soon as `on_close_requested` returns with an open
   question. Otherwise the kit takes it that the person went back to work.
 - `unsaved` includes what the app refused to apply, such as invalid values, an open crop or a half

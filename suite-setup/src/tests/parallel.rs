@@ -450,11 +450,28 @@ fn cancel_lets_every_started_setup_finish_and_starts_no_other() {
             assert_eq!(state(&engine, id), &AppRunState::Cancelled, "{id:?}");
         }
     }
+    // A cancelled row stays cancelled. It may say so twice: at once, and when
+    // its thread has ended, which can be after the last setup.
     let updates = watcher.updates.lock().unwrap();
-    assert!(matches!(
-        updates.last().unwrap().1,
-        AppRunState::Done { .. }
-    ));
+    let mut all_cancelled = 0;
+    for id in AppId::ALL.iter().filter(|id| !started.contains(id)) {
+        let is_cancelled = |u: &(AppId, AppRunState, BatchProgress)| u.1 == AppRunState::Cancelled;
+        let first = updates.iter().position(|u| u.0 == *id && is_cancelled(u));
+        let first = first.unwrap();
+        assert!(
+            updates[first..]
+                .iter()
+                .all(|u| u.0 != *id || is_cancelled(u))
+        );
+        all_cancelled = all_cancelled.max(first);
+    }
+    for id in started {
+        let done = |u: &(AppId, AppRunState, BatchProgress)| {
+            u.0 == id && matches!(u.1, AppRunState::Done { .. })
+        };
+        assert!(updates[all_cancelled..].iter().any(done), "{id:?}");
+        assert!(!updates[..all_cancelled].iter().any(done), "{id:?}");
+    }
 }
 
 #[test]

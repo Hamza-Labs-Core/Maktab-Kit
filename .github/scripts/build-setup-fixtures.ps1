@@ -6,9 +6,12 @@ $env:HOMEPAGE = $env:MAKTAB_SETUP_URL = 'https://example.org/fixture'
 $env:MAKTAB_SETUP_BRAND = 'shara2e7'
 $env:MAKTAB_SETUP_UNINSTALLER_NAME = $env:MAKTAB_UNINSTALL_NAME = 'uninstall.exe'
 Add-Type -AssemblyName System.Drawing
-foreach ($layout in 'flat', 'versioned') {
+$together = Join-Path $env:RUNNER_TEMP 'setups-together'
+New-Item -ItemType Directory -Path $together | Out-Null
+# Leaves the setup in target/debug, and a copy for the test of all at once.
+function New-FixtureSetup([string]$name, [string]$layout) {
     $versioned = $layout -eq 'versioned'
-    $env:APP = if ($versioned) { 'KitVersionedTest' } else { 'KitFlatTest' }
+    $env:APP = $name
     $env:MAKTAB_SETUP_APP = $env:MAKTAB_UNINSTALL_APP = $env:APP
     $env:MAKTAB_SETUP_LAYOUT = $env:MAKTAB_UNINSTALL_LAYOUT = $layout
     $env:MAKTAB_SETUP_REGISTRY_KEY = $env:MAKTAB_UNINSTALL_REGISTRY_KEY = "HamzaLabs.$env:APP"
@@ -42,8 +45,16 @@ foreach ($layout in 'flat', 'versioned') {
     if ($LASTEXITCODE) { throw 'Packing the fixture failed' }
     cargo build --locked -p maktab-setup
     if ($LASTEXITCODE) { throw 'Building the fixture setup failed' }
+    Copy-Item target/debug/maktab-setup.exe "$together/${name}Setup.exe"
+}
+foreach ($layout in 'flat', 'versioned') {
+    $versioned = $layout -eq 'versioned'
+    New-FixtureSetup $(if ($versioned) { 'KitVersionedTest' } else { 'KitFlatTest' }) $layout
     foreach ($recovery in $false, $true) {
         Write-Host "Testing $layout uninstall, recovery=$recovery"
         & "$PSScriptRoot/test-setup.ps1" -Setup target/debug/maktab-setup.exe -UnsignedFixture -Versioned:$versioned -Recovery:$recovery
     }
 }
+New-FixtureSetup 'KitSecondFlatTest' 'flat'
+New-FixtureSetup 'KitSecondVersionedTest' 'versioned'
+& "$PSScriptRoot/test-setups-together.ps1" -Folder $together

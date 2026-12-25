@@ -249,6 +249,20 @@ jobs:
       # Several real processes write the shared settings at once, on each system.
       - if: ${{ !cancelled() }}
         run: cargo test -p maktab-kit --no-default-features --features shared --locked --no-fail-fast
+      # Windows does the same with setups of four apps, in the next step.
+      - name: Install six apps at the same time, and remove them
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get install -y desktop-file-utils shared-mime-info
+          fi
+          cargo test -p maktab-suite-setup --locked -- --ignored --exact \
+            tests::together::fixtures::six_real_installs_and_uninstalls_at_once --nocapture | tee together.log
+          grep -q '1 passed' together.log
+          test "$(grep -c 'Round [0-9]* in ' together.log)" = 15
       - name: Exercise installed and recovery uninstallers on Windows
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! All apps download at once, installs run one at a time, and nothing waits
+//! All apps download at once and install beside each other, and nothing waits
 //! for an app that is slow, failing, or asking a question.
 
 use super::*;
@@ -156,7 +156,7 @@ impl PackageSource for PacedSource {
     }
 }
 
-/// `FakeRunner` calls its hooks under a lock, which would hide an overlap.
+/// Counts how many setups run at the same moment.
 struct TimedRunner {
     fake: FakeRunner,
     installs: Arc<Overlap>,
@@ -210,7 +210,7 @@ fn engine(apps: &[(AppId, usize)]) -> Engine {
         inspector,
         None,
     );
-    engine.free_space = Box::new(|| None);
+    engine.free_space = Box::new(|_| None);
     engine.refresh_all(Lang::En);
     engine
 }
@@ -269,8 +269,13 @@ impl ProgressObserver for Watcher {
 }
 
 #[test]
-fn six_apps_download_together_and_install_one_at_a_time() {
+fn six_apps_download_and_install_together() {
     let mut engine = engine(&six());
+    // No setup ends before all six run.
+    let installs = Arc::clone(&engine.runner.installs);
+    *engine.runner.fake.on_run.lock().unwrap() = Some(Arc::new(move |_| {
+        assert!(eventually(|| installs.most() == 6));
+    }));
     let source = Arc::clone(&engine.source);
     for id in AppId::ALL {
         // Nobody finishes until all six are downloading.
@@ -283,7 +288,7 @@ fn six_apps_download_together_and_install_one_at_a_time() {
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut watcher);
     assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(source.downloads.most(), 6);
-    assert_eq!(engine.runner.installs.most(), 1);
+    assert_eq!(engine.runner.installs.most(), 6);
     assert_eq!(installed(&engine).len(), 6);
 
     let updates = watcher.updates.lock().unwrap();
@@ -369,42 +374,138 @@ fn cancel_while_downloading_stops_every_download_within_a_second() {
 }
 
 #[test]
-fn cancel_during_an_install_lets_it_finish_and_starts_no_other() {
+fn cancel_lets_every_started_setup_finish_and_starts_no_other() {
+    let started = [AppId::Nosos, AppId::Jadawel];
     let mut engine = engine(&six());
-    let verified = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&verified);
-    *engine.runner.fake.on_verify.lock().unwrap() = Some(Box::new(move |_| {
-        count.fetch_add(1, Ordering::SeqCst);
-    }));
-    // One app is still downloading and four are ready when Cancel arrives.
+    // Bareed still downloads, Wathaeq is about to start, one of the last two
+    // has its question open and the other waits to ask.
     engine.source.hold(AppId::Bareed, || false);
+    *engine.runner.fake.running.lock().unwrap() = vec![AppId::Rosoom, AppId::Shara2e7];
     let cancel = Arc::new(SuiteCancel::new());
-    let stop = Arc::clone(&cancel);
-    let mut watcher = Watcher::default();
+    let (running, about_to_start, asked) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+
+    let (stop, count) = (Arc::clone(&cancel), Arc::clone(&asked));
+    let mut watcher = Watcher::answering(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        assert!(eventually(|| stop.is_cancelled()));
+        OpenAppDecision::Cancel
+    });
+    let (stop, count) = (Arc::clone(&cancel), Arc::clone(&about_to_start));
+    *engine.runner.fake.on_before_commit.lock().unwrap() = Some(Arc::new(move |id| {
+        if id == AppId::Wathaeq {
+            count.fetch_add(1, Ordering::SeqCst);
+            assert!(eventually(|| stop.is_cancelled()));
+        }
+    }));
+    let (stop, count) = (Arc::clone(&cancel), Arc::clone(&running));
     let updates = Arc::clone(&watcher.updates);
-    *engine.runner.fake.on_run.lock().unwrap() = Some(Box::new(move |_| {
-        assert!(eventually(|| verified.load(Ordering::SeqCst) == 5));
-        stop.request_cancel();
-        // The other rows say so at once, not after this setup.
+    *engine.runner.fake.on_run.lock().unwrap() = Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        assert!(eventually(|| stop.is_cancelled()));
+        // The other rows say so at once, not after these setups.
         assert!(eventually(|| {
             let updates = updates.lock().unwrap();
-            let cancelled = |update: &&(_, AppRunState, _)| update.1 == AppRunState::Cancelled;
-            updates.iter().filter(cancelled).count() == 5
+            AppId::ALL
+                .iter()
+                .filter(|id| !started.contains(id))
+                .all(|id| {
+                    updates
+                        .iter()
+                        .any(|u| u.0 == *id && u.1 == AppRunState::Cancelled)
+                })
         }));
     }));
+
+    let stop = Arc::clone(&cancel);
+    let canceller = std::thread::spawn(move || {
+        assert!(eventually(|| {
+            running.load(Ordering::SeqCst) == 2
+                && about_to_start.load(Ordering::SeqCst) == 1
+                && asked.load(Ordering::SeqCst) == 1
+        }));
+        stop.request_cancel();
+        (stop.running_installers(), asked)
+    });
     let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut watcher);
+    let (finishing, asked) = canceller.join().unwrap();
+    assert_eq!(finishing, started.iter().map(|id| id.index()).collect());
+    assert!(cancel.running_installers().is_empty());
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "the second question is moot"
+    );
     assert_eq!(summary.exit_code, SuiteExitCode::Cancelled as u8);
-    let ran = installed(&engine);
-    assert_eq!(ran.len(), 1);
-    assert!(matches!(state(&engine, ran[0]), AppRunState::Done { .. }));
-    for id in AppId::ALL.iter().filter(|id| **id != ran[0]) {
-        assert_eq!(state(&engine, *id), &AppRunState::Cancelled);
+    let mut ran = installed(&engine);
+    ran.sort_by_key(|id| id.index());
+    assert_eq!(ran, started);
+    for id in AppId::ALL {
+        if started.contains(&id) {
+            assert!(matches!(state(&engine, id), AppRunState::Done { .. }));
+        } else {
+            assert_eq!(state(&engine, id), &AppRunState::Cancelled, "{id:?}");
+        }
     }
+    // A cancelled row stays cancelled. It may say so twice: at once, and when
+    // its thread has ended, which can be after the last setup.
     let updates = watcher.updates.lock().unwrap();
-    assert!(matches!(
-        updates.last().unwrap().1,
-        AppRunState::Done { .. }
-    ));
+    let mut all_cancelled = 0;
+    for id in AppId::ALL.iter().filter(|id| !started.contains(id)) {
+        let is_cancelled = |u: &(AppId, AppRunState, BatchProgress)| u.1 == AppRunState::Cancelled;
+        let first = updates.iter().position(|u| u.0 == *id && is_cancelled(u));
+        let first = first.unwrap();
+        assert!(
+            updates[first..]
+                .iter()
+                .all(|u| u.0 != *id || is_cancelled(u))
+        );
+        all_cancelled = all_cancelled.max(first);
+    }
+    for id in started {
+        let done = |u: &(AppId, AppRunState, BatchProgress)| {
+            u.0 == id && matches!(u.1, AppRunState::Done { .. })
+        };
+        assert!(updates[all_cancelled..].iter().any(done), "{id:?}");
+        assert!(!updates[..all_cancelled].iter().any(done), "{id:?}");
+    }
+}
+
+#[test]
+fn a_setup_that_hangs_fails_or_crashes_leaves_the_others_alone() {
+    let mut engine = engine(&six());
+    engine
+        .runner
+        .fake
+        .fail_install
+        .lock()
+        .unwrap()
+        .push(AppId::Jadawel);
+    let mut watcher = Watcher::default();
+    let updates = Arc::clone(&watcher.updates);
+    *engine.runner.fake.on_run.lock().unwrap() = Some(Arc::new(move |id| match id {
+        // Hangs until all others have come to their end.
+        AppId::Bareed => assert!(eventually(|| {
+            let updates = updates.lock().unwrap();
+            let ended = |update: &&(AppId, AppRunState, _)| {
+                matches!(update.1, AppRunState::Done { .. } | AppRunState::Failed(_))
+            };
+            updates.iter().filter(ended).count() == 5
+        })),
+        AppId::Nosos => panic!("made up by the test"),
+        _ => {}
+    }));
+    let cancel = SuiteCancel::new();
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut watcher);
+    assert_eq!(summary.exit_code, SuiteExitCode::PartialFailure as u8);
+    let mut failed: Vec<AppId> = summary.failed.iter().map(|(id, _)| *id).collect();
+    failed.sort_by_key(|id| id.index());
+    assert_eq!(failed, vec![AppId::Nosos, AppId::Jadawel]);
+    assert_eq!(summary.succeeded.len(), 4);
+    assert!(cancel.running_installers().is_empty());
 }
 
 #[test]
@@ -413,7 +514,7 @@ fn cancel_while_checking_a_file_or_answering_a_question_installs_nothing() {
     let cancel = Arc::new(SuiteCancel::new());
     let stop = Arc::clone(&cancel);
     *checking.runner.fake.on_verify.lock().unwrap() =
-        Some(Box::new(move |_| stop.request_cancel()));
+        Some(Arc::new(move |_| stop.request_cancel()));
     let mut quiet = QuietObserver { allow_close: false };
     let summary = checking.run_batch_with_cancel(Lang::En, false, &cancel, &mut quiet);
     assert_eq!(summary.exit_code, SuiteExitCode::Cancelled as u8);
@@ -431,7 +532,8 @@ fn cancel_while_checking_a_file_or_answering_a_question_installs_nothing() {
 }
 
 #[test]
-fn downloads_go_on_while_questions_wait_one_at_a_time() {
+fn the_other_apps_install_while_questions_wait_one_at_a_time() {
+    let others = [AppId::Wathaeq, AppId::Rosoom, AppId::Shara2e7];
     let mut engine = engine(&six());
     *engine.runner.fake.running.lock().unwrap() = vec![AppId::Bareed, AppId::Nosos];
     engine
@@ -440,30 +542,33 @@ fn downloads_go_on_while_questions_wait_one_at_a_time() {
         .lock()
         .unwrap()
         .insert(AppId::Jadawel, InstalledState::InstalledUnknownVersion);
-    let asked = Arc::new(AtomicBool::new(false));
-    for id in [AppId::Wathaeq, AppId::Rosoom, AppId::Shara2e7] {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    for id in others {
         let asked = Arc::clone(&asked);
-        engine.source.hold(id, move || asked.load(Ordering::SeqCst));
+        engine
+            .source
+            .hold(id, move || !asked.lock().unwrap().is_empty());
     }
-    let mut watcher = Watcher::answering(move |watcher, _| {
-        if !asked.swap(true, Ordering::SeqCst) {
-            // The held downloads finish and report while this question is open.
-            assert!(eventually(|| {
-                let updates = watcher.updates.lock().unwrap();
-                [AppId::Wathaeq, AppId::Rosoom, AppId::Shara2e7]
+    let questions = Arc::clone(&asked);
+    let mut watcher = Watcher::answering(move |watcher, id| {
+        questions.lock().unwrap().push(id);
+        // The held downloads finish and install while the first is open.
+        assert!(eventually(|| {
+            let updates = watcher.updates.lock().unwrap();
+            others.iter().all(|id| {
+                updates
                     .iter()
-                    .all(|id| {
-                        updates
-                            .iter()
-                            .any(|u| u.0 == *id && u.1 == AppRunState::Ready)
-                    })
-            }));
-        }
+                    .any(|u| u.0 == *id && matches!(u.1, AppRunState::Done { .. }))
+            })
+        }));
         OpenAppDecision::CloseAndContinue
     });
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut watcher);
     assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(watcher.questions.most(), 1);
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort_by_key(|id| id.index());
+    assert_eq!(asked, vec![AppId::Bareed, AppId::Nosos, AppId::Jadawel]);
     let runs = engine.runner.fake.executed.lock().unwrap();
     for (id, args) in runs.iter() {
         let closes = args.iter().any(|a| a == "--close");
@@ -472,11 +577,168 @@ fn downloads_go_on_while_questions_wait_one_at_a_time() {
 }
 
 #[test]
+fn an_app_looks_again_when_its_turn_to_ask_comes() {
+    let mut engine = engine(&six());
+    let open = Arc::clone(&engine.runner.fake.running);
+    *open.lock().unwrap() = vec![AppId::Bareed, AppId::Nosos];
+    // The person closes both apps while the first question is open.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
+    let mut watcher = Watcher::answering(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        open.lock().unwrap().clear();
+        OpenAppDecision::CloseAndContinue
+    });
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut watcher);
+    assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// The same way as in the window: `spawn_install` runs the batch and asks
+/// through its observer, while the update waits to take over.
+#[test]
+fn a_new_maktab_waits_for_every_install_and_question() {
+    use crate::{ActiveRun, OwnUpdate, SessionMode, UiSnapshot, spawn_install, wait_for_way};
+    let engine = engine(&six());
+    *engine.runner.fake.running.lock().unwrap() = vec![AppId::Nosos];
+    // Bareed's setup runs until the test lets it end.
+    let release = Arc::new(AtomicBool::new(false));
+    let end = Arc::clone(&release);
+    *engine.runner.fake.on_run.lock().unwrap() = Some(Arc::new(move |id| {
+        assert!(id != AppId::Bareed || eventually(|| end.load(Ordering::SeqCst)));
+    }));
+    let (ui, _window) = new_test_suite_ui(680, 650);
+    let snapshot = Arc::new(Mutex::new(UiSnapshot::new(engine.entries.clone())));
+    let active_run = Arc::new(ActiveRun::new());
+    spawn_install(
+        ui.as_weak(),
+        Arc::new(Mutex::new(engine)),
+        Arc::clone(&snapshot),
+        Arc::clone(&active_run),
+        Lang::En,
+        false,
+    );
+    let done = |snap: &UiSnapshot| {
+        snap.entries
+            .iter()
+            .filter(|e| matches!(e.run_state, AppRunState::Done { .. }))
+            .count()
+    };
+    // Not a scoped thread: a failure below must not wait for it.
+    let shared = Arc::clone(&snapshot);
+    let update = std::thread::spawn(move || {
+        let way = wait_for_way(&shared, &SuiteCancel::new(), || ());
+        (way, done(&shared.lock().unwrap()))
+    });
+    // It looks every tenth of a second: give it a few chances to go wrong.
+    let still_waits = || {
+        std::thread::sleep(Duration::from_millis(350));
+        assert_ne!(snapshot.lock().unwrap().own_update, OwnUpdate::Opening);
+        assert!(!update.is_finished());
+    };
+    assert!(eventually(|| {
+        let snap = snapshot.lock().unwrap();
+        snap.mode == SessionMode::PromptOpenApp && done(&snap) == 4
+    }));
+    still_waits();
+    active_run.respond_prompt(OpenAppDecision::CloseAndContinue);
+    // All questions are answered and only one setup is left.
+    assert!(eventually(|| {
+        let snap = snapshot.lock().unwrap();
+        snap.mode == SessionMode::Running && done(&snap) == 5
+    }));
+    still_waits();
+    release.store(true, Ordering::SeqCst);
+    assert!(eventually(|| update.is_finished()));
+    assert_eq!(update.join().unwrap(), (Ok(()), 6));
+}
+
+/// Cancels the batch when the app is looked at for the last time before its
+/// setup starts, and waits until its row says so.
+struct LateCancel {
+    inner: FakeInspector,
+    looks: Arc<AtomicUsize>,
+    cancel: Arc<SuiteCancel>,
+    updates: Arc<Mutex<Vec<(AppId, AppRunState, BatchProgress)>>>,
+}
+
+impl InstallInspector for LateCancel {
+    fn inspect(&self, app: &AppSpec) -> InstalledState {
+        // Once for the queue, once before and once after asking if it runs.
+        if self.looks.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+            self.cancel.request_cancel();
+            assert!(eventually(|| {
+                let updates = self.updates.lock().unwrap();
+                updates.iter().any(|u| u.1 == AppRunState::Cancelled)
+            }));
+        }
+        self.inner.inspect(app)
+    }
+    fn executable_path(&self, app: &AppSpec) -> Option<PathBuf> {
+        self.inner.executable_path(app)
+    }
+}
+
+#[test]
+fn a_cancelled_row_never_says_that_it_installs() {
+    let engine = engine(&[(AppId::Nosos, 1000)]);
+    let mut watcher = Watcher::default();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(SuiteCancel::new());
+    let mut engine = SuiteEngine {
+        entries: engine.entries,
+        target: engine.target,
+        source: engine.source,
+        runner: engine.runner,
+        inspector: LateCancel {
+            inner: engine.inspector,
+            looks: Arc::clone(&looks),
+            cancel: Arc::clone(&cancel),
+            updates: Arc::clone(&watcher.updates),
+        },
+        free_space: engine.free_space,
+        log_file: engine.log_file,
+        watermark_root: engine.watermark_root,
+    };
+    let summary = engine.run_batch_with_cancel(Lang::En, false, &cancel, &mut watcher);
+    assert_eq!(looks.load(Ordering::SeqCst), 3);
+    assert_eq!(summary.exit_code, SuiteExitCode::Cancelled as u8);
+    assert!(engine.runner.fake.executed.lock().unwrap().is_empty());
+    let updates = watcher.updates.lock().unwrap();
+    assert!(updates.iter().all(|u| u.1 != AppRunState::Installing));
+    assert_eq!(updates.last().unwrap().1, AppRunState::Cancelled);
+}
+
+#[test]
+fn lines_of_several_installs_stay_whole_in_the_log() {
+    let temp = tempfile::tempdir().unwrap();
+    // The log refuses a path through a link, as the temp folder of macOS is.
+    let log = temp.path().canonicalize().unwrap().join("setup.log");
+    let detail = "x".repeat(300);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    crate::engine::log_suite_event(Some(&log), "INFO", "event", &detail);
+                }
+            });
+        }
+    });
+    let text = fs::read_to_string(&log).unwrap();
+    assert_eq!(text.lines().count(), 300);
+    let end = format!(" [INFO] event: {detail}");
+    assert!(text.lines().all(|line| {
+        line.strip_suffix(&end)
+            .is_some_and(|time| time.parse::<u64>().is_ok())
+    }));
+}
+
+#[test]
 fn an_app_too_big_for_the_disk_fails_alone() {
     let mut apps = six();
     apps[AppId::Bareed.index()].1 = 50_000;
     let mut engine = engine(&apps);
-    engine.free_space = Box::new(|| Some(20_000));
+    engine.free_space = Box::new(|_| Some(20_000));
     let mut quiet = QuietObserver { allow_close: false };
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
     assert_eq!(summary.exit_code, SuiteExitCode::PartialFailure as u8);
@@ -499,11 +761,30 @@ fn an_app_too_big_for_the_disk_fails_alone() {
 fn apps_that_do_not_fit_together_take_turns() {
     let mut engine = engine(&six());
     // Room for two at most, whether or not the unpacked copy is on this disk.
-    engine.free_space = Box::new(|| Some(2_500));
+    engine.free_space = Box::new(|_| Some(2_500));
     let mut quiet = QuietObserver { allow_close: false };
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
     assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
     assert!(engine.source.downloads.most() <= 2);
+    assert!(engine.runner.installs.most() <= 2);
+}
+
+#[test]
+fn unpacking_on_another_disk_waits_only_for_real_lack_of_room() {
+    let need = |same_disk| Need {
+        download: 1_000,
+        same_disk,
+    };
+    let plan = SpacePlan::new([(0, need(false)), (1, need(false)), (2, need(true))]);
+    let free = |bytes: u64| move || Some(bytes);
+    // Alone it always goes ahead, and beside another one with room for both.
+    assert!(plan.may_unpack(0, &[].into(), free(0)));
+    assert!(plan.may_unpack(0, &[1].into(), free(6_000)));
+    assert!(!plan.may_unpack(0, &[1].into(), free(5_999)));
+    assert!(plan.may_unpack(0, &[1].into(), || None));
+    // One on the disk of the downloads takes nothing from it.
+    assert!(plan.may_unpack(0, &[2].into(), free(0)));
+    assert!(plan.may_unpack(2, &[0, 1].into(), free(0)));
 }
 
 #[test]
@@ -599,20 +880,36 @@ fn the_window_says_what_is_happening_in_both_languages() {
         running_status(&entries, false),
         format!("Installing 2 of 6 — {name}")
     );
+
+    // Several at once are named, or counted when they are more than two.
+    entries[3].run_state = AppRunState::Installing;
+    let (a, b) = (entries[1].spec.clone(), entries[3].spec.clone());
+    assert_eq!(
+        running_status(&entries, false),
+        format!("Installing {} and {}", a.name_en, b.name_en)
+    );
+    assert_eq!(
+        running_status(&entries, true),
+        format!("جارٍ تثبيت {} و{}", a.name_ar, b.name_ar)
+    );
+    entries[4].run_state = AppRunState::Installing;
+    assert_eq!(running_status(&entries, false), "Installing 3 apps");
+    assert_eq!(running_status(&entries, true), "جارٍ تثبيت 3 تطبيقات");
 }
 
 #[test]
 fn a_disk_with_room_for_one_app_installs_them_all_in_turn() {
     // Each fits by itself only when the unpacked size is not held against it.
     let mut engine = engine(&six());
-    engine.free_space = Box::new(|| Some(1_000));
+    engine.free_space = Box::new(|_| Some(1_000));
     let mut quiet = QuietObserver { allow_close: false };
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
     assert_eq!(summary.exit_code, SuiteExitCode::Success as u8);
     assert_eq!(engine.source.downloads.most(), 1);
+    assert_eq!(engine.runner.installs.most(), 1);
 
     let mut engine = self::engine(&six());
-    engine.free_space = Box::new(|| Some(999));
+    engine.free_space = Box::new(|_| Some(999));
     let summary = engine.run_batch_with_cancel(Lang::En, false, &SuiteCancel::new(), &mut quiet);
     assert_eq!(summary.failed.len(), 6);
     assert!(engine.source.started().is_empty());
@@ -713,10 +1010,11 @@ impl Rule for Before {
 }
 
 /// Runs a batch step by step and counts the apps that end up installed.
-/// Downloads run side by side, setups one at a time, and each app unpacks to
+/// Downloads run side by side, `at_once` setups too, and each app unpacks to
 /// `unpacked` tenths of its download.
 fn installed_on_disk(
     mut rule: impl Rule,
+    at_once: usize,
     downloads: &[u64],
     unpacked: u64,
     mut free: u64,
@@ -725,11 +1023,13 @@ fn installed_on_disk(
     let mut got = vec![0u64; downloads.len()];
     let mut active: Vec<usize> = Vec::new();
     let mut ready: VecDeque<usize> = VecDeque::new();
-    let mut setup: Option<(usize, u64)> = None;
+    let mut setups: Vec<(usize, u64)> = Vec::new();
     let mut installed = 0;
     while !rule.is_done() {
-        if setup.is_none() {
-            setup = ready.pop_front().map(|idx| (idx, 0));
+        while setups.len() < at_once
+            && let Some(idx) = ready.pop_front()
+        {
+            setups.push((idx, 0));
         }
         while let Some((idx, start)) = rule.admit(free) {
             if start {
@@ -751,26 +1051,30 @@ fn installed_on_disk(
             }
             got[idx] < downloads[idx]
         });
-        if let Some((idx, out)) = setup {
-            let total = downloads[idx] * unpacked / 10;
-            let step = install_step.min(total - out);
+        setups.retain_mut(|(idx, out)| {
+            let total = downloads[*idx] * unpacked / 10;
+            let step = install_step.min(total - *out);
             if step > free {
-                free += out + downloads[idx];
-                rule.finished(idx);
-                setup = None;
-            } else if out + step < total {
-                free -= step;
-                setup = Some((idx, out + step));
-            } else {
-                free = free - step + downloads[idx];
-                rule.finished(idx);
-                installed += 1;
-                setup = None;
+                free += *out + downloads[*idx];
+                rule.finished(*idx);
+                return false;
             }
-        }
+            free -= step;
+            *out += step;
+            if *out < total {
+                return true;
+            }
+            free += downloads[*idx];
+            rule.finished(*idx);
+            installed += 1;
+            false
+        });
     }
     installed
 }
+
+/// As many setups at once as there are apps. 0.9.12 ran them one by one.
+const ALL: usize = usize::MAX;
 
 fn plan(downloads: &[u64]) -> SpacePlan {
     SpacePlan::new(downloads.iter().enumerate().map(|(idx, &download)| {
@@ -796,11 +1100,11 @@ fn a_large_app_is_not_robbed_of_its_room_by_smaller_ones() {
     for free in (26_000..=30_000).step_by(250) {
         for steps in [(100, 100), (500, 100), (100, 500)] {
             assert_eq!(
-                installed_on_disk(before(&downloads), &downloads, 13, free, steps),
+                installed_on_disk(before(&downloads), 1, &downloads, 13, free, steps),
                 3
             );
             assert_eq!(
-                installed_on_disk(plan(&downloads), &downloads, 13, free, steps),
+                installed_on_disk(plan(&downloads), ALL, &downloads, 13, free, steps),
                 3,
                 "{free} free, {steps:?}"
             );
@@ -838,8 +1142,10 @@ fn every_batch_that_0_9_12_could_install_still_installs() {
             for unpacked in [13, 21, 30] {
                 for free in (0..set.iter().sum::<u64>() * 5).step_by(7) {
                     for steps in [(5, 10), (20, 5)] {
-                        let old = installed_on_disk(before(&order), &order, unpacked, free, steps);
-                        let new = installed_on_disk(plan(&order), &order, unpacked, free, steps);
+                        let old =
+                            installed_on_disk(before(&order), 1, &order, unpacked, free, steps);
+                        let new =
+                            installed_on_disk(plan(&order), ALL, &order, unpacked, free, steps);
                         if old == order.len() {
                             compared += 1;
                             assert_eq!(new, old, "{order:?} x{unpacked} {free} {steps:?}");
@@ -857,14 +1163,20 @@ fn every_batch_that_0_9_12_could_install_still_installs() {
 #[test]
 fn a_setup_that_has_not_started_is_cancelled_at_once() {
     let cancel = SuiteCancel::new();
-    let gate = cancel.begin_app_gate();
-    assert!(!cancel.installer_running());
+    let gate = cancel.begin_app_gate(3);
+    assert!(cancel.running_installers().is_empty());
     cancel.request_cancel();
-    assert!(!cancel.installer_running() && !gate.begin_commit());
+    assert!(cancel.running_installers().is_empty() && !gate.begin_commit());
+    // One that comes after the cancel has no chance either.
+    assert!(!cancel.begin_app_gate(4).begin_commit());
 
+    // Each app has a gate of its own: those that started finish.
     let cancel = SuiteCancel::new();
-    let gate = cancel.begin_app_gate();
-    assert!(gate.begin_commit());
+    let gates = [0, 1, 2].map(|idx| cancel.begin_app_gate(idx));
+    assert!(gates[0].begin_commit() && gates[2].begin_commit());
     cancel.request_cancel();
-    assert!(cancel.installer_running());
+    assert!(!gates[1].begin_commit());
+    assert_eq!(cancel.running_installers(), [0, 2].into());
+    cancel.clear_app_gate(0);
+    assert_eq!(cancel.running_installers(), [2].into());
 }

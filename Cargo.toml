@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
 name = "maktab-kit"
-version = "0.9.42"
+version = "0.9.43"
 edition = "2024"
 license = "MPL-2.0"
 description = "Shared desktop chrome for the Maktab apps: title bar, window behaviour, tokens, suite switcher, command field, icons, icon buttons, state icons and tooltips, and Bareed's own chrome as an opt-in theme; and their console helper, setup program and release workflow."
@@ -91,7 +91,7 @@ roxmltree = {version="0.21", optional=true}
 ed25519-dalek = { version = "3.0", optional = true }
 flate2 = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
-maktab-print = { path = "print", version = "0.9.42", optional = true }
+maktab-print = { path = "print", version = "0.9.43", optional = true }
 # Without its own Wayland client, which needs a system library to build: the
 # window comes from the desktop portal either way.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }

@@ -4,6 +4,7 @@ use crate::catalog::{AppId, AppSpec, InstalledState};
 use maktab_kit::update::{
     fs_ops,
     handoff::{DEFAULT_MAX_UNPACKED_BYTES, INSTALL_MARKER, StagedUpdate},
+    install_paths::FileLock,
     install_tar_gz_atomically,
     owned_tree::{self, OwnedTreePolicy},
     status::UpdateError,
@@ -69,10 +70,18 @@ fn policy() -> OwnedTreePolicy {
 }
 
 pub fn running(app: &AppSpec, dir: &Path) -> bool {
-    regular(&app.paths.lock_path(dir)).is_ok_and(|file| file.try_lock().is_err())
+    regular(&app.paths.lock_path(dir)).is_ok_and(|file| match file.try_lock() {
+        // Unlocks by itself, not only by closing: a process that another
+        // install is starting may hold a copy of the open file for a moment.
+        Ok(()) => {
+            drop(FileLock::new(file));
+            false
+        }
+        Err(_) => true,
+    })
 }
 
-fn lock(app: &AppSpec, dir: &Path) -> io::Result<fs::File> {
+fn lock(app: &AppSpec, dir: &Path) -> io::Result<FileLock> {
     let parent = dir.parent().unwrap();
     ensure_dir(parent)?;
     fs_ops::pin_parents(&app.paths.lock_path(dir))?;
@@ -88,7 +97,7 @@ fn lock(app: &AppSpec, dir: &Path) -> io::Result<fs::File> {
         return Err(io::Error::other("Invalid lock file"));
     }
     lock.try_lock().map_err(io::Error::from)?;
-    Ok(lock)
+    Ok(FileLock::new(lock))
 }
 
 pub fn destination_label(rtl: bool) -> String {
@@ -137,7 +146,17 @@ pub(crate) fn ensure_dir(path: &Path) -> io::Result<()> {
     for p in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         match fs::symlink_metadata(p) {
             Ok(m) if m.is_dir() => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(p)?,
+            // The install of another app may make the same folder first. What
+            // is there then has to be a real folder all the same.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(p) {
+                Err(e)
+                    if e.kind() != io::ErrorKind::AlreadyExists
+                        || !fs::symlink_metadata(p)?.is_dir() =>
+                {
+                    return Err(e);
+                }
+                _ => (),
+            },
             _ => return Err(io::Error::other("Folder is a link or not accessible")),
         }
     }
@@ -515,6 +534,46 @@ pub fn removal_message(result: &io::Result<Vec<PathBuf>>, rtl: bool) -> String {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn several_installs_may_make_the_same_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for round in 0..50 {
+            let folder = root.join(format!("{round}/one/two/three"));
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        ensure_dir(&folder).unwrap();
+                    });
+                }
+            });
+            assert!(folder.is_dir());
+        }
+        fs::write(root.join("file"), "mine").unwrap();
+        assert!(ensure_dir(&root.join("file")).is_err());
+    }
+
+    /// A process that starts gets copies of all open files until it runs its
+    /// own program. That must not look like an app that is open.
+    #[test]
+    fn a_lock_ends_with_its_owner_even_when_the_file_is_still_open_elsewhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap().join("Nosos");
+        let app = crate::official_catalog()
+            .into_iter()
+            .find(|a| a.id == AppId::Nosos)
+            .unwrap();
+        let held = lock(&app, &dir).unwrap();
+        let copy = held.try_clone().unwrap();
+        assert!(running(&app, &dir));
+        drop(held);
+        assert!(!running(&app, &dir));
+        drop(lock(&app, &dir).unwrap());
+        drop(copy);
+    }
 
     #[test]
     fn unsupported_exchange_retries_only_capability_errors() {

@@ -29,12 +29,13 @@ use maktab_kit::update::{
 };
 use semver::Version;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -43,15 +44,16 @@ use std::{
 
 /// Z3: Coordinated cancellation handle for a Maktab Setup batch.
 ///
-/// Combines a batch-level `AtomicBool` (for downloads and blocking subsequent
-/// apps) with the active per-app `CancelGate` (`Preparing -> Cancelled | Committing`)
-/// so cancelling right before `Command::status` aborts cleanly without launching
-/// the child process, while cancelling after `begin_commit()` lets the current
-/// child finish and prevents remaining apps from starting.
+/// Combines a batch-level `AtomicBool` (for downloads and everything that has
+/// not started) with one `CancelGate` (`Preparing -> Cancelled | Committing`)
+/// for every app that is being installed. Cancelling right before
+/// `Command::status` aborts cleanly without launching the child process, while
+/// every setup past `begin_commit()` finishes. The gates are told apart by the
+/// app's row.
 #[derive(Default)]
 pub struct SuiteCancel {
     batch: AtomicBool,
-    active_gate: Mutex<Option<Arc<CancelGate>>>,
+    gates: Mutex<BTreeMap<usize, Arc<CancelGate>>>,
 }
 
 impl SuiteCancel {
@@ -59,23 +61,34 @@ impl SuiteCancel {
         Self::default()
     }
 
+    /// One install that panics must not take the others with it.
+    fn gates(&self) -> MutexGuard<'_, BTreeMap<usize, Arc<CancelGate>>> {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[cfg(test)]
     pub fn reset(&self) {
         self.batch.store(false, Ordering::Release);
-        *self.active_gate.lock().unwrap() = None;
+        self.gates().clear();
     }
 
+    /// Once this returns, every gate has settled: its setup never starts, or
+    /// it has started and finishes.
     pub fn request_cancel(&self) {
+        let gates = self.gates();
         self.batch.store(true, Ordering::Release);
-        if let Some(gate) = self.active_gate.lock().unwrap().as_ref() {
+        for gate in gates.values() {
             let _ = gate.request_cancel();
         }
     }
 
-    /// Whether a setup has started that a cancel can no longer stop.
-    pub fn installer_running(&self) -> bool {
-        let gate = self.active_gate.lock().unwrap();
-        gate.as_ref().is_some_and(|gate| gate.is_committing())
+    /// The rows whose setup has started, which a cancel can no longer stop.
+    pub fn running_installers(&self) -> BTreeSet<usize> {
+        self.gates()
+            .iter()
+            .filter(|(_, gate)| gate.is_committing())
+            .map(|(idx, _)| *idx)
+            .collect()
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -88,20 +101,21 @@ impl SuiteCancel {
         &self.batch
     }
 
-    /// Registers a fresh per-app `CancelGate` in `Preparing` (immediately
-    /// transitioning it to `Cancelled` if the batch is already cancelled).
-    pub fn begin_app_gate(&self) -> Arc<CancelGate> {
+    /// Registers a fresh `CancelGate` in `Preparing` for the app in row `idx`
+    /// (immediately transitioning it to `Cancelled` if the batch is already
+    /// cancelled).
+    pub fn begin_app_gate(&self, idx: usize) -> Arc<CancelGate> {
         let gate = Arc::new(CancelGate::new());
-        let mut slot = self.active_gate.lock().unwrap();
+        let mut gates = self.gates();
         if self.batch.load(Ordering::Acquire) {
             let _ = gate.request_cancel();
         }
-        *slot = Some(gate.clone());
+        gates.insert(idx, gate.clone());
         gate
     }
 
-    pub fn clear_app_gate(&self) {
-        *self.active_gate.lock().unwrap() = None;
+    pub fn clear_app_gate(&self, idx: usize) {
+        self.gates().remove(&idx);
     }
 }
 
@@ -133,8 +147,10 @@ pub fn log_suite_event(log_file: Option<&Path>, level: &str, event: &str, detail
         opts.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    // One write for the whole line: several installs log at the same time.
+    let line = format!("{ts} [{level}] {event}: {clean}\n");
     if let Ok(mut f) = opts.open(path) {
-        let _ = writeln!(f, "{ts} [{level}] {event}: {clean}");
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -1343,8 +1359,8 @@ impl ProgressObserver for QuietObserver {
     }
 }
 
-/// Reads the free bytes on the disk that holds the private staging folders.
-pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+/// Reads the free bytes on the disk that holds a folder.
+pub type FreeSpace = Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 
 type FeedFetchResults = Vec<(usize, Result<Vec<u8>, UpdateError>)>;
 
@@ -1392,7 +1408,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner + 'static, I: InstallInspect
             source: Arc::new(source),
             runner: Arc::new(runner),
             inspector,
-            free_space: Box::new(|| crate::platform::available_space(&std::env::temp_dir())),
+            free_space: Box::new(crate::platform::available_space),
             log_file,
             watermark_root: None,
         }
@@ -1706,7 +1722,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner + 'static, I: InstallInspect
     }
 
     /// Z3: Runs the install/update batch with a coordinated [`SuiteCancel`]
-    /// holding a per-app `CancelGate` (`Preparing -> Cancelled | Committing`).
+    /// holding one `CancelGate` per app (`Preparing -> Cancelled | Committing`).
     pub fn run_batch_with_cancel(
         &mut self,
         lang: Lang,
@@ -1817,6 +1833,7 @@ impl<S: PackageSource + 'static, R: InstallerRunner + 'static, I: InstallInspect
             is_cancelled: &is_cancelled,
             meter: &meter,
             log_file: self.log_file.as_deref(),
+            questions: pipeline::Questions::default(),
         }
         .run(&mut self.entries, &queue);
 

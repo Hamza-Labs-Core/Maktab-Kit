@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Decides which apps may use the disk side by side.
+//! Decides which apps may use the disk side by side. Every started app counts
+//! with its download and its unpacked copy until it is done, so any number of
+//! them may unpack at the same time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -62,6 +64,31 @@ impl SpacePlan {
 
     pub fn finished(&mut self, idx: usize) {
         self.written.remove(&idx);
+    }
+
+    /// Whether a downloaded app may unpack beside those in `installing`. On the
+    /// disk of the downloads that was settled when it was let in. An unpacked
+    /// copy on another disk counts here, where `free` tells the room. Sizes are
+    /// estimates, so they never hold up an app that is alone.
+    pub fn may_unpack(
+        &self,
+        idx: usize,
+        installing: &BTreeSet<usize>,
+        free: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        let elsewhere = |idx: &usize| {
+            let need = self.needs[idx];
+            if need.same_disk {
+                0
+            } else {
+                need.download.saturating_mul(UNPACKED)
+            }
+        };
+        let own = elsewhere(&idx);
+        let others = installing
+            .iter()
+            .fold(0u64, |sum, idx| sum.saturating_add(elsewhere(idx)));
+        own == 0 || others == 0 || free().is_none_or(|free| own.saturating_add(others) <= free)
     }
 
     /// The next app to leave the queue: `true` when it may start, `false` when

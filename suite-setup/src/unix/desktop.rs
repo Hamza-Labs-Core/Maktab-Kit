@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 fn types(id: AppId) -> (&'static str, &'static str) {
     match id {
@@ -117,15 +119,46 @@ fn entries(app: &AppSpec, dir: &Path, remove: bool) -> io::Result<Vec<PathBuf>> 
             }
         }
     }
+    rebuild_databases(&data, app.id == AppId::Rosoom, DATABASE_PATIENCE);
+    Ok(kept)
+}
+
+/// How long one install waits for another one's rebuild.
+#[cfg(target_os = "linux")]
+const DATABASE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Rebuilds the lists that all apps share. Each tool reads every entry and then
+/// replaces the whole list, so of two at once the slower one could put back a
+/// list without the other's app. The folder itself is the lock, for every
+/// process of this user, and whoever is last has seen all entries.
+#[cfg(target_os = "linux")]
+fn rebuild_databases(data: &Path, mime: bool, patience: Duration) {
+    let applications = data.join("applications");
+    let folder = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&applications);
+    // Without the lock, as where the disk has none, the list is still rebuilt.
+    let _lock = folder.ok().and_then(|folder| {
+        let start = Instant::now();
+        loop {
+            match folder.try_lock() {
+                Ok(()) => return Some(FileLock::new(folder)),
+                Err(fs::TryLockError::WouldBlock) if start.elapsed() < patience => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+    });
     let _ = Command::new("update-desktop-database")
-        .arg(data.join("applications"))
+        .arg(&applications)
         .status();
-    if app.id == AppId::Rosoom {
+    if mime {
         let _ = Command::new("update-mime-database")
             .arg(data.join("mime"))
             .status();
     }
-    Ok(kept)
 }
 
 #[cfg(target_os = "linux")]
@@ -340,4 +373,26 @@ fn edited_desktop_resources_and_links_are_preserved() {
     symlink(temp.path().join("app.png"), &link).unwrap();
     assert!(update_entry(&link, b"NoDisplay=true", &[], true).is_err());
     assert!(link.is_symlink());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn the_shared_lists_are_rebuilt_by_one_process_at_a_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let applications = temp.path().join("applications");
+    fs::create_dir(&applications).unwrap();
+    let other = FileLock::new(fs::File::open(&applications).unwrap());
+    other.lock().unwrap();
+    // One that never ends does not hold up the others for good.
+    let start = Instant::now();
+    rebuild_databases(temp.path(), false, Duration::from_millis(200));
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| {
+            rebuild_databases(temp.path(), false, Duration::from_secs(60));
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!next.is_finished());
+        drop(other);
+    });
 }

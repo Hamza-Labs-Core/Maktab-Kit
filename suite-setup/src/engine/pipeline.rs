@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One batch: every selected app downloads at the same time, and each verified
-//! download is installed as soon as it is ready, one install at a time.
+//! download is installed as soon as it is ready, beside the other installs.
+//! Nothing limits their number but room on the disk.
 //!
 //! Three kinds of thread take part:
 //! - one detached worker per download, which fetches and verifies one file and
 //!   has no way to run it;
-//! - at most one install thread, which asks the questions and runs a setup;
+//! - one install thread per verified app, which asks its questions and runs its
+//!   setup. Questions go through [`Questions`], one at a time;
 //! - the caller's thread, which owns every row and decides what starts next.
+//!
+//! A cancelled batch lasts until every setup that had started is done.
 
 use super::space::{Need, SpacePlan};
 use super::*;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     time::Instant,
 };
@@ -48,11 +52,11 @@ impl<'a> BatchMeter<'a> {
         }
     }
 
-    /// The lock is held while the observer runs, so the two reporting threads
+    /// The lock is held while the observer runs, so the reporting threads
     /// can never deliver an older total after a newer one. A download that
     /// starts over keeps its highest count until it passes it.
     pub(super) fn report(&self, idx: usize, entry: &AppEntry) {
-        let mut bytes = self.received.lock().unwrap();
+        let mut bytes = self.received.lock().unwrap_or_else(PoisonError::into_inner);
         let now = match entry.run_state {
             AppRunState::Downloading { received, total } => received.min(total),
             AppRunState::Verifying | AppRunState::Ready => entry.download_bytes(),
@@ -123,6 +127,50 @@ pub(super) fn mark_current(entry: &mut AppEntry, installed: Version, latest: Ver
     };
     entry.verified_asset = None;
     entry.run_state = AppRunState::AlreadyCurrent { version: installed };
+}
+
+/// Lets the apps ask one after the other, in the order they came.
+#[derive(Default)]
+pub(super) struct Questions {
+    line: Mutex<VecDeque<usize>>,
+    moved: Condvar,
+}
+
+/// Leaves the line when dropped, also when the install panics.
+struct Turn<'a>(&'a Questions, usize);
+
+impl Questions {
+    fn line(&self) -> MutexGuard<'_, VecDeque<usize>> {
+        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until `idx` may ask, or returns `None` once the batch is cancelled.
+    fn wait_turn(&self, idx: usize, is_cancelled: &dyn Fn() -> bool) -> Option<Turn<'_>> {
+        self.line().push_back(idx);
+        let turn = Turn(self, idx);
+        let mut line = self.line();
+        while line.front() != Some(&idx) {
+            if is_cancelled() {
+                drop(line);
+                return None;
+            }
+            // A cancel does not wake this thread, so it looks regularly.
+            line = self
+                .moved
+                .wait_timeout(line, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(line);
+        Some(turn)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.line().retain(|idx| *idx != self.1);
+        self.0.moved.notify_all();
+    }
 }
 
 struct Download<S, R> {
@@ -219,6 +267,7 @@ pub(super) struct Batch<'a, S, R, I> {
     pub is_cancelled: &'a (dyn Fn() -> bool + Sync),
     pub meter: &'a BatchMeter<'a>,
     pub log_file: Option<&'a Path>,
+    pub questions: Questions,
 }
 
 fn space_needed(entry: &AppEntry) -> Need {
@@ -284,7 +333,7 @@ where
         let mut again: VecDeque<(usize, Instant)> = VecDeque::new();
         let mut ready: VecDeque<(usize, Package)> = VecDeque::new();
         let mut downloading = 0usize;
-        let mut installing: Option<usize> = None;
+        let mut installing: BTreeSet<usize> = BTreeSet::new();
         let mut stopped = false;
 
         std::thread::scope(|scope| {
@@ -294,25 +343,26 @@ where
                     stop.store(true, Ordering::Release);
                     self.cancel.request_cancel();
                     // A setup that has not started by now never will.
-                    let running = installing.filter(|_| self.cancel.installer_running());
+                    let running = self.cancel.running_installers();
                     ready.clear();
                     for &idx in queue {
                         let entry = &mut entries[idx];
-                        if running != Some(idx) && entry.run_state.is_in_progress() {
+                        if !running.contains(&idx) && entry.run_state.is_in_progress() {
                             entry.run_state = AppRunState::Cancelled;
                             self.meter.report(idx, entry);
                         }
                     }
                 }
                 if stopped {
-                    if installing.is_none() {
+                    if installing.is_empty() {
                         break;
                     }
                 } else {
-                    if installing.is_none()
-                        && let Some((idx, package)) = ready.pop_front()
+                    while let Some(at) = ready.iter().position(|(idx, _)| {
+                        space.may_unpack(*idx, &installing, || self.room_for(&entries[*idx]))
+                    }) && let Some((idx, package)) = ready.remove(at)
                     {
-                        installing = Some(idx);
+                        installing.insert(idx);
                         let mut entry = Box::new(entries[idx].clone());
                         let tx = tx.clone();
                         scope.spawn(move || {
@@ -320,14 +370,15 @@ where
                                 self.install(idx, &mut entry, package);
                             }));
                             if done.is_err() {
-                                self.cancel.clear_app_gate();
                                 entry.run_state = crashed();
+                                self.log_failure(&entry, "suite_install_crashed", "panic");
                             }
+                            self.cancel.clear_app_gate(idx);
                             let _ = tx.send((idx, Event::Installed(entry)));
                         });
                     }
                     while space.has_waiting() {
-                        let free = (self.free_space)().unwrap_or(u64::MAX);
+                        let free = (self.free_space)(&std::env::temp_dir()).unwrap_or(u64::MAX);
                         let Some((idx, fits)) = space.admit(free) else {
                             break;
                         };
@@ -364,7 +415,7 @@ where
                 let entry = &mut entries[idx];
                 match event {
                     Event::Installed(result) => {
-                        installing = None;
+                        installing.remove(&idx);
                         space.finished(idx);
                         *entry = *result;
                     }
@@ -406,6 +457,13 @@ where
         });
     }
 
+    /// Free bytes on the disk that gets the unpacked app.
+    fn room_for(&self, entry: &AppEntry) -> Option<u64> {
+        // The folder itself may not exist yet.
+        let dir = entry.spec.paths.destination().ok()?;
+        dir.ancestors().find_map(|dir| (self.free_space)(dir))
+    }
+
     fn log_failure(&self, entry: &AppEntry, event: &str, detail: &str) {
         let detail = format!("app={} err={detail}", entry.spec.id.slug());
         log_suite_event(self.log_file, "ERROR", event, &detail);
@@ -426,8 +484,12 @@ where
         let mut allow_close = false;
         let mut replace_unknown = false;
         let mut closed = false;
+        // Held from the first question to the last one of this app, never while
+        // a setup runs.
+        let mut turn: Option<Turn<'_>> = None;
         // Every answer takes time, so the installed version is read again after
-        // each one: another updater may have been faster.
+        // each one: another updater may have been faster. The same goes for the
+        // time this app waited for its turn to ask.
         loop {
             if (self.is_cancelled)() {
                 entry.run_state = AppRunState::Cancelled;
@@ -440,6 +502,10 @@ where
                     return None;
                 }
                 InstalledState::InstalledUnknownVersion if !replace_unknown => {
+                    if turn.is_none() {
+                        turn = self.questions.wait_turn(idx, self.is_cancelled);
+                        continue;
+                    }
                     entry.run_state = AppRunState::WaitingUnknownConfirm;
                     self.meter.report(idx, entry);
                     let decision = self
@@ -461,6 +527,10 @@ where
                     continue;
                 }
                 _ => {
+                    if turn.is_none() {
+                        turn = self.questions.wait_turn(idx, self.is_cancelled);
+                        continue;
+                    }
                     entry.run_state = AppRunState::WaitingClose;
                     self.meter.report(idx, entry);
                     let decision = self.meter.observer.on_open_app(&spec, supports_close);
@@ -498,7 +568,7 @@ where
 
         // Z3: Per-app Preparing -> Committing/Cancelled gate checked right
         // before Command::status inside `run_quiet_setup`.
-        let gate = self.cancel.begin_app_gate();
+        let gate = self.cancel.begin_app_gate(idx);
         entry.run_state = AppRunState::Installing;
         self.meter.report(idx, entry);
         if (self.is_cancelled)() {
@@ -507,7 +577,6 @@ where
         let result =
             self.runner
                 .run_quiet_setup(&spec, &package.staged, self.lang, allow_close, &gate);
-        self.cancel.clear_app_gate();
         drop(package);
 
         entry.run_state = match result {

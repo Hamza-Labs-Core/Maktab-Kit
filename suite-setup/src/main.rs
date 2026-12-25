@@ -53,6 +53,7 @@ use slint::{Color, ComponentHandle, Image, ModelRc, VecModel};
 use source::{OnlinePackageSource, SUITE_TARGET, SystemInstallerRunner};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     env,
     path::PathBuf,
     process::ExitCode,
@@ -62,7 +63,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 slint::include_modules!();
@@ -386,8 +387,8 @@ struct UiSnapshot {
     newer: ActiveBanner,
     own_update: OwnUpdate,
     cancelling: bool,
-    /// Cancel came after a setup had started, so that one still finishes.
-    finishing: bool,
+    /// The rows whose setup had started when Cancel came. Those still finish.
+    finishing: BTreeSet<usize>,
 }
 
 impl UiSnapshot {
@@ -403,7 +404,7 @@ impl UiSnapshot {
             newer: ActiveBanner::None,
             own_update: OwnUpdate::None,
             cancelling: false,
-            finishing: false,
+            finishing: BTreeSet::new(),
         }
     }
 
@@ -563,25 +564,40 @@ fn downloaded_percent(part: f32, rtl: bool) -> String {
     }
 }
 
-/// What happens after Cancel: a setup that has started is left to finish.
+/// What happens after Cancel: the setups that have started are left to finish.
 fn cancel_note(snap: &UiSnapshot, rtl: bool) -> String {
-    let running = snap
-        .entries
+    let running: Vec<_> = snap
+        .finishing
         .iter()
-        .filter(|_| snap.finishing)
-        .find(|e| e.run_state == AppRunState::Installing);
-    match (running, rtl) {
-        (Some(app), false) => format!(
+        .filter_map(|&idx| snap.entries.get(idx))
+        .filter(|e| e.run_state == AppRunState::Installing)
+        .map(|e| &e.spec)
+        .collect();
+    match (running.as_slice(), rtl) {
+        ([], false) => "Stopping now. Nothing more will be installed.".into(),
+        ([], true) => "يجري الإيقاف الآن، ولن يُثبَّت شيء آخر.".into(),
+        ([app], false) => format!(
             "{} will finish installing. Nothing else will start.",
-            app.spec.name_en
+            app.name_en
         ),
-        (Some(app), true) => format!("سيكتمل تثبيت {}، ولن يبدأ غيره.", app.spec.name_ar),
-        (None, false) => "Stopping now. Nothing more will be installed.".into(),
-        (None, true) => "يجري الإيقاف الآن، ولن يُثبَّت شيء آخر.".into(),
+        ([app], true) => format!("سيكتمل تثبيت {}، ولن يبدأ غيره.", app.name_ar),
+        ([a, b], false) => format!(
+            "{} and {} will finish installing. Nothing else will start.",
+            a.name_en, b.name_en
+        ),
+        ([a, b], true) => format!(
+            "سيكتمل تثبيت {} و{}، ولن يبدأ غيرهما.",
+            a.name_ar, b.name_ar
+        ),
+        (apps, false) => format!(
+            "{} apps will finish installing. Nothing else will start.",
+            apps.len()
+        ),
+        (apps, true) => format!("سيكتمل تثبيت {} تطبيقات، ولن يبدأ غيرها.", apps.len()),
     }
 }
 
-/// One line for what is happening now: the running setup first, then downloads.
+/// One line for what is happening now: the running setups first, then downloads.
 fn running_status(entries: &[AppEntry], rtl: bool) -> String {
     let chosen: Vec<_> = entries.iter().filter(|e| e.selected).collect();
     let name = |e: &AppEntry| {
@@ -591,10 +607,18 @@ fn running_status(entries: &[AppEntry], rtl: bool) -> String {
             e.spec.name_en.clone()
         }
     };
-    if let Some(app) = chosen
+    let installing: Vec<_> = chosen
         .iter()
-        .find(|e| e.run_state == AppRunState::Installing)
-    {
+        .filter(|e| e.run_state == AppRunState::Installing)
+        .collect();
+    match (installing.as_slice(), rtl) {
+        ([] | [_], _) => {}
+        ([a, b], true) => return format!("جارٍ تثبيت {} و{}", name(a), name(b)),
+        ([a, b], false) => return format!("Installing {} and {}", name(a), name(b)),
+        (apps, true) => return format!("جارٍ تثبيت {} تطبيقات", apps.len()),
+        (apps, false) => return format!("Installing {} apps", apps.len()),
+    }
+    if let [app] = installing.as_slice() {
         let finished = chosen
             .iter()
             .filter(|e| {
@@ -740,7 +764,7 @@ fn render_snapshot(ui: &SuiteSetup, snap: &UiSnapshot, lang: Lang) {
                     .into(),
                 );
             }
-            if snap.cancelling && !snap.finishing {
+            if snap.cancelling && snap.finishing.is_empty() {
                 if rtl {
                     "جارٍ الإلغاء…"
                 } else {
@@ -1045,6 +1069,8 @@ fn sync_ui_from_entries(ui: &SuiteSetup, entries: &[AppEntry], lang: Lang) {
 /// prompt and UI Cancel. Checking `cancelled` inside the SAME lock right after
 /// registering `tx` guarantees a concurrent Cancel can never leave the worker
 /// blocked in `rx.recv()`.
+///
+/// Only one question is open at a time: the batch asks them one by one.
 #[derive(Default)]
 pub(crate) struct PromptCoordinator {
     state: Mutex<(bool, Option<mpsc::Sender<OpenAppDecision>>)>,
@@ -1126,12 +1152,12 @@ impl ActiveRun {
         self.id.load(Ordering::Acquire) == id
     }
 
-    /// Returns whether a setup has started that will still finish.
-    fn cancel_current(&self) -> bool {
+    /// Returns the rows whose setup has started and will still finish.
+    fn cancel_current(&self) -> BTreeSet<usize> {
         let slot = self.current.lock().unwrap();
         slot.0.request_cancel();
         slot.1.cancel_and_wake();
-        slot.0.installer_running()
+        slot.0.running_installers()
     }
 
     fn respond_prompt(&self, decision: OpenAppDecision) {
@@ -1140,6 +1166,9 @@ impl ActiveRun {
     }
 }
 
+/// The least time between an answer and the next question.
+const ANSWER_GAP: Duration = Duration::from_millis(600);
+
 struct UiObserver {
     run_id: u64,
     active_run: Arc<ActiveRun>,
@@ -1147,6 +1176,7 @@ struct UiObserver {
     snapshot: Arc<Mutex<UiSnapshot>>,
     prompts: Arc<PromptCoordinator>,
     cancel: Arc<SuiteCancel>,
+    answered: Mutex<Option<Instant>>,
 }
 
 impl UiObserver {
@@ -1155,6 +1185,11 @@ impl UiObserver {
         // if cancel won before or during setup, return Cancel immediately without waiting.
         if self.cancel.is_cancelled() || !self.active_run.is_current(self.run_id) {
             return OpenAppDecision::Cancel;
+        }
+        // The second click of a double-click must not answer the next question.
+        let last = *self.answered.lock().unwrap();
+        if let Some(rest) = last.and_then(|at| ANSWER_GAP.checked_sub(at.elapsed())) {
+            std::thread::sleep(rest);
         }
         let Some(rx) = self.prompts.register() else {
             return OpenAppDecision::Cancel;
@@ -1181,6 +1216,7 @@ impl UiObserver {
         });
         let decision = rx.recv().unwrap_or(OpenAppDecision::Cancel);
         self.prompts.clear();
+        *self.answered.lock().unwrap() = Some(Instant::now());
         if self.active_run.is_current(self.run_id) {
             {
                 let mut snap = self.snapshot.lock().unwrap();
@@ -1508,6 +1544,7 @@ fn spawn_install(
         let run = active_run.start_new();
         snap.mode = SessionMode::Running;
         snap.cancelling = false;
+        snap.finishing.clear();
         snap.overall_progress = 0.0;
         snap.banner = ActiveBanner::None;
         run
@@ -1531,6 +1568,7 @@ fn spawn_install(
             snapshot: snapshot.clone(),
             prompts,
             cancel: cancel.clone(),
+            answered: Mutex::default(),
         };
         let (summary, entries) = {
             let mut guard = engine.lock().unwrap();

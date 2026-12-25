@@ -60,11 +60,11 @@ permissions:
   contents: read
 jobs:
   release:
-    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.42
+    uses: Hamza-Labs-Core/Maktab-Kit/.github/workflows/release.yml@v0.9.43
     permissions:
       contents: write
     with:
-      kit-ref: v0.9.42                 # the same ref as in `uses:`
+      kit-ref: v0.9.43                 # the same ref as in `uses:`
       app-name: Nosos                 # app: English name, letters and digits
       app-name-ar: نصوص               # app
       package: nosos                  # app: the Cargo package of the desktop binary
@@ -109,7 +109,7 @@ Check it on every pull request, so a release cannot first fail on the tag. Add
 a step to a CI job that has Rust, with the Kit version of `release.yml`:
 
 ```yaml
-- uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.42
+- uses: Hamza-Labs-Core/Maktab-Kit/.github/actions/library-notices@v0.9.43
   with:
     package: jadawel
 ```
@@ -186,7 +186,7 @@ install, update and uninstall checks.
 `.github/actions/certum-sign` signs files on a Windows runner:
 
 ```yaml
-- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.42
+- uses: ./.maktab-kit/.github/actions/certum-sign   # or Hamza-Labs-Core/Maktab-Kit/.github/actions/certum-sign@v0.9.43
   with:
     files: |
       dist/app/App.exe
@@ -353,7 +353,7 @@ compatible with Bareed's `release.json`.
 
 3. **Enable the `update` feature in the desktop crate's `Cargo.toml`:**
    ```toml
-   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.42", features = ["update"] }
+   maktab-kit = { git = "https://github.com/Hamza-Labs-Core/Maktab-Kit", tag = "v0.9.43", features = ["update"] }
    ```
 
 4. **Wire the updater and `UpdateBanner` / "Check for updates" command:**
@@ -499,6 +499,25 @@ state and app floors first:
 `suite-setup/icons/maktab.ico` and `maktab.icns` are made from
 `ui/icons/suite/maktab.svg` by `suite-setup/icons/make.mjs`. The build embeds the
 `.ico`, and the workflow fails if the built program or Mac app lacks its icon.
+
+### Several apps at the same time
+
+Maktab Setup installs every app as soon as its download is ready, beside the
+others and without a limit on their number. Only a disk without room for all
+makes them take turns. So the setup of an app may run beside the setups of the
+other five, and beside older ones:
+
+- It changes only what belongs to its own app: its folder, Start menu shortcut,
+  Installed apps entry, `.desktop` file, icon and lock.
+- Whatever all apps share needs a lock that works across processes. Today that
+  is only the list of file types on Linux, which `update-desktop-database` and
+  `update-mime-database` rebuild from all entries.
+
+CI installs and removes several apps at once on every system:
+`.github/scripts/test-setups-together.ps1` on Windows, and
+`suite-setup/src/tests/together.rs` on Linux and macOS. The workflow
+**Measure installs** times the released apps one by one, two, three and all six
+at once. Run it by hand after a change to how apps are installed.
 
 ### Maktab Setup installs itself (Windows)
 

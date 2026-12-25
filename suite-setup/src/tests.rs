@@ -63,6 +63,7 @@ use std::{
 mod leftovers;
 mod look;
 mod parallel;
+mod together;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes))
@@ -192,7 +193,8 @@ impl PackageSource for FakeSource {
 }
 
 type InstalledMap = Arc<Mutex<HashMap<AppId, InstalledState>>>;
-type RunnerHook = Arc<Mutex<Option<Box<dyn Fn(AppId) + Send + Sync>>>>;
+type Hook = Arc<dyn Fn(AppId) + Send + Sync>;
+type RunnerHook = Arc<Mutex<Option<Hook>>>;
 
 struct FakeRunner {
     running: Arc<Mutex<Vec<AppId>>>,
@@ -227,15 +229,21 @@ impl FakeRunner {
     }
 }
 
+/// Never holds the lock during the call: setups run side by side.
+fn call(hook: &RunnerHook, id: AppId) {
+    let hook = hook.lock().unwrap().clone();
+    if let Some(hook) = hook {
+        hook(id);
+    }
+}
+
 impl InstallerRunner for FakeRunner {
     fn is_running(&self, app: &AppSpec) -> bool {
         self.running.lock().unwrap().contains(&app.id)
     }
 
     fn verify_signature(&self, app: &AppSpec, _exe: &Path) -> Result<(), UpdateError> {
-        if let Some(hook) = self.on_verify.lock().unwrap().as_ref() {
-            hook(app.id);
-        }
+        call(&self.on_verify, app.id);
         if self.bad_publisher.lock().unwrap().contains(&app.id) {
             return Err(UpdateError::AuthenticodeFailed(
                 "unexpected Authenticode publisher: CN=Untrusted Corp".into(),
@@ -254,9 +262,7 @@ impl InstallerRunner for FakeRunner {
     ) -> Result<Vec<PathBuf>, RunQuietError> {
         // Z3: Run hook simulating cancel arriving AFTER "Installing" / hash+signature
         // verification and RIGHT BEFORE `gate.begin_commit()` / `Command::status`.
-        if let Some(hook) = self.on_before_commit.lock().unwrap().as_ref() {
-            hook(app.id);
-        }
+        call(&self.on_before_commit, app.id);
         if !gate.begin_commit() {
             return Err(RunQuietError::Cancelled);
         }
@@ -269,9 +275,7 @@ impl InstallerRunner for FakeRunner {
         }
         let args = app.quiet_install_args(&target_ver, lang, allow_close);
         self.executed.lock().unwrap().push((app.id, args));
-        if let Some(hook) = self.on_run.lock().unwrap().as_ref() {
-            hook(app.id);
-        }
+        call(&self.on_run, app.id);
         if self.must_close_manually.lock().unwrap().contains(&app.id) {
             return Err(RunQuietError::MustCloseManually);
         }
@@ -1224,7 +1228,7 @@ fn s6_cancel_checked_before_and_after_child_stops_remaining_apps() {
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_hook = cancel.clone();
-    *runner.on_verify.lock().unwrap() = Some(Box::new(move |_| {
+    *runner.on_verify.lock().unwrap() = Some(Arc::new(move |_| {
         cancel_hook.store(true, Ordering::Release);
     }));
     let mut engine = SuiteEngine::new(
@@ -1261,7 +1265,7 @@ fn s6_cancel_checked_before_and_after_child_stops_remaining_apps() {
     let (runner, inspector) = new_fake_pair(tmp.path().to_owned());
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_hook = cancel.clone();
-    *runner.on_run.lock().unwrap() = Some(Box::new(move |id| {
+    *runner.on_run.lock().unwrap() = Some(Arc::new(move |id| {
         if id == AppId::Bareed {
             cancel_hook.store(true, Ordering::Release);
         }
@@ -2636,7 +2640,7 @@ fn z3_cancel_between_verify_and_spawn_and_pinned_image_cannot_be_swapped() {
     let cancel = Arc::new(SuiteCancel::new());
     let cancel_hook = cancel.clone();
     // Cancel arrives AFTER Installing is shown / after signature check, RIGHT BEFORE begin_commit!
-    *runner.on_before_commit.lock().unwrap() = Some(Box::new(move |_| {
+    *runner.on_before_commit.lock().unwrap() = Some(Arc::new(move |_| {
         cancel_hook.request_cancel();
     }));
 
@@ -4040,7 +4044,15 @@ fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
 
     let mut stop_install = running_snapshot();
     stop_install.cancelling = true;
-    stop_install.finishing = true;
+    stop_install.finishing.insert(1);
+    // Two and four setups had started; the one behind them never will.
+    let mut stop_two = stop_install.clone();
+    stop_two.entries[2].run_state = AppRunState::Installing;
+    stop_two.entries[3].run_state = AppRunState::Installing;
+    stop_two.finishing.insert(2);
+    let mut stop_four = stop_two.clone();
+    stop_four.entries[4].run_state = AppRunState::Installing;
+    stop_four.finishing.extend([3, 4]);
     // Cancelled while its file was still being checked: it never starts.
     let mut stop_check = running_snapshot();
     stop_check.cancelling = true;
@@ -4055,6 +4067,8 @@ fn changed_states(lang: Lang) -> Vec<(&'static str, UiSnapshot)> {
         ("cancelled", cancelled),
         ("question", question),
         ("cancelling-install", stop_install),
+        ("cancelling-two", stop_two),
+        ("cancelling-four", stop_four),
         ("cancelling-check", stop_check),
         ("cancelling-download", stop_download),
     ];
@@ -4101,6 +4115,20 @@ fn the_window_never_says_more_than_what_is_true() {
                 }
                 "cancelling-install" => assert!(
                     spoken.contains(word("Nosos will finish installing", "سيكتمل تثبيت نصوص")),
+                    "{spoken}"
+                ),
+                "cancelling-two" => assert!(
+                    spoken.contains(word(
+                        "Nosos and Jadawel will finish installing. Nothing else will start.",
+                        "سيكتمل تثبيت نصوص وجداول، ولن يبدأ غيرهما.",
+                    )),
+                    "{spoken}"
+                ),
+                "cancelling-four" => assert!(
+                    spoken.contains(word(
+                        "4 apps will finish installing. Nothing else will start.",
+                        "سيكتمل تثبيت 4 تطبيقات، ولن يبدأ غيرها.",
+                    )),
                     "{spoken}"
                 ),
                 "cancelling-check" | "cancelling-download" => assert!(
@@ -4527,7 +4555,7 @@ fn m4_retry_after_cancelled_batch_continues_incomplete_and_keeps_finished() {
     let cancel = Arc::new(SuiteCancel::new());
     let cancel_hook = cancel.clone();
     // Cancel right after Bareed finishes, before Nosos runs!
-    *runner.on_run.lock().unwrap() = Some(Box::new(move |id| {
+    *runner.on_run.lock().unwrap() = Some(Arc::new(move |id| {
         if id == AppId::Bareed {
             cancel_hook.request_cancel();
         }
@@ -4986,7 +5014,7 @@ fn minor_concurrent_newer_updater_shows_actual_found_version_and_no_update_neede
     };
     let runner = FakeRunner::with_installed(installed.clone());
     // Simulate another updater installing 0.9.9 during verification right before launch!
-    *runner.on_verify.lock().unwrap() = Some(Box::new(move |id| {
+    *runner.on_verify.lock().unwrap() = Some(Arc::new(move |id| {
         if id == AppId::Nosos {
             installed.lock().unwrap().insert(
                 AppId::Nosos,

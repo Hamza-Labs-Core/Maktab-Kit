@@ -97,6 +97,12 @@ pub fn asking() -> bool {
     ASKING.get()
 }
 
+/// For the kit's own tests: as if the system's window was open.
+#[cfg(all(test, feature = "winit", any(windows, target_os = "macos")))]
+pub(crate) fn pretend_asking(open: bool) {
+    ASKING.set(open);
+}
+
 /// Opens the system's window over `window` and calls `then` with the answer,
 /// later, on this thread. While one is open, asking again does nothing and
 /// returns false.

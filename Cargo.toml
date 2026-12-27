@@ -35,6 +35,8 @@ winit = [
     "dep:objc2-app-kit",
     "dep:windows-sys",
     "dep:x11rb",
+    "dep:wayland-client",
+    "dep:tracing",
 ]
 # The print window and "Save as PDF" of the document apps (`print/`).
 print = ["files", "dep:maktab-print"]
@@ -151,6 +153,10 @@ objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 x11rb = { version = "0.13", optional = true, default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Share winit's dynamically loaded libwayland and its display.
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"], optional = true }
+
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 serde_json = "1"
@@ -163,6 +169,11 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "com
 name = "watch_at_exit"
 harness = false
 required-features = ["shared"]
+
+[[example]]
+name = "wayland-drops"
+path = ".github/drag/target.rs"
+required-features = ["winit"]
 
 [workspace]
 members = ["examples/gallery", "install", "print", "setup", "suite-setup", "uninstaller"]

@@ -102,6 +102,11 @@ jobs:
         run: cargo clippy -p maktab-kit --no-default-features --features update --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --all-targets --locked -- -D warnings
+      - name: Drag local files onto a native Wayland window at double scale
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get install -y sway python3-gi gir1.2-gtk-3.0
+          bash .github/drag/wayland.sh
       - name: Verify the console feature pulls no Slint or external crates
         if: ${{ !cancelled() }}
         shell: bash

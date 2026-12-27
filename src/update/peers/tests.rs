@@ -294,6 +294,56 @@ fn worker() {
         return;
     }
 
+    if role.starts_with("controller") {
+        use crate::update::{InstallMode, UpdateController, UpdateHost, UpdateView};
+        struct Editor {
+            dirty: bool,
+            closed: Cell<bool>,
+            log: PathBuf,
+            document: Document,
+        }
+        impl UpdateHost for Rc<Editor> {
+            fn language(&self) -> Lang {
+                Lang::En
+            }
+            fn render(&self, _: UpdateView) {}
+            fn prepare(&self, answer: Answer) {
+                append(&self.log, "prepare");
+                if self.dirty {
+                    answer.refuse();
+                } else {
+                    answer.ready(Some(self.document.clone()));
+                }
+            }
+            fn release(&self) {
+                append(&self.log, "release");
+            }
+            fn exit(&self) {
+                append(&self.log, "close");
+                self.closed.set(true);
+            }
+        }
+        let editor = Rc::new(Editor {
+            dirty: role == "controller-dirty",
+            closed: Cell::new(false),
+            log: file("log"),
+            document: (root.join(&name), format!("view {name}")),
+        });
+        let controller = UpdateController::new(
+            config(&root, "1"),
+            false,
+            InstallMode::Platform(EXE.into()),
+            editor.clone(),
+        )
+        .unwrap();
+        fs::write(file("up"), "").unwrap();
+        while !editor.closed.get() && Instant::now() < end {
+            controller.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
+
     let ended = Arc::new(AtomicBool::new(false));
     let closed = Rc::new(Cell::new(false));
     let kept = Rc::new(RefCell::new(None));
@@ -1479,5 +1529,30 @@ fn messages_name_the_app_in_both_languages() {
         Stopped::AlreadyUpdating.message(&cfg, Lang::Ar),
     ] {
         assert!(text.contains("«تطبيق»"), "{text}");
+    }
+}
+
+#[test]
+fn controller_peers_save_or_refuse_before_replacement() {
+    for dirty in [false, true] {
+        let mut app = App::new();
+        app.open(
+            if dirty {
+                "controller-dirty"
+            } else {
+                "controller"
+            },
+            "B",
+        );
+        app.open("update", "A");
+        if dirty {
+            assert_eq!(app.result(), "Refused");
+            until("release", || app.log("B") == ["prepare", "release"]);
+            assert!(app.running("B") && !app.replaced());
+        } else {
+            assert_eq!(app.result(), "done");
+            assert_eq!(app.log("B"), ["prepare", "close"]);
+            assert_eq!(app.saved(), [app.document("A"), app.document("B")]);
+        }
     }
 }

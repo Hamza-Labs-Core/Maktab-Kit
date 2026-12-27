@@ -6,6 +6,7 @@ use slint::{
 };
 
 slint::slint! {
+    #[edition = "1.19"]
     export component Target inherits Window {
         title: "Kit drops";
         no-frame: true;

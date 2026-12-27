@@ -66,3 +66,98 @@ fn update_banner_hides_when_idle_and_shows_bilingual_actions() {
         }
     }
 }
+
+// A minimal adapter shares one model between both generated Slint windows.
+#[test]
+fn settings_and_banner_follow_one_controller() {
+    use maktab_kit::update::{
+        Connection, InstallMode, Lang, UpdateConfig, UpdateController, UpdateHost,
+        UpdatePhase as Phase, UpdateView, peers,
+    };
+    use maktab_kit_gallery::SettingsWindow;
+
+    struct Host {
+        banner: slint::Weak<UpdateBannerPreview>,
+        settings: slint::Weak<SettingsWindow>,
+    }
+    impl UpdateHost for Host {
+        fn language(&self) -> Lang {
+            Lang::from_rtl(self.banner.unwrap().global::<Tokens>().get_rtl())
+        }
+        fn connection(&self) -> Connection {
+            Connection::Offline
+        }
+        fn render(&self, view: UpdateView) {
+            let phase = match view.phase {
+                Phase::Idle => UpdatePhase::Idle,
+                Phase::Checking => UpdatePhase::Checking,
+                Phase::Downloading => UpdatePhase::Downloading,
+                Phase::Latest => UpdatePhase::Latest,
+                Phase::Available => UpdatePhase::Available,
+                Phase::Paused => UpdatePhase::Paused,
+                Phase::Blocked => UpdatePhase::Blocked,
+                Phase::Waiting => UpdatePhase::Waiting,
+                Phase::Closing => UpdatePhase::Closing,
+                Phase::RelaunchFailed => UpdatePhase::RelaunchFailed,
+                Phase::Failed => UpdatePhase::Failed,
+            };
+            let settings = self.settings.unwrap();
+            settings.set_update_phase(phase);
+            settings.set_update_message(view.message.as_str().into());
+            settings.set_update_busy(view.busy);
+            settings.set_available_version(view.version.as_str().into());
+            let banner = self.banner.unwrap();
+            banner.set_phase(phase);
+            banner.set_message(view.message.into());
+            banner.set_busy(view.busy);
+            banner.set_available_version(view.version.into());
+        }
+        fn prepare(&self, answer: peers::Answer) {
+            answer.refuse();
+        }
+        fn exit(&self) {
+            panic!("unexpected install")
+        }
+    }
+
+    let banner = preview();
+    banner.global::<Tokens>().set_rtl(false);
+    let settings = SettingsWindow::new().unwrap();
+    settings.set_show_updates(true);
+    let root = tempfile::tempdir().unwrap();
+    let config = UpdateConfig::with_dirs(
+        "Gallery",
+        "Gallery",
+        "1.0.0",
+        "https://example.org",
+        [0; 32],
+        root.path().join("app"),
+        root.path().join("stage"),
+    );
+    let controller = UpdateController::new(
+        config,
+        false,
+        InstallMode::Platform("gallery".into()),
+        Host {
+            banner: banner.as_weak(),
+            settings: settings.as_weak(),
+        },
+    )
+    .unwrap();
+    let _timer = controller.start_slint();
+    let weak = std::rc::Rc::downgrade(&controller);
+    settings.on_check_updates(move || weak.upgrade().unwrap().check());
+    assert!(!banner.get_banner_shown());
+    settings.invoke_check_updates();
+    assert!(banner.get_banner_shown());
+    assert_eq!(settings.get_update_phase(), UpdatePhase::Failed);
+    let english = banner.get_banner_message();
+    assert_eq!(settings.get_update_message(), english);
+    banner.global::<Tokens>().set_rtl(true);
+    controller.refresh();
+    assert_ne!(banner.get_banner_message(), english);
+    assert_eq!(settings.get_update_message(), banner.get_banner_message());
+    controller.dismiss();
+    assert_eq!(settings.get_update_phase(), UpdatePhase::Idle);
+    assert!(!banner.get_banner_shown());
+}

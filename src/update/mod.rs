@@ -31,6 +31,12 @@
 //!     the install directory atomically.
 
 pub mod closing;
+#[cfg(feature = "update")]
+pub mod controller;
+#[cfg(feature = "update")]
+pub use controller::{
+    Connection, InstallMode, UpdateController, UpdateHost, UpdatePhase, UpdateView, run_check,
+};
 pub mod fs_ops;
 #[cfg(feature = "update")]
 pub mod handoff;
@@ -537,9 +543,10 @@ impl Updater {
         staged: &StagedUpdate,
         lang: Lang,
     ) -> Result<WindowsHandoffResult, UpdateError> {
-        launch_windows_setup(
+        handoff::launch_setup_with_publisher(
             staged,
             WindowsHandoffOptions::for_in_app_update(lang, self.config.authenticode_policy),
+            self.config.expected_publisher.as_deref(),
             self.config.log_file.as_deref(),
         )
     }

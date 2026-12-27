@@ -636,3 +636,57 @@ Apps hand their Certum secrets to whatever the kit tag points at, so protect
 the kit's `v*` tags (a tag ruleset that blocks updates and deletions, with
 only the owner allowed to create them): a moved tag would otherwise run new
 code with the signing secrets.
+
+## Adopting the shared desktop updater
+
+Enable the kit's `update` feature. Add `slint` for the timer adapter. Configure
+`UpdateConfig` with the running version, release key, feed, host allowlist,
+publication floor and managed directories. Choose `InstallMode::Platform`
+for Windows setup and Unix tarballs. Pass the executable path relative to the
+install directory. Choose `InstallMode::Supervised` for a setup executable
+that understands `--update <lang> <theme> <sha256:size>`.
+
+```rust
+use maktab_kit::update::{InstallMode, UpdateController};
+use std::rc::Rc;
+
+// host implements UpdateHost and holds weak handles to the app's windows.
+let updates = UpdateController::new(config, installed, InstallMode::Platform("editor".into()), host)?;
+let timer = updates.start_slint();
+let weak = Rc::downgrade(&updates);
+settings.on_check_updates(move || {
+    if let Some(updates) = weak.upgrade() {
+        updates.check();
+    }
+});
+// Keep updates and timer alive for the whole event loop.
+```
+
+Use one controller per process. Set `installed` for managed copies to enable
+the initial quiet check and subsequent scheduled checks. The timer drives
+peer requests and worker results on the UI thread. Other toolkits can
+call `poll()` every 150 ms. Construction runs interrupted-install recovery.
+Use `reopen::startup` to consume a saved window and `reopen::opened` when
+a user opens a document explicitly.
+
+* In `render`, map the phase variants to the generated Slint enum. Send
+  phase, message, available version and busy to both widgets. Enable
+  `show-updates` on SettingsWindow. Bind Check, Install and Dismiss to
+  `check()`, `install()` and `dismiss()`. Use `can_cancel` for a separate
+  cancel action while waiting. Call `refresh()` when the language changes.
+* In `prepare`, settle edits and prompt for unsaved documents or queued mail.
+  Keep the answer until saves finish. Refuse if work cannot safely stop.
+  Before calling `answer.ready(document)`, freeze edits, stop workers and
+  release file locks. For multiple tabs, persist the app's session and
+  include the restore information in the document view. Pass `None` when
+  there is no document. Handle `release` by dismissing prompts and resuming
+  work. Handle `exit` by closing cleanly without another prompt.
+* Override `connection` for offline or metered networks. Metered background
+  checks verify the feed and pause before downloading. Check authorizes
+  the transfer. Offline failures back off automatically.
+* The controller writes fixed event categories to `staging_dir/update.log`
+  by default. Set `config.log_file = None` to disable file logging.
+
+See [the gallery adapter](../examples/gallery/tests/update_banner.rs) for
+the two Slint surfaces and [the peer tests](../src/update/peers/tests.rs)
+for save, refusal and restart behavior.

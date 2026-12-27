@@ -21,6 +21,7 @@ png = "0.17"
 i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 
 [dev-dependencies]
+maktab-kit = { path = "../..", features = ["update"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.dev-dependencies]

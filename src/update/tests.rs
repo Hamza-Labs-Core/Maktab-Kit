@@ -3138,3 +3138,99 @@ fn extract_tar_gz_refuses_ancestor_junction_on_windows() {
     );
     assert!(!outside.join("escape.txt").exists());
 }
+
+// Drive the same UI-thread pump as the Slint adapter against real signed feeds.
+#[test]
+fn controller_checks_and_stages_only_authenticated_updates() {
+    use std::{cell::RefCell, rc::Rc, time::Instant};
+    struct Host(Rc<RefCell<Vec<UpdateView>>>);
+    impl UpdateHost for Host {
+        fn language(&self) -> Lang {
+            Lang::En
+        }
+        fn render(&self, view: UpdateView) {
+            self.0.borrow_mut().push(view);
+        }
+        fn connection(&self) -> Connection {
+            Connection::Metered
+        }
+        fn prepare(&self, answer: peers::Answer) {
+            answer.refuse();
+        }
+        fn exit(&self) {
+            panic!("unexpected handoff")
+        }
+    }
+    for (version, signer, payload, expected) in [
+        ("1.0.0", 1, None, UpdatePhase::Latest),
+        ("2.0.0", 2, None, UpdatePhase::Failed),
+        ("2.0.0", 1, Some(b"fake"), UpdatePhase::Failed),
+        ("2.0.0", 1, Some(b"real"), UpdatePhase::Available),
+    ] {
+        let manifest = sample_manifest(version, "windows-x64", b"real", Some(1_760_000_000));
+        let mut replies = vec![http_ok(
+            &signed_feed_bytes(&manifest, &test_key(signer)),
+            None,
+        )];
+        let metered = expected == UpdatePhase::Available;
+        if metered {
+            replies.push(replies[0].clone());
+        }
+        if let Some(data) = payload {
+            replies.push(http_ok(data, None));
+        }
+        let (base, server) = spawn_one_shot_server(replies);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = UpdateConfig::with_dirs(
+            "App",
+            "App",
+            "1.0.0",
+            format!("{base}/secret"),
+            test_key(1).verifying_key().to_bytes(),
+            tmp.path().join("install"),
+            tmp.path().join("stage"),
+        );
+        config.target = "windows-x64".into();
+        config.download_base_url = Some(base);
+        config.set_allow_insecure_loopback_for_tests(true);
+        let log = config.log_file.clone().unwrap();
+        let views = Rc::new(RefCell::new(Vec::new()));
+        let controller = UpdateController::new(
+            config,
+            metered,
+            InstallMode::Platform("app".into()),
+            Host(views.clone()),
+        )
+        .unwrap();
+        if metered {
+            let until = Instant::now() + Duration::from_secs(10);
+            while controller.view().phase == UpdatePhase::Idle {
+                assert!(Instant::now() < until);
+                controller.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(controller.view().phase, UpdatePhase::Paused);
+            assert!(!controller.view().busy);
+        }
+        controller.check();
+        assert_eq!(controller.view().phase, UpdatePhase::Checking);
+        let until = Instant::now() + Duration::from_secs(10);
+        while controller.view().busy {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+            controller.poll();
+        }
+        let view = controller.view();
+        assert_eq!(view.phase, expected, "{}", view.message);
+        assert_eq!(view.version == "2.0.0", expected == UpdatePhase::Available);
+        assert_eq!(
+            views
+                .borrow()
+                .iter()
+                .any(|v| v.phase == UpdatePhase::Downloading && v.busy),
+            payload.is_some()
+        );
+        assert!(!fs::read_to_string(log).unwrap().contains("secret"));
+        server.join().unwrap();
+    }
+}

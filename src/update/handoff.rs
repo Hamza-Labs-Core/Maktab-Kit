@@ -2047,6 +2047,15 @@ pub fn launch_windows_setup(
     options: WindowsHandoffOptions,
     log_file: Option<&Path>,
 ) -> Result<WindowsHandoffResult, UpdateError> {
+    launch_setup_with_publisher(staged, options, None, log_file)
+}
+
+pub(super) fn launch_setup_with_publisher(
+    staged: &StagedUpdate,
+    options: WindowsHandoffOptions,
+    expected_publisher: Option<&str>,
+    log_file: Option<&Path>,
+) -> Result<WindowsHandoffResult, UpdateError> {
     let _span = tracing::info_span!(
         "launch_windows_setup",
         version = %staged.version,
@@ -2056,7 +2065,7 @@ pub fn launch_windows_setup(
     .entered();
     let args = build_windows_setup_args_for_options(options);
     let mut child = staged.with_verified_image(|exe| {
-        verify_authenticode(exe, options.authenticode)?;
+        verify_authenticode_with_publisher(exe, options.authenticode, expected_publisher)?;
         log_event(
             log_file,
             "INFO",

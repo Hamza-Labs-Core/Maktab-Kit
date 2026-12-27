@@ -873,8 +873,8 @@ ui.window().on_winit_window_event(move |_, event| {
 - Read the files right away. Some programs delete theirs as soon as they have handed them over.
 - `at` is the place in the window, from its left and top edge. It is `None` when the system does not
   say.
-- This works on Windows, macOS and Linux with X11. A window on Wayland is not told about dragged
-  files, so keep a button for choosing files as well.
+- This works on Windows, macOS and Linux with X11 or Wayland. On Wayland the source must offer
+  local files as `text/uri-list`. Keep a button for choosing files as well.
 
 ## Recent files and the File menu
 

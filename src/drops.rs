@@ -3,11 +3,10 @@
 //! go. The window toolkit tells which files they are but not where the pointer
 //! is, so the system is asked for that.
 //!
-//! Works on Windows, macOS and Linux with X11. A window on Wayland is not told
-//! about dragged files: keep a button that opens [`files`](crate::files) or
-//! another dialog beside every place to drop on.
+//! On Wayland a separate queue on the window's display supplies both the
+//! local file list and the position. Keep a file chooser available as well.
 //!
-//! Nothing is installed here. Slint keeps one filter for the native events of a
+//! Slint keeps one filter for the native events of a
 //! window, and a second one replaces the first without a word. So the app has
 //! that filter, and passes every event on to its [`Listener`].
 use slint::LogicalPosition;
@@ -44,7 +43,12 @@ mod native {
     /// How often the place of the pointer is told.
     const LOOK: Duration = Duration::from_millis(40);
 
+    #[cfg(target_os = "linux")]
+    mod wayland;
+
     struct State {
+        #[cfg(target_os = "linux")]
+        wayland: std::cell::OnceCell<wayland::Subscription>,
         tell: RefCell<Box<dyn FnMut(Drag)>>,
         /// Where the pointer is in the window.
         pointer: Box<dyn Fn() -> Option<LogicalPosition>>,
@@ -62,6 +66,8 @@ mod native {
             pointer: impl Fn() -> Option<LogicalPosition> + 'static,
         ) -> Rc<Self> {
             Rc::new(Self {
+                #[cfg(target_os = "linux")]
+                wayland: Default::default(),
                 tell: RefCell::new(Box::new(tell)),
                 pointer: Box::new(pointer),
                 files: RefCell::default(),
@@ -133,7 +139,7 @@ mod native {
 
     /// Hears about dragged files in the events of a native window.
     ///
-    /// It does nothing by itself: give it every event in the app's own filter,
+    /// Give it every event in the app's own filter,
     /// `on_winit_window_event`, beside whatever else the app wants to know.
     #[must_use = "it hears nothing until the filter of the window calls `hear`"]
     pub struct Listener(Rc<State>);
@@ -146,14 +152,17 @@ mod native {
             mut tell: impl FnMut(&C, Drag) + 'static,
         ) -> Self {
             let (weak, there) = (ui.as_weak(), ui.as_weak());
-            Self(State::new(
+            let state = State::new(
                 move |drag| {
                     if let Some(ui) = weak.upgrade() {
                         tell(&ui, drag);
                     }
                 },
                 move || pointer(there.upgrade()?.window()),
-            ))
+            );
+            #[cfg(target_os = "linux")]
+            wayland::install(ui.as_weak(), Rc::downgrade(&state));
+            Self(state)
         }
 
         /// An event of the window. It is still the app's, and Slint's, as well.

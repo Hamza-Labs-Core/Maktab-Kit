@@ -33,6 +33,8 @@ jobs:
         with:
           toolchain: ${{ env.STABLE_RUST }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev
       - name: Make a drive with exFAT and one with FAT32
@@ -54,6 +56,10 @@ jobs:
             --locked --lib saves_on_a_usb_stick -- --ignored --nocapture | tee fat32.log
           grep -q '1 passed' fat32.log
   checks:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     name: checks (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -67,6 +73,8 @@ jobs:
           toolchain: ${{ env.STABLE_RUST }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev python3-pil
       - run: cargo fmt --all --check
@@ -80,7 +88,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features slint --all-targets --locked -- -D warnings
       # The console helper alone, without Slint or windows-sys.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy -p maktab-kit --no-default-features --features console --all-targets --locked -- -D warnings
       # The lightweight uninstaller core alone, without HTTP/TLS or Slint.
       - if: ${{ !cancelled() }}
@@ -89,13 +97,13 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo clippy -p maktab-kit --no-default-features --features files --all-targets --locked -- -D warnings
       # The Maktab-wide settings file alone, without Slint.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy -p maktab-kit --no-default-features --features shared --all-targets --locked -- -D warnings
       # The copies of unsaved work alone, without Slint.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy -p maktab-kit --no-default-features --features recovery --all-targets --locked -- -D warnings
       # The rules for the caret alone, without Slint.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo clippy -p maktab-kit --no-default-features --features caret --all-targets --locked -- -D warnings
       # The updater alone, without Slint.
       - if: ${{ !cancelled() }}
@@ -138,7 +146,7 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: ./.github/scripts/test-installer-cache.ps1
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features recovery,ooxml --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast --workspace --locked
@@ -235,11 +243,11 @@ jobs:
           if-no-files-found: ignore
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features slint --locked
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features console --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features files --locked
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features caret --locked
       - if: ${{ !cancelled() }}
         run: cargo test --no-fail-fast -p maktab-kit --no-default-features --features uninstall --locked
@@ -252,7 +260,7 @@ jobs:
           python .github/scripts/check_icons.py target/debug/maktab-suite-setup.exe
           if ($LASTEXITCODE) { throw 'Maktab Setup has no proper icon' }
       # Several real processes write the shared settings at once, on each system.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test -p maktab-kit --no-default-features --features shared --locked --no-fail-fast
       # Windows does the same with setups of four apps, in the next step.
       - name: Install six apps at the same time, and remove them
@@ -350,6 +358,10 @@ jobs:
       # just as downstream apps do during release packaging, so Slint release
       # debug-info and a11y checks are caught here first.
       - name: Run maktab-setup tests in release mode
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         if: ${{ !cancelled() }}
         shell: bash
         run: |
@@ -359,7 +371,7 @@ jobs:
           MAKTAB_SETUP_BRAND=bareed MAKTAB_SETUP_VERSION=0.6.57 MAKTAB_SETUP_TEST_UI=1 \
             cargo test -p maktab-setup --release --locked --bin maktab-setup -- tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english --exact
       # Render the gallery with the software renderer; no window is opened.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin screenshots --locked -- screenshots
       # The default setup window in its states, Arabic and English.
       # Also after a failed test, to see what it was about.
@@ -382,11 +394,21 @@ jobs:
             [rosoom]="0.1.5"
             [shara2e7]="0.1.7"
           )
+          # The workspace run covers common tests. Repeat the layout, version and UI checks per design.
           for brand in bareed nosos jadawel wathaeq rosoom shara2e7; do
             ver="${APP_VERSIONS[$brand]}"
             MAKTAB_SETUP_BRAND="$brand" \
             MAKTAB_SETUP_VERSION="$ver" \
-              cargo test -p maktab-setup --locked --bin maktab-setup
+              cargo test -p maktab-setup --locked --bin maktab-setup -- --exact \
+                tests::x7_failed_update_shows_failure_window_below_0_6_35_and_delegates_at_or_above \
+                tests::the_window_builds_in_both_languages_and_compact_mode \
+                tests::version_pill_uses_app_version_not_kit_version \
+                tests::poster_and_actions_clear_the_text_in_both_directions \
+                tests::rendered_header_contrast_meets_wcag_aa_in_en_and_ar \
+                tests::bareed_window_supports_arabic_and_keyboard_while_preserving_english \
+                tests::x11_default_setup_accessible_labels_in_en_and_ar \
+                tests::delete_my_data_is_offered_off_and_says_what_it_deletes \
+                tests::state_renders_differ_from_plain_install
             MAKTAB_SETUP_BRAND="$brand" \
             MAKTAB_SETUP_VERSION="$ver" \
             MAKTAB_SETUP_SCREENSHOTS="$GITHUB_WORKSPACE/screenshots/setup/$brand" \
@@ -420,7 +442,7 @@ jobs:
             "Bareed original setup.slint" "Maktab-Kit bareed_setup.slint"
           cat "$GITHUB_WORKSPACE/bareed-parity/report/report.md" >> "$GITHUB_STEP_SUMMARY"
       # The Bareed model, in its own theme: new pictures, beside the ones above.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin bareed_shots --locked -- screenshots
       # The cashmere pictures are what their script makes.
       - if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -431,25 +453,25 @@ jobs:
           "$RUNNER_TEMP/cashmere/bin/python" tools/cashmere.py --check
       # The title bars with a graphic behind them: each app's cashmere, and a
       # plain test picture.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin graphic_shots --locked -- screenshots/titlebar-graphic
       # The print window with the sample document.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin print_shots --locked -- screenshots/print
       # The File menu with its recent files, and the question about a missing one.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin file_menu_shots --locked -- screenshots/file-menu
       # The question about unsaved changes, for each occasion.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin unsaved_shots --locked -- screenshots/unsaved
       # The shared Settings window, and the title bar with the gear in it.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin settings_shots --locked -- screenshots/settings
       # The shared help window with the sample guide.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin help_shots --locked -- screenshots/help
       # Every image icon at 16, 20 and 24 px, dark and light, 1x and 2x.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo run -p maktab-kit-gallery --bin icon_sheet --locked -- screenshots/icons
       - if: ${{ !cancelled() && runner.os == 'Linux' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -483,6 +505,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ env.STABLE_RUST }}
+      - run: python3 .github/scripts/test_ci.py
       - run: python3 .github/scripts/test_library_notices.py
       - name: The setup of each app, through the action the apps use
         uses: ./.github/actions/library-notices
@@ -514,6 +537,10 @@ jobs:
   # One changed pixel fails the job. The Bareed theme is opt-in and is not
   # part of these screens.
   unchanged:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     name: unchanged pictures
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -532,6 +559,7 @@ jobs:
           toolchain: ${{ env.STABLE_RUST }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             head
             base

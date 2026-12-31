@@ -72,14 +72,25 @@ impl SuiteCancel {
         self.gates().clear();
     }
 
-    /// Once this returns, every gate has settled: its setup never starts, or
-    /// it has started and finishes.
+    /// Once cancellation is visible, every setup has either started and
+    /// will finish, or can no longer start.
     pub fn request_cancel(&self) {
+        self.request_cancel_with_observer(|| {});
+    }
+
+    pub(super) fn request_cancel_with_observer(&self, observe: impl FnOnce()) {
         let gates = self.gates();
-        self.batch.store(true, Ordering::Release);
         for gate in gates.values() {
             let _ = gate.request_cancel();
         }
+        // Workers can call begin_commit without taking the registry lock.
+        // Publish only after settling every gate, still excluding new registrations.
+        self.publish_cancelled(observe);
+    }
+
+    fn publish_cancelled(&self, observe: impl FnOnce()) {
+        self.batch.store(true, Ordering::Release);
+        observe();
     }
 
     /// The rows whose setup has started, which a cancel can no longer stop.
@@ -107,7 +118,7 @@ impl SuiteCancel {
     pub fn begin_app_gate(&self, idx: usize) -> Arc<CancelGate> {
         let gate = Arc::new(CancelGate::new());
         let mut gates = self.gates();
-        if self.batch.load(Ordering::Acquire) {
+        if self.is_cancelled() {
             let _ = gate.request_cancel();
         }
         gates.insert(idx, gate.clone());

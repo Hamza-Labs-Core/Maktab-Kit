@@ -374,6 +374,25 @@ fn cancel_while_downloading_stops_every_download_within_a_second() {
 }
 
 #[test]
+fn observing_batch_cancellation_rules_out_every_pending_commit() {
+    let cancel = SuiteCancel::new();
+    let gates = AppId::ALL.map(|id| cancel.begin_app_gate(id.index()));
+
+    // Observe publication synchronously, before the cancelling thread can
+    // do any more work. Try the last row first, as it is cancelled last.
+    cancel.request_cancel_with_observer(|| {
+        assert!(cancel.is_cancelled());
+        for gate in gates.iter().rev() {
+            assert!(!gate.begin_commit());
+            assert!(gate.is_cancelled());
+        }
+    });
+
+    let late = cancel.begin_app_gate(AppId::Wathaeq.index());
+    assert!(!late.begin_commit());
+}
+
+#[test]
 fn cancel_lets_every_started_setup_finish_and_starts_no_other() {
     let started = [AppId::Nosos, AppId::Jadawel];
     let mut engine = engine(&six());

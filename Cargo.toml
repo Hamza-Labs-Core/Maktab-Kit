@@ -181,3 +181,7 @@ members = ["examples/gallery", "install", "print", "setup", "suite-setup", "unin
 # with the gallery, which brings one.
 default-members = [".", "examples/gallery"]
 resolver = "3"
+
+# Optimize dependencies while keeping workspace tests in debug mode.
+[profile.dev.package."*"]
+opt-level = 2
